@@ -74,7 +74,7 @@ func queueReasonSummary(database *sql.DB, job *db.Job) string {
 					return fmt.Sprintf("%s (%s)", blocker, unknown)
 				}
 				if running := runningJobAhead(database, job); running != nil {
-					return fmt.Sprintf("%s (also waiting behind %s)", blocker, ids.FormatJobID(running.ID))
+					return fmt.Sprintf("%s (%s)", blocker, withProvenance("also waiting behind "+ids.FormatJobID(running.ID), queuePositionProvenance(database, job, time.Now())))
 				}
 				return blocker
 			}
@@ -83,7 +83,7 @@ func queueReasonSummary(database *sql.DB, job *db.Job) string {
 			return unknown
 		}
 		if running := runningJobAhead(database, job); running != nil {
-			return "waiting behind " + ids.FormatJobID(running.ID)
+			return withProvenance("waiting behind "+ids.FormatJobID(running.ID), queuePositionProvenance(database, job, time.Now()))
 		}
 	}
 	switch job.TargetKind() {
@@ -157,42 +157,75 @@ func queueBlockedReasonSummary(job *db.Job) string {
 // on. Reporting an unobserved queue there would replace an actionable cause
 // with a true but useless observation about a queue the job has not reached.
 func unpublishedQueueReason(database *sql.DB, job *db.Job, now time.Time) string {
-	if database == nil || job == nil || job.TargetKind() != db.JobTargetInventoryHost || job.Host == "" {
+	age, ok := queuedJobPublicationAge(database, job, now)
+	if !ok {
 		return ""
 	}
-	if job.LastSyncedStatus != db.StatusQueued {
+	// A future-dated observation is clock skew between whoever recorded it
+	// and this process, so it establishes nothing about the host's queue —
+	// classifyHostAgentStatus reaches the same conclusion and reports it as
+	// a stale observation. Accepting it as fresh would assert an order from
+	// a row weft's own agent-status calls untrustworthy.
+	if age < 0 {
+		return fmt.Sprintf(
+			"%s last published runner state at a future timestamp; queue position and progress on it are unknown",
+			job.Host)
+	}
+	if age <= hostAgentRuntimeFreshness {
 		return ""
+	}
+	return fmt.Sprintf(
+		"%s last published runner state %s ago; queue position and progress on it are unknown",
+		job.Host, formatAgentObservationAge(age))
+}
+
+// queuePositionProvenance qualifies a queue position named from a fresh
+// publication with that publication's age. Inside the freshness bound weft
+// still derives the order from rows the host last confirmed minutes ago, and
+// those can already be wrong: in wb181, wj9071 read "waiting behind wj9069"
+// from a three-minute-old snapshot while the host was running wj9071 and
+// wj9069 had completed. The age lets a reader weigh the claim rather than
+// take it as current. Empty when weft has no fresh publication to cite, which
+// covers every target other than an inventory host.
+func queuePositionProvenance(database *sql.DB, job *db.Job, now time.Time) string {
+	age, ok := queuedJobPublicationAge(database, job, now)
+	if !ok || age < 0 || age > hostAgentRuntimeFreshness {
+		return ""
+	}
+	return fmt.Sprintf("per %s runner state published %s ago", job.Host, formatAgentObservationAge(age))
+}
+
+// queuedJobPublicationAge returns the age of the runner state last published
+// by the host whose queue job is on. ok is false when the job is not on an
+// inventory host's queue or weft has never observed that host's runner.
+func queuedJobPublicationAge(database *sql.DB, job *db.Job, now time.Time) (time.Duration, bool) {
+	if database == nil || job == nil || job.TargetKind() != db.JobTargetInventoryHost || job.Host == "" {
+		return 0, false
+	}
+	if job.LastSyncedStatus != db.StatusQueued {
+		return 0, false
 	}
 	states, err := db.ListHostAgentStates(database)
 	if err != nil {
-		return ""
+		return 0, false
 	}
 	for _, state := range states {
 		if state.Host != job.Host {
 			continue
 		}
 		if state.RunningObservedAt <= 0 {
-			break
+			return 0, false
 		}
-		age := now.Sub(time.Unix(state.RunningObservedAt, 0))
-		// A future-dated observation is clock skew between whoever recorded it
-		// and this process, so it establishes nothing about the host's queue —
-		// classifyHostAgentStatus reaches the same conclusion and reports it as
-		// a stale observation. Accepting it as fresh would assert an order from
-		// a row weft's own agent-status calls untrustworthy.
-		if age < 0 {
-			return fmt.Sprintf(
-				"%s last published runner state at a future timestamp; queue position and progress on it are unknown",
-				job.Host)
-		}
-		if age <= hostAgentRuntimeFreshness {
-			return ""
-		}
-		return fmt.Sprintf(
-			"%s last published runner state %s ago; queue position and progress on it are unknown",
-			job.Host, formatAgentObservationAge(age))
+		return now.Sub(time.Unix(state.RunningObservedAt, 0)), true
 	}
-	return ""
+	return 0, false
+}
+
+func withProvenance(claim, provenance string) string {
+	if provenance == "" {
+		return claim
+	}
+	return claim + ", " + provenance
 }
 
 func queuedExpectationLines(database *sql.DB, job *db.Job) []jobPlacementLine {
@@ -276,7 +309,7 @@ func queuedAction(database *sql.DB, job *db.Job) string {
 	behind := ""
 	if database != nil && unknown == "" {
 		if running := runningJobAhead(database, job); running != nil {
-			behind = "queued behind " + ids.FormatJobID(running.ID)
+			behind = withProvenance("queued behind "+ids.FormatJobID(running.ID), queuePositionProvenance(database, job, time.Now()))
 		}
 	}
 	// The operative blocker comes first. Head-of-line position survives

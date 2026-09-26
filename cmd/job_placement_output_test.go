@@ -180,8 +180,16 @@ func TestQueueReasonSummaryRefusesPositionWhileHostPublicationIsStale(t *testing
 			action := queuedAction(database, job)
 			ahead := ids.FormatJobID(aheadID)
 			if !tc.wantUnknown {
-				if reason != "waiting behind "+ahead || !strings.Contains(action, "queued behind "+ahead) {
+				if !strings.HasPrefix(reason, "waiting behind "+ahead) || !strings.Contains(action, "queued behind "+ahead) {
 					t.Fatalf("fresh publication lost the position: reason=%q action=%q", reason, action)
+				}
+				// wb181 (wj9071): a three-minute-old snapshot named a
+				// completed job as ahead. Inside the freshness bound the
+				// position stands, but it carries the snapshot's age.
+				for _, text := range []string{reason, action} {
+					if !strings.Contains(text, "per host-alpha runner state published 1m") {
+						t.Fatalf("position claim omits its publication age: %q", text)
+					}
 				}
 				return
 			}
