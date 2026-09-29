@@ -890,7 +890,7 @@ is not the final job cost to record in an experiment.
 ### weft bug
 
 Record and inspect Weft issues. Weft's issue history lives in the shared
-agent-issues ledger, under the component `weft` and with its original `wb<id>`
+issue-ledger, under the component `weft` and with its original `wb<id>`
 numbers, so `weft bug` forwards to the `issues` CLI. The commands below keep
 working; new work can use `issues ... --component weft` directly.
 
@@ -898,7 +898,7 @@ working; new work can use `issues ... --component weft` directly.
 [bug]
 tracker = "issues"   # default; "github" files GitHub issues, "local" reads the
                      # pre-migration ledger at ~/.local/state/weft/bugs.db
-component = "weft"   # the agent-issues component to file against
+component = "weft"   # the issue-ledger component to file against
 ```
 
 You can also set it from the CLI:
@@ -910,13 +910,13 @@ weft bug tracker github
 ```
 
 The `issues` CLI must be on PATH; install it from
-`~/code/agent-tools/agent-issues`. Weft's `--job` and `--host` flags are folded
+`~/code/developer-tools/issue-ledger`. Weft's `--job` and `--host` flags are folded
 into the ledger's single `ref` field, as `wj6066 on studio`.
 
 Bug reports are for Weft runtime defects and invariant violations, not for
 normal job failures or feature requests.
 
-Records from the pre-migration ledger were imported into agent-issues with
+Records from the pre-migration ledger were imported into issue-ledger with
 `issues import-weft`, keeping their numbers, detail, notes and close verdicts.
 
 ```bash

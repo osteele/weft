@@ -12,10 +12,10 @@ import (
 	"github.com/osteele/weft/internal/ids"
 )
 
-// issuesBinary is the agent-issues CLI. Indirected for tests.
+// issuesBinary is the issue-ledger CLI. Indirected for tests.
 var issuesBinary = "issues"
 
-// issuesBugTracker forwards `weft bug` to the shared agent-issues ledger.
+// issuesBugTracker forwards `weft bug` to the shared issue-ledger.
 //
 // weft's bug history moved to that ledger on 2026-09-17, keeping every number,
 // so `wb64` still resolves and every citation in a lab notebook still points at
@@ -43,7 +43,7 @@ func newIssuesBugTracker(component string) issuesBugTracker {
 var runIssuesCLI = func(args ...string) error {
 	path, err := exec.LookPath(issuesBinary)
 	if err != nil {
-		return fmt.Errorf("the %s CLI is not on PATH: weft's issue ledger now lives in agent-issues (install it with `just install` in ~/code/agent-tools/agent-issues), or set `bug.tracker = \"local\"` to read the pre-migration ledger: %w", issuesBinary, err)
+		return fmt.Errorf("the %s CLI is not on PATH: weft's issue ledger now lives in issue-ledger (install it with `just install` in ~/code/developer-tools/issue-ledger), or set `bug.tracker = \"local\"` to read the pre-migration ledger: %w", issuesBinary, err)
 	}
 	var stderr bytes.Buffer
 	cmd := exec.Command(path, args...)

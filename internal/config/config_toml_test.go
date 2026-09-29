@@ -153,7 +153,7 @@ func TestBugTrackerDefaultAndOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Unconfigured weft files against the shared agent-issues ledger, which
+	// Unconfigured weft files against the shared issue-ledger, which
 	// owns weft's issue history since the 2026-09-17 migration.
 	if tracker != BugTrackerIssues {
 		t.Fatalf("default bug tracker = %q, want %q", tracker, BugTrackerIssues)

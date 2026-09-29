@@ -246,7 +246,7 @@ func (c *Config) CLILocation() (*time.Location, error) {
 const (
 	BugTrackerGitHub = "github"
 	BugTrackerLocal  = "local"
-	// BugTrackerIssues forwards `weft bug` to the shared agent-issues ledger,
+	// BugTrackerIssues forwards `weft bug` to the shared issue-ledger,
 	// which owns weft's issue history after the 2026-09-17 migration. It is
 	// the default; "local" remains available to read the pre-migration ledger.
 	BugTrackerIssues = "issues"
@@ -258,7 +258,7 @@ type BugConfig struct {
 	// "github" and "local"; empty defaults to "issues".
 	Tracker string `yaml:"tracker" toml:"tracker"`
 
-	// Component is the agent-issues component to file against when Tracker is
+	// Component is the issue-ledger component to file against when Tracker is
 	// "issues". Empty defaults to "weft".
 	Component string `yaml:"component" toml:"component"`
 
@@ -1473,7 +1473,7 @@ func (c *Config) AutopilotOfferSnapshotTTL() time.Duration {
 }
 
 // BugTracker returns the configured bug tracker backend. Empty configuration
-// defaults to the shared agent-issues ledger.
+// defaults to the shared issue-ledger.
 func (c *Config) BugTracker() (string, error) {
 	if c == nil {
 		return BugTrackerIssues, nil
@@ -1491,7 +1491,7 @@ func (c *Config) BugTracker() (string, error) {
 	}
 }
 
-// BugComponent is the agent-issues component weft files against.
+// BugComponent is the issue-ledger component weft files against.
 func (c *Config) BugComponent() string {
 	if c == nil {
 		return "weft"

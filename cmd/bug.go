@@ -46,7 +46,7 @@ type bugTracker interface {
 
 var bugCmd = &cobra.Command{
 	Use:   "bug",
-	Short: "Report and inspect Weft issues (stored in the shared agent-issues ledger)",
+	Short: "Report and inspect Weft issues (stored in the shared issue-ledger)",
 }
 
 var bugReportCmd = &cobra.Command{
@@ -93,7 +93,7 @@ var bugReopenCmd = &cobra.Command{
 
 var bugTrackerCmd = &cobra.Command{
 	Use:   "tracker [issues|github|local]",
-	Short: "Show or set the Weft bug tracker backend (default: the shared agent-issues ledger)",
+	Short: "Show or set the Weft bug tracker backend (default: the shared issue-ledger)",
 	Args:  cobra.MaximumNArgs(1),
 	RunE:  runBugTrackerConfig,
 }

@@ -23,9 +23,13 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	// The shared issue CLI uses its own override, not XDG_DATA_HOME.
-	if err := os.Setenv("AGENT_ISSUES_DB", filepath.Join(dataHome, "issues.db")); err != nil {
-		fmt.Fprintf(os.Stderr, "set test issue ledger: %v\n", err)
-		os.Exit(1)
+	// ISSUE_LEDGER_DB takes precedence; AGENT_ISSUES_DB is the name an
+	// issues binary built before the rename to issue-ledger reads.
+	for _, name := range []string{"ISSUE_LEDGER_DB", "AGENT_ISSUES_DB"} {
+		if err := os.Setenv(name, filepath.Join(dataHome, "issues.db")); err != nil {
+			fmt.Fprintf(os.Stderr, "set test issue ledger: %v\n", err)
+			os.Exit(1)
+		}
 	}
 	originalIssuesCLI := runIssuesCLI
 	runIssuesCLI = func(args ...string) error {
