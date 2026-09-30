@@ -239,6 +239,89 @@ func activeBinaryStaleForExecutable(paths Paths, metadata *Metadata, exe string,
 	return exeModTime.After(pidInfo.ModTime())
 }
 
+// ClaimIdentity performs a daemon's startup claim in a fixed order: the
+// exclusive process lock, then the socket path, then the pid and metadata
+// files. A process that loses the lock returns before touching the socket or
+// either file, so concurrent launches leave one daemon and never disturb the
+// winner's state. The operating system drops the lock when the holder exits,
+// so a crashed daemon cannot keep a successor out. release removes the pid
+// and metadata files if they are still this process's, then drops the lock.
+func ClaimIdentity(paths Paths, pid int, version string) (release func(), err error) {
+	lock, err := AcquireLock(paths)
+	if err != nil {
+		return nil, err
+	}
+	if err := EnsureSocketAvailable(paths, 100*time.Millisecond); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	if err := WritePIDFile(paths.PIDFile, pid); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	if err := WriteMetadata(paths, pid, version); err != nil {
+		_ = RemovePIDFileIfOwn(paths.PIDFile, pid)
+		_ = lock.Close()
+		return nil, err
+	}
+	return func() {
+		_ = RemovePIDFileIfOwn(paths.PIDFile, pid)
+		_ = RemoveMetadataFileIfOwn(paths, pid)
+		_ = lock.Close()
+	}, nil
+}
+
+type launchPlan int
+
+const (
+	launchNone launchPlan = iota
+	launchViaLaunchd
+	launchDetached
+)
+
+// launchPlanFor decides what EnsureRunning does for an observed status. A
+// live daemon is never replaced here, even one running a stale binary.
+func launchPlanFor(status Status) launchPlan {
+	switch {
+	case status.Live:
+		return launchNone
+	case status.Installed:
+		return launchViaLaunchd
+	default:
+		return launchDetached
+	}
+}
+
+// EnsureRunning starts the daemon when none is live and never stops or
+// restarts one. It is for clients that depend on the daemon but must not
+// manage it, such as read-only dashboards: several of them may call it at
+// once, and a restart from each would drop every other client's
+// subscriptions. Concurrent starts are safe because the daemon's process
+// lock admits one instance (ClaimIdentity) and launchd runs one instance of
+// its job. Replacing a stale daemon remains EnsureCurrent's job.
+func EnsureRunning(paths Paths, wait time.Duration) (Status, EnsureAction, error) {
+	status, err := CurrentStatus(paths)
+	if err != nil {
+		return status, EnsureNoop, err
+	}
+	switch launchPlanFor(status) {
+	case launchNone:
+		return status, EnsureNoop, nil
+	case launchViaLaunchd:
+		if err := Load(context.Background(), paths); err != nil {
+			return status, EnsureNoop, err
+		}
+	case launchDetached:
+		// Not StartDetached: its live-daemon check would turn a concurrent
+		// winner into an error, and the process lock already settles races.
+		if _, err := startDetachedProcess(paths); err != nil {
+			return status, EnsureNoop, err
+		}
+	}
+	status, err = WaitForLive(paths, wait)
+	return status, EnsureStarted, err
+}
+
 func EnsureCurrent(paths Paths, wait time.Duration) (Status, EnsureAction, error) {
 	status, err := CurrentStatus(paths)
 	if err != nil {

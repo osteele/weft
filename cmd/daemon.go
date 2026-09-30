@@ -125,24 +125,11 @@ func init() {
 func runDaemonRun(cmd *cobra.Command, args []string) error {
 	paths := daemoncontrol.DefaultPaths()
 	pid := os.Getpid()
-	lock, err := daemoncontrol.AcquireLock(paths)
+	release, err := daemoncontrol.ClaimIdentity(paths, pid, Version)
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
-	if err := daemoncontrol.EnsureSocketAvailable(paths, 100*time.Millisecond); err != nil {
-		return err
-	}
-	if err := daemoncontrol.WritePIDFile(paths.PIDFile, pid); err != nil {
-		return err
-	}
-	if err := daemoncontrol.WriteMetadata(paths, pid, Version); err != nil {
-		return err
-	}
-	defer func() {
-		_ = daemoncontrol.RemovePIDFileIfOwn(paths.PIDFile, pid)
-		_ = daemoncontrol.RemoveMetadataFileIfOwn(paths, pid)
-	}()
+	defer release()
 
 	database, err := db.Open()
 	if err != nil {
