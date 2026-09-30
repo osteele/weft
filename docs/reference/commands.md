@@ -1206,6 +1206,33 @@ this process has no attributable session id; its zero counts do not assert
 that the session inbox is empty. Each job includes its effective status,
 project, age, and the timestamp field used as age provenance.
 
+### weft tui --read-only
+
+```bash
+weft tui --session <agent-session-id> --project <absolute-path> --read-only
+```
+
+A session-scoped view of the jobs one agent session submitted from one
+project root. All three flags are required together. Job, host, sync, cloud,
+and metadata mutations are disabled; logs remain available. It is the view in
+agent-config's per-session Jobs pane.
+
+Changes arrive from the daemon's `scoped_jobs` feed
+(`docs/design/daemon-subscription-api.md`), which signals only when this
+scope's jobs change. If no daemon is running, the view starts one. It never
+stops or restarts a running daemon, including one on a stale binary, because
+several views share it; replace a stale daemon with `weft daemon restart`.
+While the feed is down the status bar shows `live updates unavailable since
+HH:MM:SS; retrying`, retries back off from one second to one minute, and the
+list still refreshes every 15 seconds (90 when the terminal is unfocused).
+
+**Idle cost requirement.** With no change to its scope and no input, the view
+uses at most 1% of one core, averaged over 60 seconds. One view stays open per
+agent session for the session's whole life, so its idle cost is paid
+continuously and multiplied by the number of sessions. `just check-tui-idle`
+measures it in an isolated weft home while unrelated jobs change twice a
+second.
+
 ### weft project jobs
 
 List jobs grouped by project instead of as one flat table.

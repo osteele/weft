@@ -60,6 +60,11 @@ var (
 	tuiReadOnly bool
 )
 
+// readOnlyTUIFPS is the render rate of the read-only dashboard, a status
+// pane that stays open per agent session. Interactive dashboards keep Bubble
+// Tea's default.
+const readOnlyTUIFPS = 10
+
 func resolveTUIJobScope(session, project string, readOnly bool) (*dashboard.JobScope, error) {
 	session = strings.TrimSpace(session)
 	project = strings.TrimSpace(project)
@@ -164,6 +169,12 @@ func runTUI(cmd *cobra.Command, args []string) error {
 	}
 
 	programOpts := []tea.ProgramOption{stdio.Option, tea.WithAltScreen(), tea.WithReportFocus()}
+	if tuiReadOnly {
+		// Bubble Tea's renderer wakes at its frame rate even when nothing
+		// changed and compares the whole last frame each time; at the 60 fps
+		// default that was most of an idle read-only pane's remaining CPU.
+		programOpts = append(programOpts, tea.WithFPS(readOnlyTUIFPS))
+	}
 	if useMouse {
 		programOpts = append(programOpts, tea.WithMouseCellMotion())
 	}

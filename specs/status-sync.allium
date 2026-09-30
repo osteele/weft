@@ -2315,6 +2315,34 @@ rule ScopedJobsSubscriptionFeed {
         -- the digest is internal/db/scoped_fingerprint.go.
 }
 
+-- The read-only, session-scoped dashboard is always open, one per agent
+-- session, so its idle cost is paid continuously and multiplied by the number
+-- of sessions. It learns of changes from ScopedJobsSubscriptionFeed rather
+-- than from database writes, and it may start a missing daemon but never
+-- stops or restarts one, since several dashboards share it.
+rule ReadOnlyDashboardIdleCost {
+    when: ReadOnlyDashboardOpen(session, root)
+
+    ensures: SubscribedTo(resource = "scoped_jobs", submitter_session = session, project_root = root)
+
+    if not DaemonLive():
+        ensures: DaemonStartAttempted()
+    ensures: not DaemonStoppedOrRestarted()
+
+    if FeedUnavailable():
+        ensures: StatusShowsLiveUpdatesUnavailableSince(FeedLostAt())
+        ensures: RetriesWithBackoff(min = 1.seconds, max = 60.seconds)
+
+    -- With no change to the scope and no input, averaged over 60 seconds.
+    ensures: IdleCPUFractionOfOneCore() <= 0.01
+
+    -- legacy annotation: @guidance
+        -- Measured by `just check-tui-idle` (internal/tuiidle). User-facing
+        -- statement: docs/reference/commands.md `weft tui --read-only`.
+        -- Implementation: internal/ui/dashboard/scoped_feed.go; the render
+        -- rate is set in cmd/tui.go.
+}
+
 -- CLI readers are expected to be agents, so the default must not depend on
 -- the observer's workstation timezone. Interactive displays remain local.
 rule TimestampDisplayRespectsSurface {

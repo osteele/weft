@@ -205,6 +205,17 @@ test-race-orchestration:
 regen-schema-golden:
     WEFT_UPDATE_SCHEMA_GOLDEN=1 cgo-test ./internal/db -run TestSchemaMatchesGolden -count=1 -v
 
+# Hold an idle read-only dashboard to its CPU cap (about 90 s). The
+# dashboard runs in an isolated weft home, starts its own daemon, and is
+# measured while unrelated jobs change twice a second.
+check-tui-idle:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin_dir="$(mktemp -d)"
+    trap 'rm -rf "$bin_dir"' EXIT
+    go build -o "$bin_dir/weft" .
+    WEFT_TUI_IDLE_BINARY="$bin_dir/weft" go test ./internal/tuiidle -run TestReadOnlyDashboardIdleCPU -count=1 -v -timeout 5m
+
 # Run integration tests (requires .env with SSH_TEST_HOST)
 # Note: SLURM tests skipped due to SLURM scheduler issues on test server
 test-integration:
