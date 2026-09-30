@@ -34,6 +34,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Read-only TUI follows the daemon**: `weft tui --read-only` learns of
+  changes from the daemon's `scoped_jobs` feed instead of waking on every
+  write to the shared database. It starts a missing daemon but never restarts
+  one, and shows `live updates unavailable since …` while the feed is down.
+
 - **`host agent-status --json` evidence**: Schema version 2 reports the desired
   agent fingerprint per host target and removes the document-level
   `desired_version`; rows include `desired_error` when target resolution fails.

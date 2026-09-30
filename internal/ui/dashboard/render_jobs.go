@@ -1362,6 +1362,9 @@ func (m Model) renderStatusBar() string {
 	daemon := m.daemonStatusLine
 	if m.readOnly {
 		daemon = helpStyle.Render("READ ONLY · SESSION SCOPED")
+		if feed := m.scopedFeedStatus(); feed != "" {
+			daemon += " " + feed
+		}
 	} else {
 		helpText += " n:new e:edit R:restart k:kill d:draft c:rental P:prune"
 	}

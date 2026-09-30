@@ -74,7 +74,10 @@ type Model struct {
 	// daemonStatusTickMsg, never computed in View: reading daemon status
 	// spawns `ps`, and View runs on every message.
 	daemonStatusLine string
-	readOnly         bool
+	// scopedFeed delivers change signals for a read-only dashboard's scope;
+	// nil for interactive dashboards, which watch the database directly.
+	scopedFeed *scopedFeed
+	readOnly   bool
 
 	// Process stats for running jobs
 	processStats      *ssh.ProcessStats
@@ -369,6 +372,7 @@ func NewModelWithOptions(database *sql.DB, opts ModelOptions) Model {
 		hostSyncTimes:           make(map[string]time.Time),
 		appConfig:               appCfg,
 		readOnly:                opts.ReadOnly,
+		scopedFeed:              newScopedFeedFor(opts),
 		showHostSummaries:       !opts.ReadOnly,
 		hostSummaries:           make(map[string]string),
 		hostSummaryHashes:       make(map[string]string),
@@ -462,7 +466,7 @@ func (m Model) Init() tea.Cmd {
 			m.refreshJobs(),
 			m.startSyncTicker(),
 			m.startLogTicker(),
-			m.startDBWatcher(),
+			m.startLiveUpdates(),
 		)
 	}
 	if m.monitor != nil {
@@ -556,6 +560,18 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		return m, cmd
+
+	case scopedFeedConnectedMsg:
+		return m.handleScopedFeedConnected(msg)
+
+	case scopedFeedEventMsg:
+		return m.handleScopedFeedEvent(msg)
+
+	case scopedFeedFailedMsg:
+		return m.handleScopedFeedFailed(msg)
+
+	case scopedFeedRetryMsg:
+		return m, m.connectScopedFeed()
 
 	case daemonStatusTickMsg:
 		m.daemonStatusLine = msg.line
