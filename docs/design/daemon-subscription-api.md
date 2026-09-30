@@ -434,6 +434,7 @@ object. Snapshot jobs are keyed by numeric ID; each object also contains `id`.
 | `status` | Status stored in SQLite. This is retained for audit and compatibility. |
 | `effective_status` | Status clients should render; applies the documented pending-intent/unplaced refinement from `Job.EffectiveStatus()`. |
 | `project` | Stored project label. |
+| `submitter_session` | Opaque agent-session ID of the process that submitted the job, as recorded by Weft; omitted when none was recorded. Consumers must not treat it as a resolved agent-mail name. |
 | `host` | Current host target, when assigned. |
 | `instance_id` | Numeric rental-instance ID, when assigned. |
 | `description` | Effective description: user text, generated text, then command fallback. |

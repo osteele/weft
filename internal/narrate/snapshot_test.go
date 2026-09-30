@@ -3,6 +3,7 @@ package narrate
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/jobview"
@@ -74,6 +75,114 @@ func TestJobViewActivityContract(t *testing.T) {
 	}
 	if _, exists := fields["duration"]; exists {
 		t.Fatalf("activity contract must not publish a preformatted duration: %s", raw)
+	}
+}
+
+func TestSnapshotJobSubmitterSession(t *testing.T) {
+	database := db.SetupTestDB(t)
+	withID, err := db.RecordQueued(database, "cool30", "/tmp/augur", "echo with", "with session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withoutID, err := db.RecordQueued(database, "cool30", "/tmp/augur", "echo without", "without session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const session = "opaque-agent-session-123"
+	if err := db.SetJobSubmitterSession(database, withID, session); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := BuildSnapshot(database, SnapshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		id      int64
+		want    string
+		present bool
+	}{
+		{withID, session, true},
+		{withoutID, "", false},
+	} {
+		view, ok := snapshot.Jobs[tt.id]
+		if !ok || view.SubmitterSession != tt.want {
+			t.Fatalf("job %d view = %+v, want submitter session %q", tt.id, view, tt.want)
+		}
+		raw, err := json.Marshal(view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		value, present := fields["submitter_session"]
+		if present != tt.present || (present && string(value) != `"`+tt.want+`"`) {
+			t.Fatalf("job %d JSON = %s, want submitter_session present = %t", tt.id, raw, tt.present)
+		}
+	}
+}
+
+func TestTerminalJobViewsSubmitterSession(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const session = "opaque-agent-session-123"
+	for _, tt := range []struct {
+		name   string
+		recent bool
+	}{
+		{"removed", false},
+		{"recent", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			id, err := db.RecordQueued(database, "cool30", "/tmp/augur", "echo ok", tt.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetJobSubmitterSession(database, id, session); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.CloseAttempt(database, id, db.StatusCompleted, nil, time.Now().Unix()); err != nil {
+				t.Fatal(err)
+			}
+			var delta Delta
+			if tt.recent {
+				prev := &Snapshot{Time: time.Now().Add(-time.Minute), Jobs: map[int64]JobView{}}
+				if err := delta.AddRecentTerminalJobs(database, prev, ""); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				delta.JobRemoved = []int64{id}
+				if err := delta.ResolveRemovedJobs(database); err != nil {
+					t.Fatal(err)
+				}
+			}
+			found := false
+			for _, view := range delta.JobFinished {
+				if view.ID == id {
+					found = true
+					if view.SubmitterSession != session {
+						t.Fatalf("terminal view = %+v, want session %q", view, session)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("job %d missing from terminal views: %+v", id, delta.JobFinished)
+			}
+		})
+	}
+}
+
+func TestJobChangedOnSubmitterSession(t *testing.T) {
+	before := JobView{ID: 1, Status: db.StatusQueued}
+	after := before
+	after.SubmitterSession = "opaque-agent-session-123"
+	if !jobChanged(before, after) {
+		t.Fatal("submitter session change did not change job")
+	}
+	delta := DiffSnapshots(&Snapshot{Jobs: map[int64]JobView{1: before}}, &Snapshot{Jobs: map[int64]JobView{1: after}})
+	if len(delta.JobChanged) != 1 || delta.JobChanged[0].After.SubmitterSession != after.SubmitterSession {
+		t.Fatalf("job changed delta = %+v", delta.JobChanged)
 	}
 }
 

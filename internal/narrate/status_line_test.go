@@ -81,6 +81,11 @@ func TestLoadUnprocessedCountsAndViews(t *testing.T) {
 	if views[0].ID != completedID || views[1].ID != failedID {
 		t.Fatalf("view IDs = [%d %d], want [%d %d]", views[0].ID, views[1].ID, completedID, failedID)
 	}
+	for _, view := range views {
+		if view.SubmitterSession != submitterSession {
+			t.Fatalf("inbox view = %+v, want session %q", view, submitterSession)
+		}
+	}
 
 	// The single-purpose loaders must agree with the combined one.
 	countsOnly, err := LoadUnprocessedCounts(database, "", submitterSession)
@@ -98,7 +103,7 @@ func TestLoadUnprocessedCountsAndViews(t *testing.T) {
 		t.Fatalf("LoadUnprocessedJobViews returned %d views, combined loader reported %d", len(viewsOnly.Jobs), len(views))
 	}
 	for i := range views {
-		if viewsOnly.Jobs[i].ID != views[i].ID || viewsOnly.Jobs[i].Status != views[i].Status {
+		if viewsOnly.Jobs[i].ID != views[i].ID || viewsOnly.Jobs[i].Status != views[i].Status || viewsOnly.Jobs[i].SubmitterSession != submitterSession {
 			t.Fatalf("view %d = %+v, combined loader reported %+v", i, viewsOnly.Jobs[i], views[i])
 		}
 	}

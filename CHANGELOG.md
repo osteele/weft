@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`submitter_session` in activity job objects**: Daemon `activity`
+  snapshots, deltas, and unprocessed-inbox rows carry the opaque agent-session
+  ID that submitted each job, omitted when none was recorded.
+
 - **`scoped_jobs` daemon subscription**: A change signal for one agent
   session's jobs in one project root. It emits only when those jobs' rows
   change, from one database watcher shared by every subscriber, with a

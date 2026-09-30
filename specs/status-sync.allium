@@ -2227,6 +2227,10 @@ rule ActivitySubscriptionJobFeed {
     for row in ActivityJobRows:
         ensures: row.status = row.job.stored_status
         ensures: row.effective_status = EffectiveStatus(row.job)
+        if row.job.recorded_submitter_session != null:
+            ensures: row.submitter_session = row.job.recorded_submitter_session
+        else:
+            ensures: not exists row.submitter_session
         ensures: row.start_time = row.job.authoritative_execution_start
 
         -- placement_at and state_since are optional when their matching

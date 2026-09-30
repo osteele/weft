@@ -31,6 +31,7 @@ type JobView struct {
 	EffectiveStatus    string         `json:"effective_status"`
 	Host               string         `json:"host,omitempty"`
 	Project            string         `json:"project,omitempty"`
+	SubmitterSession   string         `json:"submitter_session,omitempty"`
 	Description        string         `json:"description,omitempty"`
 	Command            string         `json:"command,omitempty"`      // compatibility summary, capped at 200 bytes
 	CommandFull        string         `json:"command_full,omitempty"` // complete effective command
@@ -142,6 +143,9 @@ func BuildSnapshot(database *sql.DB, opts SnapshotOptions) (*Snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list jobs: %w", err)
 	}
+	if err := db.PopulateSubmitterSessions(database, jobs); err != nil {
+		return nil, fmt.Errorf("load submitter sessions: %w", err)
+	}
 	instances, err := db.ListNonTerminalLaunches(database)
 	if err != nil {
 		return nil, fmt.Errorf("list launches: %w", err)
@@ -197,6 +201,7 @@ func jobToView(database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiv
 		EffectiveStatus:    j.EffectiveStatus(),
 		Host:               j.Host,
 		Project:            j.Project,
+		SubmitterSession:   j.SubmitterSession,
 		Description:        j.EffectiveDescription(),
 		Command:            truncateCommand(j.Command),
 		CommandFull:        j.EffectiveCommand(),
@@ -445,6 +450,13 @@ func (d *Delta) ResolveRemovedJobs(database *sql.DB) error {
 	if err != nil {
 		return err
 	}
+	jobRows := make([]*db.Job, 0, len(jobs))
+	for _, job := range jobs {
+		jobRows = append(jobRows, job)
+	}
+	if err := db.PopulateSubmitterSessions(database, jobRows); err != nil {
+		return fmt.Errorf("load submitter sessions: %w", err)
+	}
 	for _, id := range d.JobRemoved {
 		if j, ok := jobs[id]; ok {
 			d.JobFinished = append(d.JobFinished, jobToView(database, j, nil, jobview.PlacementStatus{}))
@@ -469,6 +481,9 @@ func (d *Delta) AddRecentTerminalJobs(database *sql.DB, prev *Snapshot, project 
 		jobs = db.FilterJobsByProject(jobs, project)
 	}
 	jobs = db.FilterJobsByTags(jobs, nil, "unprocessed")
+	if err := db.PopulateSubmitterSessions(database, jobs); err != nil {
+		return fmt.Errorf("load submitter sessions: %w", err)
+	}
 	seen := make(map[int64]struct{}, len(d.JobFinished)+len(d.JobChanged))
 	for _, job := range d.JobFinished {
 		seen[job.ID] = struct{}{}
@@ -549,6 +564,9 @@ func jobChanged(a, b JobView) bool {
 		return true
 	}
 	if a.Host != b.Host {
+		return true
+	}
+	if a.SubmitterSession != b.SubmitterSession {
 		return true
 	}
 	if !equalIntPtr(a.ExitCode, b.ExitCode) {
