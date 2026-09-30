@@ -40,6 +40,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Agent identity under slow `go list`**: The source-hash agent identity
+  budgets `go list -deps` for warm-cache cost, and the fallback to a revision
+  identity logs why the hash was unavailable. A missed budget left every
+  converge of a source-hash deployment indeterminate — the deployed binary
+  correctly untouched, but the verified-deployment record never refreshed.
 - **Terminal attempts are never reset in place**: A job that reaches a terminal
   status while a dispatch pass is in flight keeps its recorded outcome; the
   pass abandons its append and records `queue.dispatch.superseded` instead of

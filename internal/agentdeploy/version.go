@@ -317,9 +317,15 @@ func resolveLocalAgentVersionForTarget(repoRoot string, rootErr error, executabl
 }
 
 func agentVersionFromRepoRoot(repoRoot string) (string, error) {
-	if version, err := localAgentSourceVersion(repoRoot); err == nil {
+	version, sourceErr := localAgentSourceVersion(repoRoot)
+	if sourceErr == nil {
 		return version, nil
 	}
+	// The fallback is weaker and can only judge revision deployments, so the
+	// reason the hash was unavailable must be visible where the resulting
+	// indeterminate deploy is diagnosed.
+	slog.Warn("source-hash agent identity unavailable; falling back to a revision identity",
+		"component", "agentdeploy", "repo_root", repoRoot, "error", sourceErr)
 
 	// A revision identity is marked so a later comparison can tell it apart
 	// from a source hash of the same tree rather than reading it as a
@@ -421,10 +427,11 @@ func agentSourceFiles(repoRoot string) ([]string, error) {
 }
 
 func sourceFilesForPackage(repoRoot, packagePattern, label, goos, goarch string) ([]string, error) {
-	// `go list -deps -json` can take 10–20s on a cold build cache. A short
-	// budget makes the source hash silently lose to a VCS fallback, which lets
-	// uncommitted changes inherit a stale deployed binary's version.
-	const goListTimeout = 60 * time.Second
+	// `go list -deps -json` can take tens of seconds even on a warm cache
+	// (measured 49s here). A budget it can miss makes the source hash lose to
+	// the VCS fallback, which lets uncommitted changes inherit a stale
+	// deployed binary's version.
+	const goListTimeout = 180 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), goListTimeout)
 	defer cancel()
 
