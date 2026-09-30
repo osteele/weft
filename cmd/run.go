@@ -607,7 +607,7 @@ func init() {
 	runCmd.Flags().StringSliceVar(&runNeeds, "needs", nil, "Artifact path:version this job needs (repeatable, e.g., output/model.pt:100)")
 	runCmd.Flags().StringArrayVar(&runPayloads, "payload", nil, "Immutable input artifact NAME=PATH (repeatable)")
 	runCmd.Flags().BoolVar(&runDryRun, "dry-run", false, "Show placement scores without submitting the job")
-	runCmd.Flags().BoolVar(&runNoSync, "no-sync", false, "Skip source sync before submission")
+	runCmd.Flags().BoolVar(&runNoSync, "no-sync", false, "Record the job without pushing it to its host now; the daemon dispatches it on its next pass (the source snapshot is still pinned)")
 	runCmd.Flags().BoolVar(&runIfOnline, "if-online", false, "Submit immediately to an online inventory host, or create no job")
 	runCmd.Flags().BoolVar(&runIfOnline, "no-queue", false, "Alias for --if-online")
 	runCmd.Flags().BoolVar(&runJSON, "json", false, "Print a versioned JSON submission receipt")
