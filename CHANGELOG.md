@@ -40,6 +40,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Anchored ignore patterns in source snapshots**: `.gitignore` and
+  `.weftignore` entries containing a slash are anchored to the project root
+  instead of being skipped, so `/agent` excludes a top-level build product
+  without excluding `cmd/agent/`.
 - **Projects opened through a symlinked alias**: A source snapshot of a
   project reached through a symlink (a moved directory's old path) contains
   the project's files rather than the link alone, which left the host with a
