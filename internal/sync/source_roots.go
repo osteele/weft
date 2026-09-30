@@ -395,7 +395,7 @@ func findLargeSourceBlobs(localDir string, excludes []string, workerLimit int) (
 		relPath  string
 	}
 	var candidates []candidate
-	err := filepath.Walk(localDir, func(filename string, info os.FileInfo, walkErr error) error {
+	err := walkSourceRoot(localDir, func(filename string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			if os.IsPermission(walkErr) {
 				if info != nil && info.IsDir() {
@@ -514,7 +514,7 @@ func IncludedSourceBytes(localDir string) (int64, error) {
 
 func includedSourceBytes(localDir string, excludes []string) (int64, error) {
 	var total int64
-	err := filepath.Walk(localDir, func(path string, info os.FileInfo, walkErr error) error {
+	err := walkSourceRoot(localDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}

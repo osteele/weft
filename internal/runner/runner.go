@@ -1162,9 +1162,13 @@ func (r *Runner) startJob(jobID int64, job *opsqueue.CommandJob, preResolvedGPUD
 	if err != nil {
 		oplog.LogJob(oplog.OpJobStartFailed, jobID, "", oplog.WithError(err))
 		slog.Warn("job start failed", "component", "runner", "job_id", jobID, "error", err)
-		os.WriteFile(paths.Status, []byte("1\n"), 0644)
-		r.state.RemoveRunning(jobIDStr)
-		r.saveState()
+		// The attempt is finished, not abandoned: without a completion record
+		// the submitter sees a queued job whose attempt never started, and
+		// the start is retried against the same failing state.
+		appendSetupLog(paths.Log, []byte(fmt.Sprintf("weft: start_process: %v\n", err)))
+		ei := ExitInfo{ExitCode: 1}
+		WriteStatusFile(paths, ei)
+		r.finishFailedSetup(jobID, paths, ei, startTime, FailureReasonError)
 		return fmt.Errorf("start process: %w", err)
 	}
 

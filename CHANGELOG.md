@@ -40,6 +40,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Projects opened through a symlinked alias**: A source snapshot of a
+  project reached through a symlink (a moved directory's old path) contains
+  the project's files rather than the link alone, which left the host with a
+  dangling working directory.
+- **Queue-runner start failures finish the attempt**: When the job process
+  cannot start, the queue runner writes a completion record and removes the
+  queue entry, as it does for a setup failure, instead of leaving a queued job
+  whose attempt never started. A missing working directory is reported as
+  such rather than as a missing `bash`.
 - **Agent identity under slow `go list`**: The source-hash agent identity
   budgets `go list -deps` for warm-cache cost, and the fallback to a revision
   identity logs why the hash was unavailable. A missed budget left every

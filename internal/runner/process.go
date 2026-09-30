@@ -42,6 +42,16 @@ func StartProcess(command, workingDir string, envVars []string, logFile string) 
 			home, _ := os.UserHomeDir()
 			workingDir = home
 		}
+		// exec reports a missing Dir as the shell binary being missing
+		// ("fork/exec /bin/bash: no such file or directory"), which points
+		// the reader at the wrong file.
+		if info, err := os.Stat(workingDir); err != nil {
+			logF.Close()
+			return nil, fmt.Errorf("working directory %s: %w", workingDir, err)
+		} else if !info.IsDir() {
+			logF.Close()
+			return nil, fmt.Errorf("working directory %s is not a directory", workingDir)
+		}
 		cmd.Dir = workingDir
 	}
 

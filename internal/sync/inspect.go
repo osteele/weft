@@ -53,7 +53,7 @@ func InspectSnapshot(localDir string, topFiles, topDirs int) (*SnapshotInspectio
 		LimitBytes: MaxSourceTarballBytes,
 	}
 
-	err = filepath.Walk(resolvedDir, func(path string, info os.FileInfo, walkErr error) error {
+	err = walkSourceRoot(resolvedDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -135,7 +135,7 @@ func estimateCompressedContributions(localDir string, excludes []string) (map[st
 	tw := tar.NewWriter(gw)
 	contributions := map[string]int64{}
 
-	err := filepath.Walk(localDir, func(path string, info os.FileInfo, walkErr error) error {
+	err := walkSourceRoot(localDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -373,7 +373,7 @@ func estimateSnapshotBytesWithInputs(localDir string, inputs []string, divertAtB
 
 	excludes := sourceExcludes(resolvedDir)
 	var total int64
-	err = filepath.Walk(resolvedDir, func(path string, info os.FileInfo, walkErr error) error {
+	err = walkSourceRoot(resolvedDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			// Mirror createSourceTarballWithOverlays: an unreadable entry is
 			// skipped, not fatal — the pre-claim estimate must not reject a

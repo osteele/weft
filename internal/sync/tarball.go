@@ -84,7 +84,7 @@ func createSourceTarballWithWorkers(localDir string, excludes, overlayInputs []s
 	localDir = strings.TrimRight(localDir, "/")
 
 	var totalBytes int64
-	err = filepath.Walk(localDir, func(path string, info os.FileInfo, walkErr error) error {
+	err = walkSourceRoot(localDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			if os.IsPermission(walkErr) {
 				slog.Debug("skipping unreadable path in source tarball", "component", "sync", "path", path, "error", walkErr)
@@ -336,7 +336,7 @@ func collectSizeReport(localDir string, excludes []string, omittedPaths map[stri
 	topLevelBytes := map[string]int64{}
 	var totalBytes int64
 
-	_ = filepath.Walk(localDir, func(path string, info os.FileInfo, walkErr error) error {
+	_ = walkSourceRoot(localDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			if os.IsPermission(walkErr) {
 				if info != nil && info.IsDir() {
