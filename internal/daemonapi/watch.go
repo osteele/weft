@@ -77,6 +77,8 @@ type SubscriptionRequest struct {
 	MaxEventBytes    int     `json:"max_event_bytes,omitempty"`
 	PollSeconds      int64   `json:"poll_seconds,omitempty"`
 	TimeoutSeconds   int64   `json:"timeout_seconds,omitempty"`
+	SubmitterSession string  `json:"submitter_session,omitempty"`
+	ProjectRoot      string  `json:"project_root,omitempty"`
 }
 
 type JobSnapshot struct {
@@ -95,6 +97,7 @@ type Event struct {
 	Jobs           []JobSnapshot              `json:"jobs,omitempty"`
 	Snapshot       *watchevents.SnapshotEvent `json:"snapshot,omitempty"`
 	Activity       *ActivityPayload           `json:"activity,omitempty"`
+	ScopedJobs     *ScopedJobsPayload         `json:"scoped_jobs,omitempty"`
 	Daemon         *DaemonInfo                `json:"daemon,omitempty"`
 	SubmittedJob   *SubmitJobResult           `json:"submitted_job,omitempty"`
 	Mutation       *MutationResult            `json:"mutation,omitempty"`
@@ -151,6 +154,7 @@ type Server struct {
 	budgetCentsPerHour int
 	runawayBreakers    runawayBreakerCache
 	activityInputs     activityInputsCache
+	scopedChanges      *changeBroadcaster
 }
 
 const runawayBreakerRefreshInterval = 5 * time.Second
@@ -292,7 +296,9 @@ func StartServerWithOptions(ctx context.Context, database *sql.DB, socketPath st
 		writer:     opts.Writer,
 
 		budgetCentsPerHour: opts.BudgetCentsPerHour,
+		scopedChanges:      newChangeBroadcaster(),
 	}
+	s.scopedChanges.startDatabaseChangeFeed(ctx)
 	if s.writer == nil {
 		s.writer = NewWriteExecutor(ctx, database)
 	}
@@ -364,7 +370,7 @@ func (s *Server) handleConn(ctx context.Context, database *sql.DB, conn net.Conn
 	case RequestMutate:
 		s.mutateRequest(reqCtx, database, encoder, req)
 	case RequestSubscribe:
-		subscribe(reqCtx, database, encoder, req, s.budgetCentsPerHour, &s.runawayBreakers, &s.activityInputs)
+		subscribe(reqCtx, database, encoder, req, s.budgetCentsPerHour, &s.runawayBreakers, &s.activityInputs, s.scopedChanges)
 	case RequestWatchJobs:
 		watchJobs(reqCtx, database, encoder, req)
 	default:
@@ -427,7 +433,7 @@ func (s *Server) submitJob(ctx context.Context, database *sql.DB, encoder *json.
 	})
 }
 
-func subscribe(parent context.Context, database *sql.DB, encoder *json.Encoder, req Request, budgetCentsPerHour int, runawayBreakers *runawayBreakerCache, activityInputs *activityInputsCache) {
+func subscribe(parent context.Context, database *sql.DB, encoder *json.Encoder, req Request, budgetCentsPerHour int, runawayBreakers *runawayBreakerCache, activityInputs *activityInputsCache, scopedChanges *changeBroadcaster) {
 	sub := req.Subscribe
 	if sub == nil {
 		sub = &SubscriptionRequest{
@@ -443,7 +449,7 @@ func subscribe(parent context.Context, database *sql.DB, encoder *json.Encoder, 
 		_ = encoder.Encode(Event{Type: EventError, Error: "subscribe requires resource"})
 		return
 	}
-	if sub.Resource != ResourceJobStatus && sub.Resource != ResourceProjectWatch && sub.Resource != ResourceActivity {
+	if sub.Resource != ResourceJobStatus && sub.Resource != ResourceProjectWatch && sub.Resource != ResourceActivity && sub.Resource != ResourceScopedJobs {
 		_ = encoder.Encode(Event{Type: EventError, Resource: sub.Resource, Error: fmt.Sprintf("unsupported subscription resource %q", sub.Resource)})
 		return
 	}
@@ -472,6 +478,8 @@ func subscribe(parent context.Context, database *sql.DB, encoder *json.Encoder, 
 		subscribeProjectWatch(parent, database, encoder, id, *sub)
 	case ResourceActivity:
 		subscribeActivity(parent, database, encoder, id, *sub, budgetCentsPerHour, runawayBreakers, activityInputs)
+	case ResourceScopedJobs:
+		subscribeScopedJobs(parent, database, encoder, id, *sub, scopedChanges, activityHeartbeatInterval)
 	}
 }
 

@@ -1062,6 +1062,10 @@ func TestSubscriptionLoopsExitOnClientDisconnect(t *testing.T) {
 		{name: "watch_jobs", req: Request{
 			Type: RequestWatchJobs, ClientPID: os.Getpid(), JobIDs: []int64{401},
 		}},
+		{name: "scoped_jobs subscription", req: Request{
+			Type: RequestSubscribe, ClientPID: os.Getpid(),
+			Subscribe: &SubscriptionRequest{Resource: ResourceScopedJobs, Follow: true, SubmitterSession: "session-a", ProjectRoot: "/projects/weft"},
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

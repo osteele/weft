@@ -144,6 +144,7 @@ Common fields:
 | `subscribe.include_status_line` | Resource-specific flag to include deterministic summary counts. |
 | `subscribe.include_formatted` | Activity-only flag for formatted duplicates; omitted means true for v1 compatibility. |
 | `subscribe.max_event_bytes` | Activity-only requested frame ceiling; the ready event reports the accepted value. |
+| `subscribe.submitter_session`, `subscribe.project_root` | `scoped_jobs` scope; both required. |
 
 ## Events
 
@@ -243,6 +244,37 @@ Request fields:
 
 The subscription emits a snapshot whenever the job payload changes. If
 `follow` is false, it emits `done` when there are no active jobs.
+
+### `scoped_jobs`
+
+A change signal for the jobs one agent session submitted from one project
+root: the rows a session-scoped dashboard (`weft tui --session <id> --project
+<root> --read-only`) shows. It carries no job rows. A client that reads the
+database itself re-reads when the version changes, rather than watching the
+database file and waking on every unrelated write.
+
+Request fields:
+
+| Field | Meaning |
+| --- | --- |
+| `submitter_session` | Exact stored submitter session. Required. |
+| `project_root` | Exact stored project root. Required. |
+
+Each `subscription_snapshot` carries a `scoped_jobs` object:
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Opaque. Changes when any column of any scoped job's `job_status` row changes, or when a job enters or leaves the scope. Clients compare it for equality only. |
+| `job_ids` | Scoped job IDs in ascending order. |
+| `observed_at` | RFC3339 time of the check that produced `version`. |
+
+The first snapshot follows `subscription_ready`. After that the daemon emits
+only when `version` changes. It checks when the database changes, using one
+file watcher shared by every subscription, and also every 30 seconds, so a
+missed file event delays a change by at most that long. An idle subscription
+re-emits its last snapshot unchanged, `observed_at` included, one heartbeat
+interval (45 seconds) after the last emission; as with `activity`, clients
+treat silence beyond a few intervals as a lost daemon.
 
 ### `activity`
 

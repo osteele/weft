@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`scoped_jobs` daemon subscription**: A change signal for one agent
+  session's jobs in one project root. It emits only when those jobs' rows
+  change, from one database watcher shared by every subscriber, with a
+  30-second re-check as a backstop. See
+  `docs/design/daemon-subscription-api.md`.
+
 - **Execution platform requirements**: `--platform OS/arch` and script
   `platform` metadata constrain CPU-only and GPU jobs across inventory hosts,
   new rentals, and rental reuse. Explicit host pins must satisfy the same

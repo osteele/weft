@@ -2275,6 +2275,46 @@ rule ActivitySubscriptionJobFeed {
         -- internal/narrate/snapshot.go JobView.
 }
 
+-- Session-scoped change feed for read-only dashboards. One dashboard runs per
+-- agent session for the session's whole life, so a feed that woke it on every
+-- unrelated database write would cost CPU in proportion to the number of
+-- sessions. The feed emits only when the scope's own rows change; the
+-- dashboard re-reads the database itself.
+rule ScopedJobsSubscriptionFeed {
+    when: DaemonSubscriptionRequested(
+        resource = "scoped_jobs",
+        submitter_session = session,
+        project_root = root,
+    )
+
+    requires: session != "" and root != ""
+
+    let scoped = ScopedJobStatusRows(session, root)
+
+    ensures: FirstEventAfterReadyIsCompleteSnapshot()
+    ensures: NoRemoteSyncTriggered()
+
+    -- The version covers every job_status column of every scoped row, not a
+    -- chosen subset, so no displayed field can change without it.
+    ensures: SnapshotVersion = Digest(scoped)
+    ensures: SnapshotJobIDs = scoped.id
+
+    -- Emission tracks the scope only: a write that leaves the scoped rows
+    -- unchanged emits nothing.
+    ensures: EmitsOnlyWhen(SnapshotVersion != LastEmittedVersion)
+
+    -- A missed change notification delays a change by at most the backstop.
+    ensures: RecheckedWithin(30.seconds)
+
+    -- Heartbeats prove liveness without asserting a newer observation.
+    ensures: HeartbeatReemitsLastSnapshotUnchanged(45.seconds)
+
+    -- legacy annotation: @guidance
+        -- Request and payload contract: docs/design/daemon-subscription-api.md
+        -- `scoped_jobs`. Implementation: internal/daemonapi/scoped_jobs.go;
+        -- the digest is internal/db/scoped_fingerprint.go.
+}
+
 -- CLI readers are expected to be agents, so the default must not depend on
 -- the observer's workstation timezone. Interactive displays remain local.
 rule TimestampDisplayRespectsSurface {
