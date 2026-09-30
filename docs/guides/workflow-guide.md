@@ -53,9 +53,11 @@ The sync respects `.gitignore`, `.weftignore`, and `.weft.toml`
 `[sync] exclude_dirs`: ignored paths such as `cache/`, `build/`,
 `__pycache__/`, and `.venv/` are excluded from the tarball. Use `.weftignore`
 for trees that must stay in version control but should not ship to a job — a
-checked-in fixture corpus, a model file, a local database. It takes the same
-basename patterns as `.gitignore` (a leading `!` negation or a pattern
-containing `/` is skipped). On the remote host, extraction is additive —
+checked-in fixture corpus, a model file, a local database. Both files are
+read from the project root. A pattern without a slash matches a name at any
+depth; a pattern with a slash is anchored to the root, so `/agent` excludes a
+top-level `agent` binary but not `cmd/agent/`. Negation (`!`) and `**`
+patterns are skipped. On the remote host, extraction is additive —
 files already present that are not in the tarball are left untouched, so
 `.gitignore`'d caches written by prior jobs persist across syncs.
 

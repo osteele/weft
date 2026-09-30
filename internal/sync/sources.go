@@ -256,8 +256,11 @@ func parseWeftignorePatterns(localDir string) []string {
 }
 
 // parseIgnoreFilePatterns reads an ignore file in localDir and returns
-// patterns compatible with shouldExclude (basename glob patterns).
-// Negation patterns, path-based patterns, and comments are skipped.
+// patterns compatible with shouldExclude. A pattern without a slash is a
+// basename glob matched at any depth. A pattern with a slash is anchored to
+// localDir, as in .gitignore, and is returned with a leading "/" — the form
+// rsync also reads as anchored to the transfer root. Negation patterns,
+// patterns using "**", and comments are skipped.
 func parseIgnoreFilePatterns(localDir, name string) []string {
 	data, err := os.ReadFile(filepath.Join(localDir, name))
 	if err != nil {
@@ -279,10 +282,13 @@ func parseIgnoreFilePatterns(localDir, name string) []string {
 		if line == "" {
 			continue
 		}
-		// Skip path-based patterns (contain a slash) — shouldExclude
-		// only matches against individual path components / basenames
 		if strings.Contains(line, "/") {
-			continue
+			// filepath.Match has no "**", so such a pattern cannot be
+			// matched faithfully.
+			if strings.Contains(line, "**") {
+				continue
+			}
+			line = "/" + strings.TrimPrefix(line, "/")
 		}
 		patterns = append(patterns, line)
 	}

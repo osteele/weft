@@ -52,7 +52,7 @@ nested/path/thing
 	}
 
 	patterns := parseWeftignorePatterns(tmpDir)
-	for _, want := range []string{"corpus", "*.sqlite"} {
+	for _, want := range []string{"corpus", "*.sqlite", "/nested/path/thing"} {
 		if !slices.Contains(patterns, want) {
 			t.Errorf("missing expected pattern %q, got: %v", want, patterns)
 		}
@@ -123,5 +123,52 @@ func TestGitignoreFiltersIncludeWeftignore(t *testing.T) {
 	filters := gitignoreFilters(t.TempDir())
 	if !slices.Contains(filters, ":- .weftignore") {
 		t.Errorf("rsync filters missing .weftignore dir-merge rule: %v", filters)
+	}
+}
+
+// TestCreateSourceTarballHonorsAnchoredGitignore covers a root-anchored
+// .gitignore entry: `/agent` must drop the top-level build product without
+// dropping a same-named source directory deeper in the tree, and a path
+// pattern must drop only the path it names.
+func TestCreateSourceTarballHonorsAnchoredGitignore(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"agent":                              "binary",
+		"cmd/agent/main.go":                  "package main\n",
+		"gen/artifacts/big.bin":              "payload",
+		"src/gen/artifacts/keep.txt":         "keep",
+		"internal/binaries/weft-agent-arm64": "binary",
+		"internal/binaries/README":           "keep",
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitignore := "/agent\ngen/artifacts/\ninternal/binaries/weft-agent-*\n"
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(gitignore), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	path, _, err := CreateSourceTarball(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(path)
+
+	names := tarballEntryNames(t, path)
+	for _, want := range []string{"cmd/agent/main.go", "src/gen/artifacts/keep.txt", "internal/binaries/README"} {
+		if !slices.Contains(names, want) {
+			t.Errorf("%s missing from source tarball: %v", want, names)
+		}
+	}
+	for _, bad := range []string{"agent", "gen/artifacts/big.bin", "internal/binaries/weft-agent-arm64"} {
+		if slices.Contains(names, bad) {
+			t.Errorf("anchored .gitignore'd path %q was included in the source tarball: %v", bad, names)
+		}
 	}
 }

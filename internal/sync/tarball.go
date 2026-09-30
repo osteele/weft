@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -435,6 +436,18 @@ func shouldExclude(relPath string, info os.FileInfo, excludes []string) bool {
 	}
 	name := info.Name()
 	for _, pattern := range excludes {
+		// A leading "/" anchors the pattern to the source root: it matches
+		// relPath or one of its ancestors, never a same-named entry deeper
+		// down (a root `/agent` binary, not `cmd/agent/`).
+		if anchored, ok := strings.CutPrefix(pattern, "/"); ok {
+			components := strings.Split(filepath.ToSlash(relPath), "/")
+			for i := range components {
+				if matched, _ := path.Match(anchored, strings.Join(components[:i+1], "/")); matched {
+					return true
+				}
+			}
+			continue
+		}
 		// Match against basename
 		if matched, _ := filepath.Match(pattern, name); matched {
 			return true

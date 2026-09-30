@@ -374,8 +374,12 @@ checkpoints/
 # Negation (should be skipped)
 !important.txt
 
-# Path-based (should be skipped)
+# Path-based (anchored to the root)
 src/generated/output
+/dist
+
+# Double-star (should be skipped)
+**/logs
 
 # Data
 data/
@@ -387,15 +391,15 @@ wandb/
 
 	patterns := parseGitignorePatterns(tmpDir)
 
-	want := []string{"__pycache__", "*.py[cod]", "*.so", "checkpoints", "*.pt", "*.pth", "data", "wandb"}
+	want := []string{"__pycache__", "*.py[cod]", "*.so", "checkpoints", "*.pt", "*.pth", "data", "wandb", "/src/generated/output", "/dist"}
 	for _, w := range want {
 		if !slices.Contains(patterns, w) {
 			t.Errorf("missing expected pattern %q, got: %v", w, patterns)
 		}
 	}
 
-	// Negation and path-based patterns should NOT be included
-	for _, bad := range []string{"!important.txt", "important.txt", "src/generated/output"} {
+	// Negation, double-star, and unanchored forms of path patterns should NOT be included
+	for _, bad := range []string{"!important.txt", "important.txt", "src/generated/output", "dist", "**/logs", "/**/logs"} {
 		if slices.Contains(patterns, bad) {
 			t.Errorf("should not contain %q", bad)
 		}

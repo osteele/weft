@@ -114,6 +114,11 @@ enum SourceExcludeOrigin {
                           | gitignore | project_output_dir
 }
 
+-- A pattern without a slash is a basename glob matched at any depth. A
+-- pattern with a slash is anchored to the source root, as in .gitignore, and
+-- is stored with a leading "/": `/agent` excludes the top-level entry only,
+-- never `cmd/agent/`. Ignore-file entries using `**` or `!` negation are not
+-- represented and exclude nothing.
 value ExcludePattern {
     pattern: String
     origin: SourceExcludeOrigin
