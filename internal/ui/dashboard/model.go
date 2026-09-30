@@ -467,6 +467,7 @@ func (m Model) Init() tea.Cmd {
 			m.startSyncTicker(),
 			m.startLogTicker(),
 			m.startLiveUpdates(),
+			m.refreshDaemonStatus(true),
 		)
 	}
 	if m.monitor != nil {

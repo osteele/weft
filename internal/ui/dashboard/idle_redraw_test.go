@@ -3,9 +3,11 @@ package dashboard
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/osteele/weft/internal/db"
 )
 
 type unrelatedMsg struct{}
@@ -74,3 +76,32 @@ func TestDaemonStatusRefreshAfterRestartDoesNotStartSecondChain(t *testing.T) {
 }
 
 var _ tea.Msg = unrelatedMsg{}
+
+// TestReadOnlyInitSchedulesDaemonStatus: the Hosts view is reachable from a
+// read-only dashboard and renders the cached daemon status, so read-only Init
+// must schedule the paced status refresh too.
+func TestReadOnlyInitSchedulesDaemonStatus(t *testing.T) {
+	model := Model{readOnly: true, width: 120, height: 40, database: db.SetupTestDB(t)}
+	batch, ok := model.Init()().(tea.BatchMsg)
+	if !ok {
+		t.Fatal("read-only Init did not return a batch")
+	}
+	msgs := make(chan tea.Msg, len(batch))
+	for _, cmd := range batch {
+		if cmd == nil {
+			continue
+		}
+		go func(cmd tea.Cmd) { msgs <- cmd() }(cmd)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case msg := <-msgs:
+			if _, ok := msg.(daemonStatusTickMsg); ok {
+				return
+			}
+		case <-deadline:
+			t.Fatal("read-only Init scheduled no daemon status refresh")
+		}
+	}
+}
