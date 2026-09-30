@@ -993,7 +993,7 @@ func (m Model) renderHostDetailPanel(height int) string {
 
 func (m Model) renderHostsStatusBar() string {
 	help := helpStyle.Render("?:help q:quit ↑/↓:nav ←/→:jobs x:delete R:refresh")
-	daemon := renderDashboardDaemonStatus()
+	daemon := m.daemonStatusLine
 
 	// Right-align the help text
 	gap := m.width - lipgloss.Width(help) - lipgloss.Width(daemon) - 2

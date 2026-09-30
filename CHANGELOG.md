@@ -40,6 +40,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Idle dashboard CPU**: The loading spinner ticks only while a loading
+  state is visible, and the status bar's daemon check runs on a 15-second
+  timer instead of on every redraw (it spawned `ps` each frame). An idle
+  read-only pane drops from about 5% to under 1% of a core.
 - **Anchored ignore patterns in source snapshots**: `.gitignore` and
   `.weftignore` entries containing a slash are anchored to the project root
   instead of being skipped, so `/agent` excludes a top-level build product

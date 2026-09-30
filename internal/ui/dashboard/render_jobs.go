@@ -1359,7 +1359,7 @@ func (m Model) renderSystemSummaryLines(width int) string {
 
 func (m Model) renderStatusBar() string {
 	helpText := "?:help q:quit ↑/↓:nav space/b/t:page ←/→:views l:logs f:filter H:host o:sort r:refresh"
-	daemon := renderDashboardDaemonStatus()
+	daemon := m.daemonStatusLine
 	if m.readOnly {
 		daemon = helpStyle.Render("READ ONLY · SESSION SCOPED")
 	} else {
@@ -1376,8 +1376,7 @@ func (m Model) renderStatusBar() string {
 	return " " + daemon + strings.Repeat(" ", gap) + help
 }
 
-func renderDashboardDaemonStatus() string {
-	status, err := daemoncontrol.CurrentStatus(daemoncontrol.DefaultPaths())
+func renderDashboardDaemonStatus(status daemoncontrol.Status, err error) string {
 	switch {
 	case err != nil:
 		return errorStyle.Render("Daemon: status unavailable")

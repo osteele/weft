@@ -66,7 +66,15 @@ type Model struct {
 	flash                   FlashState
 	hostSummaryTickerOffset int
 	daemonRestartInProgress bool
-	readOnly                bool
+	// spinnerTicking records whether a spinner tick chain is in flight. The
+	// chain runs only while spinnerWanted reports a visible spinner, so an
+	// idle dashboard does not redraw ten times a second.
+	spinnerTicking bool
+	// daemonStatusLine is the rendered daemon status. It is refreshed by
+	// daemonStatusTickMsg, never computed in View: reading daemon status
+	// spawns `ps`, and View runs on every message.
+	daemonStatusLine string
+	readOnly         bool
 
 	// Process stats for running jobs
 	processStats      *ssh.ProcessStats
@@ -455,7 +463,6 @@ func (m Model) Init() tea.Cmd {
 			m.startSyncTicker(),
 			m.startLogTicker(),
 			m.startDBWatcher(),
-			m.spinner.Tick,
 		)
 	}
 	if m.monitor != nil {
@@ -470,7 +477,7 @@ func (m Model) Init() tea.Cmd {
 			m.startHostRefreshTicker(),
 			m.startHostSummaryTicker(),
 			m.waitForSyncResult(),
-			m.spinner.Tick,
+			m.refreshDaemonStatus(true),
 		)
 	}
 	return tea.Batch(
@@ -485,12 +492,33 @@ func (m Model) Init() tea.Cmd {
 		m.startHostSummaryTicker(),
 		m.startDBWatcher(),
 		m.waitForSyncResult(),
-		m.spinner.Tick,
+		m.refreshDaemonStatus(true),
 	)
 }
 
 // Update handles messages
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	updated, ok := next.(Model)
+	if !ok || updated.spinnerTicking || !updated.spinnerWanted() {
+		return next, cmd
+	}
+	updated.spinnerTicking = true
+	return updated, tea.Batch(cmd, updated.spinner.Tick)
+}
+
+// spinnerWanted reports whether any view currently shows the loading
+// spinner. It must cover every m.spinner.View() call site; a missed site
+// shows a frozen spinner frame rather than an animated one.
+func (m Model) spinnerWanted() bool {
+	return m.width == 0 || m.height == 0 ||
+		m.cloudMenuLoading ||
+		m.logLoading ||
+		m.jobCPUTopLoading || m.jobCPUTopRequestedHost != "" ||
+		m.hostCPUTopLoading || m.hostCPUTopRequestedHost != ""
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -521,9 +549,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
+		if !m.spinnerWanted() {
+			m.spinnerTicking = false
+			return m, nil
+		}
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		return m, cmd
+
+	case daemonStatusTickMsg:
+		m.daemonStatusLine = msg.line
+		if !msg.rearm {
+			return m, nil
+		}
+		return m, m.startDaemonStatusTicker()
 
 	case tea.KeyMsg:
 		if m.inputMode {
@@ -1041,7 +1080,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.action == daemoncontrol.EnsureNoop {
 			return m, nil
 		}
-		return m, m.setFlash(fmt.Sprintf("Daemon restarted (PID %d)", msg.pid), false)
+		return m, tea.Batch(
+			m.setFlash(fmt.Sprintf("Daemon restarted (PID %d)", msg.pid), false),
+			m.refreshDaemonStatus(false),
+		)
 
 	case FlashExpiredMsg:
 		m.flash.HandleExpired()

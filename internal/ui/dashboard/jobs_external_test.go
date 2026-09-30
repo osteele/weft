@@ -213,6 +213,8 @@ func TestDashboardMonitorTickRefreshesExternalJobs(t *testing.T) {
 		ctx:                context.Background(),
 		monitor:            &monitor.Monitor{},
 		syncActiveInterval: time.Nanosecond,
+		width:              120,
+		height:             40,
 	}
 	_, cmd := model.Update(tickMsg(time.Now()))
 	if cmd == nil {
