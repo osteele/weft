@@ -152,6 +152,7 @@ var edgeCommandModes = map[string]edgeModeEntry{
 	"job info":             {edgeModeMirror, ""},
 	"job inspect":          {edgeModeMirror, ""},
 	"job list":             {edgeModeMirror, ""},
+	"job lookup":           {edgeModeMirror, ""},
 	"job log":              {edgeModeMirror, ""},
 	"job predict":          {edgeModeMirror, ""},
 	"job recommend":        {edgeModeMirror, ""},

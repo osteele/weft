@@ -414,6 +414,7 @@ func init() {
 	jobCmd.AddCommand(jobDraftCmd)
 	jobCmd.AddCommand(jobStartCmd)
 	jobCmd.AddCommand(jobInfoCmd)
+	jobCmd.AddCommand(jobLookupCmd)
 	jobPriorityCmd.Flags().BoolVar(&jobPriorityClear, "clear", false, "Clear priority instead of setting it")
 	jobCmd.AddCommand(jobPriorityCmd)
 	jobCmd.AddCommand(jobCancelCmd)

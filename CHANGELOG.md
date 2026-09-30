@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`weft job lookup --idempotency-key`**: Finds the job a keyed `weft run`
+  submission recorded and prints its run receipt as versioned JSON, so a
+  caller whose submission timed out can settle it without resubmitting. A
+  lookup that cannot read the ledger fails instead of reporting absence.
+
 - **`submitter_session` in activity job objects**: Daemon `activity`
   snapshots, deltas, and unprocessed-inbox rows carry the opaque agent-session
   ID that submitted each job, omitted when none was recorded.

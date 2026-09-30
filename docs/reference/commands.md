@@ -1206,6 +1206,30 @@ this process has no attributable session id; its zero counts do not assert
 that the session inbox is empty. Each job includes its effective status,
 project, age, and the timestamp field used as age provenance.
 
+### weft job lookup
+
+```bash
+weft job lookup --idempotency-key KEY
+```
+
+Reports whether a `weft run --idempotency-key KEY` submission was recorded, as
+JSON with `api_version` `weft.job.lookup.v1`:
+
+| Field | Meaning |
+| --- | --- |
+| `idempotency_key` | The key looked up. |
+| `found` | Whether a submission with that key was recorded. |
+| `receipt` | When found, the `weft.run.receipt.v1` receipt a deduplicated `weft run --json` returns, including `job_id`. |
+
+`"found": false` is conclusive only once no `weft run` with that key is still
+running, since a submission in flight may not have recorded its job yet. A
+lookup that cannot read the ledger exits nonzero and prints nothing on stdout;
+it never reports `found: false` for a lookup it could not make.
+
+A caller with a time budget can also avoid waiting on the post-submission host
+sync altogether with `weft run --no-sync`: the job is recorded before the sync
+step, and the daemon dispatches it on its next pass.
+
 ### weft tui --read-only
 
 ```bash

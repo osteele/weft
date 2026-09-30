@@ -1039,7 +1039,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	submitToken := "run-" + uuid.NewString()
 	submissionNonce := ""
 	if runIdempotencyKey = strings.TrimSpace(runIdempotencyKey); runIdempotencyKey != "" {
-		submitToken = "external:" + runIdempotencyKey
+		submitToken = idempotencySubmitToken(runIdempotencyKey)
 		submissionNonce = uuid.NewString()
 	}
 	runSubmitterSession := effectiveSubmitterSession(runSubmitterSessionOverride)
