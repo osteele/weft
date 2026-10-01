@@ -807,6 +807,40 @@ func syncObservedR2State(s *SyncedState) bool {
 		s.JobProgress >= 0
 }
 
+// preCommandSince returns the .started time of the job the agent is
+// preparing: the job a heartbeat or R2 phase names, else the started,
+// non-terminal job that started most recently. Nil when no such job has a
+// start_time. See CheckInstanceParams.PreCommandSince.
+func preCommandSince(jobs []*db.Job, heartbeat *HeartbeatSample, rawPhase string) *time.Time {
+	var named []string
+	if heartbeat != nil {
+		named = append(named, heartbeat.Phase)
+	}
+	named = append(named, rawPhase)
+	for _, phase := range named {
+		if _, jobID, ok := ParsePhaseJobID(strings.TrimSpace(phase)); ok {
+			if j := findJobInSlice(jobs, jobID); j != nil && j.StartTime > 0 {
+				t := time.Unix(j.StartTime, 0)
+				return &t
+			}
+		}
+	}
+	var latest int64
+	for _, j := range jobs {
+		if j == nil || j.StartTime <= 0 || db.IsTerminalStatus(j.Status) {
+			continue
+		}
+		if j.StartTime > latest {
+			latest = j.StartTime
+		}
+	}
+	if latest == 0 {
+		return nil
+	}
+	t := time.Unix(latest, 0)
+	return &t
+}
+
 func freshHeartbeatPhase(ci *db.Launch, heartbeat *HeartbeatSample, age time.Duration) string {
 	if heartbeat == nil {
 		return ""
@@ -923,6 +957,8 @@ func (s *SyncedState) CheckParams(
 		JobState:                  jobState,
 		PauseTolerant:             hasPreemptibleJobs(jobs),
 		InstancePhase:             instancePhase,
+		RawInstancePhase:          s.RawInstancePhase,
+		PreCommandSince:           preCommandSince(jobs, s.Heartbeat, s.RawInstancePhase),
 		BootstrapStage:            s.BootstrapStage,
 		HeartbeatAge:              s.HeartbeatAge,
 		Heartbeat:                 s.Heartbeat,

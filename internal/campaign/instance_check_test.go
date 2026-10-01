@@ -4113,3 +4113,121 @@ func TestCheckInstance_SpendCap(t *testing.T) {
 		}
 	})
 }
+
+// preCommandParams reproduces wb186: wj9624 wrote .started, the agent never
+// launched its command, the heartbeat stayed fresh in phase "starting", the R2
+// phase marker was never written, and reconciliation reported running:9624.
+func preCommandParams(sinceStarted, heartbeatAge time.Duration, heartbeatPhase string) CheckInstanceParams {
+	now := time.Now()
+	launchedAt := now.Add(-sinceStarted - 5*time.Minute).Unix()
+	readyAt := now.Add(-sinceStarted - time.Minute).Unix()
+	started := now.Add(-sinceStarted)
+	alive := true
+	return CheckInstanceParams{
+		CI: &db.Launch{
+			ID:               8040,
+			Status:           db.LaunchStatusRunning,
+			LaunchedAt:       &launchedAt,
+			AgentReadyAtUnix: &readyAt,
+		},
+		ProviderInst:     &cloud.Instance{Status: cloud.ProviderStatusRunning},
+		InstancePhase:    "running:9624",
+		RawInstancePhase: "",
+		PreCommandSince:  &started,
+		PhaseChangedAt:   &started,
+		Heartbeat:        &HeartbeatSample{Phase: heartbeatPhase, AgentAlive: &alive},
+		HeartbeatAge:     heartbeatAge,
+		JobState:         JobState{HasStartedJob: true},
+		Now:              now,
+	}
+}
+
+func newPreCommandReconciler() *Reconciler {
+	return &Reconciler{
+		firstDeadAt:        make(map[int64]time.Time),
+		probeFailures:      make(map[int64]probeFailureState),
+		lastProviderStatus: make(map[int64]string),
+		deadConfirmTime:    -1,
+	}
+}
+
+func TestCheckInstance_PreCommandStall_TerminatesStartedJobThatNeverLaunched(t *testing.T) {
+	action := newPreCommandReconciler().CheckInstance(preCommandParams(110*time.Minute, 30*time.Second, PhaseStarting))
+	if action.Kind != ActionSetupStalled {
+		t.Fatalf("action.Kind = %s (%q), want ActionSetupStalled", action.Kind, action.StallMessage)
+	}
+	if action.TerminationReason != db.TerminationReasonPhaseStall {
+		t.Errorf("TerminationReason = %q, want %q", action.TerminationReason, db.TerminationReasonPhaseStall)
+	}
+	if !action.DestroyProvider || !action.ResetJobs || action.AttemptOutcome != db.AttemptOutcomeOrphaned {
+		t.Errorf("want destroy + reset + orphaned, got %+v", action)
+	}
+}
+
+func TestCheckInstance_PreCommandStall_SetupPhaseNamedByHeartbeat(t *testing.T) {
+	p := preCommandParams(50*time.Minute, 30*time.Second, "setup:9624")
+	p.RawInstancePhase = "setup:9624"
+	if action := newPreCommandReconciler().CheckInstance(p); action.Kind != ActionSetupStalled {
+		t.Fatalf("action.Kind = %s (%q), want ActionSetupStalled", action.Kind, action.StallMessage)
+	}
+}
+
+func TestCheckInstance_PreCommandStall_WarnsBeforeTerminating(t *testing.T) {
+	action := newPreCommandReconciler().CheckInstance(preCommandParams(30*time.Minute, 30*time.Second, PhaseStarting))
+	if action.Kind != ActionDisplayOnly {
+		t.Fatalf("action.Kind = %s (%q), want ActionDisplayOnly", action.Kind, action.StallMessage)
+	}
+}
+
+func TestCheckInstance_PreCommandStall_UnderThreshold(t *testing.T) {
+	action := newPreCommandReconciler().CheckInstance(preCommandParams(10*time.Minute, 30*time.Second, PhaseStarting))
+	if action.Kind != ActionNone {
+		t.Fatalf("action.Kind = %s (%q), want ActionNone", action.Kind, action.StallMessage)
+	}
+}
+
+func TestCheckInstance_PreCommandStall_UsesLearnedSetupThreshold(t *testing.T) {
+	p := preCommandParams(50*time.Minute, 30*time.Second, PhaseStarting)
+	p.SetupSurvival = &db.SetupSurvival{
+		SampleSize: 50, Warn: db.LearnedThreshold(60 * time.Minute), Terminate: db.LearnedThreshold(90 * time.Minute),
+	}
+	if action := newPreCommandReconciler().CheckInstance(p); action.Kind != ActionNone {
+		t.Fatalf("action.Kind = %s (%q), want ActionNone under the learned 90m threshold", action.Kind, action.StallMessage)
+	}
+}
+
+// Each case removes the positive evidence that the agent is still pre-command.
+// None may terminate the instance through the pre-command rule.
+func TestCheckInstance_PreCommandStall_RequiresPositiveEvidence(t *testing.T) {
+	dead := false
+	cases := map[string]func(*CheckInstanceParams){
+		// A dropped running:<job> PUT leaves R2 at setup while the heartbeat,
+		// re-sent every tick, says the command is running.
+		"heartbeat says running": func(p *CheckInstanceParams) {
+			p.Heartbeat.Phase = "running:9624"
+			p.RawInstancePhase = "setup:9624"
+		},
+		"R2 phase says running":   func(p *CheckInstanceParams) { p.RawInstancePhase = "running:9624" },
+		"phase read unknown":      func(p *CheckInstanceParams) { p.InstancePhaseUnknown = true },
+		"heartbeat read unknown":  func(p *CheckInstanceParams) { p.HeartbeatUnknown = true },
+		"no heartbeat":            func(p *CheckInstanceParams) { p.Heartbeat = nil; p.HeartbeatAge = 0 },
+		"heartbeat stale":         func(p *CheckInstanceParams) { p.HeartbeatAge = 20 * time.Minute },
+		"agent reported dead":     func(p *CheckInstanceParams) { p.Heartbeat.AgentAlive = &dead },
+		"no started job":          func(p *CheckInstanceParams) { p.JobState.HasStartedJob = false },
+		"no start time":           func(p *CheckInstanceParams) { p.PreCommandSince = nil },
+		"between jobs":            func(p *CheckInstanceParams) { p.Heartbeat.Phase = "ready_for_next_job" },
+		"slotted execution":       func(p *CheckInstanceParams) { p.Heartbeat.Phase = "running_slotted:3" },
+		"grace":                   func(p *CheckInstanceParams) { p.Heartbeat.Phase = PhaseGrace },
+		"uploading after the job": func(p *CheckInstanceParams) { p.Heartbeat.Phase = "uploading:9624" },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := preCommandParams(110*time.Minute, 30*time.Second, PhaseStarting)
+			mutate(&p)
+			action := newPreCommandReconciler().CheckInstance(p)
+			if action.Kind == ActionSetupStalled && strings.Contains(action.StallMessage, "never launched its command") {
+				t.Fatalf("pre-command rule fired without positive evidence: %q", action.StallMessage)
+			}
+		})
+	}
+}

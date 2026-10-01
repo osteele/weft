@@ -304,6 +304,9 @@ const (
 	PhaseDestroying       = "destroying"
 	PhasePostJobCleanup   = "post_job_cleanup"
 	PhasePostJobDrained   = "post_job_uploads_drained"
+	// PhaseStarting is the agent's heartbeat phase from process start until
+	// it records a job phase. The agent never writes it to the R2 phase key.
+	PhaseStarting = "starting"
 
 	InstanceActivityFinalizing      = "finalizing"
 	InstanceActivityHandoff         = "handoff"

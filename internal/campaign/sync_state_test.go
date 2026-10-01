@@ -2055,3 +2055,35 @@ func TestReconcileAbandonedMoveTargetAttempts_RecordsCancelMarkerSendFailure(t *
 		t.Fatalf("event error = %q, want %q", events[0].ErrorText, sendErr.Error())
 	}
 }
+
+func TestPreCommandSince(t *testing.T) {
+	older := &db.Job{ID: 1, Status: db.StatusRunning, StartTime: 1_000}
+	newer := &db.Job{ID: 2, Status: db.StatusRunning, StartTime: 2_000}
+	finished := &db.Job{ID: 3, Status: db.StatusCompleted, StartTime: 3_000}
+	unstarted := &db.Job{ID: 4, Status: db.StatusQueued}
+	jobs := []*db.Job{older, newer, finished, unstarted}
+
+	cases := []struct {
+		name      string
+		heartbeat *HeartbeatSample
+		raw       string
+		want      int64
+	}{
+		{"heartbeat names the job", &HeartbeatSample{Phase: "setup:1"}, "setup:2", 1_000},
+		{"raw phase names the job", &HeartbeatSample{Phase: PhaseStarting}, "setup:1", 1_000},
+		{"no phase: latest started non-terminal job", &HeartbeatSample{Phase: PhaseStarting}, "", 2_000},
+		{"named job never started falls back", &HeartbeatSample{Phase: "setup:4"}, "", 2_000},
+		{"no heartbeat", nil, "", 2_000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := preCommandSince(jobs, tc.heartbeat, tc.raw)
+			if got == nil || got.Unix() != tc.want {
+				t.Fatalf("preCommandSince = %v, want unix %d", got, tc.want)
+			}
+		})
+	}
+	if got := preCommandSince([]*db.Job{finished, unstarted}, nil, ""); got != nil {
+		t.Fatalf("preCommandSince with no started live job = %v, want nil", got)
+	}
+}

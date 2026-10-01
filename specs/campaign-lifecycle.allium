@@ -2564,6 +2564,58 @@ rule SetupStall {
 		-- with unknown phase timing cannot be terminated by this rule.
 }
 
+rule PreCommandStall {
+    when: PreCommandStalled(instance)
+    requires: instance.status = running
+    requires: instance.has_started_job
+    requires: AgentReportsPreCommand(instance)
+    requires: PreCommandSince(instance) != null
+
+    ensures: instance.status = failed
+    ensures: instance.termination_reason = phase_stall
+    ensures: instance.ended_at = now
+
+    -- legacy annotation: @guidance
+        -- A job's .started marker is written before input staging, HF
+        -- prewarm and environment setup, and it is what moves the job to
+        -- running in the DB. From that marker on, has_started_job disarms
+        -- BootstrapTimeout and IdleAfterReadyTimeout, phase reconciliation
+        -- reports running:<job> and disarms SetupStall, and
+        -- StdoutSilenceKillsJob and GPUIdleKillsJob never arm because no
+        -- command exists. A fresh heartbeat keeps HeartbeatStale quiet. This
+        -- rule covers that window. Incident wb186: wj9624 sat 1h50m on
+        -- wi8040 with a fresh heartbeat in phase "starting", no R2 phase
+        -- marker, no log and no telemetry.
+        --
+        -- AgentReportsPreCommand is positive evidence and requires all of:
+        -- a heartbeat that was read (not unknown), is within the effective
+        -- heartbeat_stale_threshold, and does not report the agent dead; a
+        -- heartbeat phase that is pre-command (none, "starting", setup:<job>
+        -- or gpu_warmup:<job>); and a successful R2 phase read whose raw
+        -- value is also pre-command. The heartbeat carries the decision
+        -- because the agent re-sends it every tick: a dropped running:<job>
+        -- phase PUT leaves the R2 marker at setup but the next heartbeat
+        -- says running, so a lost write cannot fake a stall. SetupStall
+        -- trusts the DB over a raw setup marker for that same reason.
+        --
+        -- PreCommandSince is the start_time (the .started time) of the job
+        -- the heartbeat or R2 phase names, else of the latest started
+        -- non-terminal job. Thresholds are SetupStall's: the learned setup
+        -- survival values when learned, else config.setup_stall_warn and
+        -- config.setup_stall_timeout. Warn is display-only.
+        --
+        -- The agent reports setup:<job> immediately after writing .started,
+        -- so the heartbeat names the job as pre-command throughout input
+        -- prewarm. Older agents report "starting" for their first job and a
+        -- between-job phase for later jobs; the rule covers the first case
+        -- and not the second.
+        --
+        -- Jobs reset to queued with attempt outcome orphaned, like
+        -- SetupStall. Implementation: internal/campaign/instance_check.go
+        -- §5c (agentReportsPreCommand); PreCommandSince is computed by
+        -- preCommandSince in internal/campaign/sync_state.go.
+}
+
 rule HedgeCohortCull {
     when: EvaluateHedgeCohortCull(instance)
     requires: instance.agent_ready_at = null

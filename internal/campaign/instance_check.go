@@ -200,7 +200,16 @@ type CheckInstanceParams struct {
 	JobState                 JobState
 	PauseTolerant            bool
 	InstancePhase            string // reconciled display/check phase
-	BootstrapStage           string // from R2
+	// RawInstancePhase is the phase marker exactly as read from R2, before
+	// reconciliation with DB job status. Empty with InstancePhaseUnknown
+	// false means the read succeeded and the agent has written no phase.
+	RawInstancePhase string
+	// PreCommandSince is when the job the agent is preparing wrote its
+	// .started marker: the start_time of the job named by the heartbeat or
+	// R2 phase, else of the latest started non-terminal job. Nil when no job
+	// has started. Anchors rule 5c.
+	PreCommandSince *time.Time
+	BootstrapStage  string // from R2
 	// OnStartStage is the last value of the OnStart shell's stage marker
 	// (e.g. apt-installing, rclone-failed, onstart-deps-ready) — the step
 	// the provider's OnStart script reached before bootstrap.sh took over.
@@ -283,6 +292,55 @@ type CheckInstanceParams struct {
 	RunningPhaseJobID            int64
 	RunningPhaseJobStatus        string
 	RunningPhaseJobTerminalSince *time.Time
+}
+
+// setupStallThresholds returns the setup-phase warn and terminate thresholds
+// shared by rules 5b and 5c. Learned thresholds only: assigning the raw
+// survival fields adopted the survival *defaults* (15m/25m) whenever a struct
+// was present, which is nearly always, so the deliberately loosened constants
+// almost never took effect — and a zero-valued struct would have set a 0s
+// deadline that fires on sight.
+func (p CheckInstanceParams) setupStallThresholds() (warn, terminate time.Duration) {
+	warn = defaultSetupStallWarn
+	terminate = defaultSetupStallTerminate
+	if learned, ok := p.SetupSurvival.LearnedWarn(); ok {
+		warn = learned
+	}
+	if learned, ok := p.SetupSurvival.LearnedTerminate(); ok {
+		terminate = learned
+	}
+	return warn, terminate
+}
+
+// agentReportsPreCommand reports positive, fresh evidence that the agent has
+// not launched a command: a fresh heartbeat from a live agent whose phase is
+// pre-command, and a successful R2 phase read that does not contradict it.
+// An unknown or stale heartbeat, or an unknown phase read, is not evidence.
+func (p CheckInstanceParams) agentReportsPreCommand() bool {
+	hb := p.Heartbeat
+	if hb == nil || p.HeartbeatUnknown || p.InstancePhaseUnknown {
+		return false
+	}
+	if hb.AgentAlive != nil && !*hb.AgentAlive {
+		return false
+	}
+	if p.HeartbeatAge <= 0 || p.HeartbeatAge > effectiveHeartbeatStaleThreshold(p.CI.AgentReadyAtUnix, p.Now) {
+		return false
+	}
+	return isPreCommandPhase(hb.Phase) && isPreCommandPhase(p.RawInstancePhase)
+}
+
+// isPreCommandPhase reports whether an agent phase precedes command launch:
+// no phase yet, the agent's initial "starting", or a job's setup or GPU
+// warmup. Every other phase (running, finalizing, uploads, between-job and
+// grace phases, slotted execution) is not pre-command.
+func isPreCommandPhase(phase string) bool {
+	phase = strings.TrimSpace(phase)
+	if phase == "" || phase == PhaseStarting {
+		return true
+	}
+	verb, _, ok := ParsePhaseJobID(phase)
+	return ok && (verb == PhaseSetup || verb == PhaseGPUWarmup)
 }
 
 // providerObservedNotRunning reports a positive provider reading of a
@@ -933,6 +991,40 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 		}
 	}
 
+	// 5c. Pre-command stall: a job wrote its .started marker, but the agent
+	// has not launched that job's command. The .started marker precedes input
+	// staging, HF prewarm and environment setup, and it is what makes the DB
+	// say "running" — so HasStartedJob disarms rules 5 and 5a, reconciliation
+	// turns the phase into running:<job> and disarms 5b, and the agent's
+	// stdout-silence and GPU-idle watchdogs never arm because no command
+	// exists. The heartbeat is the evidence here: it re-sends the agent's
+	// current phase every tick, so one dropped phase PUT cannot fake a stall
+	// the way a stale R2 phase marker could. Incident wb186: wj9624 sat 1h50m
+	// on wi8040 with a fresh heartbeat in phase "starting".
+	// See campaign-lifecycle.allium § PreCommandStall.
+	if ci.Status == db.LaunchStatusRunning && p.JobState.HasStartedJob &&
+		p.PreCommandSince != nil && p.agentReportsPreCommand() {
+		age := p.Now.Sub(*p.PreCommandSince)
+		warnTimeout, termTimeout := p.setupStallThresholds()
+		if age >= termTimeout {
+			return InstanceAction{
+				Kind:              ActionSetupStalled,
+				TerminalStatus:    db.LaunchStatusFailed,
+				TerminationReason: db.TerminationReasonPhaseStall,
+				StallMessage:      fmt.Sprintf("job started %s ago but the agent never launched its command (agent phase %q) — terminating instance, jobs reset to queued", age.Truncate(time.Second), strings.TrimSpace(p.Heartbeat.Phase)),
+				DestroyProvider:   true,
+				ResetJobs:         true,
+				AttemptOutcome:    db.AttemptOutcomeOrphaned,
+			}
+		}
+		if age >= warnTimeout {
+			return InstanceAction{
+				Kind:         ActionDisplayOnly,
+				StallMessage: fmt.Sprintf("job started %s ago but its command has not launched (terminating in %s)", age.Truncate(time.Second), (termTimeout - age).Truncate(time.Second)),
+			}
+		}
+	}
+
 	// 5b. Setup phase stall: instance in setup/warmup phase for too long.
 	// Running is DB-authoritative via phase reconciliation, so setup checks
 	// only apply when reconciled phase is still setup/warmup.
@@ -945,21 +1037,7 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 			// destructive setup-stall decision.
 			if phaseStart != nil {
 				phaseAge := p.Now.Sub(*phaseStart)
-
-				// Learned thresholds only. Assigning the raw fields adopted
-				// the survival *defaults* (15m/25m) whenever a struct was
-				// present, which is nearly always, so the deliberately
-				// loosened constants below almost never took effect — and a
-				// zero-valued struct would have set a 0s deadline that fires
-				// on sight.
-				warnTimeout := defaultSetupStallWarn
-				termTimeout := defaultSetupStallTerminate
-				if learned, ok := p.SetupSurvival.LearnedWarn(); ok {
-					warnTimeout = learned
-				}
-				if learned, ok := p.SetupSurvival.LearnedTerminate(); ok {
-					termTimeout = learned
-				}
+				warnTimeout, termTimeout := p.setupStallThresholds()
 
 				if phaseAge >= termTimeout {
 					return InstanceAction{

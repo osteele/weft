@@ -1354,3 +1354,43 @@ func TestSingleJobConfigForAgentJob_JobWatchdogOverride(t *testing.T) {
 		}
 	})
 }
+
+// The heartbeat must name a started job as pre-command from its .started
+// marker onward, so the controller's pre-command stall rule can see an agent
+// that wedges in input prewarm before the runner reports setup (wb186).
+func TestRunJobSequenceReportsSetupPhaseBeforePrewarm(t *testing.T) {
+	resetSourceUpdateState(t)
+	prevList := graceR2List
+	prevPut := r2PutForAgent
+	t.Cleanup(func() {
+		graceR2List = prevList
+		r2PutForAgent = prevPut
+	})
+	graceR2List = func(_ string, _ string) ([]string, error) { return nil, nil }
+	r2PutForAgent = func(_, _, _ string) error { return nil }
+
+	var phasesAtPrewarm []string
+	var phases []string
+	restore := stubPrewarmRunner(t, func(string, int64, string, []string, runner.JobPaths, time.Duration) (runner.ExitInfo, error) {
+		phasesAtPrewarm = append([]string(nil), phases...)
+		return runner.ExitInfo{ExitCode: 1}, errors.New("download failed")
+	})
+	defer restore()
+
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "main.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sources.recordWithBlobs(workDir, "sources/phase-order.tar.gz", nil)
+	job := cloud.AgentJob{ID: 84, RunID: 840, Dir: workDir, Command: "true", Inputs: []string{"hf:org/model"}}
+	runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+		LogDir: t.TempDir(), StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+		OnPhase: func(phase string) { phases = append(phases, phase) },
+	})
+	if phasesAtPrewarm == nil {
+		t.Fatal("prewarm never ran")
+	}
+	if !slices.Contains(phasesAtPrewarm, "setup:84") {
+		t.Fatalf("phases before prewarm = %v, want setup:84", phasesAtPrewarm)
+	}
+}

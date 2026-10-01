@@ -1018,6 +1018,11 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 		attemptStartedAt := time.Now()
 		attemptStartUnix := attemptStartedAt.Unix()
 		r2Put(cfg.R2Bucket, r2keys.JobAttemptStarted(job.ID, job.RunID), fmt.Sprintf("%d", attemptStartUnix))
+		// Input prewarm and environment setup run before the runner reports
+		// its own setup phase. Report it now so the heartbeat names this job
+		// as pre-command from .started onward, not the previous job's phase
+		// or "starting" (campaign-lifecycle.allium § PreCommandStall).
+		setSequencePhase(cfg, fmt.Sprintf("setup:%d", job.ID), job.ID)
 		outputWindowStartUnix := outputWindowStartForJob(job, attemptStartUnix)
 		result.StartedJobCount++
 		paths := runner.NewJobPaths(cfg.LogDir, job.ID)
