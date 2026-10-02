@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/campaign"
+	"github.com/osteele/weft/internal/cloudproviders"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/processguard"
@@ -178,7 +179,7 @@ func (r *AutopilotRunner) Release(duration time.Duration, summary string, passEr
 	if done != nil {
 		<-done
 	}
-	return db.ReleaseAutopilotPass(r.database, r.pid, duration, summary, passErr)
+	return db.ReleaseAutopilotPass(r.database, r.pid, duration, summary, passErr, AutopilotPassErrorKind(passErr))
 }
 
 // RunGroupedAutoPilotPassGated wraps RunGroupedAutoPilotPass with the global
@@ -223,4 +224,20 @@ func summarizeAutoPilotResult(r *GroupedAutoPilotResult) string {
 // don't take the full pass lock but still want to short-circuit when paused.
 func IsAutopilotPaused(database *sql.DB) (bool, error) {
 	return db.IsAutopilotPaused(database)
+}
+
+// AutopilotPassErrorKind classifies the error an autopilot pass returned, so
+// displays can distinguish a provider problem from an internal failure
+// without parsing the message.
+func AutopilotPassErrorKind(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, cloudproviders.ErrProvidersUnavailable):
+		return db.AutopilotPassErrorProviderUnavailable
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return db.AutopilotPassErrorCanceled
+	default:
+		return db.AutopilotPassErrorInternal
+	}
 }

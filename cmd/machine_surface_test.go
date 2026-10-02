@@ -51,12 +51,14 @@ func TestMachineSurfaceFieldSets(t *testing.T) {
 	assertJSONFieldSet(t, "job_list constraint", jobListJSONConstraint{}, []string{"hidden", "kind", "requested", "value"})
 	assertJSONFieldSet(t, "host_list envelope", hostListJSONEnvelope{}, []string{"hosts", "kind", "source", "version"})
 	assertJSONFieldSet(t, "host_list row", hostListJSONRow{}, []string{"capabilities", "capability_observations", "name", "ssh_identity_file", "ssh_target", "type"})
+	// "last_pass_error_kind" is additive and omitted when no error was
+	// recorded, so no version bump.
 	assertJSONFieldSet(t, "autopilot_status document", autopilotStateView{}, []string{
 		"active_binary_mtime", "active_binary_path", "active_binary_size", "active_binary_stale", "active_runner_host",
 		"active_runner_label", "active_runner_pid",
 		"blocked_on_price_authorization", "heartbeat_age_seconds",
 		"heartbeat_at", "incidents", "kind", "last_pass_duration_ms",
-		"last_pass_error", "last_pass_finished_at", "last_pass_summary",
+		"last_pass_error", "last_pass_error_kind", "last_pass_finished_at", "last_pass_summary",
 		"orphan_streaks", "pass_age_seconds", "pass_started_at", "paused",
 		"paused_at", "paused_by", "paused_reason", "source", "stale_after_seconds",
 		"state", "version",

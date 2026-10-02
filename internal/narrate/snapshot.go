@@ -112,6 +112,10 @@ type AutopilotView struct {
 	PassAgeSeconds int64  `json:"pass_age_seconds,omitempty"`
 	LastSummary    string `json:"last_summary,omitempty"`
 	LastError      string `json:"last_error,omitempty"`
+	// LastErrorKind classifies LastError: "provider_unavailable",
+	// "canceled" or "error". A crashed runner records no error; its state
+	// reads "stale".
+	LastErrorKind string `json:"last_error_kind,omitempty"`
 }
 
 // SnapshotOptions narrows the snapshot to a project.
@@ -349,6 +353,7 @@ func autopilotToView(s *db.AutopilotState, now time.Time) AutopilotView {
 	v.PausedReason = s.PausedReason
 	v.LastSummary = s.LastPassSummary
 	v.LastError = s.LastPassError
+	v.LastErrorKind = s.LastPassErrorKind
 	const staleAfter = 5 * time.Minute
 	switch {
 	case s.Paused:

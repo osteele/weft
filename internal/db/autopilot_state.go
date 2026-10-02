@@ -28,7 +28,20 @@ type AutopilotState struct {
 	LastPassDurationMS int64
 	LastPassSummary    string
 	LastPassError      string
+	// LastPassErrorKind classifies LastPassError (AutopilotPassError*).
+	LastPassErrorKind string
 }
+
+// Values of AutopilotState.LastPassErrorKind. A pass whose runner crashed
+// records none of these: its slot ages out and the state reads stale.
+const (
+	// AutopilotPassErrorProviderUnavailable: no cloud provider was usable.
+	AutopilotPassErrorProviderUnavailable = "provider_unavailable"
+	// AutopilotPassErrorCanceled: the pass was canceled or ran out of time.
+	AutopilotPassErrorCanceled = "canceled"
+	// AutopilotPassErrorInternal: any other error returned by the pass.
+	AutopilotPassErrorInternal = "error"
+)
 
 type BinaryIdentity struct {
 	Path        string
@@ -82,7 +95,7 @@ func scanAutopilotState(database *sql.DB) (*AutopilotState, error) {
 		       active_binary_dev, active_binary_ino,
 		       pass_started_at, last_heartbeat,
 		       last_pass_finished_at, last_pass_duration_ms,
-		       last_pass_summary, last_pass_error
+		       last_pass_summary, last_pass_error, last_pass_error_kind
 		FROM autopilot_state WHERE id = 1
 	`)
 	var (
@@ -104,6 +117,7 @@ func scanAutopilotState(database *sql.DB) (*AutopilotState, error) {
 		lastPassDurationMS sql.NullInt64
 		lastPassSummary    sql.NullString
 		lastPassError      sql.NullString
+		lastPassErrorKind  sql.NullString
 	)
 	if err := row.Scan(
 		&paused, &pausedAt, &pausedBy, &pausedReason,
@@ -111,7 +125,7 @@ func scanAutopilotState(database *sql.DB) (*AutopilotState, error) {
 		&binaryPath, &binarySize, &binaryMtime, &binaryDev, &binaryIno,
 		&passStartedAt, &lastHeartbeat,
 		&lastPassFinishedAt, &lastPassDurationMS,
-		&lastPassSummary, &lastPassError,
+		&lastPassSummary, &lastPassError, &lastPassErrorKind,
 	); err != nil {
 		return nil, err
 	}
@@ -132,6 +146,7 @@ func scanAutopilotState(database *sql.DB) (*AutopilotState, error) {
 		LastPassDurationMS: lastPassDurationMS.Int64,
 		LastPassSummary:    lastPassSummary.String,
 		LastPassError:      lastPassError.String,
+		LastPassErrorKind:  lastPassErrorKind.String,
 	}
 	if pausedAt.Valid && pausedAt.Int64 != 0 {
 		state.PausedAt = time.Unix(pausedAt.Int64, 0)
@@ -231,6 +246,7 @@ func tryClaimAutopilotPassOnce(database *sql.DB, pid int, label, host string, st
 		lastPassDurationMS sql.NullInt64
 		lastPassSummary    sql.NullString
 		lastPassError      sql.NullString
+		lastPassErrorKind  sql.NullString
 	)
 	if err := tx.QueryRow(`
 		SELECT paused, paused_at, paused_by, paused_reason,
@@ -239,7 +255,7 @@ func tryClaimAutopilotPassOnce(database *sql.DB, pid int, label, host string, st
 		       active_binary_dev, active_binary_ino,
 		       pass_started_at, last_heartbeat,
 		       last_pass_finished_at, last_pass_duration_ms,
-		       last_pass_summary, last_pass_error
+		       last_pass_summary, last_pass_error, last_pass_error_kind
 		FROM autopilot_state WHERE id = 1
 	`).Scan(
 		&pausedInt, &pausedAt, &pausedBy, &pausedReason,
@@ -247,7 +263,7 @@ func tryClaimAutopilotPassOnce(database *sql.DB, pid int, label, host string, st
 		&binaryPath, &binarySize, &binaryMtime, &binaryDev, &binaryIno,
 		&passStartedAt, &lastHeartbeat,
 		&lastPassFinishedAt, &lastPassDurationMS,
-		&lastPassSummary, &lastPassError,
+		&lastPassSummary, &lastPassError, &lastPassErrorKind,
 	); err != nil {
 		return false, false, nil, err
 	}
@@ -270,6 +286,7 @@ func tryClaimAutopilotPassOnce(database *sql.DB, pid int, label, host string, st
 			LastPassDurationMS: lastPassDurationMS.Int64,
 			LastPassSummary:    lastPassSummary.String,
 			LastPassError:      lastPassError.String,
+			LastPassErrorKind:  lastPassErrorKind.String,
 		}
 		if pausedAt.Valid && pausedAt.Int64 != 0 {
 			s.PausedAt = time.Unix(pausedAt.Int64, 0)
@@ -306,7 +323,7 @@ func tryClaimAutopilotPassOnce(database *sql.DB, pid int, label, host string, st
 		       active_binary_path = ?, active_binary_size = ?, active_binary_mtime = ?,
 		       active_binary_dev = ?, active_binary_ino = ?,
 		       pass_started_at = ?, last_heartbeat = ?,
-		       last_pass_error = NULL
+		       last_pass_error = NULL, last_pass_error_kind = NULL
 		 WHERE id = 1
 	`, pid, label, host,
 		emptyToNull(binary.Path), binary.Size, binary.ModTimeUnix, int64(binary.Dev), int64(binary.Ino),
@@ -344,7 +361,7 @@ func HeartbeatAutopilotPass(database *sql.DB, pid int) error {
 
 // ReleaseAutopilotPass clears the active runner slot if pid owns it, recording
 // the pass summary and any error. Idempotent if the slot is no longer owned.
-func ReleaseAutopilotPass(database *sql.DB, pid int, duration time.Duration, summary string, passErr error) error {
+func ReleaseAutopilotPass(database *sql.DB, pid int, duration time.Duration, summary string, passErr error, errKind string) error {
 	errText := ""
 	if passErr != nil {
 		errText = passErr.Error()
@@ -357,9 +374,9 @@ func ReleaseAutopilotPass(database *sql.DB, pid int, duration time.Duration, sum
 			       active_binary_dev = NULL, active_binary_ino = NULL,
 			       pass_started_at = NULL, last_heartbeat = NULL,
 			       last_pass_finished_at = ?, last_pass_duration_ms = ?,
-			       last_pass_summary = ?, last_pass_error = ?
+			       last_pass_summary = ?, last_pass_error = ?, last_pass_error_kind = ?
 			 WHERE id = 1 AND active_runner_pid = ?
-		`, time.Now().Unix(), duration.Milliseconds(), summary, errText, pid)
+		`, time.Now().Unix(), duration.Milliseconds(), summary, errText, emptyToNull(errKind), pid)
 		return err
 	})
 }

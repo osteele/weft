@@ -164,7 +164,7 @@ func TestAutopilotState_ReleaseRecordsSummary(t *testing.T) {
 	if _, _, _, err := TryClaimAutopilotPass(database, 100, "list-tui", "host-a", 30*time.Second, BinaryIdentity{}); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	if err := ReleaseAutopilotPass(database, 100, 1500*time.Millisecond, "placed=2 launched=1", nil); err != nil {
+	if err := ReleaseAutopilotPass(database, 100, 1500*time.Millisecond, "placed=2 launched=1", nil, ""); err != nil {
 		t.Fatalf("release: %v", err)
 	}
 	state, err := LoadAutopilotState(database)
@@ -218,5 +218,28 @@ func TestAutopilotState_IsActiveAndIsStale(t *testing.T) {
 				t.Errorf("IsStale = %v, want %v", got, tc.isStale)
 			}
 		})
+	}
+}
+
+func TestAutopilotState_ReleaseRecordsErrorKindAndClaimClearsIt(t *testing.T) {
+	database := setupTestDB(t)
+	if _, _, _, err := TryClaimAutopilotPass(database, 100, "daemon", "host-a", 30*time.Second, BinaryIdentity{}); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := ReleaseAutopilotPass(database, 100, time.Second, "blocked=4", errors.New("cloud provider checks timed out"), AutopilotPassErrorProviderUnavailable); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	state, err := LoadAutopilotState(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.LastPassErrorKind != AutopilotPassErrorProviderUnavailable {
+		t.Fatalf("kind = %q", state.LastPassErrorKind)
+	}
+	if _, _, _, err := TryClaimAutopilotPass(database, 101, "daemon", "host-a", 30*time.Second, BinaryIdentity{}); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if state, err = LoadAutopilotState(database); err != nil || state.LastPassError != "" || state.LastPassErrorKind != "" {
+		t.Fatalf("claim left error %q kind %q (err %v)", state.LastPassError, state.LastPassErrorKind, err)
 	}
 }

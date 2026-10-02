@@ -1,12 +1,16 @@
 package orchestration
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/cloudproviders"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/processguard"
 )
@@ -174,5 +178,25 @@ func TestIsAutopilotPaused(t *testing.T) {
 	}
 	if paused, err := IsAutopilotPaused(database); err != nil || !paused {
 		t.Fatalf("IsAutopilotPaused after pause: %v %v", paused, err)
+	}
+}
+
+func TestAutopilotPassErrorKind(t *testing.T) {
+	providers := cloudproviders.Discovery{Unavailable: []cloudproviders.UnavailableProvider{{
+		Provider: cloud.ProviderVastai,
+		Err:      fmt.Errorf("vastai show instances timed out after 1m30s"),
+	}}}.UnavailableError()
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{nil, ""},
+		{fmt.Errorf("relaunch: %w", providers), db.AutopilotPassErrorProviderUnavailable},
+		{fmt.Errorf("pass: %w", context.Canceled), db.AutopilotPassErrorCanceled},
+		{errors.New("UNIQUE constraint failed"), db.AutopilotPassErrorInternal},
+	} {
+		if got := AutopilotPassErrorKind(tc.err); got != tc.want {
+			t.Fatalf("AutopilotPassErrorKind(%v) = %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }

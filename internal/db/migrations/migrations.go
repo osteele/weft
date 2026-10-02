@@ -224,11 +224,16 @@ func newProvider(db *sql.DB) (*goose.Provider, error) {
 		&goose.GoFunc{RunDB: applyAddJobSetupPolicy},
 		&goose.GoFunc{RunDB: dropAddJobSetupPolicy},
 	)
+	addAutopilotLastPassErrorKind := goose.NewGoMigration(
+		72,
+		&goose.GoFunc{RunDB: applyAddAutopilotLastPassErrorKind},
+		&goose.GoFunc{RunDB: dropAddAutopilotLastPassErrorKind},
+	)
 	return goose.NewProvider(
 		goose.DialectSQLite3,
 		db,
 		sub,
-		goose.WithGoMigrations(baseline, addProbeSeen, addAbandonedAttempts, addMoveIntentTargetHost, addMoveTargetAttempts, addMoveIntentTargetRequest, repairMoveIntentLaunchConfirmTrigger, addResultsVerifyDetail, addCampaignMachineAntiAffinity, repairCampaignAffinityMachines, addLaunchRunpodCloudType, addCheckpointAssetMetadata, addJobSubmitToken, repairCloudStartingJobStatus, optimizeJobStatusLatestAttempt, addExternalSyncWarning, dropSpeculativeHostRegistry, addLaunchDriverVersion, addAgentProtocol, addLaunchNVLinkBandwidth, addJobProgressChangedAt, addExternalCancelIntent, addCancelRequestedAt, addJobSubmitterSession, addJobProjectRoot, addHFPrewarmTransferMetrics, refreshJobStatusForDependencySkips, addRawTelemetryStorage, addEdgeSubmissionProvenance, addEdgeAuthorizedTargets, addBugRecurrenceColumns, addJobKillAttribution, addJobCPUReserveCores, addJobSetupPolicy),
+		goose.WithGoMigrations(baseline, addProbeSeen, addAbandonedAttempts, addMoveIntentTargetHost, addMoveTargetAttempts, addMoveIntentTargetRequest, repairMoveIntentLaunchConfirmTrigger, addResultsVerifyDetail, addCampaignMachineAntiAffinity, repairCampaignAffinityMachines, addLaunchRunpodCloudType, addCheckpointAssetMetadata, addJobSubmitToken, repairCloudStartingJobStatus, optimizeJobStatusLatestAttempt, addExternalSyncWarning, dropSpeculativeHostRegistry, addLaunchDriverVersion, addAgentProtocol, addLaunchNVLinkBandwidth, addJobProgressChangedAt, addExternalCancelIntent, addCancelRequestedAt, addJobSubmitterSession, addJobProjectRoot, addHFPrewarmTransferMetrics, refreshJobStatusForDependencySkips, addRawTelemetryStorage, addEdgeSubmissionProvenance, addEdgeAuthorizedTargets, addBugRecurrenceColumns, addJobKillAttribution, addJobCPUReserveCores, addJobSetupPolicy, addAutopilotLastPassErrorKind),
 		goose.WithDisableGlobalRegistry(true),
 	)
 }
@@ -1290,6 +1295,28 @@ func dropAddJobSetupPolicy(context.Context, *sql.DB) error {
 	return nil
 }
 
+// applyAddAutopilotLastPassErrorKind classifies the recorded autopilot pass
+// error so a display can tell a provider problem from an internal failure
+// without parsing last_pass_error. A crashed runner records no error; its
+// slot goes stale instead.
+func applyAddAutopilotLastPassErrorKind(ctx context.Context, db *sql.DB) error {
+	exists, err := columnExists(ctx, db, "autopilot_state", "last_pass_error_kind")
+	if err != nil {
+		return fmt.Errorf("inspect autopilot_state.last_pass_error_kind: %w", err)
+	}
+	if exists {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE autopilot_state ADD COLUMN last_pass_error_kind TEXT`); err != nil {
+		return fmt.Errorf("add autopilot_state.last_pass_error_kind: %w", err)
+	}
+	return nil
+}
+
+func dropAddAutopilotLastPassErrorKind(context.Context, *sql.DB) error {
+	return nil
+}
+
 // HasPending reports whether any migration has not yet been applied to db.
 func HasPending(ctx context.Context, db *sql.DB) (bool, error) {
 	p, err := newProvider(db)
@@ -1315,7 +1342,7 @@ func Version(ctx context.Context, db *sql.DB) int64 {
 
 // goMigrationVersions enumerates versions implemented as Go migrations.
 // Keep in sync with the goose.WithGoMigrations call in newProvider.
-var goMigrationVersions = []int64{9, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 30, 31, 32, 35, 37, 39, 40, 43, 44, 45, 48, 49, 52, 55, 56, 58, 60, 61, 63, 64, 67, 68}
+var goMigrationVersions = []int64{9, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 30, 31, 32, 35, 37, 39, 40, 43, 44, 45, 48, 49, 52, 55, 56, 58, 60, 61, 63, 64, 67, 68, 72}
 
 // Target returns the highest migration version this binary knows about — the
 // version a fully-migrated database should report. It is the v1 baseline plus

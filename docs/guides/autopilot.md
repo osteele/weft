@@ -25,6 +25,14 @@ currently driving a pass — wait or pause before issuing manual launches.
 across restarts and means the autopilot is disabled — every runner is skipping
 its pass — see "Enabling and disabling" below.
 
+**Last pass error.** `last_pass_error` is the error the most recent pass
+returned; the pass itself finished. `last_pass_error_kind` classifies it:
+`provider_unavailable` (no cloud provider was usable — unreachable, or a
+check timed out with status unknown), `canceled` (the pass was canceled or
+ran out of time), or `error` (anything else). A runner that crashed records no
+error at all: its slot goes `stale`. The daemon activity snapshot carries the
+same pair as `autopilot.last_error` / `autopilot.last_error_kind`.
+
 Paused autopilot is not paused sync. While autopilot is paused, weft does not
 make new placement decisions, launch new rental instances, or auto-relaunch
 orphaned jobs. Host sync still runs: explicit `weft sync`, daemon sync, and TUI

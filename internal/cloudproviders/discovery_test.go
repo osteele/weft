@@ -1,6 +1,7 @@
 package cloudproviders
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -68,7 +69,9 @@ func TestDiscoveryUnavailableError_MultipleUnreachableProviders(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected unavailable error")
 	}
-	want := "cloud providers unreachable (Vast.ai, RunPod; network or provider outage); Weft will retry"
+	// A connect timeout says nothing about the provider; only the DNS
+	// failure is evidence of unreachability.
+	want := "no cloud providers available: Vast.ai unreachable (network or provider outage); RunPod check timed out (status unknown)"
 	if got := err.Error(); got != want {
 		t.Fatalf("UnavailableError() = %q, want %q", got, want)
 	}
@@ -135,5 +138,32 @@ func TestDiscoveryUnavailableError_IgnoresFailuresWhenClientAvailable(t *testing
 	}
 	if !strings.Contains(result.Unavailable[0].Err.Error(), "auth failed") {
 		t.Fatalf("unexpected unavailable detail: %v", result.Unavailable[0].Err)
+	}
+}
+
+// The live incident: under load average ~190 both provider CLIs timed out
+// while both APIs answered in about a second. That is not an outage.
+func TestDiscoveryUnavailableError_TimeoutsAreStatusUnknown(t *testing.T) {
+	result := discover([]providerCheck{
+		{Provider: cloud.ProviderVastai, Attempt: true, Load: func() (cloud.Client, error) {
+			return nil, fmt.Errorf("show instances: provider command timed out: vastai show instances timed out after 1m30s")
+		}},
+		{Provider: cloud.ProviderRunpod, Attempt: true, Load: func() (cloud.Client, error) {
+			return nil, fmt.Errorf("HTTPSConnectionPool(host='rest.runpod.io', port=443): Read timed out. (read timeout=30)")
+		}},
+	})
+	err := result.UnavailableError()
+	want := "cloud provider checks timed out (Vast.ai, RunPod; status unknown: local load or network); Weft will retry"
+	if err == nil || err.Error() != want {
+		t.Fatalf("UnavailableError() = %v, want %q", err, want)
+	}
+	if strings.Contains(err.Error(), "outage") {
+		t.Fatalf("timeout reported as an outage: %q", err)
+	}
+	if !errors.Is(err, ErrProvidersUnavailable) {
+		t.Fatal("error does not match ErrProvidersUnavailable")
+	}
+	if !errors.Is(fmt.Errorf("relaunch: %w", err), ErrProvidersUnavailable) {
+		t.Fatal("wrapped error does not match ErrProvidersUnavailable")
 	}
 }

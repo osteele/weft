@@ -675,7 +675,7 @@ func releaseDaemonAutopilotClaim(pid int, summary string) error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer database.Close()
-	if err := db.ReleaseAutopilotPass(database, pid, 0, summary, context.Canceled); err != nil {
+	if err := db.ReleaseAutopilotPass(database, pid, 0, summary, context.Canceled, db.AutopilotPassErrorCanceled); err != nil {
 		return fmt.Errorf("release daemon autopilot claim: %w", err)
 	}
 	return nil

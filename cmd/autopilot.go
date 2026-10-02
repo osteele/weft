@@ -209,6 +209,7 @@ type autopilotStateView struct {
 	LastPassDurationMS int64                `json:"last_pass_duration_ms,omitempty"`
 	LastPassSummary    string               `json:"last_pass_summary,omitempty"`
 	LastPassError      string               `json:"last_pass_error,omitempty"`
+	LastPassErrorKind  string               `json:"last_pass_error_kind,omitempty"`
 	OrphanStreaks      []orphanStreakView   `json:"orphan_streaks,omitempty"`
 	PriceAuthBlocks    []priceAuthBlockView `json:"blocked_on_price_authorization,omitempty"`
 	// Incidents lists active placement incidents (fingerprints affecting ≥2
@@ -259,6 +260,7 @@ func buildAutopilotStateView(state *db.AutopilotState) autopilotStateView {
 	view.LastPassDurationMS = state.LastPassDurationMS
 	view.LastPassSummary = state.LastPassSummary
 	view.LastPassError = state.LastPassError
+	view.LastPassErrorKind = state.LastPassErrorKind
 	if !state.PausedAt.IsZero() {
 		s := state.PausedAt.UTC().Format(time.RFC3339)
 		view.PausedAt = &s
