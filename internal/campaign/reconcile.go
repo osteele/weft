@@ -1331,7 +1331,7 @@ func isProviderTerminalWithPolicy(inst *cloud.Instance, pauseTolerant bool) bool
 		return true
 	}
 	switch inst.Status {
-	case cloud.ProviderStatusExited, cloud.ProviderStatusDestroyed, cloud.ProviderStatusError, cloud.ProviderStatusDead:
+	case cloud.ProviderStatusExited, cloud.ProviderStatusTerminated, cloud.ProviderStatusDestroyed, cloud.ProviderStatusError, cloud.ProviderStatusDead:
 		return true
 	}
 	if isPausedProviderStatus(inst.Status) {

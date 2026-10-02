@@ -383,3 +383,31 @@ func TestReapThresholdsFromFlagsKeepPausedHold(t *testing.T) {
 		t.Fatalf("PausedHold = %s, want %s", got, campaign.DefaultReaperPausedHold)
 	}
 }
+
+// A pod that disappears between the listing and the delete is confirmed gone:
+// the reap succeeds rather than leaving its intent marker in destroying.
+func TestReapApplyTreatsNotFoundOnDestroyAsSuccess(t *testing.T) {
+	instances := []cloud.Instance{
+		{ProviderID: "pod-8144", Label: "weft/i8144", Status: "running"},
+	}
+	f := newReapFixture(instances)
+	f.client.DestroyInstanceFunc = func(string) error { return cloud.ErrInstanceNotFound }
+	f.seedNoMarkers(8144, 150*time.Minute)
+
+	out := f.reap(t, true)
+
+	bodies := f.store.putBodiesFor(r2keys.InstanceTerminationIntent(8144))
+	if len(bodies) == 0 {
+		t.Fatalf("no termination intent written")
+	}
+	var final instanceintent.Marker
+	if err := json.Unmarshal(bodies[len(bodies)-1], &final); err != nil {
+		t.Fatalf("intent does not parse: %v", err)
+	}
+	if final.State != instanceintent.StateSucceeded || final.LastError != "" {
+		t.Errorf("final intent = state %q last_error %q, want succeeded with no error", final.State, final.LastError)
+	}
+	if !strings.Contains(out, "destroyed") {
+		t.Errorf("output missing destroyed verdict:\n%s", out)
+	}
+}

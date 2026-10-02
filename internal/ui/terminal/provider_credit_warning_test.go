@@ -299,7 +299,7 @@ func TestProviderCreditWarningTextDoesNotBlockOnRefresh(t *testing.T) {
 	}
 }
 
-func TestFetchProviderCreditWarningIncludesRunpod(t *testing.T) {
+func TestFetchProviderCreditWarningChecksRunpodKeyWithoutBalance(t *testing.T) {
 	prevLoad := providerCreditWarningLoad
 	prevRunpodUser := runpodCreditWarningUser
 	prevVastUser := vastaiCreditWarningUser
@@ -322,8 +322,13 @@ func TestFetchProviderCreditWarningIncludesRunpod(t *testing.T) {
 	})
 
 	got := fetchProviderCreditWarning()
-	if !strings.Contains(got, "RunPod credits low ($5.00 < $20.00)") {
-		t.Fatalf("fetchProviderCreditWarning() = %q", got)
+	if got != "" {
+		t.Fatalf("valid RunPod key must not fabricate balance warning: %q", got)
+	}
+	runpodCreditWarningUser = func() (float64, error) { return 0, errors.New("runpod API key check failed: HTTP 401") }
+	got = fetchProviderCreditWarning()
+	if !strings.Contains(got, "RunPod credit check failed") || !strings.Contains(got, "401") {
+		t.Fatalf("invalid key warning = %q", got)
 	}
 }
 
@@ -435,7 +440,7 @@ func TestFetchProviderCreditWarningSuppressesRunpodCommandTimeout(t *testing.T) 
 		return cfg, nil
 	}
 	runpodCreditWarningUser = func() (float64, error) {
-		return 0, errors.Join(cloud.ErrProviderCommandTimeout, errors.New("runpodctl user timed out"))
+		return 0, errors.New("runpod API key check timed out")
 	}
 	vastaiCreditWarningUser = func() (float64, error) {
 		t.Fatal("vastai user fetch should not run when disabled")

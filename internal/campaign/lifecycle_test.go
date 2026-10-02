@@ -83,18 +83,14 @@ func TestApplyGroupCreateRequirements_RunpodCloudType(t *testing.T) {
 	}
 }
 
-func TestAddRunpodAPIKeyEnvUsesConfigBackedResolver(t *testing.T) {
-	orig := runpodAPIKeyForLaunch
-	t.Cleanup(func() { runpodAPIKeyForLaunch = orig })
-	runpodAPIKeyForLaunch = func() (string, error) {
-		return "from-config", nil
+func TestDistinctMachineRunpodV2RejectsBeforeCreate(t *testing.T) {
+	err := validateDistinctMachineOffers([]cloud.Offer{{Provider: cloud.ProviderRunpod, ProviderID: "NVIDIA GeForce RTX 4090"}})
+	if err == nil || !strings.Contains(err.Error(), "v2 does not expose physical machine identity") {
+		t.Fatalf("RunPod distinct-machine offer: %v", err)
 	}
-
-	env := map[string]string{}
-	addRunpodAPIKeyEnv(env, 123)
-
-	if env["RUNPOD_API_KEY"] != "from-config" {
-		t.Fatalf("RUNPOD_API_KEY = %q, want from-config", env["RUNPOD_API_KEY"])
+	_, err = DistinctMachineClients([]cloud.Client{&cloud.MockClient{ProviderVal: cloud.ProviderRunpod}})
+	if err == nil || !strings.Contains(err.Error(), "v2 does not expose physical machine identity") {
+		t.Fatalf("RunPod distinct-machine clients: %v", err)
 	}
 }
 

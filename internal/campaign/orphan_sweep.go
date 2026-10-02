@@ -2,6 +2,7 @@ package campaign
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -63,6 +64,9 @@ func SweepOrphanedInstances(database *sql.DB, clients []cloud.Client) (destroyed
 
 			slog.Info("destroying orphaned instance", "component", "orphan-sweep", "provider", client.Provider(), "provider_id", inst.ProviderID, "label", inst.Label, "reason", reason)
 			if destroyErr := client.DestroyInstance(inst.ProviderID); destroyErr != nil {
+				if errors.Is(destroyErr, cloud.ErrInstanceNotFound) {
+					continue // confirmed gone between inventory and deletion
+				}
 				slog.Warn("failed to destroy orphaned instance", "component", "orphan-sweep", "provider_id", inst.ProviderID, "error", destroyErr)
 				continue
 			}
@@ -208,7 +212,7 @@ func needsProviderDestroy(inst *cloud.Instance) bool {
 		return false // not found = already gone
 	}
 	switch inst.Status {
-	case cloud.ProviderStatusDestroyed, cloud.ProviderStatusDead:
+	case cloud.ProviderStatusDestroyed, cloud.ProviderStatusDead, cloud.ProviderStatusTerminated:
 		return false
 	}
 	return true

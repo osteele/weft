@@ -13,77 +13,65 @@ import (
 	"github.com/osteele/weft/internal/cloud"
 )
 
-func TestFetchGPUTypesRejectsGraphQLHTTPError(t *testing.T) {
+func TestCatalogRejectsHTTPProblem(t *testing.T) {
+	t.Setenv("RUNPOD_API_KEY", "test-key")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
 		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"errors":[{"message":"invalid API key"}]}`))
+		_, _ = w.Write([]byte(`{"title":"Unauthorized","detail":"invalid API key"}`))
 	}))
 	defer server.Close()
-
-	oldEndpoint, oldClient := graphqlEndpointURL, graphqlHTTPClient
-	t.Cleanup(func() {
-		graphqlEndpointURL = oldEndpoint
-		graphqlHTTPClient = oldClient
-	})
-	graphqlEndpointURL = server.URL
-	graphqlHTTPClient = server.Client()
-	t.Setenv("RUNPOD_API_KEY", "test-key")
-
-	_, err := fetchGPUTypes(context.Background(), cloud.RunpodCloudTypeCommunity)
-	if err == nil || !strings.Contains(err.Error(), "HTTP 401") || !strings.Contains(err.Error(), "invalid API key") {
-		t.Fatalf("fetchGPUTypes error = %v, want bounded HTTP/API error", err)
+	old := v2EndpointURL
+	v2EndpointURL = server.URL
+	t.Cleanup(func() { v2EndpointURL = old })
+	_, err := fetchCatalogGPUs(context.Background(), cloud.RunpodCloudTypeCommunity, 1)
+	if err == nil || !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), "invalid API key") {
+		t.Fatalf("catalog error = %v", err)
 	}
 }
 
-func TestFetchGPUTypesRejectsMissingGraphQLData(t *testing.T) {
-	for _, payload := range []string{"null", "{}", `{"data":null}`} {
+func TestCatalogRejectsMissingGPUs(t *testing.T) {
+	for _, payload := range []string{"null", "{}", `{"gpus":null}`} {
 		t.Run(payload, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(payload))
-			}))
-			defer server.Close()
-
-			oldEndpoint, oldClient := graphqlEndpointURL, graphqlHTTPClient
-			t.Cleanup(func() {
-				graphqlEndpointURL = oldEndpoint
-				graphqlHTTPClient = oldClient
-			})
-			graphqlEndpointURL = server.URL
-			graphqlHTTPClient = server.Client()
 			t.Setenv("RUNPOD_API_KEY", "test-key")
-
-			if _, err := fetchGPUTypes(context.Background(), cloud.RunpodCloudTypeCommunity); err == nil {
-				t.Fatalf("fetchGPUTypes accepted malformed response %s", payload)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(payload)) }))
+			defer server.Close()
+			old := v2EndpointURL
+			v2EndpointURL = server.URL
+			t.Cleanup(func() { v2EndpointURL = old })
+			if _, err := fetchCatalogGPUs(context.Background(), cloud.RunpodCloudTypeCommunity, 1); err == nil {
+				t.Fatalf("accepted %s", payload)
 			}
 		})
 	}
 }
 
-func TestEncodeTemplateStartCommandArg(t *testing.T) {
-	t.Run("encodes bash -lc command", func(t *testing.T) {
-		got, err := encodeTemplateStartCommandArg("bash -lc echo hello")
-		if err != nil {
-			t.Fatalf("encodeTemplateStartCommandArg: %v", err)
+func TestV2TemplateCommandAllowsCommas(t *testing.T) {
+	t.Setenv("RUNPOD_API_KEY", "test-key")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/templates" {
+			t.Errorf("request: %s %s", r.Method, r.URL.Path)
 		}
-		if got != "bash,-lc,echo hello" {
-			t.Fatalf("got %q", got)
+		var body struct {
+			Cmd []string `json:"cmd"`
 		}
-	})
-
-	t.Run("rejects missing prefix", func(t *testing.T) {
-		_, err := encodeTemplateStartCommandArg("echo hello")
-		if err == nil {
-			t.Fatal("expected error")
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
 		}
-	})
-
-	t.Run("rejects commas in payload", func(t *testing.T) {
-		_, err := encodeTemplateStartCommandArg("bash -lc echo a,b")
-		if err == nil {
-			t.Fatal("expected error")
+		if len(body.Cmd) != 3 || body.Cmd[2] != "echo a,b" {
+			t.Errorf("cmd = %v", body.Cmd)
 		}
-	})
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":"tpl-1","name":"weft-bootstrap-test","image":"runpod/base","args":"","cmd":["bash","-lc","echo a,b"]}`))
+	}))
+	defer server.Close()
+	old := v2EndpointURL
+	v2EndpointURL = server.URL
+	t.Cleanup(func() { v2EndpointURL = old })
+	_, err := NewCloudClient().createTemplate(context.Background(), BootstrapTemplateSpec{Name: "weft-bootstrap-test", Image: "runpod/base", StartCommand: "bash -lc echo a,b"})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSelfDestructCmdDoesNotMaskDeleteFailure(t *testing.T) {
@@ -95,110 +83,26 @@ func TestSelfDestructCmdDoesNotMaskDeleteFailure(t *testing.T) {
 	if strings.Contains(cmd, "2>/dev/null") {
 		t.Fatalf("SelfDestructCmd hides delete stderr: %q", cmd)
 	}
-	if !strings.Contains(cmd, "runpodctl pod delete") {
-		t.Fatalf("SelfDestructCmd = %q, want runpodctl pod delete", cmd)
+	if !strings.Contains(cmd, `curl --fail`) || !strings.Contains(cmd, `-X DELETE`) || !strings.Contains(cmd, `https://api.runpod.io/v2/pods/${RUNPOD_POD_ID:-pod-123}`) || !strings.Contains(cmd, `Authorization: Bearer ${RUNPOD_API_KEY:-}`) {
+		t.Fatalf("SelfDestructCmd = %q, want v2 DELETE with pod key", cmd)
+	}
+	if strings.ContainsAny(cmd, ",'\u0027") || strings.Contains(cmd, "runpodctl") {
+		t.Fatalf("SelfDestructCmd cannot contain comma, quote or CLI: %q", cmd)
 	}
 }
 
-func TestBuildCreatePodArgs_WithTemplateAndEnv(t *testing.T) {
-	args, err := buildCreatePodArgs("NVIDIA A100 80GB PCIe", cloud.CreateOpts{
-		TemplateID: "tpl-bootstrap",
-		Image:      "runpod/pytorch:stable",
-		GPUCount:   4,
-		DiskGB:     120,
-		Label:      "weft/c42",
-		EnvVars: map[string]string{
-			"R2_BUCKET":                "bucket",
-			cloud.R2BootstrapKeyEnvVar: "bootstrap/42.sh",
-		},
-	})
-	if err != nil {
-		t.Fatalf("buildCreatePodArgs: %v", err)
+func TestBuildCreatePodBody_DefaultTemplateAndExplicitImage(t *testing.T) {
+	body, err := buildCreatePodBody("NVIDIA L4", cloud.CreateOpts{Image: cloud.DefaultRunpodImage, RunpodCloudType: cloud.RunpodCloudTypeSecure})
+	if err != nil || body.TemplateID != officialRunpodUbuntuTemplateID || body.Image != "" || body.Cloud != "SECURE" || body.Name == "" || !body.StartSSH {
+		t.Fatalf("default image request = %+v, %v", body, err)
 	}
-
-	got := strings.Join(args, " ")
-	for _, want := range []string{
-		"pod create",
-		"--gpu-id NVIDIA A100 80GB PCIe",
-		"--gpu-count 4",
-		"--cloud-type COMMUNITY",
-		"--template-id tpl-bootstrap",
-		"--image runpod/pytorch:stable",
-		"--volume-in-gb 120",
-		"--name weft/c42",
-		"--env",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("args %q missing %q", got, want)
-		}
+	body, err = buildCreatePodBody("NVIDIA L4", cloud.CreateOpts{Image: "runpod/pytorch:stable", MinCUDAVersion: "12.8", RunpodRegistryID: "reg-123"})
+	if err != nil || body.Image != "runpod/pytorch:stable" || body.TemplateID != "" || body.GPU.MinCudaVersion != "12.8" || body.Registry != "reg-123" {
+		t.Fatalf("explicit image request = %+v, %v", body, err)
 	}
-}
-
-func TestBuildCreatePodArgs_SecureCloudType(t *testing.T) {
-	args, err := buildCreatePodArgs("NVIDIA L4", cloud.CreateOpts{
-		Image:           cloud.DefaultRunpodImage,
-		RunpodCloudType: cloud.RunpodCloudTypeSecure,
-	})
-	if err != nil {
-		t.Fatalf("buildCreatePodArgs: %v", err)
-	}
-	got := strings.Join(args, " ")
-	if !strings.Contains(got, "--cloud-type SECURE") {
-		t.Fatalf("args %q missing secure cloud type", got)
-	}
-}
-
-func TestBuildCreatePodArgs_DefaultRunpodImageUsesOfficialTemplate(t *testing.T) {
-	args, err := buildCreatePodArgs("NVIDIA L4", cloud.CreateOpts{
-		Image: cloud.DefaultRunpodImage,
-	})
-	if err != nil {
-		t.Fatalf("buildCreatePodArgs: %v", err)
-	}
-	got := strings.Join(args, " ")
-	if strings.Contains(got, "--image") {
-		t.Fatalf("args %q unexpectedly contain --image", got)
-	}
-	if !strings.Contains(got, "--template-id "+officialRunpodUbuntuTemplateID) {
-		t.Fatalf("args %q missing official template", got)
-	}
-}
-
-func TestBuildCreatePodArgs_NonDefaultImageUsesImageFlag(t *testing.T) {
-	const image = "runpod/pytorch:stable"
-	args, err := buildCreatePodArgs("NVIDIA L4", cloud.CreateOpts{
-		Image:            image,
-		MinCUDAVersion:   "12.8",
-		RunpodRegistryID: "reg-123",
-	})
-	if err != nil {
-		t.Fatalf("buildCreatePodArgs: %v", err)
-	}
-	got := strings.Join(args, " ")
-	if !strings.Contains(got, "--image "+image) {
-		t.Fatalf("args %q missing --image %q", got, image)
-	}
-	if strings.Contains(got, "--template-id "+officialRunpodUbuntuTemplateID) {
-		t.Fatalf("args %q unexpectedly contain official template", got)
-	}
-	if strings.Contains(got, "--min-cuda-version") {
-		t.Fatalf("args %q unexpectedly contain unsupported min CUDA flag", got)
-	}
-	if !strings.Contains(got, "--registry-auth-id reg-123") {
-		t.Fatalf("args %q missing registry auth ID", got)
-	}
-}
-
-func TestBuildCreatePodArgs_RejectsOnStartWithoutTemplate(t *testing.T) {
-	_, err := buildCreatePodArgs("RTX 4090", cloud.CreateOpts{
-		Image:      "ubuntu:22.04",
-		OnStartCmd: "echo hello",
-	})
-	if err == nil {
-		t.Fatal("expected error for per-pod startup command")
-	}
+	_, err = buildCreatePodBody("RTX 4090", cloud.CreateOpts{Image: "ubuntu:22.04", OnStartCmd: "echo hello"})
 	if !errors.Is(err, ErrPerPodStartupUnsupported) {
-		t.Fatalf("error = %v, want ErrPerPodStartupUnsupported", err)
+		t.Fatalf("startup error = %v", err)
 	}
 }
 
@@ -238,320 +142,154 @@ func TestParsePodsRejectsEmptyOrNullResponse(t *testing.T) {
 	}
 }
 
-func TestParseGPUTypeOutput(t *testing.T) {
-	input := `[
-		{
-			"id": "NVIDIA GeForce RTX 4090",
-			"displayName": "RTX 4090",
-			"memoryInGb": 24,
-			"secureCloud": true,
-			"communityCloud": true,
-			"securePrice": 0.74,
-			"communityPrice": 0.44,
-			"stockStatus": "Medium",
-			"maxGpuCount": 1
-		},
-		{
-			"id": "NVIDIA A100 80GB PCIe",
-			"displayName": "A100 80GB",
-			"memoryInGb": 80,
-			"secureCloud": true,
-			"communityCloud": true,
-			"securePrice": 1.99,
-			"communityPrice": 1.64,
-			"stockStatus": "High",
-			"maxGpuCount": 8
-		},
-		{
-			"id": "NVIDIA GeForce GTX 1080",
-			"displayName": "GTX 1080",
-			"memoryInGb": 8,
-			"secureCloud": false,
-			"communityCloud": true,
-			"securePrice": 0,
-			"communityPrice": 0.10,
-			"stockStatus": "Low",
-			"maxGpuCount": 1
-		}
-	]`
-
-	t.Run("no constraints", func(t *testing.T) {
-		offers, err := parseGPUTypeOutput([]byte(input), cloud.OfferConstraints{})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(offers) != 3 {
-			t.Fatalf("expected 3 offers, got %d", len(offers))
-		}
-		// Check community price is used
-		if offers[0].CostPerHour != 0.44 {
-			t.Errorf("expected community price 0.44, got %f", offers[0].CostPerHour)
-		}
-		if offers[0].Provider != cloud.ProviderRunpod {
-			t.Errorf("expected runpod provider, got %v", offers[0].Provider)
-		}
-		if offers[0].StockStatus != "Medium" {
-			t.Errorf("expected stock status Medium, got %q", offers[0].StockStatus)
-		}
-	})
-
-	t.Run("secure cloud uses secure price and filters unsupported", func(t *testing.T) {
-		offers, err := parseGPUTypeOutput([]byte(input), cloud.OfferConstraints{RunpodCloudType: cloud.RunpodCloudTypeSecure})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(offers) != 2 {
-			t.Fatalf("expected 2 secure offers, got %d", len(offers))
-		}
-		if offers[0].CostPerHour != 0.74 {
-			t.Errorf("expected secure price 0.74, got %f", offers[0].CostPerHour)
-		}
-	})
-
-	t.Run("min memory filter", func(t *testing.T) {
-		offers, err := parseGPUTypeOutput([]byte(input), cloud.OfferConstraints{MinGPUMemGB: 24})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(offers) != 2 {
-			t.Fatalf("expected 2 offers (24GB+), got %d", len(offers))
-		}
-	})
-
-	t.Run("high memory filter", func(t *testing.T) {
-		offers, err := parseGPUTypeOutput([]byte(input), cloud.OfferConstraints{MinGPUMemGB: 80})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(offers) != 1 {
-			t.Fatalf("expected 1 offer (80GB+), got %d", len(offers))
-		}
-		if offers[0].GPUName != "A100 80GB" {
-			t.Errorf("expected A100, got %s", offers[0].GPUName)
-		}
-	})
-}
-
-func TestBuildOffersFromGraphQLExactL4DoesNotMatchL40(t *testing.T) {
-	price := 0.44
-	stock := "High"
-	gpuTypes := []gqlGPUType{
-		{
-			ID:             "NVIDIA L4",
-			DisplayName:    "NVIDIA L4",
-			MemoryInGb:     24,
-			CommunityCloud: true,
-			LowestPrice: &gqlLowestPrice{
-				UninterruptablePrice: &price,
-				StockStatus:          &stock,
-			},
-		},
-		{
-			ID:             "NVIDIA L40",
-			DisplayName:    "NVIDIA L40",
-			MemoryInGb:     48,
-			CommunityCloud: true,
-			LowestPrice: &gqlLowestPrice{
-				UninterruptablePrice: &price,
-				StockStatus:          &stock,
-			},
-		},
-		{
-			ID:             "NVIDIA L40S",
-			DisplayName:    "NVIDIA L40S",
-			MemoryInGb:     48,
-			CommunityCloud: true,
-			LowestPrice: &gqlLowestPrice{
-				UninterruptablePrice: &price,
-				StockStatus:          &stock,
-			},
-		},
+func TestCatalogOffersExactL4AndStock(t *testing.T) {
+	var gpus []catalogGPU
+	for _, id := range []string{"NVIDIA L4", "NVIDIA L40", "NVIDIA L40S"} {
+		gpu := catalogGPU{ID: id, Name: id, Memory: 24, Community: true, Availability: "HIGH"}
+		gpu.Price.Community = 0.44
+		gpu.MaxCount.Community = 2
+		gpus = append(gpus, gpu)
 	}
-
-	offers, err := buildOffersFromGraphQL(gpuTypes, cloud.OfferConstraints{GPUClass: "l4", MinGPUMemGB: 20})
-	if err != nil {
-		t.Fatalf("buildOffersFromGraphQL: %v", err)
+	offers, err := offersFromCatalog(gpus, cloud.OfferConstraints{GPUClass: "l4", MinGPUMemGB: 20})
+	if err != nil || len(offers) != 1 || offers[0].ProviderID != "NVIDIA L4" || offers[0].StockStatus != "High" {
+		t.Fatalf("offers = %+v, err = %v", offers, err)
 	}
-	if len(offers) != 1 || offers[0].ProviderID != "NVIDIA L4" {
-		t.Fatalf("offers = %+v, want only NVIDIA L4", offers)
-	}
-	if offers[0].StockStatus != "High" {
-		t.Fatalf("StockStatus = %q, want High", offers[0].StockStatus)
+	gpus[0].Availability = "NONE"
+	offers, err = offersFromCatalog(gpus, cloud.OfferConstraints{GPUClass: "l4"})
+	if err != nil || len(offers) != 0 {
+		t.Fatalf("none stock: %+v, %v", offers, err)
 	}
 }
 
-func TestBuildOffersFromGraphQLRejectsMissingIdentity(t *testing.T) {
-	price := 1.0
-	stock := "High"
-	_, err := buildOffersFromGraphQL([]gqlGPUType{{
-		LowestPrice:    &gqlLowestPrice{UninterruptablePrice: &price, StockStatus: &stock},
-		MemoryInGb:     24,
-		CommunityCloud: true,
-	}}, cloud.OfferConstraints{})
+func TestCatalogAvailabilityAndPrices(t *testing.T) {
+	for _, tc := range []struct {
+		availability string
+		want         string
+	}{
+		{"NONE", ""}, {"LOW", "Low"}, {"MEDIUM", "Medium"}, {"HIGH", "High"}, {"", ""},
+	} {
+		gpu := catalogGPU{ID: "NVIDIA L4", Name: "L4", Community: true, Memory: 24, Availability: tc.availability}
+		gpu.Price.Community = 0.5
+		gpu.MaxCount.Community = 2
+		offers, err := offersFromCatalog([]catalogGPU{gpu}, cloud.OfferConstraints{NumGPUs: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == "" && len(offers) != 0 {
+			t.Fatalf("%s: %+v", tc.availability, offers)
+		}
+		if tc.want != "" && (len(offers) != 1 || offers[0].StockStatus != tc.want || offers[0].CostPerHour != 1) {
+			t.Fatalf("%s: %+v", tc.availability, offers)
+		}
+		gpu.Price.Community = 0 // no catalog on-demand price: never invent a bid rate
+		offers, err = offersFromCatalog([]catalogGPU{gpu}, cloud.OfferConstraints{})
+		if err != nil || len(offers) != 0 {
+			t.Fatalf("zero-price offer: %+v, %v", offers, err)
+		}
+	}
+}
+
+func TestCatalogOffersRejectsMissingIdentity(t *testing.T) {
+	_, err := offersFromCatalog([]catalogGPU{{Name: "anonymous"}}, cloud.OfferConstraints{})
 	if err == nil {
-		t.Fatal("buildOffersFromGraphQL accepted GPU type without an ID")
+		t.Fatal("catalog accepted GPU without an ID")
 	}
 }
 
-func TestSearchOffersCachesCapabilities(t *testing.T) {
-	prev := fetchGPUTypesFunc
-	t.Cleanup(func() { fetchGPUTypesFunc = prev })
+func TestSearchOffersUsesV2CatalogOnEachCall(t *testing.T) {
+	t.Setenv("RUNPOD_API_KEY", "test-key")
 	calls := 0
-	fetchGPUTypesFunc = func(_ context.Context, cloudType string) ([]gqlGPUType, error) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if cloudType != cloud.RunpodCloudTypeCommunity {
-			t.Fatalf("cloudType = %q, want community", cloudType)
+		if r.Method != http.MethodGet || r.URL.Path != "/catalog/gpus" || r.URL.Query().Get("cloud") != "COMMUNITY" || r.URL.Query().Get("product") != "POD" || r.URL.Query().Get("include") != "AVAILABILITY" || r.URL.Query().Get("count") != "2" {
+			t.Errorf("request = %s %s", r.Method, r.URL)
 		}
-		price := 0.44
-		stock := "High"
-		return []gqlGPUType{
-			{
-				ID:             "offer-4090",
-				DisplayName:    "RTX 4090",
-				MemoryInGb:     24,
-				SecureCloud:    true,
-				CommunityCloud: true,
-				LowestPrice: &gqlLowestPrice{
-					UninterruptablePrice: &price,
-					StockStatus:          &stock,
-				},
-			},
-		}, nil
-	}
-
-	client := newCloudClientForTests(newCLIRunner("runpodctl"))
+		_, _ = w.Write([]byte(`{"gpus":[{"id":"offer-4090","name":"RTX 4090","memory":24,"secure":true,"community":true,"price":{"secure":0.74,"community":0.44},"maxCount":{"secure":8,"community":4},"availability":"HIGH"}]}`))
+	}))
+	defer server.Close()
+	old := v2EndpointURL
+	v2EndpointURL = server.URL
+	t.Cleanup(func() { v2EndpointURL = old })
 	for range 2 {
-		offers, err := client.SearchOffers(cloud.OfferConstraints{})
-		if err != nil {
-			t.Fatalf("SearchOffers: %v", err)
-		}
-		if len(offers) != 1 || offers[0].ProviderID != "offer-4090" {
-			t.Fatalf("offers = %+v", offers)
+		offers, err := NewCloudClient().SearchOffers(cloud.OfferConstraints{NumGPUs: 2})
+		if err != nil || len(offers) != 1 || offers[0].CostPerHour != 0.88 || offers[0].StockStatus != "High" {
+			t.Fatalf("offers = %+v, err = %v", offers, err)
 		}
 	}
 	if calls != 2 {
-		t.Fatalf("fetchGPUTypes calls = %d, want 2", calls)
+		t.Fatalf("calls = %d", calls)
 	}
 }
 
 func TestSearchOffersUsesClientCloudType(t *testing.T) {
-	prev := fetchGPUTypesFunc
-	t.Cleanup(func() { fetchGPUTypesFunc = prev })
-	fetchGPUTypesFunc = func(_ context.Context, cloudType string) ([]gqlGPUType, error) {
-		if cloudType != cloud.RunpodCloudTypeSecure {
-			t.Fatalf("cloudType = %q, want secure", cloudType)
+	t.Setenv("RUNPOD_API_KEY", "test-key")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cloud") != "SECURE" {
+			t.Errorf("query = %s", r.URL.RawQuery)
 		}
-		price := 0.74
-		stock := "High"
-		return []gqlGPUType{
-			{
-				ID:          "offer-4090",
-				DisplayName: "RTX 4090",
-				MemoryInGb:  24,
-				SecureCloud: true,
-				LowestPrice: &gqlLowestPrice{
-					UninterruptablePrice: &price,
-					StockStatus:          &stock,
-				},
-			},
-		}, nil
-	}
-
-	client := newCloudClientForTests(newCLIRunner("runpodctl"))
-	client.cloudType = cloud.RunpodCloudTypeSecure
-	offers, err := client.SearchOffers(cloud.OfferConstraints{})
-	if err != nil {
-		t.Fatalf("SearchOffers: %v", err)
-	}
-	if len(offers) != 1 || offers[0].CostPerHour != 0.74 {
-		t.Fatalf("offers = %+v, want secure-priced offer", offers)
+		_, _ = w.Write([]byte(`{"gpus":[{"id":"offer-4090","name":"RTX 4090","memory":24,"secure":true,"community":true,"price":{"secure":0.74,"community":0.44},"maxCount":{"secure":8,"community":4},"availability":"HIGH"}]}`))
+	}))
+	defer server.Close()
+	old := v2EndpointURL
+	v2EndpointURL = server.URL
+	t.Cleanup(func() { v2EndpointURL = old })
+	offers, err := NewCloudClientWithCloudType(cloud.RunpodCloudTypeSecure).SearchOffers(cloud.OfferConstraints{})
+	if err != nil || len(offers) != 1 || offers[0].CostPerHour != 0.74 {
+		t.Fatalf("offers = %+v, err = %v", offers, err)
 	}
 }
 
-func TestShowUserParsesBalance(t *testing.T) {
-	const path = "/opt/homebrew/bin/runpodctl"
-	runner := &cliRunner{
-		cliPath:  "runpodctl",
-		lookPath: func(string) (string, error) { return path, nil },
-		runCombined: func(_ context.Context, gotPath string, args ...string) ([]byte, error) {
-			if gotPath != path {
-				t.Fatalf("runCombined path = %q, want %q", gotPath, path)
-			}
-			switch strings.Join(args, " ") {
-			case "version":
-				return []byte("runpodctl 2.1.6"), nil
-			case "get --help":
-				return []byte("Available Commands:\n  cloud\n  pod\n"), nil
-			case "gpu --help":
-				return []byte("Available Commands:\n  list\n"), nil
-			case "pod --help":
-				return []byte("Available Commands:\n  create\n  delete\n  get\n  list\n"), nil
-			case "template --help":
-				return []byte("Available Commands:\n  create\n  get\n  list\n"), nil
-			default:
-				t.Fatalf("unexpected combined command %q", strings.Join(args, " "))
-				return nil, nil
-			}
-		},
-		runOutput: func(_ context.Context, gotPath string, args ...string) ([]byte, error) {
-			if gotPath != path {
-				t.Fatalf("runOutput path = %q, want %q", gotPath, path)
-			}
-			if strings.Join(args, " ") == "user" {
-				return []byte(`{"clientBalance":12.5,"currentSpendPerHr":0.42,"spendLimit":80,"notifyLowBalance":true}`), nil
-			}
-			t.Fatalf("unexpected output command %q", strings.Join(args, " "))
-			return nil, nil
-		},
-	}
-
-	user, err := newCloudClientForTests(runner).ShowUser()
-	if err != nil {
-		t.Fatalf("ShowUser: %v", err)
-	}
-	if user.ClientBalance != 12.5 {
-		t.Fatalf("ClientBalance = %v, want 12.5", user.ClientBalance)
-	}
-	if user.CurrentSpendHr != 0.42 {
-		t.Fatalf("CurrentSpendHr = %v, want 0.42", user.CurrentSpendHr)
+func TestCreateInstanceCreditExhaustion(t *testing.T) {
+	t.Setenv("RUNPOD_API_KEY", "test-key")
+	status := http.StatusPaymentRequired
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/pods" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"title":"Payment Required","detail":"Insufficient balance"}`))
+	}))
+	defer server.Close()
+	old := v2EndpointURL
+	v2EndpointURL = server.URL
+	t.Cleanup(func() { v2EndpointURL = old })
+	for _, tc := range []struct {
+		status int
+		credit bool
+	}{{402, true}, {400, false}, {403, false}} {
+		status = tc.status
+		_, err := NewCloudClient().CreateInstance("NVIDIA L4", cloud.CreateOpts{Image: "ubuntu:22.04"})
+		if errors.Is(err, cloud.ErrAccountCreditExhausted) != tc.credit {
+			t.Fatalf("status %d: error = %v; credit = %v", status, err, tc.credit)
+		}
 	}
 }
 
-func TestShowUserErrorDoesNotDuplicateUserPrefix(t *testing.T) {
-	runner := &cliRunner{
-		cliPath:  "runpodctl",
-		lookPath: func(string) (string, error) { return "/usr/bin/runpodctl", nil },
-		runCombined: func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			switch strings.Join(args, " ") {
-			case "version":
-				return []byte("runpodctl 2.1.6"), nil
-			case "get --help":
-				return []byte("Available Commands:\n  cloud\n  pod\n"), nil
-			case "gpu --help":
-				return []byte("Available Commands:\n  list\n"), nil
-			case "pod --help":
-				return []byte("Available Commands:\n  create\n  delete\n  get\n  list\n"), nil
-			case "template --help":
-				return []byte("Available Commands:\n  create\n  get\n  list\n"), nil
-			default:
-				t.Fatalf("unexpected combined command %q", strings.Join(args, " "))
-				return nil, nil
-			}
-		},
-		runOutput: func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			if strings.Join(args, " ") != "user" {
-				t.Fatalf("unexpected output command %q", strings.Join(args, " "))
-			}
-			return nil, errors.New("user: signal: killed")
-		},
+func TestCheckAPIKeyV2(t *testing.T) {
+	t.Setenv("RUNPOD_API_KEY", "test-key")
+	valid := true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/account/ssh-keys" || r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		if !valid {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"title":"Unauthorized","detail":"invalid key"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	defer server.Close()
+	old := v2EndpointURL
+	v2EndpointURL = server.URL
+	t.Cleanup(func() { v2EndpointURL = old })
+	if err := NewCloudClient().CheckAPIKey(); err != nil {
+		t.Fatal(err)
 	}
-
-	_, err := newCloudClientForTests(runner).ShowUser()
-	if err == nil {
-		t.Fatal("ShowUser() err = nil, want error")
-	}
-	if strings.Contains(err.Error(), "user: user:") {
-		t.Fatalf("ShowUser() err = %q, should not duplicate user prefix", err.Error())
+	valid = false
+	if err := NewCloudClient().CheckAPIKey(); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("invalid key: %v", err)
 	}
 }
 
@@ -592,58 +330,22 @@ func TestPodFromMapCapturesNestedDataCenter(t *testing.T) {
 	}
 }
 
-func TestShowInstanceBackfillsMachineMetadataFromDetail(t *testing.T) {
+func TestShowInstanceUsesV2DetailWithoutMachineIdentity(t *testing.T) {
 	prev := fetchPodDetailFunc
 	t.Cleanup(func() { fetchPodDetailFunc = prev })
 	fetchPodDetailFunc = func(_ context.Context, podID string) (*Pod, error) {
 		if podID != "pod-123" {
 			t.Fatalf("podID = %q, want pod-123", podID)
 		}
-		return &Pod{MachineID: "machine-9", DataCenter: "US-KS-2"}, nil
+		return &Pod{ID: podID, Status: "RUNNING", DataCenter: "US-KS-2"}, nil
 	}
 
-	const path = "/opt/homebrew/bin/runpodctl"
-	runner := &cliRunner{
-		cliPath:  "runpodctl",
-		lookPath: func(string) (string, error) { return path, nil },
-		runCombined: func(_ context.Context, gotPath string, args ...string) ([]byte, error) {
-			if gotPath != path {
-				t.Fatalf("runCombined path = %q, want %q", gotPath, path)
-			}
-			switch strings.Join(args, " ") {
-			case "version":
-				return []byte("runpodctl 2.1.6"), nil
-			case "get --help":
-				return []byte("Available Commands:\n  cloud\n  pod\n"), nil
-			case "gpu --help":
-				return []byte("Available Commands:\n  list\n"), nil
-			case "pod --help":
-				return []byte("Available Commands:\n  create\n  delete\n  get\n  list\n"), nil
-			case "template --help":
-				return []byte("Available Commands:\n  create\n  get\n  list\n"), nil
-			default:
-				t.Fatalf("unexpected combined command %q", strings.Join(args, " "))
-				return nil, nil
-			}
-		},
-		runOutput: func(_ context.Context, gotPath string, args ...string) ([]byte, error) {
-			if gotPath != path {
-				t.Fatalf("runOutput path = %q, want %q", gotPath, path)
-			}
-			if strings.Join(args, " ") == "pod get pod-123" {
-				return []byte(`{"id":"pod-123","desiredStatus":"RUNNING"}`), nil
-			}
-			t.Fatalf("unexpected output command %q", strings.Join(args, " "))
-			return nil, nil
-		},
-	}
-
-	inst, err := newCloudClientForTests(runner).ShowInstance("pod-123")
+	inst, err := NewCloudClient().ShowInstance("pod-123")
 	if err != nil {
 		t.Fatalf("ShowInstance: %v", err)
 	}
-	if inst.MachineID != "machine-9" {
-		t.Fatalf("MachineID = %q, want machine-9", inst.MachineID)
+	if inst.MachineID != "" {
+		t.Fatalf("MachineID = %q, want empty on v2", inst.MachineID)
 	}
 	if inst.DataCenter != "US-KS-2" {
 		t.Fatalf("DataCenter = %q, want US-KS-2", inst.DataCenter)
@@ -653,20 +355,15 @@ func TestShowInstanceBackfillsMachineMetadataFromDetail(t *testing.T) {
 func TestWaitReadyReturnsNotFoundAfterPodDisappears(t *testing.T) {
 	prev := fetchPodDetailFunc
 	t.Cleanup(func() { fetchPodDetailFunc = prev })
-	fetchPodDetailFunc = func(context.Context, string) (*Pod, error) {
-		return nil, errors.New("detail unavailable")
-	}
-
 	calls := 0
-	runner := newSequencedPodGetRunner(t, func() ([]byte, error) {
+	fetchPodDetailFunc = func(context.Context, string) (*Pod, error) {
 		calls++
 		if calls == 1 {
-			return []byte(`{"id":"pod-123","desiredStatus":"STARTING"}`), nil
+			return &Pod{ID: "pod-123", Status: "STARTING"}, nil
 		}
-		return nil, errors.New("pod not found")
-	})
-
-	_, err := newCloudClientForTests(runner).waitReady("pod-123", 100*time.Millisecond, time.Millisecond)
+		return nil, cloud.ErrInstanceNotFound
+	}
+	_, err := NewCloudClient().waitReady("pod-123", 100*time.Millisecond, time.Millisecond)
 	if !errors.Is(err, cloud.ErrInstanceNotFound) {
 		t.Fatalf("WaitReady error = %v, want ErrInstanceNotFound", err)
 	}
@@ -675,20 +372,15 @@ func TestWaitReadyReturnsNotFoundAfterPodDisappears(t *testing.T) {
 func TestWaitReadyAllowsInitialPodNotFound(t *testing.T) {
 	prev := fetchPodDetailFunc
 	t.Cleanup(func() { fetchPodDetailFunc = prev })
-	fetchPodDetailFunc = func(context.Context, string) (*Pod, error) {
-		return nil, errors.New("detail unavailable")
-	}
-
 	calls := 0
-	runner := newSequencedPodGetRunner(t, func() ([]byte, error) {
+	fetchPodDetailFunc = func(context.Context, string) (*Pod, error) {
 		calls++
 		if calls == 1 {
-			return nil, errors.New("pod not found")
+			return nil, cloud.ErrInstanceNotFound
 		}
-		return []byte(`{"id":"pod-123","desiredStatus":"RUNNING"}`), nil
-	})
-
-	inst, err := newCloudClientForTests(runner).waitReady("pod-123", 100*time.Millisecond, time.Millisecond)
+		return &Pod{ID: "pod-123", Status: "RUNNING"}, nil
+	}
+	inst, err := NewCloudClient().waitReady("pod-123", 100*time.Millisecond, time.Millisecond)
 	if err != nil {
 		t.Fatalf("WaitReady: %v", err)
 	}
@@ -697,98 +389,12 @@ func TestWaitReadyAllowsInitialPodNotFound(t *testing.T) {
 	}
 }
 
-func newSequencedPodGetRunner(t *testing.T, podGet func() ([]byte, error)) *cliRunner {
-	t.Helper()
-	const path = "/opt/homebrew/bin/runpodctl"
-	return &cliRunner{
-		cliPath:  "runpodctl",
-		lookPath: func(string) (string, error) { return path, nil },
-		runCombined: func(_ context.Context, gotPath string, args ...string) ([]byte, error) {
-			if gotPath != path {
-				t.Fatalf("runCombined path = %q, want %q", gotPath, path)
-			}
-			switch strings.Join(args, " ") {
-			case "version":
-				return []byte("runpodctl 2.1.6"), nil
-			case "get --help":
-				return []byte("Available Commands:\n  cloud\n  pod\n"), nil
-			case "gpu --help":
-				return []byte("Available Commands:\n  list\n"), nil
-			case "pod --help":
-				return []byte("Available Commands:\n  create\n  delete\n  get\n  list\n"), nil
-			case "template --help":
-				return []byte("Available Commands:\n  create\n  get\n  list\n"), nil
-			default:
-				t.Fatalf("unexpected combined command %q", strings.Join(args, " "))
-				return nil, nil
-			}
-		},
-		runOutput: func(_ context.Context, gotPath string, args ...string) ([]byte, error) {
-			if gotPath != path {
-				t.Fatalf("runOutput path = %q, want %q", gotPath, path)
-			}
-			if strings.Join(args, " ") == "pod get pod-123" {
-				return podGet()
-			}
-			t.Fatalf("unexpected output command %q", strings.Join(args, " "))
-			return nil, nil
-		},
+func TestV2SSHRequiresDirectEndpoint(t *testing.T) {
+	servePodSSH(t, `{"ssh":{"direct":null,"proxy":{"host":"ssh.runpod.io","port":22,"username":"token","command":"ssh token@ssh.runpod.io"}}}`)
+	_, err := NewCloudClient().fetchSSHCommand(context.Background(), "pod-123")
+	if !isPodNotReadyError(err) {
+		t.Fatalf("proxy-only pod must not be used for bootstrap: %v", err)
 	}
-}
-
-func TestParseSearchOutput_AllowsCLIWarningPrefix(t *testing.T) {
-	input := []byte(`warning: 'runpodctl get cloud' is deprecated
-[{"id":"offer-4090","displayName":"RTX 4090","memoryInGb":24,"communityPrice":0.44,"maxGpuCount":1}]`)
-
-	offers, err := parseSearchOutput(input, cloud.OfferConstraints{})
-	if err != nil {
-		t.Fatalf("parseSearchOutput: %v", err)
-	}
-	if len(offers) != 1 || offers[0].ProviderID != "offer-4090" {
-		t.Fatalf("offers = %+v", offers)
-	}
-}
-
-func TestParseSSHInfoCommand(t *testing.T) {
-	t.Run("json command", func(t *testing.T) {
-		got, err := parseSSHInfoCommand([]byte(`{"command":"ssh -i /tmp/runpod_key -p 22000 root@1.2.3.4"}`))
-		if err != nil {
-			t.Fatalf("parseSSHInfoCommand: %v", err)
-		}
-		if got != "ssh -i /tmp/runpod_key -p 22000 root@1.2.3.4" {
-			t.Fatalf("got %q", got)
-		}
-	})
-
-	t.Run("json snake_case command", func(t *testing.T) {
-		got, err := parseSSHInfoCommand([]byte(`{"ssh_command":"ssh -i /tmp/runpod_key -p 22000 root@1.2.3.4"}`))
-		if err != nil {
-			t.Fatalf("parseSSHInfoCommand: %v", err)
-		}
-		if got != "ssh -i /tmp/runpod_key -p 22000 root@1.2.3.4" {
-			t.Fatalf("got %q", got)
-		}
-	})
-
-	t.Run("json error", func(t *testing.T) {
-		_, err := parseSSHInfoCommand([]byte(`{"error":"pod not ready"}`))
-		if err == nil {
-			t.Fatal("expected error")
-		}
-		if !isPodNotReadyError(err) {
-			t.Fatalf("error should be not-ready, got %v", err)
-		}
-	})
-
-	t.Run("text fallback", func(t *testing.T) {
-		got, err := parseSSHInfoCommand([]byte("Use this command:\nssh -i /tmp/key -p 22000 root@8.8.8.8\n"))
-		if err != nil {
-			t.Fatalf("parseSSHInfoCommand: %v", err)
-		}
-		if got != "ssh -i /tmp/key -p 22000 root@8.8.8.8" {
-			t.Fatalf("got %q", got)
-		}
-	})
 }
 
 func TestInjectNonInteractiveSSHOptions(t *testing.T) {
@@ -858,19 +464,8 @@ func TestInjectNonInteractiveSSHOptions_ConfiguredIdentityReplacesRunpodIdentity
 }
 
 func TestProbeDriverVersion(t *testing.T) {
-	runner := newStubRunner(t,
-		map[string]stubCLIResponse{
-			"version":         {out: []byte("runpodctl 2.1.6")},
-			"get --help":      {out: []byte("Available Commands:\n  cloud\n  pod\n")},
-			"gpu --help":      {out: []byte("Available Commands:\n  list\n")},
-			"pod --help":      {out: []byte("Available Commands:\n  create\n  delete\n  get\n  list\n")},
-			"template --help": {out: []byte("Available Commands:\n  create\n  get\n  list\n")},
-		},
-		map[string]stubCLIResponse{
-			"ssh info pod-123": {out: []byte(`{"command":"ssh -i /tmp/RunPod-Key-Go -p 22000 root@1.2.3.4"}`)},
-		},
-	)
-	client := newCloudClientForTests(runner)
+	servePodSSH(t, `{"ssh":{"proxy":null,"direct":{"host":"1.2.3.4","port":22000,"username":"root","command":"ssh -p 22000 root@1.2.3.4"}}}`)
+	client := NewCloudClient()
 
 	var gotCommand string
 	client.runLocalCommand = func(_ context.Context, command string) ([]byte, error) {
@@ -897,19 +492,8 @@ func TestProbeDriverVersion(t *testing.T) {
 }
 
 func TestBootstrapFromR2WithProgressQuotesAdversarialBucketAndKey(t *testing.T) {
-	runner := newStubRunner(t,
-		map[string]stubCLIResponse{
-			"version":         {out: []byte("runpodctl 2.1.6")},
-			"get --help":      {out: []byte("Available Commands:\n  cloud\n  pod\n")},
-			"gpu --help":      {out: []byte("Available Commands:\n  list\n")},
-			"pod --help":      {out: []byte("Available Commands:\n  create\n  delete\n  get\n  list\n")},
-			"template --help": {out: []byte("Available Commands:\n  create\n  get\n  list\n")},
-		},
-		map[string]stubCLIResponse{
-			"ssh info pod-123": {out: []byte(`{"command":"ssh -i /tmp/RunPod-Key-Go -p 22000 root@1.2.3.4"}`)},
-		},
-	)
-	client := newCloudClientForTests(runner)
+	servePodSSH(t, `{"ssh":{"direct":{"host":"1.2.3.4","port":22000,"username":"root","command":"ssh -p 22000 root@1.2.3.4"},"proxy":null}}`)
+	client := NewCloudClient()
 
 	var gotCommand string
 	client.runLocalCommand = func(_ context.Context, command string) ([]byte, error) {
@@ -949,19 +533,8 @@ func TestBootstrapFromR2WithProgressQuotesAdversarialBucketAndKey(t *testing.T) 
 }
 
 func TestBootstrapFromR2WithProgressSafelyQuotesCommandSubstitution(t *testing.T) {
-	runner := newStubRunner(t,
-		map[string]stubCLIResponse{
-			"version":         {out: []byte("runpodctl 2.1.6")},
-			"get --help":      {out: []byte("Available Commands:\n  cloud\n  pod\n")},
-			"gpu --help":      {out: []byte("Available Commands:\n  list\n")},
-			"pod --help":      {out: []byte("Available Commands:\n  create\n  delete\n  get\n  list\n")},
-			"template --help": {out: []byte("Available Commands:\n  create\n  get\n  list\n")},
-		},
-		map[string]stubCLIResponse{
-			"ssh info pod-123": {out: []byte(`{"command":"ssh -i /tmp/RunPod-Key-Go -p 22000 root@1.2.3.4"}`)},
-		},
-	)
-	client := newCloudClientForTests(runner)
+	servePodSSH(t, `{"ssh":{"direct":{"host":"1.2.3.4","port":22000,"username":"root","command":"ssh -p 22000 root@1.2.3.4"},"proxy":null}}`)
+	client := NewCloudClient()
 
 	var gotCommand string
 	client.runLocalCommand = func(_ context.Context, command string) ([]byte, error) {
@@ -986,43 +559,8 @@ func TestBootstrapFromR2WithProgressSafelyQuotesCommandSubstitution(t *testing.T
 }
 
 func TestWaitForSSHCommand_RespectsContextDeadline(t *testing.T) {
-	const path = "/opt/homebrew/bin/runpodctl"
-	runner := &cliRunner{
-		cliPath:  "runpodctl",
-		lookPath: func(string) (string, error) { return path, nil },
-		runCombined: func(_ context.Context, gotPath string, args ...string) ([]byte, error) {
-			if gotPath != path {
-				t.Fatalf("runCombined path = %q, want %q", gotPath, path)
-			}
-			switch strings.Join(args, " ") {
-			case "version":
-				return []byte("runpodctl 2.1.6"), nil
-			case "get --help":
-				return []byte("Available Commands:\n  cloud\n  pod\n"), nil
-			case "gpu --help":
-				return []byte("Available Commands:\n  list\n"), nil
-			case "pod --help":
-				return []byte("Available Commands:\n  create\n  delete\n  get\n  list\n"), nil
-			case "template --help":
-				return []byte("Available Commands:\n  create\n  get\n  list\n"), nil
-			default:
-				t.Fatalf("unexpected combined command %q", strings.Join(args, " "))
-				return nil, nil
-			}
-		},
-		runOutput: func(_ context.Context, gotPath string, args ...string) ([]byte, error) {
-			if gotPath != path {
-				t.Fatalf("runOutput path = %q, want %q", gotPath, path)
-			}
-			if strings.Join(args, " ") == "ssh info pod-123" {
-				return nil, errors.New("runpodctl ssh info pod-123: pod not ready")
-			}
-			t.Fatalf("unexpected output command %q", strings.Join(args, " "))
-			return nil, nil
-		},
-	}
-
-	client := newCloudClientForTests(runner)
+	servePodSSH(t, `{"ssh":{"direct":null,"proxy":{"host":"ssh.runpod.io","port":22,"username":"token","command":"ssh token@ssh.runpod.io"}}}`)
+	client := NewCloudClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -1032,5 +570,39 @@ func TestWaitForSSHCommand_RespectsContextDeadline(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("waitForSSHCommand took too long after deadline: %s", elapsed)
+	}
+}
+
+// The catalog filters replace the runpodctl output parser's: cloud type picks
+// the price and drops unsupported types, and memory floors and generation
+// classes filter as placement does.
+func TestCatalogOffersCloudTypeMemoryAndClass(t *testing.T) {
+	gpu := func(id, name string, mem int, secure bool, securePrice, communityPrice float64) catalogGPU {
+		g := catalogGPU{ID: id, Name: name, Memory: mem, Secure: secure, Community: true, Availability: "MEDIUM"}
+		g.Price.Secure, g.Price.Community = securePrice, communityPrice
+		g.MaxCount.Secure, g.MaxCount.Community = 8, 8
+		return g
+	}
+	gpus := []catalogGPU{
+		gpu("NVIDIA GeForce RTX 4090", "RTX 4090", 24, true, 0.74, 0.44),
+		gpu("NVIDIA A100 80GB PCIe", "A100 80GB", 80, true, 1.89, 1.19),
+		gpu("NVIDIA GeForce RTX 2080 Ti", "RTX 2080 Ti", 11, false, 0, 0.10),
+	}
+
+	offers, err := offersFromCatalog(gpus, cloud.OfferConstraints{})
+	if err != nil || len(offers) != 3 || offers[0].CostPerHour != 0.44 || offers[0].StockStatus != "Medium" {
+		t.Fatalf("community offers = %+v, %v; want 3 at community price", offers, err)
+	}
+	offers, err = offersFromCatalog(gpus, cloud.OfferConstraints{RunpodCloudType: cloud.RunpodCloudTypeSecure})
+	if err != nil || len(offers) != 2 || offers[0].CostPerHour != 0.74 {
+		t.Fatalf("secure offers = %+v, %v; want 2 at secure price", offers, err)
+	}
+	offers, err = offersFromCatalog(gpus, cloud.OfferConstraints{MinGPUMemGB: 80})
+	if err != nil || len(offers) != 1 || offers[0].GPUName != "A100 80GB" {
+		t.Fatalf("80GB offers = %+v, %v; want the A100", offers, err)
+	}
+	offers, err = offersFromCatalog(gpus, cloud.OfferConstraints{GPUClass: "ampere+", MinGPUMemGB: 24})
+	if err != nil || len(offers) != 2 {
+		t.Fatalf("ampere+ offers = %+v, %v; want the 4090 and the A100, not the 2080 Ti", offers, err)
 	}
 }

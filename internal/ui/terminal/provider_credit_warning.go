@@ -36,12 +36,10 @@ var (
 		}
 		return user.Credit, nil
 	}
+	// v2 does not expose account credit. A successful key check is not a
+	// balance; callers must never compare its sentinel to a credit floor.
 	runpodCreditWarningUser = func() (float64, error) {
-		user, err := runpod.NewCloudClient().ShowUser()
-		if err != nil || user == nil {
-			return 0, err
-		}
-		return user.ClientBalance, nil
+		return 0, runpod.NewCloudClient().CheckAPIKey()
 	}
 	daemonStatusPaths = daemoncontrol.DefaultPaths
 	// daemonStatusProbe is the seam through which View() reads real daemon
@@ -478,13 +476,8 @@ func fetchProviderCreditWarning() string {
 		}
 	}
 	if cfg.ProviderEnabledForDiscovery(cloud.ProviderRunpod) {
-		credit, err := runpodCreditWarningUser()
-		if err == nil {
-			threshold := max(defaultLowProviderCreditThreshold, cfg.Runpod.SpendingLimit)
-			warnings = appendProviderCreditWarnings(warnings, cloud.ProviderRunpod, credit, threshold)
-		} else {
-			warnings = appendProviderCreditCheckWarning(warnings, cloud.ProviderRunpod, err)
-		}
+		_, err := runpodCreditWarningUser()
+		warnings = appendProviderCreditCheckWarning(warnings, cloud.ProviderRunpod, err)
 	}
 
 	return strings.Join(warnings, " | ")

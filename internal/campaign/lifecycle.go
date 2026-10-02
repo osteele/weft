@@ -31,7 +31,6 @@ import (
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/retrypolicy"
-	"github.com/osteele/weft/internal/runpod"
 	"github.com/osteele/weft/internal/secrets"
 	weftsync "github.com/osteele/weft/internal/sync"
 	"github.com/osteele/weft/internal/vastai"
@@ -853,8 +852,7 @@ func validateDistinctMachineOffers(offers []cloud.Offer) error {
 				return fmt.Errorf("distinct-machine launches require provider machine_id; offer %s has none", offer.Key())
 			}
 		case cloud.ProviderRunpod:
-			// RunPod exposes machine_id only after pod creation; LaunchInstance
-			// performs a late acceptance check before bootstrapping the job.
+			return fmt.Errorf("distinct-machine launches cannot use RunPod: REST v2 does not expose physical machine identity")
 		default:
 			return fmt.Errorf("distinct-machine launches require provider machine identity support; provider %q is unsupported", offer.Provider)
 		}
@@ -885,12 +883,12 @@ func DistinctMachineClients(clients []cloud.Client) ([]cloud.Client, error) {
 			continue
 		}
 		switch client.Provider() {
-		case cloud.ProviderVastai, cloud.ProviderRunpod:
+		case cloud.ProviderVastai:
 			filtered = append(filtered, client)
 		}
 	}
 	if len(filtered) == 0 {
-		return nil, fmt.Errorf("distinct-machine launches require Vast.ai or RunPod machine identity support; no supported provider is available")
+		return nil, fmt.Errorf("distinct-machine launches require Vast.ai machine identity support; RunPod REST v2 does not expose physical machine identity")
 	}
 	return filtered, nil
 }
@@ -1004,9 +1002,8 @@ func runpodDistinctMachineConflict(database *sql.DB, campaignID *int64, currentL
 }
 
 var (
-	retryAttemptPattern   = regexp.MustCompile(`attempt\s+(\d+)/(\d+)`)
-	replanChainPattern    = regexp.MustCompile(`chain\s+(\d+)/(\d+)`)
-	runpodAPIKeyForLaunch = runpod.ReadAPIKey
+	retryAttemptPattern = regexp.MustCompile(`attempt\s+(\d+)/(\d+)`)
+	replanChainPattern  = regexp.MustCompile(`chain\s+(\d+)/(\d+)`)
 )
 
 func classifyLaunchGroupPhaseEvent(group InstanceGroup, phase string) LaunchEvent {
@@ -1046,17 +1043,6 @@ func classifyLaunchGroupPhaseEvent(group InstanceGroup, phase string) LaunchEven
 		return event
 	}
 	return event
-}
-
-func addRunpodAPIKeyEnv(envVars map[string]string, launchID int64) {
-	token, err := runpodAPIKeyForLaunch()
-	if err == nil && strings.TrimSpace(token) != "" {
-		envVars["RUNPOD_API_KEY"] = token
-		return
-	}
-	if err != nil {
-		slog.Warn("runpod api key unavailable for in-pod self-destruct", "launch_id", launchID, "error", err)
-	}
 }
 
 func createInstanceWithReplacement(
@@ -2732,9 +2718,9 @@ func LaunchInstance(
 		envVars["HF_TOKEN"] = token
 		envVars["HUGGING_FACE_HUB_TOKEN"] = token
 	}
-	if client.Provider() == cloud.ProviderRunpod {
-		addRunpodAPIKeyEnv(envVars, instanceID)
-	}
+	// RunPod injects a pod-scoped RUNPOD_API_KEY that can delete its own pod
+	// through v2 (verified on live pods 2026-10-02); the in-pod self-destruct
+	// uses it, so the launcher never passes the account key into a pod.
 
 	// Merge env vars into createOpts
 	if createOpts.EnvVars == nil {

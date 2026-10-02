@@ -29,16 +29,11 @@ func TestRunRunpodDoctorPrintsDiagnosis(t *testing.T) {
 	origDiagnose := runpodDiagnose
 	runpodDiagnose = func(*config.Config) (*runpod.Diagnosis, error) {
 		return &runpod.Diagnosis{
-			SearchReady:           true,
-			LaunchReady:           false,
-			CLIPath:               "/opt/homebrew/bin/runpodctl",
-			Version:               "runpodctl 2.1.6",
-			SearchCommand:         "get cloud",
-			PodCommandFamily:      "pod list --all / pod get / pod delete",
-			TemplateCommandFamily: "template list --type user / template get / template create",
-			DefaultImage:          "runpod/base:1.0.2-ubuntu2204",
-			SearchChecks:          []runpod.Check{{Name: "auth", OK: true, Detail: "authenticated"}},
-			LaunchChecks:          []runpod.Check{{Name: "runpod.default_image", OK: false, Detail: "configured image \"pytorch/pytorch:2.6\" is incompatible; expected runpod/*"}},
+			SearchReady:  true,
+			LaunchReady:  false,
+			DefaultImage: "runpod/base:1.0.2-ubuntu2204",
+			SearchChecks: []runpod.Check{{Name: "auth", OK: true, Detail: "authenticated"}},
+			LaunchChecks: []runpod.Check{{Name: "runpod.default_image", OK: false, Detail: "configured image \"pytorch/pytorch:2.6\" is incompatible; expected runpod/*"}},
 		}, nil
 	}
 	defer func() { runpodDiagnose = origDiagnose }()

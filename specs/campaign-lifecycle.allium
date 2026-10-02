@@ -1796,36 +1796,19 @@ rule CoverageExhaustion {
 }
 
 -- Provider capability gate: coverage anti-affinity needs a real physical
--- machine id. Providers may expose it before create (Vast.ai) or only after
--- create/readback (RunPod).
+-- machine id. RunPod REST v2 does not expose physical machine identity.
 invariant MachineAntiAffinityProviderSupport {
     -- legacy: for campaign where campaign.distinct_machines:
-        -- legacy: campaign.instances.all(i => i.provider.name in {"vastai", "runpod"})
+        -- legacy: campaign.instances.all(i => i.provider.name in {"vastai"})
 
     -- legacy annotation: @guidance
         -- Vast.ai populates per-offer machine_id at search time
         -- (OfferSnapshot.machine_id), so offer selection excludes covered,
         -- in-flight, and avoided machines before provider create.
-        --
-        -- RunPod offers carry NO machine identity: offer search returns GPU
-        -- TYPES, and ProviderID is the GPU-type id, not a machine — the
-        -- machine_id only exists after a pod is created/read back.
-        -- (Implementation: internal/runpod/client.go buildOffersFromGraphQL
-        -- sets ProviderID = gt.ID and never sets MachineID.)
-        --
-        -- For RunPod distinct-machine launches, Weft creates the pod, records
-        -- provider id and machine_id, then checks the machine against
-        -- campaign coverage, in-flight accepted pods, and avoid_machines
-        -- BEFORE uploading/running the job bootstrap. If the sampled machine
-        -- is covered/avoided/in-flight, Weft cordons and holds that pod while
-        -- sampling a replacement under the normal bounded retry budget, then
-        -- destroys the held blocker after a distinct replacement is accepted
-        -- or the group gives up. A RunPod pod that never reports machine_id is
-        -- destroyed immediately and treated as a retryable provider sample.
-        --
-        -- Providers other than Vast.ai and RunPod MUST fail loudly at request
-        -- time for distinct_machines rather than silently downgrading to no
-        -- anti-affinity.
+        -- RunPod MUST fail at request time: v2 pod dataCenterId and
+        -- cudaVersion do not identify a physical machine. Do not create a
+        -- pod and attempt a post-create machine identity check.
+        -- Other unsupported providers MUST also fail loudly at request time.
 }
 
 rule GPUMemoryHardwareCeilingResolution {

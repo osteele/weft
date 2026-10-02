@@ -1127,8 +1127,8 @@ pip install vastai
 vastai set api-key YOUR_API_KEY
 
 # RunPod
-brew install runpodctl
-runpodctl doctor
+export RUNPOD_API_KEY=YOUR_API_KEY
+weft runpod doctor
 weft runpod setup
 ```
 

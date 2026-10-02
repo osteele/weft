@@ -19,9 +19,9 @@ func TestFetchPodDetailRejectsHTTPError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	oldEndpoint := restEndpointURL
-	t.Cleanup(func() { restEndpointURL = oldEndpoint })
-	restEndpointURL = server.URL
+	oldEndpoint := v2EndpointURL
+	t.Cleanup(func() { v2EndpointURL = oldEndpoint })
+	v2EndpointURL = server.URL
 
 	_, err := fetchPodDetail(context.Background(), "pod-123")
 	if err == nil || !strings.Contains(err.Error(), "401") {
@@ -37,9 +37,9 @@ func TestFetchPodDetailRejectsNullResponse(t *testing.T) {
 	}))
 	defer server.Close()
 
-	oldEndpoint := restEndpointURL
-	t.Cleanup(func() { restEndpointURL = oldEndpoint })
-	restEndpointURL = server.URL
+	oldEndpoint := v2EndpointURL
+	t.Cleanup(func() { v2EndpointURL = oldEndpoint })
+	v2EndpointURL = server.URL
 
 	_, err := fetchPodDetail(context.Background(), "pod-123")
 	if err == nil {
@@ -56,9 +56,9 @@ func TestFetchPodDetailRejectsMissingIdentity(t *testing.T) {
 		}))
 		defer server.Close()
 
-		oldEndpoint := restEndpointURL
-		t.Cleanup(func() { restEndpointURL = oldEndpoint })
-		restEndpointURL = server.URL
+		oldEndpoint := v2EndpointURL
+		t.Cleanup(func() { v2EndpointURL = oldEndpoint })
+		v2EndpointURL = server.URL
 
 		_, err := fetchPodDetail(context.Background(), "pod-123")
 		if err == nil {
@@ -71,13 +71,13 @@ func TestFetchPodDetailReturnsValidPod(t *testing.T) {
 	t.Setenv("RUNPOD_API_KEY", "test-key")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"pod-123","desiredStatus":"RUNNING","machineId":"machine-9","dataCenterId":"EU-SE-1"}`))
+		_, _ = w.Write([]byte(`{"id":"pod-123","name":"pytorch-training","status":"RUNNING","cost":0.44,"dataCenterId":"EU-SE-1","ssh":{"direct":{"host":"195.26.233.3","port":34446,"username":"root","command":"ssh root@195.26.233.3 -p 34446"},"proxy":null},"gpu":{"id":"NVIDIA GeForce RTX 4090","count":1}}`))
 	}))
 	defer server.Close()
 
-	oldEndpoint := restEndpointURL
-	t.Cleanup(func() { restEndpointURL = oldEndpoint })
-	restEndpointURL = server.URL
+	oldEndpoint := v2EndpointURL
+	t.Cleanup(func() { v2EndpointURL = oldEndpoint })
+	v2EndpointURL = server.URL
 
 	pod, err := fetchPodDetail(context.Background(), "pod-123")
 	if err != nil {
@@ -89,15 +89,12 @@ func TestFetchPodDetailReturnsValidPod(t *testing.T) {
 	if pod.Status != "RUNNING" {
 		t.Fatalf("pod.Status = %q, want RUNNING", pod.Status)
 	}
-	if pod.MachineID != "machine-9" {
-		t.Fatalf("pod.MachineID = %q, want machine-9", pod.MachineID)
-	}
-	if pod.DataCenter != "EU-SE-1" {
-		t.Fatalf("pod.DataCenter = %q, want EU-SE-1", pod.DataCenter)
+	if pod.MachineID != "" || pod.DataCenter != "EU-SE-1" || pod.CostPerHour != 0.44 || pod.SSHHost != "195.26.233.3" || pod.SSHPort != 34446 {
+		t.Fatalf("unexpected v2 pod metadata: %+v", pod)
 	}
 }
 
-func TestFetchPodDetailUnwrapsPodWrapper(t *testing.T) {
+func TestFetchPodDetailRejectsLegacyPodWrapper(t *testing.T) {
 	t.Setenv("RUNPOD_API_KEY", "test-key")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -105,16 +102,12 @@ func TestFetchPodDetailUnwrapsPodWrapper(t *testing.T) {
 	}))
 	defer server.Close()
 
-	oldEndpoint := restEndpointURL
-	t.Cleanup(func() { restEndpointURL = oldEndpoint })
-	restEndpointURL = server.URL
+	oldEndpoint := v2EndpointURL
+	t.Cleanup(func() { v2EndpointURL = oldEndpoint })
+	v2EndpointURL = server.URL
 
-	pod, err := fetchPodDetail(context.Background(), "pod-456")
-	if err != nil {
-		t.Fatalf("fetchPodDetail: %v", err)
-	}
-	if pod.ID != "pod-456" {
-		t.Fatalf("pod.ID = %q, want pod-456", pod.ID)
+	if _, err := fetchPodDetail(context.Background(), "pod-456"); err == nil {
+		t.Fatal("v2 pod endpoint must not accept a legacy pod wrapper")
 	}
 }
 
@@ -126,9 +119,9 @@ func TestFetchPodDetailNotFound(t *testing.T) {
 	}))
 	defer server.Close()
 
-	oldEndpoint := restEndpointURL
-	t.Cleanup(func() { restEndpointURL = oldEndpoint })
-	restEndpointURL = server.URL
+	oldEndpoint := v2EndpointURL
+	t.Cleanup(func() { v2EndpointURL = oldEndpoint })
+	v2EndpointURL = server.URL
 
 	_, err := fetchPodDetail(context.Background(), "pod-missing")
 	if !errors.Is(err, cloud.ErrInstanceNotFound) {
@@ -166,9 +159,9 @@ func TestFetchPodDetailRejectsMalformedJSON(t *testing.T) {
 	}))
 	defer server.Close()
 
-	oldEndpoint := restEndpointURL
-	t.Cleanup(func() { restEndpointURL = oldEndpoint })
-	restEndpointURL = server.URL
+	oldEndpoint := v2EndpointURL
+	t.Cleanup(func() { v2EndpointURL = oldEndpoint })
+	v2EndpointURL = server.URL
 
 	_, err := fetchPodDetail(context.Background(), "pod-123")
 	if err == nil {
@@ -186,9 +179,9 @@ func TestFetchPodDetailIncludesInstanceIDInURL(t *testing.T) {
 	}))
 	defer server.Close()
 
-	oldEndpoint := restEndpointURL
-	t.Cleanup(func() { restEndpointURL = oldEndpoint })
-	restEndpointURL = server.URL
+	oldEndpoint := v2EndpointURL
+	t.Cleanup(func() { v2EndpointURL = oldEndpoint })
+	v2EndpointURL = server.URL
 
 	_, err := fetchPodDetail(context.Background(), "pod-123")
 	if err != nil {
@@ -209,9 +202,9 @@ func TestFetchPodDetailDoesNotLeakKey(t *testing.T) {
 	}))
 	defer server.Close()
 
-	oldEndpoint := restEndpointURL
-	t.Cleanup(func() { restEndpointURL = oldEndpoint })
-	restEndpointURL = server.URL
+	oldEndpoint := v2EndpointURL
+	t.Cleanup(func() { v2EndpointURL = oldEndpoint })
+	v2EndpointURL = server.URL
 
 	t.Setenv("RUNPOD_API_KEY", "super-secret-key")
 	_, err := fetchPodDetail(context.Background(), "pod-123")

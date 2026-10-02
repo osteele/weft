@@ -1558,7 +1558,9 @@ func UpdateLaunchOfferMetadata(database *sql.DB, id int64, offer cloud.Offer) er
 }
 
 // UpdateLaunchInstanceMetadata refreshes provider readback fields that are not
-// always present in the offer row.
+// always present in the offer row. For RunPod, take a positive running rate
+// when available; v2 reports cost=0 after exit, which must not erase the
+// recorded hourly rate used for spend estimates.
 func UpdateLaunchInstanceMetadata(database *sql.DB, id int64, inst *cloud.Instance) error {
 	if inst == nil {
 		return nil
@@ -1570,7 +1572,9 @@ func UpdateLaunchInstanceMetadata(database *sql.DB, id int64, inst *cloud.Instan
 		     ram_gb = CASE WHEN ? > 0 THEN ? ELSE ram_gb END,
 		     disk_gb = CASE WHEN ? > 0 THEN CAST(? AS INTEGER) ELSE disk_gb END,
 		     machine_id = CASE WHEN ? != '' THEN ? ELSE machine_id END,
-		     data_center = CASE WHEN ? != '' THEN ? ELSE data_center END
+		     data_center = CASE WHEN ? != '' THEN ? ELSE data_center END,
+		     cost_per_hour_cents = CASE WHEN ? = 'runpod' AND ? = 'running' AND ? > 0
+		         THEN CAST(ROUND(? * 100) AS INTEGER) ELSE cost_per_hour_cents END
 		 WHERE id = ?`,
 		inst.CPUCores, inst.CPUCores,
 		inst.CPUName, inst.CPUName,
@@ -1578,6 +1582,7 @@ func UpdateLaunchInstanceMetadata(database *sql.DB, id int64, inst *cloud.Instan
 		inst.DiskGB, inst.DiskGB,
 		inst.MachineID, inst.MachineID,
 		inst.DataCenter, inst.DataCenter,
+		inst.Provider, strings.ToLower(inst.Status), inst.CostPerHour, inst.CostPerHour,
 		id,
 	)
 	return err

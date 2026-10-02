@@ -53,9 +53,10 @@ edit `~/.config/weft/config.toml`.
 
 RunPod is also supported. Setup:
 
+Set `RUNPOD_API_KEY` (or set `api_key = "..."` under `[default]` in
+`~/.runpod/config.toml`), then run:
+
 ```bash
-brew install runpodctl
-runpodctl doctor
 weft runpod doctor
 weft runpod setup
 ```
@@ -66,8 +67,8 @@ readiness depends on the shared R2 bootstrap config under
 `weft runpod template print-bootstrap` to inspect the exact startup command
 that the managed template must run.
 
-RunPod cloud type defaults to `community` for Weft launches, regardless of the
-local `runpodctl` default. To request secure cloud pods by default, set:
+RunPod cloud type defaults to `community` for Weft launches. To request
+secure cloud pods by default, set:
 
 ```toml
 [runpod]

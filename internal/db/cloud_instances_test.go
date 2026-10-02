@@ -979,6 +979,32 @@ func TestUpdateLaunchInstanceMetadataStoresRunpodMachineMetadata(t *testing.T) {
 	}
 }
 
+func TestRunpodReadbackPreservesHourlyRateAfterExit(t *testing.T) {
+	database := setupTestDB(t)
+	id, err := CreateLaunch(database, &Launch{Status: LaunchStatusRunning, Provider: "runpod", CostPerHourCents: 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status string
+		rate   float64
+		want   int
+	}{
+		{"running", 0.75, 75}, {"exited", 0, 75}, {"terminated", 0, 75}, {"running", 0, 75},
+	} {
+		if err := UpdateLaunchInstanceMetadata(database, id, &cloud.Instance{Provider: cloud.ProviderRunpod, Status: tc.status, CostPerHour: tc.rate}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := GetLaunch(database, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.CostPerHourCents != tc.want {
+			t.Fatalf("status %s: cost = %d, want %d", tc.status, got.CostPerHourCents, tc.want)
+		}
+	}
+}
+
 func TestListRunpodLaunchesMissingProviderMetadata(t *testing.T) {
 	database := setupTestDB(t)
 

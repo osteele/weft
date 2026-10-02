@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -520,6 +521,10 @@ func reapInstance(ctx context.Context, store ReaperStore, client cloud.Client, r
 	marker.DestroyStartedAtUnix = time.Now().Unix()
 	marker.DestroyAttempts = 1
 	destroyErr = client.DestroyInstance(report.ProviderID)
+	if errors.Is(destroyErr, cloud.ErrInstanceNotFound) {
+		// Gone between the listing and the delete: confirmed absent.
+		destroyErr = nil
+	}
 	if destroyErr != nil {
 		marker.LastError = destroyErr.Error()
 	} else {

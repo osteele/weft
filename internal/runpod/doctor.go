@@ -15,18 +15,12 @@ import (
 
 var ErrTemplateNotFound = errors.New("runpod template not found")
 
-const managedTemplateMarker = "managed-by=weft"
-
 type Manager struct {
 	client *CloudClient
 }
 
 func NewManager() *Manager {
 	return &Manager{client: NewCloudClient()}
-}
-
-func newManagerWithClient(client *CloudClient) *Manager {
-	return &Manager{client: client}
 }
 
 // DesiredBootstrapTemplate returns the desired RunPod bootstrap template spec.
@@ -36,18 +30,11 @@ func DesiredBootstrapTemplate(cfg *config.Config) BootstrapTemplateSpec {
 	hashInput := image + "\n" + startCommand
 	sum := sha256.Sum256([]byte(hashInput))
 	hash := hex.EncodeToString(sum[:8])
-	readme := strings.Join([]string{
-		"Weft-managed RunPod bootstrap template.",
-		managedTemplateMarker,
-		"template-kind=bootstrap",
-		"spec-hash=" + hash,
-	}, "\n")
 	return BootstrapTemplateSpec{
 		Name:         "weft-bootstrap-" + hash,
 		SpecHash:     hash,
 		Image:        image,
 		StartCommand: startCommand,
-		Readme:       readme,
 	}
 }
 
@@ -62,11 +49,11 @@ func Setup(cfg *config.Config) (*SetupResult, error) {
 }
 
 func (m *Manager) Diagnose(cfg *config.Config) (*Diagnosis, error) {
-	diag, _, _, err := m.diagnose(cfg)
+	diag, _, err := m.diagnose(cfg)
 	return diag, err
 }
 
-func (m *Manager) diagnose(cfg *config.Config) (*Diagnosis, BootstrapTemplateSpec, *cliCapabilities, error) {
+func (m *Manager) diagnose(cfg *config.Config) (*Diagnosis, BootstrapTemplateSpec, error) {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
@@ -81,39 +68,14 @@ func (m *Manager) diagnose(cfg *config.Config) (*Diagnosis, BootstrapTemplateSpe
 		DefaultImage:         effectiveRunpodImage(cfg),
 	}
 
-	ctx := context.Background()
-	caps, capErr := m.client.capabilities(ctx)
-
 	searchChecks := []Check{{Name: "runpod.enabled", OK: runpodEnabled, Detail: boolDetail(runpodEnabled, "enabled", "disabled")}}
-	if capErr != nil {
-		searchChecks = append(searchChecks,
-			Check{Name: "runpodctl", OK: false, Detail: capErr.Error()},
-			Check{Name: "auth", OK: false, Detail: "skipped because CLI is unavailable or incompatible"},
-		)
-		diag.SearchChecks = searchChecks
-		diag.LaunchChecks = launchChecksForConfig(cfg, imageCheckOK, imageCheckDetail)
-		diag.SearchReady = false
-		diag.LaunchReady = false
-		return diag, spec, nil, nil
-	}
-
-	diag.CLIPath = caps.path
-	diag.Version = caps.version
-	diag.SearchCommand = joinCommand(caps.searchCommand)
-	diag.PodCommandFamily = fmt.Sprintf("%s / %s / %s", joinCommand(caps.podListCommand), joinCommand(caps.podGetCommand), joinCommand(caps.podDeleteCommand))
-	if len(caps.templateCreateCommand) > 0 {
-		diag.TemplateCommandFamily = fmt.Sprintf("%s / %s / %s", joinCommand(caps.templateListCommand), joinCommand(caps.templateGetCommand), joinCommand(caps.templateCreateCommand))
-	}
-
-	searchChecks = append(searchChecks, Check{Name: "runpodctl", OK: true, Detail: fmt.Sprintf("%s (%s)", diag.Version, diag.CLIPath)})
-	authErr := m.client.checkAuth(ctx, caps)
+	authErr := m.client.CheckAPIKey()
 	searchChecks = append(searchChecks, Check{Name: "auth", OK: authErr == nil, Detail: detailOrOK(authErr, "authenticated")})
 	diag.SearchChecks = searchChecks
 	diag.SearchReady = runpodEnabled && authErr == nil
-
 	diag.LaunchChecks = launchChecksForConfig(cfg, imageCheckOK, imageCheckDetail)
 	diag.LaunchReady = diag.SearchReady && allChecksOK(diag.LaunchChecks)
-	return diag, spec, caps, nil
+	return diag, spec, nil
 }
 
 func (m *Manager) Setup(cfg *config.Config) (*SetupResult, error) {
@@ -121,7 +83,7 @@ func (m *Manager) Setup(cfg *config.Config) (*SetupResult, error) {
 		cfg = config.DefaultConfig()
 	}
 
-	diag, spec, caps, err := m.diagnose(cfg)
+	diag, spec, err := m.diagnose(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +97,7 @@ func (m *Manager) Setup(cfg *config.Config) (*SetupResult, error) {
 	templateCfg.Runpod.DefaultImage = image
 	spec = DesiredBootstrapTemplate(&templateCfg)
 
-	template, created, err := m.ensureBootstrapTemplate(context.Background(), caps, spec)
+	template, created, err := m.ensureBootstrapTemplate(context.Background(), spec)
 	if err != nil {
 		return result, fmt.Errorf("ensure RunPod bootstrap template: %w", err)
 	}
@@ -167,18 +129,15 @@ func (m *Manager) Setup(cfg *config.Config) (*SetupResult, error) {
 	return result, nil
 }
 
-func (m *Manager) ensureBootstrapTemplate(ctx context.Context, caps *cliCapabilities, spec BootstrapTemplateSpec) (*TemplateInfo, bool, error) {
-	if caps == nil || len(caps.templateCreateCommand) == 0 || len(caps.templateGetCommand) == 0 || len(caps.templateListCommand) == 0 {
-		return nil, false, fmt.Errorf("runpodctl template commands are unavailable")
-	}
-	template, err := m.findReusableTemplate(ctx, caps, spec)
+func (m *Manager) ensureBootstrapTemplate(ctx context.Context, spec BootstrapTemplateSpec) (*TemplateInfo, bool, error) {
+	template, err := m.findReusableTemplate(ctx, spec)
 	if err != nil {
 		return nil, false, err
 	}
 	if template != nil {
 		return template, false, nil
 	}
-	template, err = m.client.createTemplate(ctx, caps, spec)
+	template, err = m.client.createTemplate(ctx, spec)
 	if err != nil {
 		return nil, false, err
 	}
@@ -208,16 +167,14 @@ func launchChecksForConfig(cfg *config.Config, imageCheckOK bool, imageCheckDeta
 	return checks
 }
 
-func (m *Manager) findReusableTemplate(ctx context.Context, caps *cliCapabilities, spec BootstrapTemplateSpec) (*TemplateInfo, error) {
-	templates, err := m.client.listTemplates(ctx, caps)
+func (m *Manager) findReusableTemplate(ctx context.Context, spec BootstrapTemplateSpec) (*TemplateInfo, error) {
+	templates, err := m.client.listTemplates(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, tmpl := range templates {
-		if tmpl != nil && templateMatchesSpec(tmpl, spec) {
-			return tmpl, nil
-		}
-		if tmpl != nil && strings.Contains(tmpl.Readme, "spec-hash="+spec.SpecHash) {
+		// Only the exact hash-bearing name marks an owned weft template.
+		if tmpl != nil && tmpl.Name == spec.Name && templateMatchesSpec(tmpl, spec) {
 			return tmpl, nil
 		}
 	}

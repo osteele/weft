@@ -120,6 +120,15 @@ func TestCheckProviderCreditHealthCacheExpiresAfterTTL(t *testing.T) {
 	}
 }
 
+func TestRunpodKeyCheckNeverCreatesBalanceOrExhaustion(t *testing.T) {
+	for _, probe := range []providerCreditProbe{{balance: 0}, {balance: 1}, {err: errors.New("invalid key")}} {
+		status := creditStatusFromProbe(cloud.ProviderRunpod, probe)
+		if status.Exhausted || status.Balance != 0 || status.ProbeError != probe.err {
+			t.Fatalf("key check %+v became balance status %+v", probe, status)
+		}
+	}
+}
+
 func TestAllEnabledProvidersExhausted(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -132,7 +141,6 @@ func TestAllEnabledProvidersExhausted(t *testing.T) {
 			"all exhausted",
 			[]ProviderCreditStatus{
 				{Provider: cloud.ProviderVastai, Exhausted: true},
-				{Provider: cloud.ProviderRunpod, Exhausted: true},
 			},
 			true,
 		},
@@ -140,7 +148,7 @@ func TestAllEnabledProvidersExhausted(t *testing.T) {
 			"one healthy",
 			[]ProviderCreditStatus{
 				{Provider: cloud.ProviderVastai, Exhausted: true},
-				{Provider: cloud.ProviderRunpod, Exhausted: false, Balance: 12.50},
+				{Provider: cloud.ProviderRunpod, Exhausted: false},
 			},
 			false,
 		},

@@ -210,6 +210,10 @@ func runCloudCleanup(cmd *cobra.Command) error {
 		}
 		client := cloudClientForDBInstance(launch.Provider)
 		if err := client.DestroyInstance(launch.ProviderInstanceID); err != nil {
+			if errors.Is(err, cloud.ErrInstanceNotFound) {
+				alreadyGone++ // disappeared after the complete inventory was read
+				continue
+			}
 			failed = append(failed, fmt.Sprintf("wi%d %s:%s: delete: %v", launch.ID, launch.Provider, launch.ProviderInstanceID, err))
 			continue
 		}

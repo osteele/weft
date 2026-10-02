@@ -293,7 +293,7 @@ func TestBootstrapERRTrapRunsRealSelfDestructCommand(t *testing.T) {
 		},
 		"runpod": {
 			cmd:     (&runpod.CloudClient{}).SelfDestructCmd("pod-1"),
-			env:     []string{"RUNPOD_POD_ID=pod-1"},
+			env:     []string{"RUNPOD_API_KEY=scoped", "RUNPOD_POD_ID=pod-1"},
 			wantArg: "pod-1",
 		},
 	}

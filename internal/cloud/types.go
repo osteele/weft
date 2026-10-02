@@ -111,12 +111,15 @@ func (o Offer) Key() string {
 // ProviderStatus constants represent provider-reported instance states,
 // normalized across providers (Vast.ai, RunPod).
 const (
-	ProviderStatusCreated  = "created"
-	ProviderStatusCreating = "creating" // RunPod initial state
-	ProviderStatusLoading  = "loading"
-	ProviderStatusRunning  = "running"
-	ProviderStatusExited   = "exited"
-	ProviderStatusStopped  = "stopped"
+	ProviderStatusCreated      = "created"
+	ProviderStatusCreating     = "creating" // RunPod initial state
+	ProviderStatusLoading      = "loading"
+	ProviderStatusRunning      = "running"
+	ProviderStatusProvisioning = "provisioning" // RunPod v2: allocating hardware
+	ProviderStatusStarting     = "starting"     // RunPod v2: starting container
+	ProviderStatusTerminated   = "terminated"   // RunPod v2: permanently deleted
+	ProviderStatusExited       = "exited"
+	ProviderStatusStopped      = "stopped"
 	// ProviderStatusOffline is Vast.ai's status for an interruptible
 	// instance that has been preempted but whose data is still preserved
 	// and may resume when capacity returns. Treated as pause-tolerant for

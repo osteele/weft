@@ -789,3 +789,16 @@ func TestLaunchProviderLabel_RoundTripsThroughExtractLaunchID(t *testing.T) {
 		t.Fatalf("label %q must not parse as a campaign label", label)
 	}
 }
+
+func TestNeedsProviderDestroyTreatsDeletedStatusesAsGone(t *testing.T) {
+	for _, status := range []string{cloud.ProviderStatusDestroyed, cloud.ProviderStatusDead, cloud.ProviderStatusTerminated} {
+		if needsProviderDestroy(&cloud.Instance{Status: status}) {
+			t.Errorf("needsProviderDestroy(%q) = true, want false", status)
+		}
+	}
+	for _, status := range []string{cloud.ProviderStatusRunning, cloud.ProviderStatusExited} {
+		if !needsProviderDestroy(&cloud.Instance{Status: status}) {
+			t.Errorf("needsProviderDestroy(%q) = false, want true", status)
+		}
+	}
+}
