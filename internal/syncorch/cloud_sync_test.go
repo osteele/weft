@@ -1,6 +1,7 @@
 package syncorch
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
@@ -84,3 +85,26 @@ func TestCompletedMarkerFallbackSafeRejectsCurrentlyRunningJob(t *testing.T) {
 func sqlNullInt64(v int64) sql.NullInt64 {
 	return sql.NullInt64{Int64: v, Valid: true}
 }
+
+// A reconcile canceled by its deadline skipped the instance checks it had not
+// reached; recording it as the last cloud sync would hide that no watchdog ran.
+func TestSyncCloudCanceledReconcileIsNotRecorded(t *testing.T) {
+	database := db.SetupTestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	SyncCloud(nil, database, CloudSyncOptions{Context: ctx, DisableLease: true, Clients: []any{emptyCloudClient{}}})
+	if last := db.GetLastCloudSync(database); !last.IsZero() {
+		t.Fatalf("canceled reconcile recorded as last cloud sync at %s", last)
+	}
+
+	SyncCloud(nil, database, CloudSyncOptions{DisableLease: true, Clients: []any{emptyCloudClient{}}})
+	if db.GetLastCloudSync(database).IsZero() {
+		t.Fatal("completed reconcile was not recorded")
+	}
+}
+
+// emptyCloudClient is a provider account with no instances; any other call
+// fails the test through panicCloudClient.
+type emptyCloudClient struct{ panicCloudClient }
+
+func (emptyCloudClient) ListAllInstances() ([]cloud.Instance, error) { return nil, nil }

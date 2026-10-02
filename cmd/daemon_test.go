@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
@@ -125,27 +124,22 @@ func TestRunDaemonPrePassSyncTimesOut(t *testing.T) {
 	}
 }
 
-func TestRunDaemonPassReusesReconciler(t *testing.T) {
+// The daemon's reconcile loop owns cloud state; a reconcile bounded by the
+// pre-pass deadline never reached the rental checks on a loaded machine.
+func TestRunDaemonPassLeavesCloudToReconcileLoop(t *testing.T) {
 	database := setupDaemonTestDB(t)
 	oldSyncAll := daemonSyncAll
 	t.Cleanup(func() { daemonSyncAll = oldSyncAll })
 
-	reconciler := campaign.NewReconciler()
-	var seen []any
+	var modes []syncorch.CloudMode
 	daemonSyncAll = func(_ *sql.DB, _ *config.Config, opts syncorch.SyncOptions) syncorch.SyncResult {
-		seen = append(seen, opts.Reconciler)
+		modes = append(modes, opts.CloudMode)
 		return syncorch.SyncResult{AllCompleted: true}
 	}
 
-	runDaemonPass(context.Background(), database, nil, reconciler, 1, false)
-	runDaemonPass(context.Background(), database, nil, reconciler, 2, false)
-	if len(seen) != 2 {
-		t.Fatalf("sync calls = %d, want 2", len(seen))
-	}
-	for i, got := range seen {
-		if got != reconciler {
-			t.Fatalf("sync call %d reconciler = %p, want %p", i+1, got, reconciler)
-		}
+	runDaemonPass(context.Background(), database, nil, 1, false)
+	if len(modes) != 1 || modes[0] != syncorch.CloudDisabled {
+		t.Fatalf("pre-pass cloud modes = %v, want [%s]", modes, syncorch.CloudDisabled)
 	}
 }
 
@@ -170,7 +164,7 @@ func TestRunDaemonPassRetriesLifecycleHooks(t *testing.T) {
 		return syncorch.SyncResult{AllCompleted: true}
 	}
 
-	runDaemonPass(context.Background(), database, cfg, campaign.NewReconciler(), 1, false)
+	runDaemonPass(context.Background(), database, cfg, 1, false)
 	if _, err := os.Stat(out); err != nil {
 		t.Fatalf("daemon pass did not retry hook delivery: %v", err)
 	}

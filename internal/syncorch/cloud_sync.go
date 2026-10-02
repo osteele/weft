@@ -150,7 +150,10 @@ func syncCloud(ctx context.Context, cfg *config.Config, database *sql.DB, opts C
 	}
 
 	res := syncCloudWithClients(ctx, database, reconciler, clients, r2Client, opts, cfg)
-	if res.Completed && database != nil {
+	// A reconcile canceled by its deadline returns too, having skipped the
+	// instance checks it had not reached. Recording it would make the last
+	// cloud sync look fresh while no watchdog ran.
+	if res.Completed && ctx.Err() == nil && database != nil {
 		if err := db.RecordCloudSync(database, time.Now()); err != nil {
 			slog.Debug("failed to record cloud sync time", "component", "sync", "error", err)
 		}

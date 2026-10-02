@@ -183,7 +183,7 @@ func runDaemonRun(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Printf("[%s] daemon started pid=%d\n", util.FormatCLITime(time.Now(), "15:04:05"), pid)
-	reconciler := campaign.NewReconciler()
+	go runDaemonReconcileLoop(ctx, database, cfg, campaign.NewReconciler())
 	pass := 0
 	runAutopilot := true
 	incompleteSyncStreak := 0
@@ -193,7 +193,7 @@ func runDaemonRun(cmd *cobra.Command, args []string) error {
 		}
 		pass++
 		before := wakeSnapshot
-		passResult := runDaemonPass(ctx, database, cfg, reconciler, pass, runAutopilot)
+		passResult := runDaemonPass(ctx, database, cfg, pass, runAutopilot)
 		incompleteSyncStreak = nextIncompleteSyncStreak(incompleteSyncStreak, passResult.syncIncomplete)
 		if nextSnapshot, err := readAutopilotWakeSnapshot(database); err == nil {
 			wakeSnapshot = nextSnapshot
@@ -326,7 +326,7 @@ func dispatchDaemonLifecycleHooks(database *sql.DB, cfg *config.Config) {
 	notify.DispatchLifecycleEvents(database, eventConfig)
 }
 
-func runDaemonPass(ctx context.Context, database *sql.DB, cfg *config.Config, reconciler *campaign.Reconciler, pass int, runAutopilot bool) daemonPassResult {
+func runDaemonPass(ctx context.Context, database *sql.DB, cfg *config.Config, pass int, runAutopilot bool) daemonPassResult {
 	dispatchDaemonLifecycleHooks(database, cfg)
 	started := time.Now()
 	var (
@@ -346,11 +346,12 @@ func runDaemonPass(ctx context.Context, database *sql.DB, cfg *config.Config, re
 	// time out or contend on the DB; new jobs should not sit in "waiting:
 	// autopilot" while the daemon is refreshing auxiliary state.
 	syncResult := runDaemonPrePassSync(ctx, database, cfg, syncorch.SyncOptions{
-		SSHTimeout:        FastSyncTimeout,
-		HostTimeout:       daemonPrePassHostTimeout(),
-		CloudMode:         syncorch.CloudBounded,
-		CloudTimeout:      NormalCloudSyncTimeout,
-		Reconciler:        reconciler,
+		SSHTimeout:  FastSyncTimeout,
+		HostTimeout: daemonPrePassHostTimeout(),
+		// The daemon's reconcile loop owns cloud state (see
+		// runDaemonReconcileLoop): a reconcile bounded by this pre-pass
+		// deadline never reached the instance checks on a loaded machine.
+		CloudMode:         syncorch.CloudDisabled,
 		StartQueueRunner:  true,
 		EnsureQueueRunner: ensureQueueRunnerStarted,
 		Verbose:           verbose,

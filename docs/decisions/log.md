@@ -62,3 +62,13 @@ achieve Q, accepting D.*
   cost of every condition nobody has classified rather than one condition at a
   time, accepting up to ten minutes' added latency when a blocker does clear on
   its own.
+
+- **2026-10-03** — In the context of the daemon's cloud reconcile, which runs
+  every rental watchdog, facing a 30s pre-pass deadline that a loaded laptop
+  always exceeded (rentals with no agent ran 2.5h past their bootstrap
+  deadline), we decided to run the reconcile on its own daemon loop with a
+  10-minute deadline and to alarm when live rentals go 15 minutes without a
+  completed reconcile, and neglected raising the pre-pass deadline, to keep
+  the watchdogs independent of autopilot pass length and of the pre-pass
+  cadence, accepting a reconcile that runs concurrently with autopilot passes
+  in the same process.
