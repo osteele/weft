@@ -125,3 +125,33 @@ func DirSizeBytes(dir string) int64 {
 	})
 	return total
 }
+
+// HFDownloadProgressBytes returns the bytes currently stored under the
+// Hugging Face cache roots env points at: HF_HOME (default
+// ~/.cache/huggingface), plus HF_HUB_CACHE and HF_XET_CACHE when they live
+// outside it. Partial downloads count, so the total grows while a download
+// is live even when the download tool writes nothing to its log. Used as a
+// SetupProgressProbe for HF input prewarm.
+func HFDownloadProgressBytes(env []string) int64 {
+	home := envValue(env, "HOME")
+	if home == "" {
+		home = ExpandTilde("~/")
+	}
+	root := filepath.Join(home, ".cache", "huggingface")
+	if hfHome := envValue(env, "HF_HOME"); hfHome != "" {
+		root = expandHomePath(hfHome, home)
+	}
+	total := DirSizeBytes(root)
+	for _, key := range []string{"HF_HUB_CACHE", "HF_XET_CACHE"} {
+		dir := envValue(env, key)
+		if dir == "" {
+			continue
+		}
+		dir = expandHomePath(dir, home)
+		if rel, err := filepath.Rel(root, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+			continue // already counted under root
+		}
+		total += DirSizeBytes(dir)
+	}
+	return total
+}

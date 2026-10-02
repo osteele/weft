@@ -1241,8 +1241,10 @@ rule PrewarmSpendBoundedByProgressNotOnlyDeadline {
     -- is on progress.
 
     ensures:
-        -- A prewarm download whose log stops growing for the stall window is
-        -- terminated at that window rather than at its wall-clock deadline.
+        -- A prewarm download whose log stops growing AND whose Hugging Face
+        -- cache stops growing for the stall window is terminated at that
+        -- window rather than at its wall-clock deadline. Either one growing
+        -- is progress.
     ensures:
         -- A stall is distinguishable from a deadline expiry by the caller, so
         -- the two can be retried differently. Both surface exit code 124.
@@ -1258,12 +1260,23 @@ rule PrewarmSpendBoundedByProgressNotOnlyDeadline {
         -- nothing by definition. Progress, not output content, is the only
         -- signal that separates slow from dead.
         --
-        -- Implementation: runner.RunSetupCommandWithStallTimeout with
-        -- watchSetupStall polling the log's size, returning
-        -- runner.ErrSetupStalled; cmd/agent/jobloop.go passes
-        -- hfPrewarmStallTimeout. An unstattable log counts as unknown, not
-        -- stalled — killing a live process on a failed stat is worse than
-        -- waiting out the deadline.
+        -- wb188: the log alone is not that signal. hf download writes a line
+        -- only when a whole file finishes, so a multi-gigabyte file on a slow
+        -- host leaves the log quiet past the window while bytes arrive, and
+        -- 3 of 15 EXP-520 launches were killed mid-download. Bytes under the
+        -- HF cache roots (HF_HOME, and HF_HUB_CACHE / HF_XET_CACHE when they
+        -- live elsewhere, partial files included) are the second signal.
+        -- Model downloads also skip weight formats a PyTorch or vLLM job
+        -- cannot load (dataloc.HFModelDownloadExcludes), which cuts
+        -- openai-community/gpt2-xl from about 32 GB to 12.9 GB.
+        --
+        -- Implementation: runner.RunSetupCommandWithProgress with
+        -- watchSetupStall polling the log's size and the progress probe,
+        -- returning runner.ErrSetupStalled; cmd/agent/jobloop.go passes
+        -- hfPrewarmStallTimeout and runner.HFDownloadProgressBytes. An
+        -- unstattable log counts as unknown, not stalled — killing a live
+        -- process on a failed stat is worse than waiting out the deadline —
+        -- and an unreadable probe counts as no change, never as progress.
         --
         -- The xet fallback keys off this too. It was gated on error text in
         -- the log, and a wedged transfer emits none, so the one mitigation

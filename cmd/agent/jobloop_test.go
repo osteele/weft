@@ -707,7 +707,7 @@ func TestHFDownloadScriptDownloadsModelsAndDatasets(t *testing.T) {
 		"hf_download 'dataset' 'org/data'",
 		// FR1: model downloads skip redundant native checkpoints; datasets don't.
 		"--exclude 'original/*'",
-		`ignore_patterns=["original/*"]`,
+		`ignore_patterns=["original/*", `,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("script missing %q:\n%s", want, script)
@@ -926,7 +926,7 @@ func stubPrewarmRunner(t *testing.T, fn func(string, int64, string, []string, ru
 	oldRunner := runSetupCommand
 	oldBackoff := hfPrewarmBackoffFunc
 	oldProbe := probeCacheSizesForEnv
-	runSetupCommand = func(script string, jobID int64, workDir string, env []string, paths runner.JobPaths, timeout, _ time.Duration) (runner.ExitInfo, error) {
+	runSetupCommand = func(script string, jobID int64, workDir string, env []string, paths runner.JobPaths, timeout, _ time.Duration, _ runner.SetupProgressProbe) (runner.ExitInfo, error) {
 		return fn(script, jobID, workDir, env, paths, timeout)
 	}
 	hfPrewarmBackoffFunc = func(int) time.Duration { return 0 }
@@ -1018,13 +1018,17 @@ func TestHFPrewarmStallXetFallback(t *testing.T) {
 }
 
 // The prewarm must arm the stall watch; a zero stall timeout would restore the
-// unbounded hang wb74 was about.
+// unbounded hang wb74 was about. It must also pass a progress probe over the
+// job's HF cache, or a slow download that logs only per finished file is
+// killed while live (wb188).
 func TestHFPrewarmPassesStallTimeout(t *testing.T) {
 	var gotStall time.Duration
+	var gotProgress runner.SetupProgressProbe
 	oldRunner := runSetupCommand
 	oldProbe := probeCacheSizesForEnv
-	runSetupCommand = func(_ string, _ int64, _ string, _ []string, _ runner.JobPaths, _, stallTimeout time.Duration) (runner.ExitInfo, error) {
+	runSetupCommand = func(_ string, _ int64, _ string, _ []string, _ runner.JobPaths, _, stallTimeout time.Duration, progress runner.SetupProgressProbe) (runner.ExitInfo, error) {
 		gotStall = stallTimeout
+		gotProgress = progress
 		return runner.ExitInfo{}, nil
 	}
 	probeCacheSizesForEnv = func([]string) runner.CacheProbe { return runner.CacheProbe{} }
@@ -1037,9 +1041,19 @@ func TestHFPrewarmPassesStallTimeout(t *testing.T) {
 	job := cloud.AgentJob{ID: 6263, Command: "echo hi", Dir: dir, Inputs: []string{"hf:org/model"}}
 	assets := []dataloc.DataAsset{{Kind: dataloc.AssetHFModel, ID: "org/model"}}
 
-	runHFDownloadPrewarm(job, jobSequenceConfig{Provider: "vastai"}, dir, nil, assets, runner.NewJobPaths(t.TempDir(), job.ID), time.Time{})
+	hfHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hfHome, "partial.incomplete"), []byte("12345"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runHFDownloadPrewarm(job, jobSequenceConfig{Provider: "vastai"}, dir, []string{"HF_HOME=" + hfHome}, assets, runner.NewJobPaths(t.TempDir(), job.ID), time.Time{})
 	if gotStall != hfPrewarmStallTimeout {
 		t.Fatalf("stall timeout passed to the runner = %s, want %s", gotStall, hfPrewarmStallTimeout)
+	}
+	if gotProgress == nil {
+		t.Fatal("HF prewarm passed no progress probe")
+	}
+	if got := gotProgress(); got != 5 {
+		t.Fatalf("progress probe = %d bytes, want the 5 bytes under the job's HF_HOME", got)
 	}
 }
 

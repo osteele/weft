@@ -155,6 +155,22 @@ func RunSetupCommand(setupCmd string, jobID int64, workingDir string, envVars []
 // download pays the maximum every time and the retry loop multiplies it; a
 // stall bound charges stallTimeout instead. Pass 0 to disable.
 func RunSetupCommandWithStallTimeout(setupCmd string, jobID int64, workingDir string, envVars []string, paths JobPaths, timeout, stallTimeout time.Duration) (ExitInfo, error) {
+	return RunSetupCommandWithProgress(setupCmd, jobID, workingDir, envVars, paths, timeout, stallTimeout, nil)
+}
+
+// SetupProgressProbe reports a quantity that changes while the command makes
+// progress the log does not show, such as bytes downloaded into a cache. A
+// negative value means the probe could not read it; that counts as no
+// change, never as progress.
+type SetupProgressProbe func() int64
+
+// RunSetupCommandWithProgress is RunSetupCommandWithStallTimeout with a
+// second activity signal: the command is stalled only when neither its log
+// nor progress has changed for stallTimeout. hf download writes a log line
+// only when a whole file finishes, so a multi-gigabyte file downloading
+// slowly is silent for longer than the stall bound while bytes arrive
+// (wb188). A nil progress uses the log alone.
+func RunSetupCommandWithProgress(setupCmd string, jobID int64, workingDir string, envVars []string, paths JobPaths, timeout, stallTimeout time.Duration, progress SetupProgressProbe) (ExitInfo, error) {
 	if timeout == 0 {
 		timeout = inventory.DefaultSetupTimeout
 	}
@@ -201,10 +217,10 @@ func RunSetupCommandWithStallTimeout(setupCmd string, jobID int64, workingDir st
 
 	var stalled atomic.Bool
 	if stallTimeout > 0 && paths.Log != "" {
-		stopStallWatch := watchSetupStall(paths.Log, stallTimeout, func() {
+		stopStallWatch := watchSetupStall(paths.Log, stallTimeout, progress, func() {
 			stalled.Store(true)
 			slog.Warn("setup command stalled, sending SIGTERM", "component", "runner", "job_id", jobID, "stall_timeout", stallTimeout, "pgid", proc.PGID)
-			appendSetupLog(paths.Log, []byte(fmt.Sprintf("weft: no setup output for %s; treating as stalled and terminating\n", stallTimeout)))
+			appendSetupLog(paths.Log, []byte(fmt.Sprintf("weft: no setup output or progress for %s; treating as stalled and terminating\n", stallTimeout)))
 			KillProcessGroupWithGrace(proc.PGID, DefaultKillGrace, paths, "")
 		})
 		defer stopStallWatch()
@@ -635,7 +651,7 @@ func dirExists(path string) bool {
 // parsing content. A log that cannot be stat'd is treated as not-yet-growing
 // rather than stalled: an unreadable path is unknown evidence, and killing a
 // live process on it would be worse than waiting for the wall-clock timeout.
-func watchSetupStall(logPath string, stallTimeout time.Duration, onStall func()) func() {
+func watchSetupStall(logPath string, stallTimeout time.Duration, progress SetupProgressProbe, onStall func()) func() {
 	done := make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
@@ -645,6 +661,10 @@ func watchSetupStall(logPath string, stallTimeout time.Duration, onStall func())
 		lastSize := int64(-1)
 		if info, err := os.Stat(logPath); err == nil {
 			lastSize = info.Size()
+		}
+		lastProgress := int64(-1)
+		if progress != nil {
+			lastProgress = progress()
 		}
 		lastChange := time.Now()
 		for {
@@ -660,6 +680,13 @@ func watchSetupStall(logPath string, stallTimeout time.Duration, onStall func())
 					lastSize = size
 					lastChange = now
 					continue
+				}
+				if progress != nil {
+					if v := progress(); v >= 0 && v != lastProgress {
+						lastProgress = v
+						lastChange = now
+						continue
+					}
 				}
 				if now.Sub(lastChange) >= stallTimeout {
 					onStall()

@@ -191,7 +191,7 @@ const hfPrewarmMaxAttempts = 3
 const hfPrewarmStallTimeout = 10 * time.Minute
 
 var (
-	runSetupCommand       = runner.RunSetupCommandWithStallTimeout
+	runSetupCommand       = runner.RunSetupCommandWithProgress
 	hfPrewarmBackoffFunc  = hfPrewarmBackoff
 	probeCacheSizesForEnv = runner.ProbeCacheSizesForEnv
 )
@@ -493,7 +493,7 @@ func runSetupPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir string, 
 	if expired {
 		return wallTimeoutPrewarmResult(paths.Log, "before environment setup")
 	}
-	ei, err := runSetupCommand(setupCmd, job.ID, workDir, env, paths, timeout, 0)
+	ei, err := runSetupCommand(setupCmd, job.ID, workDir, env, paths, timeout, 0, nil)
 	if err != nil {
 		if wallLimited && ei.ExitCode == 124 {
 			return wallTimeoutPrewarmResult(paths.Log, "during environment setup")
@@ -565,7 +565,11 @@ func runHFDownloadPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir str
 		}
 		appendPrewarmStatus(paths.Log, fmt.Sprintf("weft: HF prewarm attempt %d/%d%s\n",
 			attempt, hfPrewarmMaxAttempts, hfPrewarmXetSuffix(disableXet)))
-		ei, err := runSetupCommand(script, job.ID, workDir, env, paths, timeout, hfPrewarmStallTimeout)
+		// Cache bytes count as progress: hf download logs only per finished
+		// file, so a slow multi-gigabyte file is silent past the stall bound
+		// while it downloads (wb188).
+		progress := func() int64 { return runner.HFDownloadProgressBytes(env) }
+		ei, err := runSetupCommand(script, job.ID, workDir, env, paths, timeout, hfPrewarmStallTimeout, progress)
 		if wallLimited && ei.ExitCode == 124 {
 			return wallTimeoutPrewarmResult(paths.Log, "during input prewarm")
 		}
@@ -740,14 +744,7 @@ func hfDownloadScript(assets []dataloc.DataAsset) string {
 	b.WriteString("  if command -v hf >/dev/null 2>&1 || command -v huggingface-cli >/dev/null 2>&1; then return 0; fi\n")
 	b.WriteString("  if command -v uv >/dev/null 2>&1; then uv tool install 'huggingface-hub[hf_xet]' >/dev/null; elif command -v python3 >/dev/null 2>&1; then python3 -m pip install --quiet 'huggingface-hub[hf_xet]'; else echo 'no uv or python3 available to install huggingface-hub' >&2; return 127; fi\n")
 	b.WriteString("}\n")
-	b.WriteString("hf_download() {\n")
-	b.WriteString("  _repo_type=\"$1\"; _repo_id=\"$2\"\n")
-	// Skip native-checkpoint dirs (e.g. Meta llama original/consolidated.*.pth)
-	// for model repos; transformers/vLLM never load them.
-	b.WriteString("  set -- --repo-type \"$_repo_type\"\n")
-	b.WriteString("  if [ \"$_repo_type\" = model ]; then set -- \"$@\" --exclude 'original/*'; fi\n")
-	b.WriteString("  if command -v hf >/dev/null 2>&1; then hf download \"$@\" \"$_repo_id\" 2>&1; elif command -v huggingface-cli >/dev/null 2>&1; then huggingface-cli download \"$@\" \"$_repo_id\" 2>&1; elif [ \"$_repo_type\" = model ]; then python3 -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(repo_id=sys.argv[1], repo_type=sys.argv[2], ignore_patterns=[\"original/*\"])' \"$_repo_id\" \"$_repo_type\"; else python3 -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(repo_id=sys.argv[1], repo_type=sys.argv[2])' \"$_repo_id\" \"$_repo_type\"; fi\n")
-	b.WriteString("}\n")
+	b.WriteString(dataloc.HFDownloadShellFunc())
 	// hf_validate_token pings /whoami once when HF_TOKEN is set. huggingface-hub
 	// v1.x surfaces 401/403 on token-bearing requests as a misleading "not
 	// found" error per model; this gives an honest single diagnostic and drops

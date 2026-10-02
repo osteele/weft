@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -14,7 +15,7 @@ func TestWatchSetupStallFiresOnQuietLog(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "job.log")
 	writeFile(t, logPath, "Downloading file from Xet Storage..\n")
 	fired := make(chan struct{})
-	stop := watchSetupStall(logPath, 20*time.Millisecond, func() { close(fired) })
+	stop := watchSetupStall(logPath, 20*time.Millisecond, nil, func() { close(fired) })
 	defer stop()
 
 	select {
@@ -30,7 +31,7 @@ func TestWatchSetupStallToleratesSlowProgress(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "job.log")
 	writeFile(t, logPath, "start\n")
 	fired := make(chan struct{})
-	stop := watchSetupStall(logPath, 300*time.Millisecond, func() { close(fired) })
+	stop := watchSetupStall(logPath, 300*time.Millisecond, nil, func() { close(fired) })
 	defer stop()
 
 	deadline := time.After(900 * time.Millisecond)
@@ -56,7 +57,7 @@ func TestWatchSetupStallToleratesSlowProgress(t *testing.T) {
 func TestWatchSetupStallIgnoresUnstattableLog(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "never-created.log")
 	fired := make(chan struct{})
-	stop := watchSetupStall(missing, 20*time.Millisecond, func() { close(fired) })
+	stop := watchSetupStall(missing, 20*time.Millisecond, nil, func() { close(fired) })
 	defer stop()
 
 	select {
@@ -104,5 +105,55 @@ func TestRunSetupCommandWithStallTimeout_DeadlineExpiryIsNotAStall(t *testing.T)
 	}
 	if ei.ExitCode != 124 {
 		t.Fatalf("exit code = %d, want 124 (timeout convention)", ei.ExitCode)
+	}
+}
+
+// wb188: hf download logs a line only when a whole file finishes, so a large
+// file downloading slowly leaves the log quiet past the stall bound while
+// bytes arrive. Growth reported by the progress probe is activity.
+func TestWatchSetupStallToleratesQuietLogWithProgress(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "job.log")
+	writeFile(t, logPath, "Fetching 14 files:  64%| 9/14\n")
+	var bytes atomic.Int64
+	probe := func() int64 { return bytes.Add(1 << 20) }
+	fired := make(chan struct{})
+	stop := watchSetupStall(logPath, 300*time.Millisecond, probe, func() { close(fired) })
+	defer stop()
+
+	select {
+	case <-fired:
+		t.Fatal("stall watch fired while the progress probe kept growing")
+	case <-time.After(900 * time.Millisecond):
+	}
+}
+
+// A probe that cannot read (-1) is unknown, not progress: a quiet log still
+// stalls.
+func TestWatchSetupStallFailedProbeIsNotProgress(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "job.log")
+	writeFile(t, logPath, "quiet\n")
+	fired := make(chan struct{})
+	stop := watchSetupStall(logPath, 20*time.Millisecond, func() int64 { return -1 }, func() { close(fired) })
+	defer stop()
+
+	select {
+	case <-fired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stall watch did not fire with a quiet log and an unreadable probe")
+	}
+}
+
+// A probe whose value stops changing gives no activity either.
+func TestWatchSetupStallFiresWhenProgressStops(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "job.log")
+	writeFile(t, logPath, "quiet\n")
+	fired := make(chan struct{})
+	stop := watchSetupStall(logPath, 20*time.Millisecond, func() int64 { return 42 }, func() { close(fired) })
+	defer stop()
+
+	select {
+	case <-fired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stall watch did not fire once the probe stopped changing")
 	}
 }
