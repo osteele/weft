@@ -2546,19 +2546,28 @@ func bestCandidateForProfileEvaluations(
 	progressLabel string,
 ) CandidateResult {
 	bestScore := math.Inf(1)
+	bestLaunchable := 0
 	var best CandidateResult
 	var bestGrouping groupingEvaluation
 	if len(candidates) == 0 {
 		return best
 	}
 
+	// Candidates are ranked first by how many jobs they can launch, then by
+	// the score of their launchable groups. A group with no offer launches
+	// nothing but must not veto the rest of its candidate: one unplaceable job
+	// would otherwise make every grouping score +Inf, and the job it merges
+	// with would inherit the merged group's blocker (wb189).
 	for i, cand := range candidates {
 		reportPlanProgressForLane(onProgress, "Scoring candidate groupings", progressLabel, cand.label, i+1, len(candidates))
 		offers, selectedPredictions := evaluator.selectOffers(cand.rawEval, profile)
 		estimates := evaluator.estimateSelectedOffers(offers, selectedPredictions)
-		score := scoreGroupingWithOverlap(estimates, profile, cand.overlapSavedHours)
-		if i == 0 || candidateGroupingBeats(cand, score, bestGrouping, bestScore) {
+		launchable, launchableEstimates := launchableCandidateEstimates(cand.groups, offers, estimates)
+		score := scoreGroupingWithOverlap(launchableEstimates, profile, cand.overlapSavedHours)
+		if i == 0 || launchable > bestLaunchable ||
+			(launchable == bestLaunchable && candidateGroupingBeats(cand, score, bestGrouping, bestScore)) {
 			bestScore = score
+			bestLaunchable = launchable
 			bestGrouping = cand
 			best = CandidateResult{
 				CandidateIdx: i,
@@ -2574,9 +2583,31 @@ func bestCandidateForProfileEvaluations(
 
 const candidateGroupingTieRelativeTolerance = 0.05
 
+// launchableCandidateEstimates counts the jobs in groups whose selected offer
+// can launch and returns those groups' estimates.
+func launchableCandidateEstimates(groups []InstanceGroup, offers []GroupOffer, estimates []CostEstimate) (int, []CostEstimate) {
+	jobs := 0
+	for i, group := range groups {
+		if i < len(offers) && offers[i].Offer != nil && offers[i].Err == nil {
+			jobs += len(group.Jobs)
+		}
+	}
+	launchable := make([]CostEstimate, 0, len(estimates))
+	for _, est := range estimates {
+		if est.Offer.Offer != nil && est.Offer.Err == nil {
+			launchable = append(launchable, est)
+		}
+	}
+	return jobs, launchable
+}
+
+// candidateGroupingBeats compares two candidates that launch the same number
+// of jobs. An unscorable candidate never displaces the incumbent, so among
+// candidates that launch nothing the first (split) one is kept and each job
+// reports the blocker of its own group.
 func candidateGroupingBeats(candidate groupingEvaluation, score float64, incumbent groupingEvaluation, incumbentScore float64) bool {
 	if math.IsInf(incumbentScore, 1) {
-		return true
+		return !math.IsInf(score, 1)
 	}
 	if !candidateGroupingScoreTied(score, incumbentScore) {
 		return score < incumbentScore

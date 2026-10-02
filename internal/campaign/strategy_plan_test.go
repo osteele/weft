@@ -3,6 +3,7 @@ package campaign
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -1914,5 +1915,84 @@ func TestReuseHeuristicScore_PreferReuseDisablesBusyPenalty(t *testing.T) {
 	withoutPenalty := reuseHeuristicScore(group, nil, cap, true)
 	if withoutPenalty-withPenalty != 60 {
 		t.Fatalf("score delta = %v, want 60", withoutPenalty-withPenalty)
+	}
+}
+
+// wb189: an unplaceable job (no H200 offers) merges with a placeable ampere+
+// job. Every grouping that contains the H200 job lacks an offer for it; the
+// placeable job must still launch, and must not inherit the merged group's
+// blocker.
+func TestBuildProfilePlans_UnplaceableJobDoesNotVetoMergeableJob(t *testing.T) {
+	h200 := InstanceGroup{
+		GPUClass: "H200",
+		GPUMemGB: 20,
+		DiskGB:   72,
+		Jobs:     []*db.Job{{ID: 9784, Command: "python h200.py", GPUClass: "H200", GPUMemGB: intPtr(20)}},
+	}
+	ampere := InstanceGroup{
+		GPUClass: "ampere+",
+		GPUMemGB: 24,
+		DiskGB:   124,
+		Jobs:     []*db.Job{{ID: 9832, Command: "python bench.py", GPUClass: "ampere+", GPUMemGB: intPtr(24)}},
+	}
+	client := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		SearchOffersFunc: func(c cloud.OfferConstraints) ([]cloud.Offer, error) {
+			if strings.EqualFold(c.GPUClass, "H200") {
+				return nil, nil
+			}
+			return []cloud.Offer{{
+				Provider:    cloud.ProviderVastai,
+				ProviderID:  fmt.Sprintf("3090ti-%d", c.MinDiskGB),
+				GPUName:     "RTX 3090 Ti",
+				GPUMemGB:    24,
+				NumGPUs:     1,
+				CostPerHour: 0.3,
+				DLPerf:      30,
+				Reliability: 0.99,
+			}}, nil
+		},
+	}
+
+	for _, profile := range []bidding.ScoreProfile{bidding.StrategyCheap.Profile(), bidding.StrategyFast.Profile()} {
+		plans, _ := BuildProfilePlansWithProgressAndOptions(
+			nil,
+			[]cloud.Client{client},
+			[]InstanceGroup{h200, ampere},
+			nil, nil, nil, nil,
+			[]bidding.ScoreProfile{profile},
+			0.95,
+			0,
+			nil,
+			defaultPlanOptions(),
+		)
+		plan := plans[profile.ID]
+		if plan.NewCandidate == nil {
+			t.Fatalf("%s: no candidate", profile.ID)
+		}
+		launched := buildLaunchGroups(plan.NewCandidate, nil)
+		var ids []int64
+		for _, lg := range launched {
+			ids = append(ids, lg.JobIDs...)
+		}
+		if len(ids) != 1 || ids[0] != 9832 {
+			t.Fatalf("%s: launched %v from candidate %q, want [9832]", profile.ID, ids, plan.NewCandidate.Label)
+		}
+		if len(plan.DisplayOffers) != 2 || plan.DisplayOffers[1].Offer == nil || plan.DisplayOffers[1].Err != nil {
+			t.Fatalf("%s: ampere+ job offer = %+v", profile.ID, plan.DisplayOffers)
+		}
+	}
+}
+
+// Among candidates that launch nothing, the first (split) one is kept so
+// each job reports its own group's blocker.
+func TestCandidateGroupingBeatsKeepsIncumbentWhenBothUnscorable(t *testing.T) {
+	a := groupingEvaluation{label: "split", groups: []InstanceGroup{{Jobs: []*db.Job{{ID: 1}}}, {Jobs: []*db.Job{{ID: 2}}}}}
+	b := groupingEvaluation{label: "merged", groups: []InstanceGroup{{Jobs: []*db.Job{{ID: 1}, {ID: 2}}}}}
+	if candidateGroupingBeats(b, math.Inf(1), a, math.Inf(1)) {
+		t.Fatal("an unscorable candidate displaced an unscorable incumbent")
+	}
+	if !candidateGroupingBeats(b, 3, a, math.Inf(1)) {
+		t.Fatal("a scorable candidate did not displace an unscorable incumbent")
 	}
 }
