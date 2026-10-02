@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osteele/weft/internal/blockreason"
 	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/explain"
@@ -26,35 +27,36 @@ type Snapshot struct {
 // the operations narrator. Large blob manifests and storage keys stay out of
 // this view so subscription snapshots and prompts remain bounded.
 type JobView struct {
-	ID                 int64          `json:"id"`
-	Status             string         `json:"status"` // stored database status
-	EffectiveStatus    string         `json:"effective_status"`
-	Host               string         `json:"host,omitempty"`
-	Project            string         `json:"project,omitempty"`
-	SubmitterSession   string         `json:"submitter_session,omitempty"`
-	Description        string         `json:"description,omitempty"`
-	Command            string         `json:"command,omitempty"`      // compatibility summary, capped at 200 bytes
-	CommandFull        string         `json:"command_full,omitempty"` // complete effective command
-	ExitCode           *int           `json:"exit_code,omitempty"`
-	StartTime          int64          `json:"start_time,omitempty"` // authoritative execution-start time
-	EndTime            *int64         `json:"end_time,omitempty"`
-	StateSince         int64          `json:"state_since,omitempty"`
-	LaunchID           *int64         `json:"instance_id,omitempty"`
-	Tags               []string       `json:"tags,omitempty"`
-	GPU                string         `json:"gpu,omitempty"`
-	GPUClass           string         `json:"gpu_class,omitempty"`
-	GPUMemGB           *int           `json:"gpu_mem_gb,omitempty"`
-	Source             *JobSourceView `json:"source,omitempty"`
-	PlacementBucket    string         `json:"placement_bucket,omitempty"`
-	PlacementAt        int64          `json:"placement_at,omitempty"`         // start of the current placement condition only
-	PlacementReasons   []string       `json:"placement_reasons,omitempty"`    // why this job is currently unplaced (if any)
-	QueueBlockedReason string         `json:"queue_blocked_reason,omitempty"` // transient queue-gate reason
-	Explanation        string         `json:"explanation,omitempty"`          // normalized current-state explanation
-	SuggestedAction    string         `json:"suggested_action,omitempty"`     // wait/replan/retry/etc. when known
-	FailureReason      string         `json:"failure_reason,omitempty"`       // normalized failure reason (e.g. "timeout", "oom")
-	ErrorMessage       string         `json:"error_message,omitempty"`
-	ProgressPct        int            `json:"progress_pct,omitempty"`   // 0-100, -1 if unavailable
-	ProgressPhase      int            `json:"progress_phase,omitempty"` // 1-based phase number, 0 if unknown/single-phase
+	ID                 int64                  `json:"id"`
+	Status             string                 `json:"status"` // stored database status
+	EffectiveStatus    string                 `json:"effective_status"`
+	Host               string                 `json:"host,omitempty"`
+	Project            string                 `json:"project,omitempty"`
+	SubmitterSession   string                 `json:"submitter_session,omitempty"`
+	Description        string                 `json:"description,omitempty"`
+	Command            string                 `json:"command,omitempty"`      // compatibility summary, capped at 200 bytes
+	CommandFull        string                 `json:"command_full,omitempty"` // complete effective command
+	ExitCode           *int                   `json:"exit_code,omitempty"`
+	StartTime          int64                  `json:"start_time,omitempty"` // authoritative execution-start time
+	EndTime            *int64                 `json:"end_time,omitempty"`
+	StateSince         int64                  `json:"state_since,omitempty"`
+	LaunchID           *int64                 `json:"instance_id,omitempty"`
+	Tags               []string               `json:"tags,omitempty"`
+	GPU                string                 `json:"gpu,omitempty"`
+	GPUClass           string                 `json:"gpu_class,omitempty"`
+	GPUMemGB           *int                   `json:"gpu_mem_gb,omitempty"`
+	Source             *JobSourceView         `json:"source,omitempty"`
+	PlacementBucket    string                 `json:"placement_bucket,omitempty"`
+	PlacementAt        int64                  `json:"placement_at,omitempty"`         // start of the current placement condition only
+	PlacementReasons   []string               `json:"placement_reasons,omitempty"`    // why this job is currently unplaced (if any)
+	PlacementDiagnosis *blockreason.Diagnosis `json:"placement_diagnosis,omitempty"`  // versioned structured blocker (schema 1); omitted when unknown, never guessed
+	QueueBlockedReason string                 `json:"queue_blocked_reason,omitempty"` // transient queue-gate reason
+	Explanation        string                 `json:"explanation,omitempty"`          // normalized current-state explanation
+	SuggestedAction    string                 `json:"suggested_action,omitempty"`     // wait/replan/retry/etc. when known
+	FailureReason      string                 `json:"failure_reason,omitempty"`       // normalized failure reason (e.g. "timeout", "oom")
+	ErrorMessage       string                 `json:"error_message,omitempty"`
+	ProgressPct        int                    `json:"progress_pct,omitempty"`   // 0-100, -1 if unavailable
+	ProgressPhase      int                    `json:"progress_phase,omitempty"` // 1-based phase number, 0 if unknown/single-phase
 }
 
 // JobSourceView is the bounded source-provenance projection exposed by the
@@ -226,6 +228,9 @@ func jobToView(database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiv
 		FailureReason:      j.FailureReason,
 		ErrorMessage:       j.ErrorMessage,
 		ProgressPct:        -1,
+	}
+	if s := blockreason.ForJob(j); s != nil {
+		view.PlacementDiagnosis = s.Diagnosis
 	}
 	x := explain.ForJob(database, j, time.Now())
 	view.Explanation = explain.SummaryLine(x)

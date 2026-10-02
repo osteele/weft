@@ -55,6 +55,16 @@ func TestApplyGroupOffer_OfferFetchTimeoutIsUnknownNotNoOffers(t *testing.T) {
 	if strings.Contains(detail, "market unknown") {
 		t.Fatalf("BlockedReasonDetails[909] = %q, want underlying cause without display suffix", detail)
 	}
+	diag := plan.BlockedDiagnoses[909]
+	if diag == nil {
+		t.Fatal("BlockedDiagnoses[909] missing, want a planner diagnosis carrier")
+	}
+	if diag.Category != PlannerBlockOfferFetchUnavailable {
+		t.Fatalf("diagnosis category = %v, want PlannerBlockOfferFetchUnavailable", diag.Category)
+	}
+	if diag.SearchCompleted {
+		t.Fatal("diagnosis marks the search completed; a failed fetch must not report an offer count")
+	}
 }
 
 func TestSanitizeBlockedReasonClarifiesBareOfferFetchUnavailable(t *testing.T) {
@@ -357,6 +367,7 @@ func TestApplyGroupOffer_MappedStatsDoNotRegressToProviderEmpty(t *testing.T) {
 					RawCount:         20,
 					AfterVRAM:        20,
 					AfterCUDA:        0,
+					CUDAFiltered:     20,
 					CUDAImage:        "nvidia/cuda:12.4.1-runtime-ubuntu22.04",
 					CUDAImageVersion: 12.4,
 					CUDAMinRequired:  12.8,
@@ -372,12 +383,111 @@ func TestApplyGroupOffer_MappedStatsDoNotRegressToProviderEmpty(t *testing.T) {
 
 	plan := AutoPlacementPlan{BlockedReasons: map[int64]string{}}
 	applyGroupOffer(&plan, split[0], mapped[0], nil, 0.95)
-
 	reason := plan.BlockedReasons[1229]
 	if strings.Contains(reason, ZeroOffersPrefix) {
 		t.Fatalf("blocked reason regressed to provider-empty despite RawCount>0: %q", reason)
 	}
 	if !strings.Contains(reason, "CUDA compatibility") {
 		t.Fatalf("blocked reason should mention CUDA compatibility, got: %q", reason)
+	}
+	diag := plan.BlockedDiagnoses[1229]
+	if diag == nil {
+		t.Fatal("BlockedDiagnoses[1229] missing, want a planner diagnosis carrier")
+	}
+	if diag.Category != PlannerBlockNoOffers {
+		t.Fatalf("diagnosis category = %v, want PlannerBlockNoOffers", diag.Category)
+	}
+	if !diag.SearchCompleted || diag.OffersFound != 20 {
+		t.Fatalf("diagnosis search = completed=%v found=%d, want completed with 20 raw offers", diag.SearchCompleted, diag.OffersFound)
+	}
+	if diag.FilterStage != FilterStageCUDA {
+		t.Fatalf("filter stage = %q, want %q", diag.FilterStage, FilterStageCUDA)
+	}
+	if diag.Search.GPUClass != "RTX-5090" || diag.Search.MinGPUMemGB != 20 {
+		t.Fatalf("diagnosis search = %+v, want the group's own constraints", diag.Search)
+	}
+}
+
+func TestApplyGroupOffer_ZeroRawOffersCarriesNoFilterStage(t *testing.T) {
+	plan := AutoPlacementPlan{BlockedReasons: map[int64]string{}}
+	group := InstanceGroup{GPUClass: "A100", GPUMemGB: 80, Jobs: []*db.Job{{ID: 910}}}
+	offer := GroupOffer{FilterStats: OfferFilterStats{RawCount: 0}}
+
+	applyGroupOffer(&plan, group, offer, nil, 0.95)
+
+	diag := plan.BlockedDiagnoses[910]
+	if diag == nil {
+		t.Fatal("BlockedDiagnoses[910] missing, want a planner diagnosis carrier")
+	}
+	if diag.Category != PlannerBlockNoOffers {
+		t.Fatalf("diagnosis category = %v, want PlannerBlockNoOffers", diag.Category)
+	}
+	if !diag.SearchCompleted || diag.OffersFound != 0 {
+		t.Fatalf("search = completed=%v found=%d, want completed with zero raw offers", diag.SearchCompleted, diag.OffersFound)
+	}
+	if diag.FilterStage != "" {
+		t.Fatalf("filter stage = %q, want empty: nothing was filtered when the search returned nothing", diag.FilterStage)
+	}
+}
+
+// The diagnosis names a stage only on evidence that it removed the last
+// offers. Stages after it never ran, so their remaining-counts read zero too.
+func TestFilterStageCodeRequiresEvidenceOfRemoval(t *testing.T) {
+	tests := []struct {
+		name  string
+		stats OfferFilterStats
+		want  string
+	}{
+		{"raw empty", OfferFilterStats{RawCount: 0}, ""},
+		{"platform", OfferFilterStats{RawCount: 5, PlatformFiltered: 5}, FilterStagePlatform},
+		{"sku memory", OfferFilterStats{RawCount: 5, AfterPlatform: 5, SKUMemoryFiltered: 5}, FilterStageSKUMemory},
+		{"vram", OfferFilterStats{RawCount: 5, AfterPlatform: 5, AfterSKUMemory: 5, VRAMFiltered: 5}, FilterStageVRAM},
+		{"interconnect, later counters zero", OfferFilterStats{RawCount: 5, AfterVRAM: 5, AfterGPUCount: 5, AfterHostRAM: 5, InterconnectFiltered: 5}, FilterStageInterconnect},
+		{"cuda", OfferFilterStats{RawCount: 5, AfterInterconnect: 5, CUDAFiltered: 5}, FilterStageCUDA},
+		{"provider driver", OfferFilterStats{RawCount: 5, AfterCUDA: 5, ProviderCompatibilityFiltered: 5}, FilterStageProviderDriver},
+		{"forward compat", OfferFilterStats{RawCount: 5, AfterProvider: 5, ForwardCompatFiltered: 5}, FilterStageForwardCompat},
+		{"torch arch", OfferFilterStats{RawCount: 5, AfterForward: 5, TorchArchFiltered: 5}, FilterStageTorchArch},
+		{"hourly rate cap", OfferFilterStats{RawCount: 5, AfterTorchArch: 5, HourlyRateFiltered: 5}, FilterStageHourlyRateCap},
+		{"survival", OfferFilterStats{RawCount: 5, AfterHourlyRate: 5, SurvivalRejected: 5}, FilterStageSurvival},
+		{"no stage shows removal", OfferFilterStats{RawCount: 5}, ""},
+		{"offers survive", OfferFilterStats{RawCount: 5, VRAMFiltered: 2, AfterVRAM: 3, AfterSurvival: 3}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := filterStageCode(tt.stats); got != tt.want {
+				t.Fatalf("filterStageCode() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Errors raised after a completed search say nothing about the market: they
+// carry no offer_fetch_unavailable category, which would claim the search
+// never ran.
+func TestApplyGroupOffer_PostSearchErrorsCarryNoFetchCategory(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want PlannerBlockCategory
+	}{
+		{"snapshot missing", fmt.Errorf("%w: cached offer snapshot missing", ErrOfferSnapshotUnavailable), PlannerBlockOfferFetchUnavailable},
+		{"machine affinity exhausted", ErrMachineAffinityUnsatisfied, 0},
+		{"distinct machines exhausted", ErrDistinctMachinesExhausted, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := AutoPlacementPlan{BlockedReasons: map[int64]string{}}
+			group := InstanceGroup{GPUClass: "A100", Jobs: []*db.Job{{ID: 77}}}
+			applyGroupOffer(&plan, group, GroupOffer{Err: tc.err}, nil, 0.95)
+			diag := plan.BlockedDiagnoses[77]
+			if diag == nil {
+				t.Fatal("no diagnosis carrier")
+			}
+			if diag.Category != tc.want {
+				t.Fatalf("category = %v, want %v", diag.Category, tc.want)
+			}
+			if diag.SearchCompleted {
+				t.Fatal("an errored offer reported a completed search")
+			}
+		})
 	}
 }

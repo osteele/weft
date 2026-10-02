@@ -1238,7 +1238,7 @@ func TestNoRentalHeadroomStructured_BuildsLaunchAndReuseBreakdown(t *testing.T) 
 		{Instance: &db.Launch{ID: 11, GPUClass: "A100", GPUMemGB: 40}},
 		{Instance: &db.Launch{ID: 12, GPUClass: "A100", GPUMemGB: 24}},
 	}
-	s := placementFailureStructured(job, caps, nil, noRentalHeadroomLaunchReason)
+	s := placementFailureStructured(job, caps, nil, blockreason.KindBudget, noRentalHeadroomLaunchReason)
 	if !s.IsPlacementFailure() {
 		t.Fatalf("expected a placement failure, got %+v", s)
 	}
@@ -1260,6 +1260,227 @@ func TestNoRentalHeadroomStructured_BuildsLaunchAndReuseBreakdown(t *testing.T) 
 	if s.Flat() != noRentalHeadroomReason(job, caps, nil) {
 		t.Fatalf("Flat() = %q, want parity with noRentalHeadroomReason", s.Flat())
 	}
+}
+
+// TestRunGroupedAutoPilotPass_PlannerBlockCarriesDiagnosis is the wj9752
+// shape: a job blocked with zero offers for its own search while two running
+// instances — one with the wrong GPU class, one with an incompatible image —
+// refuse reuse. The snapshot-side diagnosis must carry the category, the
+// search, the zero offer count, and both coded rejections, and must not claim
+// structural unsatisfiability for a satisfiable A100 request.
+func TestRunGroupedAutoPilotPass_PlannerBlockCarriesDiagnosis(t *testing.T) {
+	database := db.SetupTestDB(t)
+
+	workDir := t.TempDir()
+	projectConfig := filepath.Join(workDir, ".weft.toml")
+	if err := os.WriteFile(projectConfig, []byte("[cloud]\nimage = \"python:3.12-slim\"\n"), 0o600); err != nil {
+		t.Fatalf("write project config: %v", err)
+	}
+	jobID, err := db.RecordQueuedWithGPU(database, "", workDir, "python train.py", "blocked job", "A100")
+	if err != nil {
+		t.Fatalf("RecordQueuedWithGPU: %v", err)
+	}
+	// The GPU class is the requirement the class-mismatch instance fails.
+	if err := db.SetJobGPUClass(database, jobID, "A100"); err != nil {
+		t.Fatalf("SetJobGPUClass: %v", err)
+	}
+
+	// Two running instances. The class-mismatch instance carries the job's
+	// required image so its rejection lands on the GPU class; the image
+	// mismatch instance carries a different image, which is checked first.
+	classMismatch, err := db.CreateLaunch(database, &db.Launch{
+		Status:          db.LaunchStatusRunning,
+		Provider:        "vastai",
+		GPUClass:        "RTX 4090",
+		ResolvedGPUName: "RTX 4090",
+		GPUMemGB:        24,
+		NumGPUs:         1,
+		DockerImage:     "python:3.12-slim",
+		DiskGB:          500,
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch class mismatch: %v", err)
+	}
+	imageMismatch, err := db.CreateLaunch(database, &db.Launch{
+		Status:          db.LaunchStatusRunning,
+		Provider:        "vastai",
+		GPUClass:        "A100",
+		ResolvedGPUName: "A100 PCIE",
+		GPUMemGB:        80,
+		NumGPUs:         1,
+		DockerImage:     "ubuntu:22.04",
+		DiskGB:          500,
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch image mismatch: %v", err)
+	}
+
+	originalBuildPlan := autoPilotBuildPlan
+	originalRelaunch := autoPilotRelaunch
+	originalSubmit := autoPilotSubmitJobsToInstance
+	t.Cleanup(func() {
+		autoPilotBuildPlan = originalBuildPlan
+		autoPilotRelaunch = originalRelaunch
+		autoPilotSubmitJobsToInstance = originalSubmit
+	})
+
+	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+		return campaign.AutoPlacementPlan{
+			LaunchJobIDs:   nil,
+			BlockedReasons: map[int64]string{jobID: "planner: no offers from providers for gpu=A100"},
+			BlockedDiagnoses: map[int64]*campaign.BlockDiagnosis{jobID: {
+				Category:        campaign.PlannerBlockNoOffers,
+				Search:          cloud.OfferConstraints{GPUClass: "A100", MinGPUMemGB: 80, MinReliability: 0.95},
+				SearchCompleted: true,
+				OffersFound:     0,
+			}},
+		}, nil
+	}
+	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+		return &campaign.RelaunchResult{}, nil
+	}
+	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ int64, _ []*db.Job) error {
+		return nil
+	}
+
+	result, err := runGroupedAutoPilotPassForTest(t, context.Background(), database, nil)
+	if err != nil {
+		t.Fatalf("RunGroupedAutoPilotPass: %v", err)
+	}
+	s := result.StructuredBlocked[jobID]
+	if s == nil {
+		t.Fatal("StructuredBlocked missing for the planner-blocked job")
+	}
+	diag := s.Diagnosis
+	if diag == nil {
+		t.Fatalf("structured form carries no diagnosis: %+v", s)
+	}
+	if diag.Schema != blockreason.DiagnosisSchema {
+		t.Fatalf("schema = %d, want %d", diag.Schema, blockreason.DiagnosisSchema)
+	}
+	if diag.Category != blockreason.CategoryNoOffers {
+		t.Fatalf("category = %q, want %q", diag.Category, blockreason.CategoryNoOffers)
+	}
+	if diag.Search == nil || diag.Search.GPUClass != "A100" || diag.Search.VRAMGBMin != 80 {
+		t.Fatalf("search = %+v, want the job's own A100 >=80GB search", diag.Search)
+	}
+	if diag.Search.OffersFound == nil || *diag.Search.OffersFound != 0 {
+		t.Fatalf("offers_found = %v, want 0 from the completed search", diag.Search.OffersFound)
+	}
+	if diag.FilterStage != "" {
+		t.Fatalf("filter_stage = %q, want empty: zero raw offers means nothing was filtered", diag.FilterStage)
+	}
+	if len(diag.RejectedInstances) != 2 {
+		t.Fatalf("rejected_instances = %+v, want one per running instance", diag.RejectedInstances)
+	}
+	byInstance := map[string]blockreason.DiagnosisRejectedInstance{}
+	for _, r := range diag.RejectedInstances {
+		byInstance[r.InstanceID] = r
+	}
+	classID := ids.FormatInstanceID(classMismatch)
+	got, ok := byInstance[classID]
+	if !ok {
+		t.Fatalf("rejected_instances missing %s: %+v", classID, diag.RejectedInstances)
+	}
+	if got.Reason != "gpu_class_mismatch" || !strings.Contains(got.Detail, "GPU class mismatch") {
+		t.Fatalf("instance %s = %+v, want gpu_class_mismatch with prose", classID, got)
+	}
+	if got.Label != "RTX 4090 24GB" {
+		t.Fatalf("instance %s label = %q, want the GPU description", classID, got.Label)
+	}
+	imageID := ids.FormatInstanceID(imageMismatch)
+	got, ok = byInstance[imageID]
+	if !ok {
+		t.Fatalf("rejected_instances missing %s: %+v", imageID, diag.RejectedInstances)
+	}
+	if got.Reason != "image_incompatible" || !strings.Contains(got.Detail, "image incompatible") {
+		t.Fatalf("instance %s = %+v, want image_incompatible with prose", imageID, got)
+	}
+	if diag.Structural != nil {
+		t.Fatalf("structural = %v, want omitted: an A100 80GB request is not provably unsatisfiable", diag.Structural)
+	}
+
+	// The diagnosis persisted with the blocker and survives a reload.
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	persisted := blockreason.ForJob(job)
+	if persisted == nil || persisted.Diagnosis == nil {
+		t.Fatalf("persisted blocker = %v, want a diagnosis", persisted)
+	}
+	if persisted.Diagnosis.Category != blockreason.CategoryNoOffers || len(persisted.Diagnosis.RejectedInstances) != 2 {
+		t.Fatalf("persisted diagnosis = %+v, want no_offers with two rejections", persisted.Diagnosis)
+	}
+}
+
+// TestAttachStructuralProof_CatalogProofs pins the one structural claim the
+// pass can prove from the job spec: a per-GPU memory floor above every
+// catalogued part its class matches, resolved with placement's own class
+// matcher. An uncatalogued class is not proof (the catalog is incomplete), and
+// families and generations resolve as they do for offers.
+func TestAttachStructuralProof_CatalogProofs(t *testing.T) {
+	newStructured := func() *blockreason.Structured {
+		return &blockreason.Structured{Diagnosis: blockreason.NewDiagnosis()}
+	}
+
+	unknownClass := newStructured()
+	attachStructuralProof(&db.Job{GPUClass: "H200X"}, unknownClass)
+	if unknownClass.Diagnosis.Structural != nil {
+		t.Fatalf("structural = %v, want omitted: an uncatalogued part can still be offered", unknownClass.Diagnosis.Structural)
+	}
+
+	for _, class := range []string{"nvidia", "ampere+", "hopper"} {
+		family := newStructured()
+		attachStructuralProof(&db.Job{GPUClass: class, GPUMemGB: ptr80()}, family)
+		if family.Diagnosis.Structural != nil {
+			t.Fatalf("%s: structural = %v (%q), want omitted for a satisfiable family/generation class", class, family.Diagnosis.Structural, family.Diagnosis.StructuralBasis)
+		}
+	}
+	if len(catalogPartsMatching("ampere+")) == 0 {
+		t.Fatal("ampere+ matched no catalogued part; the class matcher is not resolving generations")
+	}
+
+	// A stored 26GB on a 3090 is the historical ceiling+2 headroom; placement
+	// rolls it back to 24GB, so the job is satisfiable.
+	headroom := newStructured()
+	attachStructuralProof(&db.Job{GPUClass: "RTX 3090", GPUMemGB: ptr26()}, headroom)
+	if headroom.Diagnosis.Structural != nil {
+		t.Fatalf("structural = %v (%q), want omitted: placement searches 3090 at the rolled-back 24GB floor", headroom.Diagnosis.Structural, headroom.Diagnosis.StructuralBasis)
+	}
+
+	overFloor := newStructured()
+	thirty := 30
+	attachStructuralProof(&db.Job{GPUClass: "RTX 3090", GPUMemGB: &thirty}, overFloor)
+	if overFloor.Diagnosis.Structural == nil || !*overFloor.Diagnosis.Structural {
+		t.Fatalf("structural = %v, want true when the floor exceeds every catalogued 3090", overFloor.Diagnosis.Structural)
+	}
+	if !strings.Contains(overFloor.Diagnosis.StructuralBasis, "RTX 3090") {
+		t.Fatalf("basis = %q, want the memory-floor proof", overFloor.Diagnosis.StructuralBasis)
+	}
+
+	satisfiable := newStructured()
+	attachStructuralProof(&db.Job{GPUClass: "A100", GPUMemGB: ptr80()}, satisfiable)
+	if satisfiable.Diagnosis.Structural != nil {
+		t.Fatalf("structural = %v, want omitted for a satisfiable spec", satisfiable.Diagnosis.Structural)
+	}
+
+	// No diagnosis, no proof: single-cause blockers carry none.
+	noDiagnosis := &blockreason.Structured{Summary: "waiting for dependency"}
+	attachStructuralProof(&db.Job{GPUClass: "H200X"}, noDiagnosis)
+	if noDiagnosis.Diagnosis != nil {
+		t.Fatalf("diagnosis = %+v, want none when the site attached none", noDiagnosis.Diagnosis)
+	}
+}
+
+func ptr26() *int {
+	n := 26
+	return &n
+}
+
+func ptr80() *int {
+	n := 80
+	return &n
 }
 
 func TestRunGroupedAutoPilotPass_NoSubsetFitsTriggersPreferReuseRetry(t *testing.T) {

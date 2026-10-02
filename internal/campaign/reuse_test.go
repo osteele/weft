@@ -85,16 +85,18 @@ func TestMatchPlacementCompatibility_EnforcesArchFloorWithoutGPURequest(t *testi
 		t.Fatal("precondition: floored constraints should not request a GPU")
 	}
 
-	if ok, reason := matchPlacementCompatibility(floor, &db.Launch{ResolvedGPUName: "GTX 1080 Ti"}); ok {
+	if ok, reason, code := matchPlacementCompatibility(floor, &db.Launch{ResolvedGPUName: "GTX 1080 Ti"}); ok {
 		t.Fatalf("sm_61 GPU accepted for sm_75-floor job; want rejection (reason=%q)", reason)
+	} else if code != MismatchComputeCapTooOld {
+		t.Fatalf("code = %q, want %q", code, MismatchComputeCapTooOld)
 	}
-	if ok, reason := matchPlacementCompatibility(floor, &db.Launch{ResolvedGPUName: "A100 PCIE"}); !ok {
+	if ok, reason, _ := matchPlacementCompatibility(floor, &db.Launch{ResolvedGPUName: "A100 PCIE"}); !ok {
 		t.Fatalf("sm_80 GPU rejected for sm_75-floor job; want acceptance (reason=%q)", reason)
 	}
 
 	// A genuinely unconstrained job (no GPU request, no floor) still matches any
 	// worker — the early-return path must be preserved.
-	if ok, reason := matchPlacementCompatibility(placement.Constraints{}, &db.Launch{ResolvedGPUName: "GTX 1080 Ti"}); !ok {
+	if ok, reason, _ := matchPlacementCompatibility(placement.Constraints{}, &db.Launch{ResolvedGPUName: "GTX 1080 Ti"}); !ok {
 		t.Fatalf("unconstrained job rejected from a GPU worker; want acceptance (reason=%q)", reason)
 	}
 }
@@ -111,26 +113,32 @@ func TestMatchPlacementCompatibility_MaxCapFailsClosedOnUnknownInstance(t *testi
 		t.Fatal("precondition: a MaxComputeCap must count as a GPU runtime bound")
 	}
 
-	ok, reason := matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "Mystery Accelerator Z9"})
+	ok, reason, code := matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "Mystery Accelerator Z9"})
 	if ok {
 		t.Fatalf("uncatalogued instance reused under sm_9.0 cap; want rejection (reason=%q)", reason)
 	}
 	if !strings.Contains(reason, "compute capability unknown") {
 		t.Errorf("reason %q should flag the unknown compute capability", reason)
 	}
+	if code != MismatchComputeCapUnknown {
+		t.Errorf("code = %q, want %q", code, MismatchComputeCapUnknown)
+	}
 
 	// A catalogued sm_9.0 instance is reusable.
-	if ok, reason := matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "H100 NVL"}); !ok {
+	if ok, reason, _ := matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "H100 NVL"}); !ok {
 		t.Fatalf("sm_9.0 instance rejected under sm_9.0 cap; want reuse (reason=%q)", reason)
 	}
 
 	// A catalogued Blackwell sm_12.0 instance is genuinely too new.
-	ok, reason = matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "RTX 5090"})
+	ok, reason, code = matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "RTX 5090"})
 	if ok {
 		t.Fatalf("sm_12.0 instance reused under sm_9.0 cap; want rejection (reason=%q)", reason)
 	}
 	if strings.Contains(reason, "unknown") {
 		t.Errorf("reason %q wrongly flags unknown cap for a catalogued too-new GPU", reason)
+	}
+	if code != MismatchComputeCapTooNew {
+		t.Errorf("code = %q, want %q", code, MismatchComputeCapTooNew)
 	}
 }
 
@@ -2550,7 +2558,7 @@ func TestMatchRentalPolicy(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			job := &db.Job{CLIResourceOverrides: tt.job}
-			got, reason := matchRentalPolicy(job, tt.instance)
+			got, reason, _ := matchRentalPolicy(job, tt.instance)
 			if got != tt.want {
 				t.Errorf("matchRentalPolicy = (%v, %q), want %v", got, reason, tt.want)
 			}

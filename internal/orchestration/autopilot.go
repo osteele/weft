@@ -17,6 +17,7 @@ import (
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/explain"
+	"github.com/osteele/weft/internal/gpucatalog"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/ops"
@@ -25,6 +26,7 @@ import (
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/retrypolicy"
 	weftsync "github.com/osteele/weft/internal/sync"
+	"github.com/osteele/weft/internal/vastai"
 )
 
 type GroupedAutoPilotResult struct {
@@ -773,6 +775,30 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 			s.Fingerprint = fp
 		}
 	}
+	// Record the planner's diagnosis and fill the reuse avenue the planner
+	// cannot see: the running instances that refused the job, with their
+	// mismatch codes. It rides on the job's verdict rather than creating a
+	// planner form, so a job without one still gets Settle's reuse probe;
+	// summary and fingerprint are mirrored in at settle time.
+	jobsByID := make(map[int64]*db.Job, len(unplaced))
+	for _, job := range unplaced {
+		if job != nil {
+			jobsByID[job.ID] = job
+		}
+	}
+	for jobID, d := range plan.BlockedDiagnoses {
+		if d == nil {
+			continue
+		}
+		if _, blocked := acc.flatReason(jobID); !blocked {
+			continue
+		}
+		diag := plannerDiagnosis(d)
+		if job := jobsByID[jobID]; job != nil {
+			diag.RejectedInstances = reuseDiagnosisInstances(job, capacities, r2Client)
+		}
+		acc.verdict(jobID).SetPlannerDiagnosis(diag)
+	}
 	for jobID, s := range structuredBlocked {
 		if s != nil {
 			acc.setPlannerStructured(jobID, s)
@@ -869,6 +895,13 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 									// The retry planner re-evaluated the job just now;
 									// its verdict supersedes the first plan's.
 									acc.replaceLaunchBlocker(jobID, blockreason.KindMarket, reason)
+									if d := retryPlan.BlockedDiagnoses[jobID]; d != nil {
+										diag := plannerDiagnosis(d)
+										if job := jobsByID[jobID]; job != nil {
+											diag.RejectedInstances = reuseDiagnosisInstances(job, capacities, r2Client)
+										}
+										acc.verdict(jobID).SetPlannerDiagnosis(diag)
+									}
 								}
 							}
 							for _, job := range unplaced {
@@ -1319,8 +1352,8 @@ func finalizeUnplacedBlockedReasons(
 		if !ok || job == nil {
 			continue
 		}
-		probe := func(launch string) *blockreason.Structured {
-			return placementFailureStructured(job, capacities, r2Client, launch)
+		probe := func(kind blockreason.BlockerKind, launch string) *blockreason.Structured {
+			return placementFailureStructured(job, capacities, r2Client, kind, launch)
 		}
 		reason, s := vb.Settle(probe)
 		if reason != "" {
@@ -1330,6 +1363,7 @@ func finalizeUnplacedBlockedReasons(
 			}
 		}
 		if s != nil {
+			attachStructuralProof(job, s)
 			structured[jobID] = s
 		}
 	}
@@ -1357,6 +1391,49 @@ func finalizeUnplacedBlockedReasons(
 		}
 	}
 	return flat, structured, need, unclassified, nil
+}
+
+// attachStructuralProof sets the structural verdict the pass can prove from
+// the job spec alone: its per-GPU memory floor exceeds every catalogued GPU
+// its class matches. The proof outranks the by-construction-transient default
+// — it is a property of the job spec and stays true even when the current
+// blocker is also transient. Market emptiness is never structural: it cannot
+// prove that an H200 offer will not appear.
+func attachStructuralProof(job *db.Job, s *blockreason.Structured) {
+	if job == nil || s == nil || s.Diagnosis == nil {
+		return
+	}
+	if s.Diagnosis.Structural != nil && *s.Diagnosis.Structural {
+		return
+	}
+	constraints := placement.ConstraintsFromJob(job)
+	if strings.TrimSpace(constraints.GPUClass) == "" {
+		return
+	}
+	// The floor placement enforces, not the stored one: a historical +2GB
+	// headroom is rolled back before both search and reuse compare it.
+	floor := vastai.StoredMemFloorGB(constraints.GPUClass, constraints.GPUMemGB)
+	if basis := blockreason.StructuralBasisForMemoryFloor(constraints.GPUClass, floor, catalogPartsMatching(constraints.GPUClass)); basis != "" {
+		s.Diagnosis.SetStructuralProof(basis)
+	}
+}
+
+// catalogPartsMatching returns the catalogued part names that placement's
+// class matcher accepts for class, so families ("nvidia") and generations
+// ("ampere+") resolve exactly as they do for offers.
+func catalogPartsMatching(class string) []string {
+	constraint := placement.ParseGPUConstraint(strings.TrimSpace(class))
+	seen := map[string]bool{}
+	var parts []string
+	for _, norm := range gpucatalog.KnownNormalizedClasses() {
+		for _, name := range gpucatalog.NamesForNormalizedClass(norm) {
+			if !seen[name] && constraint.MatchesGPUFullName(name) {
+				seen[name] = true
+				parts = append(parts, name)
+			}
+		}
+	}
+	return parts
 }
 
 func remainingLaunchCandidates(database *sql.DB, launchJobIDs []int64) (map[int64]*db.Job, []int64) {
@@ -2139,7 +2216,30 @@ func blockReasonBase(launch string) string {
 }
 
 func noRentalHeadroomReason(job *db.Job, capacities []campaign.InstanceCapacity, r2Client *r2.Client) string {
-	return placementFailureStructured(job, capacities, r2Client, noRentalHeadroomLaunchReason).Flat()
+	return placementFailureStructured(job, capacities, r2Client, blockreason.KindBudget, noRentalHeadroomLaunchReason).Flat()
+}
+
+// reuseDiagnosisInstances re-probes the running-instance avenue for a
+// planner-blocked job and returns the coded per-instance diagnosis entries.
+func reuseDiagnosisInstances(job *db.Job, capacities []campaign.InstanceCapacity, r2Client *r2.Client) []blockreason.DiagnosisRejectedInstance {
+	_, instances := reuseDiagnosisRejections(job, capacities, r2Client)
+	return instances
+}
+
+// plannerDiagnosis composes the versioned diagnosis from the planner's
+// carrier. campaign cannot import blockreason (the import runs the other
+// way), so the enum-to-code mapping and the search projection live here.
+func plannerDiagnosis(d *campaign.BlockDiagnosis) *blockreason.Diagnosis {
+	diag := blockreason.NewDiagnosis()
+	switch d.Category {
+	case campaign.PlannerBlockNoOffers:
+		diag.Category = blockreason.CategoryNoOffers
+	case campaign.PlannerBlockOfferFetchUnavailable:
+		diag.Category = blockreason.CategoryOfferFetchUnavailable
+	}
+	diag.Search = blockreason.DiagnosisSearchFromOfferConstraints(d.Search, d.SearchProvider, d.OffersFound, d.SearchCompleted)
+	diag.FilterStage = d.FilterStage
+	return diag
 }
 
 // placementFailureStructured builds the full launch/reuse breakdown for a job
@@ -2149,14 +2249,44 @@ func noRentalHeadroomReason(job *db.Job, capacities []campaign.InstanceCapacity,
 // contributes a secondary reuse-rejection entry. When any running instance is
 // compatible, the launch reason is the whole story and no reuse detail is
 // attached.
-func placementFailureStructured(job *db.Job, capacities []campaign.InstanceCapacity, r2Client *r2.Client, launchReason string) *blockreason.Structured {
+//
+// The structured form also carries the versioned placement diagnosis: the
+// category the blocker kind maps to (when it maps to one) and the coded
+// per-instance reuse rejections.
+func placementFailureStructured(job *db.Job, capacities []campaign.InstanceCapacity, r2Client *r2.Client, kind blockreason.BlockerKind, launchReason string) *blockreason.Structured {
 	summary := blockReasonBase(launchReason)
 	s := &blockreason.Structured{
 		Summary: summary,
 		Launch:  launchReason,
 	}
-	if job == nil || len(capacities) == 0 {
+	rejections, instances := reuseDiagnosisRejections(job, capacities, r2Client)
+	if rejections == nil {
 		return s
+	}
+	s.Reuse = rejections
+	for _, r := range rejections {
+		if r.Reason != "" {
+			s.Summary = summary + ": " + r.Reason
+			break
+		}
+	}
+	if category := blockreason.CategoryForKind(kind); category != "" || len(instances) > 0 {
+		diag := blockreason.NewDiagnosis()
+		diag.Category = category
+		diag.RejectedInstances = instances
+		s.Diagnosis = diag
+	}
+	return s
+}
+
+// reuseDiagnosisRejections re-probes the reuse avenue: it matches the job
+// against every candidate instance in instance-ID order and returns the prose
+// rejections alongside their coded diagnosis form. A compatible instance
+// short-circuits to (nil, nil) — reuse was blocked elsewhere, so there is
+// nothing per-instance to report.
+func reuseDiagnosisRejections(job *db.Job, capacities []campaign.InstanceCapacity, r2Client *r2.Client) ([]blockreason.ReuseRejection, []blockreason.DiagnosisRejectedInstance) {
+	if job == nil || len(capacities) == 0 {
+		return nil, nil
 	}
 	sorted := append([]campaign.InstanceCapacity(nil), capacities...)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -2170,36 +2300,35 @@ func placementFailureStructured(job *db.Job, capacities []campaign.InstanceCapac
 		}
 		return a < b
 	})
-	firstReason := ""
 	rejections := make([]blockreason.ReuseRejection, 0, len(sorted))
+	instances := make([]blockreason.DiagnosisRejectedInstance, 0, len(sorted))
 	for _, cap := range sorted {
 		ok := false
 		reason := ""
+		var code campaign.MismatchCode
 		if r2Client != nil {
-			ok, reason = campaign.MatchJobToInstanceWithUV(job, cap, r2Client)
+			ok, reason, code = campaign.MatchJobToInstanceWithUVDiagnosed(job, cap, r2Client)
 		} else {
-			ok, reason = campaign.MatchJobToInstance(job, cap)
+			ok, reason, code = campaign.MatchJobToInstanceDiagnosed(job, cap)
 		}
 		if ok {
 			// A running instance is compatible; reuse was blocked elsewhere,
 			// so the launch reason is the whole story.
-			return &blockreason.Structured{Summary: summary, Launch: launchReason}
+			return nil, nil
 		}
-		instLabel := ""
+		inst := blockreason.DiagnosisRejectedInstance{
+			Reason: string(code),
+			Detail: strings.TrimSpace(reason),
+		}
 		if cap.Instance != nil {
-			instLabel = ids.FormatInstanceID(cap.Instance.ID)
+			inst.InstanceID = ids.FormatInstanceID(cap.Instance.ID)
+			inst.Label = strings.TrimSpace(cap.Instance.DisplayGPUBrief())
 		}
-		reason = strings.TrimSpace(reason)
-		rejections = append(rejections, blockreason.ReuseRejection{Instance: instLabel, Reason: reason})
-		if firstReason == "" && reason != "" {
-			firstReason = reason
-		}
+		entry := blockreason.ReuseRejection{Instance: inst.InstanceID, Reason: strings.TrimSpace(reason)}
+		rejections = append(rejections, entry)
+		instances = append(instances, inst)
 	}
-	s.Reuse = rejections
-	if firstReason != "" {
-		s.Summary = summary + ": " + firstReason
-	}
-	return s
+	return rejections, instances
 }
 
 func countRunningJobs(jobs []*db.Job) int {

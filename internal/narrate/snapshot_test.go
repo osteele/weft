@@ -2,9 +2,12 @@ package narrate
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/osteele/weft/internal/blockreason"
+	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/jobview"
 )
@@ -75,6 +78,53 @@ func TestJobViewActivityContract(t *testing.T) {
 	}
 	if _, exists := fields["duration"]; exists {
 		t.Fatalf("activity contract must not publish a preformatted duration: %s", raw)
+	}
+	if _, exists := fields["placement_diagnosis"]; exists {
+		t.Fatalf("activity contract must omit placement_diagnosis when unknown: %s", raw)
+	}
+}
+
+func TestJobViewCarriesPlacementDiagnosis(t *testing.T) {
+	diagnosis := blockreason.NewDiagnosis()
+	diagnosis.Category = blockreason.CategoryNoOffers
+	diagnosis.Search = blockreason.DiagnosisSearchFromOfferConstraints(
+		cloud.OfferConstraints{GPUClass: "A100", MinGPUMemGB: 80}, "", 0, true)
+	blocked := &blockreason.Structured{
+		Summary:   "no offers from providers for gpu=A100",
+		Launch:    "no offers from providers for gpu=A100",
+		Diagnosis: diagnosis,
+	}
+
+	withDiagnosis := &db.Job{
+		ID:                   42,
+		Status:               db.StatusQueued,
+		GPUClass:             "A100",
+		PlacementBlockedJSON: blocked.Marshal(),
+	}
+	view := jobToView(nil, withDiagnosis, nil, jobview.PlacementStatus{Bucket: jobview.BucketUnplaced})
+	if view.PlacementDiagnosis == nil {
+		t.Fatal("placement_diagnosis missing, want the structured diagnosis on the snapshot job")
+	}
+	if view.PlacementDiagnosis.Category != blockreason.CategoryNoOffers || view.PlacementDiagnosis.Schema != blockreason.DiagnosisSchema {
+		t.Fatalf("placement_diagnosis = %+v, want schema %d no_offers", view.PlacementDiagnosis, blockreason.DiagnosisSchema)
+	}
+	if view.PlacementDiagnosis.Search == nil || view.PlacementDiagnosis.Search.GPUClass != "A100" {
+		t.Fatalf("placement_diagnosis.search = %+v, want gpu_class A100", view.PlacementDiagnosis.Search)
+	}
+
+	// A job whose blocker predates the diagnosis carries none; the field is
+	// omitted, not zeroed.
+	plain := &db.Job{ID: 43, Status: db.StatusQueued, PlacementBlockedJSON: (&blockreason.Structured{Summary: "old block"}).Marshal()}
+	view = jobToView(nil, plain, nil, jobview.PlacementStatus{Bucket: jobview.BucketUnplaced})
+	if view.PlacementDiagnosis != nil {
+		t.Fatalf("placement_diagnosis = %+v, want nil for a prose-only blocker", view.PlacementDiagnosis)
+	}
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("marshal view: %v", err)
+	}
+	if strings.Contains(string(raw), "placement_diagnosis") {
+		t.Fatalf("omitted diagnosis must not appear in the encoded job: %s", raw)
 	}
 }
 

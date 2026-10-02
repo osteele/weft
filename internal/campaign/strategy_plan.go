@@ -2017,11 +2017,11 @@ func quickReuseCompatible(group InstanceGroup, cap InstanceCapacity) bool {
 	if constraints.GPUMemGB > 0 && inst.GPUMemGB <= 0 {
 		constraints.GPUMemGB = 0
 	}
-	if ok, _ := matchInstanceTargetEligibility(constraints, inst, group.NumGPUs); !ok {
+	if ok, _, _ := matchInstanceTargetEligibility(constraints, inst, group.NumGPUs); !ok {
 		return false
 	}
 	for _, job := range group.Jobs {
-		if ok, _ := matchJobRequiredImage(job, inst); !ok {
+		if ok, _, _ := matchJobRequiredImage(job, inst); !ok {
 			return false
 		}
 	}

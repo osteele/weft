@@ -6,10 +6,10 @@ import (
 )
 
 // probeThat returns a fixed structured breakdown for any launch reason, and
-// records the launch reason it was asked to probe.
+// records the (kind, launch reason) it was asked to probe.
 func probeThat(s *Structured) (ProbeFunc, *[]string) {
 	var launches []string
-	return func(launch string) *Structured {
+	return func(_ BlockerKind, launch string) *Structured {
 		launches = append(launches, launch)
 		return s
 	}, &launches
@@ -403,5 +403,45 @@ func TestVerdictBuilderReplaceLaunchBlocker_SupersedesPriorVerdict(t *testing.T)
 	}
 	if got := vb.Need(); got != RecheckMarket {
 		t.Errorf("Need() = %v, want RecheckMarket", got)
+	}
+}
+
+// A planner diagnosis rides on the verdict: it does not suppress Settle's
+// reuse probe for a job that had no planner form, and it replaces the probe's
+// kind-derived diagnosis.
+func TestSettleAttachesPlannerDiagnosisAfterProbing(t *testing.T) {
+	vb := &VerdictBuilder{}
+	vb.SetLaunchBlocker(KindMarket, "planner: provider search failed")
+	d := NewDiagnosis()
+	d.Category = CategoryNoOffers
+	vb.SetPlannerDiagnosis(d)
+	probed := false
+	_, s := vb.Settle(func(_ BlockerKind, launch string) *Structured {
+		probed = true
+		return &Structured{Summary: launch, Launch: launch, Reuse: []ReuseRejection{{Instance: "wi1", Reason: "GPU class mismatch"}}}
+	})
+	if !probed {
+		t.Fatal("planner diagnosis suppressed the reuse probe")
+	}
+	if s == nil || len(s.Reuse) != 1 {
+		t.Fatalf("settled form lost the probed reuse rejections: %+v", s)
+	}
+	if s.Diagnosis != d || s.Diagnosis.Summary == "" {
+		t.Fatalf("diagnosis = %+v, want the planner's with the summary mirrored", s.Diagnosis)
+	}
+}
+
+// A replaced blocker came from a fresh search; the superseded search's
+// diagnosis must not settle onto it.
+func TestReplaceLaunchBlockerDropsSupersededPlannerDiagnosis(t *testing.T) {
+	vb := &VerdictBuilder{}
+	vb.SetLaunchBlocker(KindMarket, "planner: offer fetch unavailable")
+	stale := NewDiagnosis()
+	stale.Category = CategoryOfferFetchUnavailable
+	vb.SetPlannerDiagnosis(stale)
+	vb.ReplaceLaunchBlocker(KindMarket, "planner: provider search returned 0 offers")
+	_, s := vb.Settle(nil)
+	if s != nil && s.Diagnosis == stale {
+		t.Fatal("superseded planner diagnosis settled onto the replacement blocker")
 	}
 }

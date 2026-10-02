@@ -67,10 +67,12 @@ func (k BlockerKind) String() string {
 }
 
 // ProbeFunc re-probes a job's placement avenues and returns the structured
-// launch/reuse breakdown. It is injected by the autopilot pass because it
-// needs a database (placementFailureStructured in orchestration); blockreason
-// itself stays free of DB and orchestration imports.
-type ProbeFunc func(launch string) *Structured
+// launch/reuse breakdown. The kind is the verdict's authoritative blocker
+// kind, so the probe can stamp the diagnosis category the site itself may not
+// know. It is injected by the autopilot pass because it needs a database
+// (placementFailureStructured in orchestration); blockreason itself stays
+// free of DB and orchestration imports.
+type ProbeFunc func(kind BlockerKind, launch string) *Structured
 
 // VerdictBuilder accumulates the unsettled blocked-reason state for one job:
 // the authoritative launch blocker (first one recorded wins), the
@@ -90,6 +92,7 @@ type VerdictBuilder struct {
 	recordedReuse     []ReuseRejection
 	onPremDetail      string
 	plannerStructured *Structured
+	plannerDiagnosis  *Diagnosis
 }
 
 // secondaryBlocker is an authoritative gate discovered after the primary
@@ -136,7 +139,8 @@ func (vb *VerdictBuilder) AddBlocker(kind BlockerKind, reason string) {
 // ReplaceLaunchBlocker overwrites the whole authoritative verdict with a
 // fresher one (e.g. the reuse-preferred retry planner re-blocking a job its
 // first plan had already blocked). Earlier secondary fragments go with the
-// blocker they annotated; reuse diagnostics are kept.
+// blocker they annotated, and so does the planner diagnosis, which described
+// the superseded search; reuse diagnostics are kept.
 func (vb *VerdictBuilder) ReplaceLaunchBlocker(kind BlockerKind, reason string) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
@@ -145,6 +149,7 @@ func (vb *VerdictBuilder) ReplaceLaunchBlocker(kind BlockerKind, reason string) 
 	vb.kind = kind
 	vb.launchBlocker = reason
 	vb.secondary = nil
+	vb.plannerDiagnosis = nil
 }
 
 // AddReuseDiagnostic records one opportunistic reuse-rejection note. The
@@ -191,6 +196,16 @@ func (vb *VerdictBuilder) SetPlannerStructured(s *Structured) {
 	vb.plannerStructured = s
 }
 
+// SetPlannerDiagnosis records the planner's diagnosis for the job. Settle
+// attaches it to whichever structured form it settles on, so recording it
+// never decides that form.
+func (vb *VerdictBuilder) SetPlannerDiagnosis(d *Diagnosis) {
+	if d == nil {
+		return
+	}
+	vb.plannerDiagnosis = d
+}
+
 // HasLaunchBlocker reports whether an authoritative launch reason has been
 // recorded. The pass uses it for the mid-pass "is this job blocked" control
 // flow that used to read the flat map directly.
@@ -227,10 +242,15 @@ func (vb *VerdictBuilder) Diagnostics() string {
 //     only when the probe yields at least one reuse rejection (a
 //     busy-but-compatible instance yields none, and the budget reason stays
 //     the whole story);
-//   - a blocker with observed reuse or on-prem detail gets a probed form with
-//     Summary set to the flat reason;
+//   - a blocker with observed reuse or on-prem detail, or a planner
+//     diagnosis, gets a probed form with Summary set to the flat reason;
+//   - a planner diagnosis replaces the probe's kind-derived one: the planner
+//     knows the search it ran;
 //   - recorded reuse failures overlay the re-probed entries, and on-prem
-//     detail rides along on Structured.OnPrem.
+//     detail rides along on Structured.OnPrem;
+//   - the settled form gains the kind-derived diagnosis (category, summary
+//     and fingerprint mirrors, transient basis) unless the constructing site
+//     already attached one.
 func (vb *VerdictBuilder) Settle(probe ProbeFunc) (string, *Structured) {
 	flat := vb.flat()
 	if flat == "" {
@@ -239,26 +259,33 @@ func (vb *VerdictBuilder) Settle(probe ProbeFunc) (string, *Structured) {
 	s := vb.plannerStructured
 	if s == nil && probe != nil {
 		if strings.HasPrefix(flat, NoRentalHeadroomHeadline) {
-			if probed := probe(NoRentalHeadroomHeadline); probed.IsPlacementFailure() {
+			if probed := probe(vb.kind, NoRentalHeadroomHeadline); probed.IsPlacementFailure() {
 				s = probed
 			}
 		}
 		if s == nil && IsRunRateBudgetReason(flat) {
-			if probed := probe(stripReuseDiagnosticsForProbe(flat)); len(probed.Reuse) > 0 {
+			if probed := probe(vb.kind, stripReuseDiagnosticsForProbe(flat)); len(probed.Reuse) > 0 {
 				s = probed
 			}
 		}
-		if s == nil && vb.hasReuseDetail() {
-			probed := probe(stripReuseDiagnosticsForProbe(flat))
+		if s == nil && (vb.hasReuseDetail() || vb.plannerDiagnosis != nil) {
+			probed := probe(vb.kind, stripReuseDiagnosticsForProbe(flat))
 			probed.Summary = flat
 			s = probed
 		}
+	}
+	if s == nil && vb.plannerDiagnosis != nil {
+		s = &Structured{Summary: flat, Launch: flat}
+	}
+	if s != nil && vb.plannerDiagnosis != nil {
+		s.Diagnosis = vb.plannerDiagnosis
 	}
 	if s != nil {
 		s.MergeRecordedReuse(vb.recordedReuse)
 		if vb.onPremDetail != "" {
 			s.OnPrem = vb.onPremDetail
 		}
+		s.settleDiagnosis(vb.kind)
 	}
 	return flat, s
 }

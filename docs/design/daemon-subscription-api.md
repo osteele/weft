@@ -448,8 +448,67 @@ object. Snapshot jobs are keyed by numeric ID; each object also contains `id`.
 | `end_time` | Unix seconds at terminal completion when known. |
 | `placement_bucket` | Current semantic display bucket (`running`, `paused`, `placing`, `launching`, `queued`, `unplaced`, `completions`, `failures`, or `killed_canceled`). |
 | `placement_at` | Unix seconds at the start of the current placement condition. Omitted outside a timestamped placement condition. |
+| `placement_reasons` | Prose explaining why the job is currently unplaced, built by the planner and the pass. Display-only: its wording can change at any time and clients must not parse it. Clients that need structure should read `placement_diagnosis` and fall back to this field only when that is absent. |
 | `state_since` | Best authoritative Unix timestamp for the current `placement_bucket`: execution start for `running`, placement/queue epoch for placement buckets, and end time for terminal buckets. Omitted when Weft did not record a matching transition timestamp (notably some paused/legacy rows). |
 | `source` | Bounded source provenance: working directory, source identity and pinned-snapshot hashes, source roots, and VCS revision/change ID/dirty flag. Blob manifests and storage keys are intentionally excluded. |
+
+### `placement_diagnosis` (schema 1)
+
+`placement_diagnosis` is a structured, versioned explanation of why an
+unplaced job is blocked, carried on the persisted blocker and surfaced on the
+activity job object. Unlike `placement_reasons` it is a contract: clients may
+read its fields and match its codes. The contract's one universal rule is
+**omitted means unknown**: a field is left out unless a construction site
+recorded it from an authoritative source, and it is never filled in by parsing
+prose. Clients must treat an absent field as unknown, not as zero or false.
+
+```json
+{
+  "schema": 1,
+  "category": "no_offers",
+  "summary": "…",
+  "search": {
+    "gpu_class": "A100", "vram_gb_min": 80, "disk_gb_min": 60,
+    "num_gpus": 1, "reliability_min": 0.95, "driver_min": 570,
+    "cuda_min": "12.8", "provider": "vastai", "offers_found": 14
+  },
+  "filter_stage": "vram",
+  "rejected_instances": [
+    {"instance_id": "wi3022", "label": "RTX 4090 24GB",
+     "reason": "gpu_class_mismatch", "detail": "GPU class mismatch: job=A100 instance=RTX 4090"}
+  ],
+  "incident_fingerprint": "vastai/search-offers/empty-result:no-offers",
+  "structural": false,
+  "structural_basis": "…"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | Always `1` today. Bumped on an incompatible change; additive fields keep the number. |
+| `category` | Stable snake_case code for the authoritative blocker; omitted when no site could classify it. Codes: `no_offers` (the provider search completed and returned nothing, or every offer was filtered out), `offer_fetch_unavailable` (market unknown: the provider search failed or no cached snapshot existed), `instances_incompatible` (reserved for a blocker where reuse was the only avenue considered; not currently emitted), `rental_headroom` (the run-rate/budget gate), `backoff` (a retry cooldown), `precondition` (a database-observable gate: dependency, checkpoint publish pending, inventory awaiting host, paused). |
+| `summary` | The one-sentence prose summary, mirroring `placement_reasons`' lead line. |
+| `search` | The launch search the planner ran for the job's own group: `gpu_class`, `vram_gb_min`, `disk_gb_min`, `num_gpus`, `reliability_min`, `driver_min`, `cuda_min`, `provider` (only when pinned). Zero-valued members are omitted. `offers_found` is the raw provider count and is present only when the search actually completed — a failed or never-run search omits it (unknown is not zero). |
+| `filter_stage` | When offers existed but filtering removed them all, the stage that emptied the set. Codes, in pipeline order: `platform`, `sku_memory`, `vram`, `gpu_count`, `host_ram`, `interconnect`, `cuda`, `provider_driver`, `forward_compat_driver`, `torch_arch`, `hourly_rate_cap`, `survival`. Named only when that stage removed offers and left none; omitted when the search returned zero raw offers or no stage shows that evidence. |
+| `rejected_instances` | Running instances that refused the job: `instance_id` (display id, `wi<n>`), `label` (the instance's GPU description, when the capacity record has one), `reason` (stable code, below), `detail` (the prose from the same verdict). |
+| `incident_fingerprint` | The incident coalescing key, mirroring the structured blocker's fingerprint. |
+| `structural` | Tri-state. Omitted when Weft cannot prove either direction. `true` only where Weft can prove that waiting cannot help under the current job spec and config: the job's per-GPU memory floor exceeds every catalogued GPU its class matches (resolved as placement resolves classes, so families and generations count every part they cover). An unrecognized class is not proof: the catalog is incomplete, and an uncatalogued part can still be offered. `false` only where the blocker is by construction transient: `offer_fetch_unavailable` and `backoff`. Market emptiness is never structural — an offer for a catalogued class can appear. |
+| `structural_basis` | The proof for a `structural` value; always present when `structural` is present. |
+
+Rejected-instance `reason` codes, one per mismatch axis of the reuse
+matcher. Returns on the same axis share a code and are told apart by
+`detail`: `machine_affinity_unknown`, `machine_affinity_mismatch`,
+`provider_mismatch`, `spend_ceiling_missing`, `spend_ceiling_exceeded`,
+`time_ceiling_missing`, `time_ceiling_exceeded`, `instance_type_mismatch`,
+`cloud_type_requires_runpod`, `cloud_type_unknown`, `cloud_type_mismatch`,
+`image_incompatible`, `cpu_cores_unknown`, `cpu_cores_insufficient`,
+`host_ram_insufficient`, `interconnect_mismatch`, `gpu_class_mismatch`,
+`gpu_count_insufficient`, `gpu_memory_insufficient`, `compute_cap_unknown`,
+`compute_cap_too_new`, `compute_cap_too_old`, `cuda_compatibility_unknown`,
+`cuda_compatibility_insufficient`, `compatibility_mismatch`,
+`premium_accelerator_mismatch`, `disk_insufficient`,
+`grace_period_too_short`. New codes may be added; existing codes are not
+reused or renamed.
 
 Durations are intentionally absent. Clients calculate elapsed or state age from
 the snapshot's RFC3339 `time` and the applicable Unix timestamp. In particular,

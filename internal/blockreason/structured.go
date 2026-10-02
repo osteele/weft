@@ -58,6 +58,11 @@ type Structured struct {
 	// LastAttempt carries optional positive-evidence context about the most
 	// recent instance. Empty when no caller has authoritative attempt context.
 	LastAttempt string `json:"last_attempt,omitempty"`
+	// Diagnosis is the versioned machine-readable placement diagnosis
+	// (schema-tagged, code-valued) for display clients. Unlike the prose
+	// fields above it is a cross-process contract; see Diagnosis. Absent
+	// when no construction site could classify the blocker.
+	Diagnosis *Diagnosis `json:"diagnosis,omitempty"`
 }
 
 // IsPlacementFailure reports whether the reason has the launch/reuse structure

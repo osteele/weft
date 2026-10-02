@@ -350,9 +350,58 @@ func estimateInputsDisk(inputs []string) int {
 	return int(math.Ceil(float64(totalBytes) / 1e9 * HFCacheMultiplier))
 }
 
+// MismatchCode is a stable snake_case code for one reuse-compatibility axis.
+// Codes are a cross-process contract — they surface in the activity
+// snapshot's placement_diagnosis.rejected_instances[].reason — while the
+// prose reason stays display-only. Codes name the axis, not the wording:
+// prose may evolve, a code may not.
+type MismatchCode string
+
+// The reuse-mismatch vocabulary: one code per distinct mismatch return in the
+// reuse matcher. Returns on the same axis share a code and are told apart by
+// their prose detail.
+const (
+	MismatchMachineAffinityUnknown  MismatchCode = "machine_affinity_unknown"
+	MismatchMachineAffinity         MismatchCode = "machine_affinity_mismatch"
+	MismatchProvider                MismatchCode = "provider_mismatch"
+	MismatchSpendCeilingMissing     MismatchCode = "spend_ceiling_missing"
+	MismatchSpendCeilingExceeded    MismatchCode = "spend_ceiling_exceeded"
+	MismatchTimeCeilingMissing      MismatchCode = "time_ceiling_missing"
+	MismatchTimeCeilingExceeded     MismatchCode = "time_ceiling_exceeded"
+	MismatchInstanceType            MismatchCode = "instance_type_mismatch"
+	MismatchCloudTypeRequiresRunpod MismatchCode = "cloud_type_requires_runpod"
+	MismatchCloudTypeUnknown        MismatchCode = "cloud_type_unknown"
+	MismatchCloudType               MismatchCode = "cloud_type_mismatch"
+	MismatchImage                   MismatchCode = "image_incompatible"
+	MismatchCPUCoresUnknown         MismatchCode = "cpu_cores_unknown"
+	MismatchCPUCores                MismatchCode = "cpu_cores_insufficient"
+	MismatchHostRAM                 MismatchCode = "host_ram_insufficient"
+	MismatchInterconnect            MismatchCode = "interconnect_mismatch"
+	MismatchGPUClass                MismatchCode = "gpu_class_mismatch"
+	MismatchGPUCount                MismatchCode = "gpu_count_insufficient"
+	MismatchGPUMemory               MismatchCode = "gpu_memory_insufficient"
+	MismatchComputeCapUnknown       MismatchCode = "compute_cap_unknown"
+	MismatchComputeCapTooNew        MismatchCode = "compute_cap_too_new"
+	MismatchComputeCapTooOld        MismatchCode = "compute_cap_too_old"
+	MismatchCUDAUnknown             MismatchCode = "cuda_compatibility_unknown"
+	MismatchCUDA                    MismatchCode = "cuda_compatibility_insufficient"
+	MismatchCompatibility           MismatchCode = "compatibility_mismatch"
+	MismatchPremiumAccelerator      MismatchCode = "premium_accelerator_mismatch"
+	MismatchDisk                    MismatchCode = "disk_insufficient"
+	MismatchGrace                   MismatchCode = "grace_period_too_short"
+)
+
 // MatchJobToInstance checks whether a job is compatible with an instance.
 // Returns (compatible, reason) where reason explains why it's not compatible.
 func MatchJobToInstance(job *db.Job, cap InstanceCapacity) (bool, string) {
+	ok, reason, _ := matchJobToInstance(job, cap, nil)
+	return ok, reason
+}
+
+// MatchJobToInstanceDiagnosed is MatchJobToInstance with the mismatch code:
+// (compatible, prose reason, code). The code is "" when the instance is
+// compatible.
+func MatchJobToInstanceDiagnosed(job *db.Job, cap InstanceCapacity) (bool, string, MismatchCode) {
 	return matchJobToInstance(job, cap, nil)
 }
 
@@ -360,6 +409,13 @@ func MatchJobToInstance(job *db.Job, cap InstanceCapacity) (bool, string) {
 // When r2Client is non-nil, estimates the incremental UV sync download size
 // and includes it in the disk check.
 func MatchJobToInstanceWithUV(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) (bool, string) {
+	ok, reason, _ := matchJobToInstance(job, cap, r2Client)
+	return ok, reason
+}
+
+// MatchJobToInstanceWithUVDiagnosed is MatchJobToInstanceWithUV with the
+// mismatch code.
+func MatchJobToInstanceWithUVDiagnosed(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) (bool, string, MismatchCode) {
 	return matchJobToInstance(job, cap, r2Client)
 }
 
@@ -373,57 +429,57 @@ func MatchJobToInstanceWithUV(job *db.Job, cap InstanceCapacity, r2Client *r2.Cl
 //
 // A stricter instance ceiling is admissible: being stopped earlier than asked
 // still honors "spend no more than this".
-func matchRentalPolicy(job *db.Job, inst *db.Launch) (bool, string) {
+func matchRentalPolicy(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
 	if job == nil || inst == nil || job.CLIResourceOverrides == nil {
-		return true, ""
+		return true, "", ""
 	}
 	o := job.CLIResourceOverrides
 	if o.MaxSpendCents != nil && *o.MaxSpendCents > 0 {
 		if inst.MaxSpendCents <= 0 {
-			return false, "job declares a spend ceiling; instance has none"
+			return false, "job declares a spend ceiling; instance has none", MismatchSpendCeilingMissing
 		}
 		if inst.MaxSpendCents > *o.MaxSpendCents {
 			return false, fmt.Sprintf("instance spend ceiling $%.2f exceeds the job's $%.2f",
-				float64(inst.MaxSpendCents)/100, float64(*o.MaxSpendCents)/100)
+				float64(inst.MaxSpendCents)/100, float64(*o.MaxSpendCents)/100), MismatchSpendCeilingExceeded
 		}
 	}
 	if o.MaxTimeSeconds != nil && *o.MaxTimeSeconds > 0 {
 		if inst.MaxTimeSeconds <= 0 {
-			return false, "job declares a time ceiling; instance has none"
+			return false, "job declares a time ceiling; instance has none", MismatchTimeCeilingMissing
 		}
 		if inst.MaxTimeSeconds > *o.MaxTimeSeconds {
 			return false, fmt.Sprintf("instance time ceiling %s exceeds the job's %s",
-				time.Duration(inst.MaxTimeSeconds)*time.Second, time.Duration(*o.MaxTimeSeconds)*time.Second)
+				time.Duration(inst.MaxTimeSeconds)*time.Second, time.Duration(*o.MaxTimeSeconds)*time.Second), MismatchTimeCeilingExceeded
 		}
 	}
-	return true, ""
+	return true, "", ""
 }
 
-func matchJobToInstance(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) (bool, string) {
+func matchJobToInstance(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) (bool, string, MismatchCode) {
 	inst := cap.Instance
 
 	// Ahead of ConstraintsFromJob: a pin rejects on a map lookup, while
 	// resolving constraints scans uv.lock and pyproject.toml uncached, and this
 	// runs per job×instance on every autopilot tick.
-	if ok, reason := matchMachineAffinityIntent(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchMachineAffinityIntent(job, inst); !ok {
+		return false, reason, code
 	}
-	if ok, reason := matchProviderIntent(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchProviderIntent(job, inst); !ok {
+		return false, reason, code
 	}
-	if ok, reason := matchRentalPolicy(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchRentalPolicy(job, inst); !ok {
+		return false, reason, code
 	}
 
 	constraints := placement.ConstraintsFromJob(job)
-	if ok, reason := matchInstanceTypeIntent(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchInstanceTypeIntent(job, inst); !ok {
+		return false, reason, code
 	}
-	if ok, reason := matchRunpodCloudTypeIntent(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchRunpodCloudTypeIntent(job, inst); !ok {
+		return false, reason, code
 	}
-	if ok, reason := matchJobRequiredImage(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchJobRequiredImage(job, inst); !ok {
+		return false, reason, code
 	}
 	// Host-axis floors, sharing the launch path's helpers so reuse cannot
 	// drift from a fresh launch on the same axis. Unknowns are asymmetric:
@@ -433,24 +489,24 @@ func matchJobToInstance(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) 
 	coresFloor := effectiveCPUCoresFloor(constraints.CPUCores, job.HasTag(db.TagCPUIntensive))
 	if !hostCPUCoresSatisfied(coresFloor, inst.CPUCores) {
 		if inst.CPUCores <= 0 {
-			return false, fmt.Sprintf("CPU cores unknown: need>=%d", coresFloor)
+			return false, fmt.Sprintf("CPU cores unknown: need>=%d", coresFloor), MismatchCPUCoresUnknown
 		}
-		return false, fmt.Sprintf("CPU cores insufficient: need=%d instance=%d", coresFloor, inst.CPUCores)
+		return false, fmt.Sprintf("CPU cores insufficient: need=%d instance=%d", coresFloor, inst.CPUCores), MismatchCPUCores
 	}
 
 	if !hostRAMSatisfied(constraints.CPUMemGB, inst.RAMGB) {
-		return false, fmt.Sprintf("host RAM insufficient: need=%dGB instance=%dGB", constraints.CPUMemGB, inst.RAMGB)
+		return false, fmt.Sprintf("host RAM insufficient: need=%dGB instance=%dGB", constraints.CPUMemGB, inst.RAMGB), MismatchHostRAM
 	}
 
 	if !placement.InterconnectSatisfied(constraints.Interconnect, []string{instanceInterconnectSignals(inst)}, inst.NVLinkBandwidth, constraints.NumGPUs) {
-		return false, fmt.Sprintf("interconnect mismatch: job requires %s, instance GPU is %q", constraints.Interconnect, inst.DisplayGPUBrief())
+		return false, fmt.Sprintf("interconnect mismatch: job requires %s, instance GPU is %q", constraints.Interconnect, inst.DisplayGPUBrief()), MismatchInterconnect
 	}
 
-	if ok, reason := matchInstanceTargetEligibility(placement.Constraints{GPUClass: constraints.GPUClass, Platform: constraints.Platform}, inst, 0); !ok {
-		return false, reason
+	if ok, reason, code := matchInstanceTargetEligibility(placement.Constraints{GPUClass: constraints.GPUClass, Platform: constraints.Platform}, inst, 0); !ok {
+		return false, reason, code
 	}
 	if broadNVIDIAConstraint(constraints.GPUClass) && premiumAcceleratorClass(inst.GPUClass, inst.ResolvedGPUName) {
-		return false, fmt.Sprintf("broad NVIDIA job should not reuse premium accelerator: job=%s instance=%s", constraints.GPUClass, inst.DisplayGPUBrief())
+		return false, fmt.Sprintf("broad NVIDIA job should not reuse premium accelerator: job=%s instance=%s", constraints.GPUClass, inst.DisplayGPUBrief()), MismatchPremiumAccelerator
 	}
 
 	// GPU memory check. StoredMemFloorGB resolves the persisted gpu_mem_gb
@@ -468,31 +524,31 @@ func matchJobToInstance(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) 
 	if jobMemGB > 0 {
 		reuseConstraints.GPUMemGB = jobMemGB
 	}
-	if ok, reason := matchInstanceTargetEligibility(reuseConstraints, inst, placementIntentForJob(job).NumGPUs); !ok {
-		return false, reason
+	if ok, reason, code := matchInstanceTargetEligibility(reuseConstraints, inst, placementIntentForJob(job).NumGPUs); !ok {
+		return false, reason, code
 	}
 
 	// Disk check: compute incremental inputs (HF models) + setup scratch.
 	if cap.DiskFreeGB > 0 || inst.DiskGB > 0 {
 		need := estimateReuseJobDiskNeedGB(job, cap, r2Client)
 		if need.diskFloorGB > 0 && inst.DiskGB > 0 && need.diskFloorGB > inst.DiskGB {
-			return false, fmt.Sprintf("disk insufficient: disk floor=%dGB instance=%dGB", need.diskFloorGB, inst.DiskGB)
+			return false, fmt.Sprintf("disk insufficient: disk floor=%dGB instance=%dGB", need.diskFloorGB, inst.DiskGB), MismatchDisk
 		}
 		if need.totalGB > 0 && need.totalGB > cap.DiskFreeGB {
 			detail := ""
 			if need.reason != "" {
 				detail = " (" + need.reason + ")"
 			}
-			return false, fmt.Sprintf("disk insufficient: need=%dGB free=%dGB%s", need.totalGB, cap.DiskFreeGB, detail)
+			return false, fmt.Sprintf("disk insufficient: need=%dGB free=%dGB%s", need.totalGB, cap.DiskFreeGB, detail), MismatchDisk
 		}
 	}
 
 	// Grace deadline check
 	if cap.GraceRemaining > 0 && cap.GraceRemaining < MinGraceRemaining {
-		return false, fmt.Sprintf("grace period too short: %s remaining", cap.GraceRemaining.Truncate(time.Second))
+		return false, fmt.Sprintf("grace period too short: %s remaining", cap.GraceRemaining.Truncate(time.Second)), MismatchGrace
 	}
 
-	return true, ""
+	return true, "", ""
 }
 
 // matchMachineAffinityIntent rejects a reusable instance that is not on a
@@ -503,19 +559,19 @@ func matchJobToInstance(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) 
 //
 // Unknown fails closed, as at the claim boundary; see
 // db.assertMachineAffinitySatisfied for why.
-func matchMachineAffinityIntent(job *db.Job, inst *db.Launch) (bool, string) {
+func matchMachineAffinityIntent(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
 	if job == nil || inst == nil || job.CLIResourceOverrides == nil ||
 		len(job.CLIResourceOverrides.MachineAffinity) == 0 {
-		return true, ""
+		return true, "", ""
 	}
 	key := db.ProviderMachineKey(string(inst.Provider), inst.MachineID)
 	if key == "" {
-		return false, "job is pinned to a machine but the instance reports none"
+		return false, "job is pinned to a machine but the instance reports none", MismatchMachineAffinityUnknown
 	}
 	if !db.MachineRefsMatch(job.CLIResourceOverrides.MachineAffinity, key) {
-		return false, fmt.Sprintf("job is pinned to another machine: instance=%s", key)
+		return false, fmt.Sprintf("job is pinned to another machine: instance=%s", key), MismatchMachineAffinity
 	}
-	return true, ""
+	return true, "", ""
 }
 
 // instanceInterconnectSignals returns the naming text
@@ -531,66 +587,66 @@ func instanceInterconnectSignals(inst *db.Launch) string {
 	return name + " " + inst.DataCenter
 }
 
-func matchProviderIntent(job *db.Job, inst *db.Launch) (bool, string) {
+func matchProviderIntent(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
 	if job == nil || inst == nil {
-		return true, ""
+		return true, "", ""
 	}
 	provider, ok := db.RequestedProvider(job.Tags)
 	if !ok || provider == "" {
-		return true, ""
+		return true, "", ""
 	}
 	if strings.EqualFold(strings.TrimSpace(inst.Provider), provider) {
-		return true, ""
+		return true, "", ""
 	}
-	return false, fmt.Sprintf("provider mismatch: job=%s instance=%s", provider, strings.TrimSpace(inst.Provider))
+	return false, fmt.Sprintf("provider mismatch: job=%s instance=%s", provider, strings.TrimSpace(inst.Provider)), MismatchProvider
 }
 
-func matchInstanceTypeIntent(job *db.Job, inst *db.Launch) (bool, string) {
+func matchInstanceTypeIntent(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
 	if job == nil || inst == nil {
-		return true, ""
+		return true, "", ""
 	}
 	if inst.InstanceType == cloud.InstanceTypeInterruptible && !job.UsesPreemptiblePlacement() {
-		return false, "instance is interruptible but job is not tagged interruptible"
+		return false, "instance is interruptible but job is not tagged interruptible", MismatchInstanceType
 	}
-	return true, ""
+	return true, "", ""
 }
 
-func matchRunpodCloudTypeIntent(job *db.Job, inst *db.Launch) (bool, string) {
+func matchRunpodCloudTypeIntent(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
 	if job == nil || inst == nil {
-		return true, ""
+		return true, "", ""
 	}
 	requested := strings.TrimSpace(job.RequestedRunpodCloudType())
 	if requested == "" {
-		return true, ""
+		return true, "", ""
 	}
 	if !strings.EqualFold(strings.TrimSpace(inst.Provider), string(cloud.ProviderRunpod)) {
-		return false, fmt.Sprintf("RunPod cloud type %s requires a RunPod instance", requested)
+		return false, fmt.Sprintf("RunPod cloud type %s requires a RunPod instance", requested), MismatchCloudTypeRequiresRunpod
 	}
 	actual := strings.TrimSpace(inst.RunpodCloudType)
 	if actual == "" {
-		return false, fmt.Sprintf("RunPod cloud type unknown: job=%s", requested)
+		return false, fmt.Sprintf("RunPod cloud type unknown: job=%s", requested), MismatchCloudTypeUnknown
 	}
 	if strings.EqualFold(actual, requested) {
-		return true, ""
+		return true, "", ""
 	}
-	return false, fmt.Sprintf("RunPod cloud type mismatch: job=%s instance=%s", requested, actual)
+	return false, fmt.Sprintf("RunPod cloud type mismatch: job=%s instance=%s", requested, actual), MismatchCloudType
 }
 
-func matchJobRequiredImage(job *db.Job, inst *db.Launch) (bool, string) {
+func matchJobRequiredImage(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
 	if job == nil || inst == nil {
-		return true, ""
+		return true, "", ""
 	}
 	required := jobRequiredReuseImage(job, inst.Provider)
 	if strings.TrimSpace(required) == "" {
-		return true, ""
+		return true, "", ""
 	}
 	actual := strings.TrimSpace(inst.DockerImage)
 	if ImagesCompatible(required, actual) {
-		return true, ""
+		return true, "", ""
 	}
 	return false, fmt.Sprintf("image incompatible: job requires %s instance has %s",
 		formatResolvedImageForReuse(required, inst.Provider),
-		formatResolvedImageForReuse(actual, inst.Provider))
+		formatResolvedImageForReuse(actual, inst.Provider)), MismatchImage
 }
 
 func jobRequiredReuseImage(job *db.Job, provider string) string {
@@ -620,19 +676,19 @@ func formatResolvedImageForReuse(image, provider string) string {
 	return cloud.DefaultImage
 }
 
-func matchPlacementCompatibility(constraints placement.Constraints, inst *db.Launch) (bool, string) {
+func matchPlacementCompatibility(constraints placement.Constraints, inst *db.Launch) (bool, string, MismatchCode) {
 	if inst == nil {
-		return true, ""
+		return true, "", ""
 	}
 	if !constraints.HasGPURuntimeBounds() {
-		return true, ""
+		return true, "", ""
 	}
 	return matchInstanceTargetEligibility(constraints, inst, constraints.NumGPUs)
 }
 
-func matchInstanceTargetEligibility(constraints placement.Constraints, inst *db.Launch, requestedGPUs int) (bool, string) {
+func matchInstanceTargetEligibility(constraints placement.Constraints, inst *db.Launch, requestedGPUs int) (bool, string, MismatchCode) {
 	if inst == nil {
-		return true, ""
+		return true, "", ""
 	}
 	evalConstraints := constraints
 	target := TargetSpecFromCloudInstance(*inst)
@@ -644,57 +700,61 @@ func matchInstanceTargetEligibility(constraints placement.Constraints, inst *db.
 	}
 	verdict := placement.EvaluateEligibility(evalConstraints, target)
 	if verdict.Eligible {
-		return true, ""
+		return true, "", ""
 	}
-	return false, instanceEligibilityReason(verdict, constraints, inst, requestedGPUs)
+	reason, code := instanceEligibilityReason(verdict, constraints, inst, requestedGPUs)
+	return false, reason, code
 }
 
-func instanceEligibilityReason(verdict placement.Verdict, constraints placement.Constraints, inst *db.Launch, requestedGPUs int) string {
+// instanceEligibilityReason renders the first placement-verdict reason as
+// reuse prose plus its mismatch code. Codes name the axis and are stable; the
+// prose may evolve.
+func instanceEligibilityReason(verdict placement.Verdict, constraints placement.Constraints, inst *db.Launch, requestedGPUs int) (string, MismatchCode) {
 	if len(verdict.Reasons) == 0 {
-		return "placement compatibility mismatch"
+		return "placement compatibility mismatch", MismatchCompatibility
 	}
 	reason := verdict.Reasons[0]
 	switch reason.Kind {
 	case placement.ReasonGPUClass:
-		return fmt.Sprintf("GPU class mismatch: job=%s instance=%s", constraints.GPUClass, inst.GPUClass)
+		return fmt.Sprintf("GPU class mismatch: job=%s instance=%s", constraints.GPUClass, inst.GPUClass), MismatchGPUClass
 	case placement.ReasonGPUCount:
 		if requestedGPUs <= 0 {
 			requestedGPUs = constraints.NumGPUs
 		}
-		return fmt.Sprintf("GPU count insufficient: job=%d instance=%d", requestedGPUs, inst.NumGPUs)
+		return fmt.Sprintf("GPU count insufficient: job=%d instance=%d", requestedGPUs, inst.NumGPUs), MismatchGPUCount
 	case placement.ReasonGPUMemory:
-		return fmt.Sprintf("GPU memory insufficient: job=%dGB instance=%dGB", constraints.GPUMemGB, inst.GPUMemGB)
+		return fmt.Sprintf("GPU memory insufficient: job=%dGB instance=%dGB", constraints.GPUMemGB, inst.GPUMemGB), MismatchGPUMemory
 	case placement.ReasonComputeCapMax:
 		gpuCap := instanceComputeCap(inst)
 		if gpuCap == "" {
-			return fmt.Sprintf("compute capability unknown; excluded under max cap %s", constraints.MaxComputeCap)
+			return fmt.Sprintf("compute capability unknown; excluded under max cap %s", constraints.MaxComputeCap), MismatchComputeCapUnknown
 		}
-		return fmt.Sprintf("compute capability too new: job<=%s instance=%s", constraints.MaxComputeCap, gpuCap)
+		return fmt.Sprintf("compute capability too new: job<=%s instance=%s", constraints.MaxComputeCap, gpuCap), MismatchComputeCapTooNew
 	case placement.ReasonComputeCapMin:
 		gpuCap := instanceComputeCap(inst)
 		if gpuCap == "" {
-			return fmt.Sprintf("compute capability unknown: need>=%s", constraints.MinComputeCap)
+			return fmt.Sprintf("compute capability unknown: need>=%s", constraints.MinComputeCap), MismatchComputeCapUnknown
 		}
-		return fmt.Sprintf("compute capability too old: job>=%s instance=%s", constraints.MinComputeCap, gpuCap)
+		return fmt.Sprintf("compute capability too old: job>=%s instance=%s", constraints.MinComputeCap, gpuCap), MismatchComputeCapTooOld
 	case placement.ReasonCompatibility:
 		if !strings.Contains(reason.Message, "CUDA floor:") {
-			return reason.Message
+			return reason.Message, MismatchCompatibility
 		}
 		if constraints.MinCUDAVersion != "" {
 			if inst.CUDAVersion <= 0 {
-				return fmt.Sprintf("CUDA compatibility unknown: need>=%s", constraints.MinCUDAVersion)
+				return fmt.Sprintf("CUDA compatibility unknown: need>=%s", constraints.MinCUDAVersion), MismatchCUDAUnknown
 			}
-			return fmt.Sprintf("CUDA compatibility insufficient: need>=%s instance=%.1f", constraints.MinCUDAVersion, inst.CUDAVersion)
+			return fmt.Sprintf("CUDA compatibility insufficient: need>=%s instance=%.1f", constraints.MinCUDAVersion, inst.CUDAVersion), MismatchCUDA
 		}
 	case placement.ReasonCUDAChain:
 		if constraints.MinCUDAVersion != "" {
 			if inst.CUDAVersion <= 0 {
-				return fmt.Sprintf("CUDA compatibility unknown: need>=%s", constraints.MinCUDAVersion)
+				return fmt.Sprintf("CUDA compatibility unknown: need>=%s", constraints.MinCUDAVersion), MismatchCUDAUnknown
 			}
-			return fmt.Sprintf("CUDA compatibility insufficient: need>=%s instance=%.1f", constraints.MinCUDAVersion, inst.CUDAVersion)
+			return fmt.Sprintf("CUDA compatibility insufficient: need>=%s instance=%.1f", constraints.MinCUDAVersion, inst.CUDAVersion), MismatchCUDA
 		}
 	}
-	return reason.Message
+	return reason.Message, MismatchCompatibility
 }
 
 func instanceComputeCap(inst *db.Launch) string {
