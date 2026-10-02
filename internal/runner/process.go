@@ -138,11 +138,13 @@ func ensureWritableTMPDIR(envVars []string, workingDir, logDir string, jobID int
 	return envVars
 }
 
+// envValue returns key's value in env. A later entry overrides an earlier
+// one, as in mergeEnvVars and in the environment a process receives.
 func envValue(env []string, key string) string {
 	prefix := key + "="
-	for _, ev := range env {
-		if strings.HasPrefix(ev, prefix) {
-			return strings.TrimPrefix(ev, prefix)
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return strings.TrimPrefix(env[i], prefix)
 		}
 	}
 	return ""

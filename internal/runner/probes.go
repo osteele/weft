@@ -127,12 +127,19 @@ func DirSizeBytes(dir string) int64 {
 }
 
 // HFDownloadProgressBytes returns the bytes currently stored under the
-// Hugging Face cache roots env points at: HF_HOME (default
+// Hugging Face cache roots the download process sees: HF_HOME (default
 // ~/.cache/huggingface), plus HF_HUB_CACHE and HF_XET_CACHE when they live
 // outside it. Partial downloads count, so the total grows while a download
 // is live even when the download tool writes nothing to its log. Used as a
 // SetupProgressProbe for HF input prewarm.
+//
+// env is the job's environment overlay. The download runs with it merged
+// over this process's environment (StartProcess), and rentals set HF_HOME
+// in the agent's environment, not the job's, so the probe resolves the
+// same merge; reading env alone watched ~/.cache/huggingface while the
+// download wrote to /workspace/.cache/huggingface.
 func HFDownloadProgressBytes(env []string) int64 {
+	env = mergeEnvVars(os.Environ(), env)
 	home := envValue(env, "HOME")
 	if home == "" {
 		home = ExpandTilde("~/")

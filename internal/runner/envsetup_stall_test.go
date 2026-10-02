@@ -157,3 +157,37 @@ func TestWatchSetupStallFiresWhenProgressStops(t *testing.T) {
 		t.Fatal("stall watch did not fire once the probe stopped changing")
 	}
 }
+
+// Rentals export HF_HOME in the agent's environment (bootstrap.sh), not in
+// the job's. The probe must watch where the download process writes, which
+// is the job overlay merged over this process's environment.
+func TestHFDownloadProgressBytesReadsProcessHFHome(t *testing.T) {
+	hfHome := t.TempDir()
+	writeFile(t, filepath.Join(hfHome, "blob.incomplete"), "1234567")
+	t.Setenv("HF_HOME", hfHome)
+	t.Setenv("HF_HUB_CACHE", "")
+	t.Setenv("HF_XET_CACHE", "")
+	if got := HFDownloadProgressBytes([]string{"SOME_JOB_VAR=1"}); got != 7 {
+		t.Fatalf("probe = %d bytes, want the 7 bytes under the process HF_HOME", got)
+	}
+}
+
+// A job's own HF_HOME overrides the process one, as it does for the child.
+func TestHFDownloadProgressBytesJobOverridesProcess(t *testing.T) {
+	processHome := t.TempDir()
+	writeFile(t, filepath.Join(processHome, "x"), "123")
+	jobHome := t.TempDir()
+	writeFile(t, filepath.Join(jobHome, "y"), "12345")
+	t.Setenv("HF_HOME", processHome)
+	t.Setenv("HF_HUB_CACHE", "")
+	t.Setenv("HF_XET_CACHE", "")
+	if got := HFDownloadProgressBytes([]string{"HF_HOME=" + jobHome}); got != 5 {
+		t.Fatalf("probe = %d bytes, want the job HF_HOME's 5 bytes", got)
+	}
+}
+
+func TestEnvValueLastWriterWins(t *testing.T) {
+	if got := envValue([]string{"K=first", "K=second"}, "K"); got != "second" {
+		t.Fatalf("envValue = %q, want the later entry", got)
+	}
+}
