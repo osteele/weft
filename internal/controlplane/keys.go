@@ -188,6 +188,14 @@ func InstanceOnStartStage(instanceID int64) string {
 	return fmt.Sprintf("instance/%d/onstart-stage", instanceID)
 }
 
+// InstanceLaunchRequested is written by the launcher immediately before the
+// provider create. Its R2 write time dates a launch whose manifest never
+// arrived (the launcher died between create and manifest upload), which is
+// what lets an external reaper act on it without the database.
+func InstanceLaunchRequested(instanceID int64) string {
+	return fmt.Sprintf("instance/%d/launch-requested", instanceID)
+}
+
 func InstanceTerminationIntent(instanceID int64) string {
 	return fmt.Sprintf("instance/%d/termination-intent.json", instanceID)
 }

@@ -2773,6 +2773,77 @@ rule RentalSelfSupervision {
         -- internal/campaign/lifecycle.go.
 }
 
+rule ExternalReaper {
+    when: ReaperSweep(provider_instance)
+    requires: WeftLabeled(provider_instance)
+
+    ensures: TerminationIntentWritten(provider_instance)
+    ensures: ProviderDestroyRequestedByReaper(provider_instance)
+
+    -- legacy annotation: @guidance
+        -- `weft instance reap`: the last-resort killer, run from an always-on
+        -- host (the AWS node) so rentals are bounded when the laptop is off
+        -- or its reconciler starves, and when the instance never booted far
+        -- enough to supervise itself (RentalSelfSupervision runs on the
+        -- instance and cannot act if nothing started there). Incident
+        -- 2026-10-02: wi8144 and wi8146 showed no bootstrap activity and
+        -- wi8145 sat in "extracting sources" for 2.5h while the laptop's
+        -- reconcile was canceled every pass.
+        --
+        -- It reads only the provider listing and R2, never the SQLite
+        -- database. The launch id comes from the provider label/name
+        -- ("weft/i<id>", "weft-i<id>"); an unlabeled instance is never
+        -- touched. The launch time is the earliest R2 write time of the
+        -- launch-requested marker, which the launcher writes immediately
+        -- before the provider create, and the campaign manifest, uploaded
+        -- after it; a launcher that died between the two still leaves the
+        -- launch dateable.
+        --
+        -- Every marker read is three-valued: present (with its R2
+        -- last-modified time), confirmed absent (not-found), or unknown (any
+        -- other error). Unknown on any marker a rule consults means the rule
+        -- does not fire for that instance this sweep; the sweep reports it.
+        -- A missing manifest is unknown, not evidence: the instance is not
+        -- one the reaper can date.
+        --
+        -- Rules, each with a threshold far above the reconciler's and the
+        -- supervisor's so those act first:
+        --   NeverBooted — launch age >= reaper.never_booted (45m) and the
+        --     OnStart stage, bootstrap stage and heartbeat markers are all
+        --     confirmed absent.
+        --   BootstrapStuck — no heartbeat (confirmed absent), and the later
+        --     of the OnStart and bootstrap stage markers was last written
+        --     >= reaper.bootstrap_stuck (90m) ago.
+        --   AgentGone — the heartbeat was last written >= reaper.agent_gone
+        --     (60m) ago.
+        --   LifetimeExceeded — the manifest's supervisor
+        --     max_lifetime_seconds is set (it already includes the grace
+        --     period and drain allowance), the time since the agent-startup
+        --     marker was written exceeds it plus reaper.lifetime_margin
+        --     (30m), and the launch's grace prefix is
+        --     confirmed empty. Grace extension and grace resubmission both
+        --     move the authorized end to one only the instance knows, so
+        --     any grace object, or an unreadable prefix, blocks the rule.
+        --     The supervisor measures the bound from the agent's first
+        --     start; the agent rewrites the startup marker on every start,
+        --     so measuring from it can only fire later than the supervisor
+        --     would. An absent or unknown startup marker blocks the rule.
+        --   SelfDestructFailed — the campaign-complete marker was written
+        --     >= reaper.complete_margin (30m) ago.
+        --
+        -- An instance the provider lists as paused ("stopped" / "offline")
+        -- writes no markers. The age and heartbeat rules then wait
+        -- reaper.paused_hold (7h), above the reconciler's 6h
+        -- stalePauseTimeout for an outbid interruptible to resume.
+        --
+        -- Before destroying, the reaper writes a termination intent naming
+        -- "reaper:<rule>" and its evidence so the laptop records the cause.
+        -- A failed intent write does not block the destroy: the reaper
+        -- exists for when the rest of the system is unavailable. Default is
+        -- a dry run that prints each would-be destroy with its evidence;
+        -- --apply acts.
+}
+
 rule HedgeCohortCull {
     when: EvaluateHedgeCohortCull(instance)
     requires: instance.agent_ready_at = null

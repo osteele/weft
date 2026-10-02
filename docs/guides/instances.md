@@ -457,6 +457,53 @@ weft autopilot budget reset         # reset only
 `weft info wj<N>` also surfaces the trip inline on any paused job. See the
 [Autopilot guide](autopilot.md) for the full inspection and reset workflow.
 
+### External reaper (last-resort runaway protection)
+
+`weft instance reap` is the backstop watchdog for rentals that every other
+layer missed: the last-resort killer for when the laptop is off or its
+reconciler starves, and for instances that never booted far enough to run
+their on-instance supervisor. It is designed to run from an always-on host
+(e.g. an AWS node) and reads **only the provider listing and R2 — it never
+opens the SQLite database**, so it works on hosts that do not have one.
+
+```bash
+weft instance reap                # dry run: print verdicts, destroy nothing
+weft instance reap --apply        # write termination intents and destroy
+weft instance reap --every 15m    # sweep repeatedly until interrupted
+```
+
+It lists weft-labeled provider instances (`weft/i<id>`, `weft-i<id>`), dates
+each launch from the earliest of its R2 launch-requested marker (written just
+before the provider create) and its campaign manifest (uploaded after it),
+and evaluates five rules whose thresholds all sit far above the
+reconciler's and the supervisor's so those act first:
+
+| Rule | Default | Fires when |
+| --- | --- | --- |
+| `NeverBooted` | 45m | launch age ≥ 45m and the onstart stage, bootstrap stage, and heartbeat markers are all confirmed absent |
+| `BootstrapStuck` | 90m | no heartbeat (confirmed absent) and the later of the onstart/bootstrap stage markers was last written ≥ 90m ago |
+| `AgentGone` | 60m | the heartbeat was last written ≥ 60m ago |
+| `LifetimeExceeded` | +30m margin | the manifest's `max_lifetime_seconds` (already including grace and drain allowance) plus the margin has passed since the agent's startup marker was written, and there is no grace activity under the launch's grace prefix (an extension or a grace resubmission moves the end) |
+| `SelfDestructFailed` | 30m | the campaign-complete marker was written ≥ 30m ago but the instance is still billable |
+
+An instance the provider lists as paused (`stopped` / `offline`) waits 7h
+before the age and heartbeat rules apply: a paused container writes nothing,
+and the reconciler waits 6h for an outbid interruptible to resume.
+
+Every R2 marker read is three-valued — present (with time), confirmed
+absent, or unknown — and unknown on any marker a rule consults means that
+rule does not fire for that instance this sweep; the sweep reports the skip.
+An unlabeled instance is never touched, and a provider whose listing fails
+is reported and skipped entirely: the reaper never destroys on an incomplete
+listing.
+
+The default is a dry run that prints each instance, the rule that would
+fire or why it was skipped, and the evidence. `--apply` writes a termination
+intent naming `reaper:<rule>` (so the laptop records the cause) and then
+destroys; a failed intent write never blocks the destroy. Thresholds are
+overridable (`--never-booted`, `--bootstrap-stuck`, `--agent-gone`,
+`--lifetime-margin`, `--complete-margin`, `--read-timeout`).
+
 ## Managing instances
 
 ### SSH access

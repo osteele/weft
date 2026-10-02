@@ -2687,6 +2687,15 @@ func LaunchInstance(
 	if stageURL, err := r2Assets.Client.PresignPutURL(probeCtx, r2keys.InstanceOnStartStage(instanceID), 6*time.Hour); err == nil {
 		envVars[cloud.OnStartStageURLEnvVar] = stageURL
 	}
+	// Dates the launch for the external reaper before anything exists at the
+	// provider; the manifest is uploaded only after the create. Best effort:
+	// a failed write leaves the reaper unable to date a manifest-less launch,
+	// which it treats as unknown.
+	if r2Assets.Client.IsConfigured() {
+		if err := r2Assets.Client.PutObject(probeCtx, r2keys.InstanceLaunchRequested(instanceID), strings.NewReader(time.Now().UTC().Format(time.RFC3339)), "text/plain"); err != nil {
+			slog.Warn("failed to write launch-requested marker", "launch_id", instanceID, "error", err)
+		}
+	}
 	cancelProbe()
 	// Pass Vast.ai API key for self-destruct (read from local config)
 	if apiKey := vastai.ReadAPIKey(); apiKey != "" {

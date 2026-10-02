@@ -141,6 +141,10 @@ func InstanceOnStartStage(instanceID int64) string {
 	return controlplane.InstanceOnStartStage(instanceID)
 }
 
+func InstanceLaunchRequested(instanceID int64) string {
+	return controlplane.InstanceLaunchRequested(instanceID)
+}
+
 func InstanceTerminationIntent(instanceID int64) string {
 	return controlplane.InstanceTerminationIntent(instanceID)
 }
