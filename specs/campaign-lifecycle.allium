@@ -2610,11 +2610,21 @@ rule PreCommandStall {
     requires: AgentReportsPreCommand(instance)
     requires: PreCommandSince(instance) != null
 
-    ensures: instance.status = failed
-    ensures: instance.termination_reason = phase_stall
-    ensures: instance.ended_at = now
+    ensures: StallWarningShown(instance)
 
     -- legacy annotation: @guidance
+        -- DISPLAY-ONLY. A fresh heartbeat in a pre-command phase shows the
+        -- command has not started; it does not show the agent is stuck,
+        -- because HF input prewarm runs in this window. A job declaring
+        -- several large models (wj9762: six, including gpt2-xl whose repo
+        -- holds ~32 GB across five weight formats) downloads for longer
+        -- than the setup threshold while healthy, and the terminating form
+        -- of this rule destroyed it three times at ~47m. Termination needs
+        -- evidence of no progress (download bytes not growing), not elapsed
+        -- time alone. Until then the warning surfaces the condition and the
+        -- agent's own prewarm bounds (per-attempt timeout, 10m stall, three
+        -- attempts) end a genuinely hung download.
+        --
         -- A job's .started marker is written before input staging, HF
         -- prewarm and environment setup, and it is what moves the job to
         -- running in the DB. From that marker on, has_started_job disarms
@@ -2649,8 +2659,7 @@ rule PreCommandStall {
         -- between-job phase for later jobs; the rule covers the first case
         -- and not the second.
         --
-        -- Jobs reset to queued with attempt outcome orphaned, like
-        -- SetupStall. Implementation: internal/campaign/instance_check.go
+        -- Implementation: internal/campaign/instance_check.go
         -- §5c (agentReportsPreCommand); PreCommandSince is computed by
         -- preCommandSince in internal/campaign/sync_state.go.
 }

@@ -4151,28 +4151,31 @@ func newPreCommandReconciler() *Reconciler {
 	}
 }
 
-func TestCheckInstance_PreCommandStall_TerminatesStartedJobThatNeverLaunched(t *testing.T) {
-	action := newPreCommandReconciler().CheckInstance(preCommandParams(110*time.Minute, 30*time.Second, PhaseStarting))
-	if action.Kind != ActionSetupStalled {
-		t.Fatalf("action.Kind = %s (%q), want ActionSetupStalled", action.Kind, action.StallMessage)
-	}
-	if action.TerminationReason != db.TerminationReasonPhaseStall {
-		t.Errorf("TerminationReason = %q, want %q", action.TerminationReason, db.TerminationReasonPhaseStall)
-	}
-	if !action.DestroyProvider || !action.ResetJobs || action.AttemptOutcome != db.AttemptOutcomeOrphaned {
-		t.Errorf("want destroy + reset + orphaned, got %+v", action)
+// Display-only: a fresh heartbeat in a pre-command phase does not show the
+// agent is stuck, since HF prewarm runs in that window. wj9762, declaring six
+// models, was destroyed three times at ~47m by the terminating version.
+func TestCheckInstance_PreCommandStall_WarnsAndNeverTerminates(t *testing.T) {
+	for _, since := range []time.Duration{110 * time.Minute, 3 * time.Hour} {
+		action := newPreCommandReconciler().CheckInstance(preCommandParams(since, 30*time.Second, PhaseStarting))
+		if action.Kind != ActionDisplayOnly {
+			t.Fatalf("after %s: action.Kind = %s (%q), want ActionDisplayOnly", since, action.Kind, action.StallMessage)
+		}
+		if action.DestroyProvider || action.ResetJobs {
+			t.Fatalf("after %s: pre-command rule must not destroy or reset: %+v", since, action)
+		}
 	}
 }
 
 func TestCheckInstance_PreCommandStall_SetupPhaseNamedByHeartbeat(t *testing.T) {
 	p := preCommandParams(50*time.Minute, 30*time.Second, "setup:9624")
 	p.RawInstancePhase = "setup:9624"
-	if action := newPreCommandReconciler().CheckInstance(p); action.Kind != ActionSetupStalled {
-		t.Fatalf("action.Kind = %s (%q), want ActionSetupStalled", action.Kind, action.StallMessage)
+	action := newPreCommandReconciler().CheckInstance(p)
+	if action.Kind != ActionDisplayOnly || !strings.Contains(action.StallMessage, "setup:9624") {
+		t.Fatalf("action = %s (%q), want a display-only warning naming setup:9624", action.Kind, action.StallMessage)
 	}
 }
 
-func TestCheckInstance_PreCommandStall_WarnsBeforeTerminating(t *testing.T) {
+func TestCheckInstance_PreCommandStall_WarnsAtThreshold(t *testing.T) {
 	action := newPreCommandReconciler().CheckInstance(preCommandParams(30*time.Minute, 30*time.Second, PhaseStarting))
 	if action.Kind != ActionDisplayOnly {
 		t.Fatalf("action.Kind = %s (%q), want ActionDisplayOnly", action.Kind, action.StallMessage)
@@ -4225,7 +4228,7 @@ func TestCheckInstance_PreCommandStall_RequiresPositiveEvidence(t *testing.T) {
 			p := preCommandParams(110*time.Minute, 30*time.Second, PhaseStarting)
 			mutate(&p)
 			action := newPreCommandReconciler().CheckInstance(p)
-			if action.Kind == ActionSetupStalled && strings.Contains(action.StallMessage, "never launched its command") {
+			if strings.Contains(action.StallMessage, "its command has not launched") {
 				t.Fatalf("pre-command rule fired without positive evidence: %q", action.StallMessage)
 			}
 		})

@@ -1002,25 +1002,21 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 	// the way a stale R2 phase marker could. Incident wb186: wj9624 sat 1h50m
 	// on wi8040 with a fresh heartbeat in phase "starting".
 	// See campaign-lifecycle.allium § PreCommandStall.
+	//
+	// Display-only for now. The pre-command window includes HF input prewarm,
+	// and a fresh heartbeat in setup:<job> shows that the command has not
+	// started, not that nothing is progressing: a job declaring several large
+	// models downloads for well over the setup threshold while healthy. Until
+	// the rule has evidence of progress (download bytes), terminating on time
+	// alone destroys live downloads (wj9762, killed three times at ~47m).
 	if ci.Status == db.LaunchStatusRunning && p.JobState.HasStartedJob &&
 		p.PreCommandSince != nil && p.agentReportsPreCommand() {
 		age := p.Now.Sub(*p.PreCommandSince)
-		warnTimeout, termTimeout := p.setupStallThresholds()
-		if age >= termTimeout {
-			return InstanceAction{
-				Kind:              ActionSetupStalled,
-				TerminalStatus:    db.LaunchStatusFailed,
-				TerminationReason: db.TerminationReasonPhaseStall,
-				StallMessage:      fmt.Sprintf("job started %s ago but the agent never launched its command (agent phase %q) — terminating instance, jobs reset to queued", age.Truncate(time.Second), strings.TrimSpace(p.Heartbeat.Phase)),
-				DestroyProvider:   true,
-				ResetJobs:         true,
-				AttemptOutcome:    db.AttemptOutcomeOrphaned,
-			}
-		}
+		warnTimeout, _ := p.setupStallThresholds()
 		if age >= warnTimeout {
 			return InstanceAction{
 				Kind:         ActionDisplayOnly,
-				StallMessage: fmt.Sprintf("job started %s ago but its command has not launched (terminating in %s)", age.Truncate(time.Second), (termTimeout - age).Truncate(time.Second)),
+				StallMessage: fmt.Sprintf("job started %s ago but its command has not launched (agent phase %q)", age.Truncate(time.Second), strings.TrimSpace(p.Heartbeat.Phase)),
 			}
 		}
 	}
