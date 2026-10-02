@@ -2049,10 +2049,19 @@ func FetchCandidateGroupings(clients []cloud.Client, splitGroups []InstanceGroup
 	return fetchCandidateGroupingsWithSession(newOfferSearchSession(clients, minReliability), splitGroups, nil)
 }
 
+// CandidateGroupings derives the merged, packed and parallel groupings the
+// planner evaluates beside the split groups. The autopilot seeds its offer
+// snapshot from this same function: planning there is cached-only, so a
+// grouping the snapshot never fetched is a guaranteed cache miss (wb189).
+func CandidateGroupings(splitGroups []InstanceGroup, diskEstimator func(InstanceGroup) int) (merged, packed, parallel []InstanceGroup) {
+	merged = MergeCompatibleGroupsWithDisk(splitGroups, diskEstimator)
+	packed = PackSingleGPUJobs(merged, diskEstimator)
+	parallel = SplitToParallel(splitGroups)
+	return merged, packed, parallel
+}
+
 func fetchCandidateGroupingsWithSession(session *offerSearchSession, splitGroups []InstanceGroup, diskEstimator func(InstanceGroup) int) []GroupingCandidate {
-	mergedGroups := MergeCompatibleGroupsWithDisk(splitGroups, diskEstimator)
-	packedGroups := PackSingleGPUJobs(mergedGroups, diskEstimator)
-	parallelGroups := SplitToParallel(splitGroups)
+	mergedGroups, packedGroups, parallelGroups := CandidateGroupings(splitGroups, diskEstimator)
 
 	// Determine which candidates are distinct
 	hasMerged := len(mergedGroups) != len(splitGroups)

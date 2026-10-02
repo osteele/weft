@@ -110,15 +110,42 @@ func TestUniqueAutoPilotOfferSnapshotGroupsMatchesPlannerDerivedDiskKeys(t *test
 	}}
 	minReliability := 0.95
 	prefetch := uniqueAutoPilotOfferSnapshotGroups(nil, groups, minReliability)
+	merged, packed, parallel := campaign.CandidateGroupings(groups, campaign.GroupDiskEstimator(nil))
 	planner := append([]campaign.InstanceGroup{}, groups...)
-	planner = append(planner, campaign.MergeCompatibleGroupsWithDisk(groups, campaign.GroupDiskEstimator(nil))...)
-	planner = append(planner, campaign.SplitToParallel(groups)...)
+	planner = append(planner, merged...)
+	planner = append(planner, packed...)
+	planner = append(planner, parallel...)
 
 	prefetchKeys := groupOfferKeySet(prefetch, minReliability)
 	plannerKeys := groupOfferKeySet(planner, minReliability)
 	for key := range plannerKeys {
 		if _, ok := prefetchKeys[key]; !ok {
 			t.Fatalf("prefetch keys missing planner key %q; prefetch=%v planner=%v", key, prefetchKeys, plannerKeys)
+		}
+	}
+}
+
+// wb189: two compatible single-GPU jobs pack onto one 2-GPU rental. The
+// planner evaluates that packed grouping; the snapshot must have fetched it.
+func TestUniqueAutoPilotOfferSnapshotGroupsIncludesPackedGrouping(t *testing.T) {
+	groups := []campaign.InstanceGroup{
+		{GPUClass: "H200", GPUMemGB: 24, DiskGB: 72, Jobs: []*db.Job{{ID: 1, GPUClass: "H200", GPUMemGB: testIntPtr(24)}}},
+		{GPUClass: "H200", GPUMemGB: 24, DiskGB: 124, Jobs: []*db.Job{{ID: 2, GPUClass: "H200", GPUMemGB: testIntPtr(24)}}},
+	}
+	_, packed, _ := campaign.CandidateGroupings(groups, campaign.GroupDiskEstimator(nil))
+	var multi []campaign.InstanceGroup
+	for _, g := range packed {
+		if g.NumGPUs > 1 {
+			multi = append(multi, g)
+		}
+	}
+	if len(multi) == 0 {
+		t.Fatalf("fixture does not pack: %+v", packed)
+	}
+	prefetchKeys := groupOfferKeySet(uniqueAutoPilotOfferSnapshotGroups(nil, groups, 0.95), 0.95)
+	for key := range groupOfferKeySet(multi, 0.95) {
+		if _, ok := prefetchKeys[key]; !ok {
+			t.Fatalf("snapshot missing packed key %q; have %v", key, prefetchKeys)
 		}
 	}
 }

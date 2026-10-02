@@ -167,10 +167,12 @@ func autoPilotOfferSnapshotGroups(database *sql.DB, cfg *config.Config, scopedJo
 }
 
 func uniqueAutoPilotOfferSnapshotGroups(database *sql.DB, groups []campaign.InstanceGroup, minReliability float64) []campaign.InstanceGroup {
-	candidates := make([]campaign.InstanceGroup, 0, len(groups)*3)
+	merged, packed, parallel := campaign.CandidateGroupings(groups, campaign.GroupDiskEstimator(database))
+	candidates := make([]campaign.InstanceGroup, 0, len(groups)*4)
 	candidates = append(candidates, groups...)
-	candidates = append(candidates, campaign.MergeCompatibleGroupsWithDisk(groups, campaign.GroupDiskEstimator(database))...)
-	candidates = append(candidates, campaign.SplitToParallel(groups)...)
+	candidates = append(candidates, merged...)
+	candidates = append(candidates, packed...)
+	candidates = append(candidates, parallel...)
 
 	seen := make(map[string]struct{}, len(candidates))
 	out := make([]campaign.InstanceGroup, 0, len(candidates))
