@@ -1677,6 +1677,45 @@ rule CoverageReplacementResearchesOffer {
         -- excluding the covered + in-flight set is what spreads coverage.
 }
 
+-- A coverage job is only ever placed by a fresh offer search under its
+-- campaign's exclusion. It never fills an existing rental.
+rule CoverageJobsNeverReuse {
+    when: EvaluateReusePlacement(job, instance)
+    requires: job.latest_attempt.cloud_instance.campaign.distinct_machines
+
+    -- legacy: ensures: job is not submitted to instance
+    -- legacy: ensures: job is relaunched alone, in its own campaign, under
+    -- legacy:          CoverageOfferExclusion (CoverageReplacementResearchesOffer)
+
+    -- legacy annotation: @guidance
+        -- Queueing a coverage job on a live rental puts its datapoint on
+        -- whatever machine that rental holds. That is usually a sibling
+        -- datapoint's machine: the operator launches a matrix with
+        -- one-job distinct-machines campaigns chained by --avoid, so a
+        -- sibling's machine is excluded by neither this campaign's covered
+        -- nor its in-flight set. Incident wb187: wj9727's launch failed
+        -- OnStart, the job reset to queued, and the next pass queued it on
+        -- wi8061 behind wj9726.
+        --
+        -- The coverage status comes from the campaign of the job's LATEST
+        -- launch attempt, so an operator who relaunches the job without
+        -- --distinct-machines lifts the constraint. A failed lookup is
+        -- unknown and holds the job unplaced for the pass.
+        --
+        -- The relaunch pass also stops grouping coverage jobs with other
+        -- jobs and stops inheriting a campaign across groups: each coverage
+        -- job relaunches as its own group, in its own campaign, with that
+        -- campaign's avoid and affinity sets. Vast.ai offers with no
+        -- machine_id are dropped because coverage cannot be checked.
+        --
+        -- Implementation: JobCoverageCampaign, partitionCoverageJobs,
+        -- relaunchCoverageJobs and applyCoverageExclusions in
+        -- internal/campaign/coverage_relaunch.go; the reuse chokepoint
+        -- validateJobsFitReusableInstance in internal/campaign/reuse.go; the
+        -- autopilot reuse-fill candidate filter in
+        -- internal/orchestration/autopilot.go.
+}
+
 -- When the exclusion empties the eligible offer pool, say so explicitly.
 rule CoverageExhaustion {
     when: EvaluateCoverageExhaustion()

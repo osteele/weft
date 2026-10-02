@@ -1450,6 +1450,9 @@ func validateJobsFitReusableInstance(database *sql.DB, inst *db.Launch, jobs []*
 	if len(jobs) == 0 {
 		return nil
 	}
+	if err := checkJobsNotCoverage(database, jobs); err != nil {
+		return err
+	}
 	cap, ok, err := newInstanceCapacityFromDB(database, inst, 0)
 	if err != nil {
 		return err

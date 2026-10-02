@@ -90,6 +90,11 @@ type RelaunchConfig struct {
 	// It lets higher-level durable workflows (for example move-to-new intents)
 	// attach their own state to the new launch without forking relaunch logic.
 	OnInstanceLaunched func(group InstanceGroup, instanceID int64)
+
+	// coverageCampaign is set only on the per-job pass relaunchCoverageJobs
+	// runs for a job whose latest launch belongs to a distinct_machines
+	// campaign. It scopes the pass to that campaign's coverage exclusion.
+	coverageCampaign *db.Campaign
 }
 
 // RetryBudget defines hard retry-stop limits by retry tier.
@@ -229,7 +234,12 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 	// strand jobs whose --needs producer is already running on a paid-up
 	// instance. After this pass, `unplaced` retains only jobs that still
 	// require a fresh instance.
-	unplaced = tryPlaceOntoExistingInstances(cfg, unplaced, maxAttempts)
+	if cfg.coverageCampaign == nil {
+		var coverageJobs []coverageJob
+		unplaced, coverageJobs = partitionCoverageJobs(cfg.Database, unplaced, result)
+		relaunchCoverageJobs(cfg, coverageJobs, result)
+		unplaced = tryPlaceOntoExistingInstances(cfg, unplaced, maxAttempts)
+	}
 
 	if cfg.RunawayPolicy != nil && cfg.RunawayPolicy.Enabled && !cfg.BypassRunawayBreaker {
 		if blocked, reason, err := evaluateRunawayBreaker(cfg.Database, cfg, unplaced, time.Now()); err != nil {
@@ -444,6 +454,13 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 		}
 	}
 	rawOffers := FetchGroupRawOffers(cfg.Clients, groups, minReliability)
+	if err := applyCoverageExclusions(cfg, rawOffers); err != nil {
+		result.Errors = append(result.Errors, err)
+		for _, group := range groups {
+			recordGroupReasons(result, cfg.ResetJobs, group, err.Error())
+		}
+		return result, nil
+	}
 	driverExclusionSummaries := applyDriverFailureExclusions(cfg.Database, r2Client, rawOffers)
 	groupOffers := RankGroupOffersWithPredictor(rawOffers, cfg.PredictorConfig, cfg.SurvivalModel, cfg.SetupFactory, strategy, cfg.MinSurvival)
 	RecordOfferAvailabilitySnapshots(cfg.Database, rawOffers, groupOffers, minReliability)
@@ -539,9 +556,16 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 		}
 	}
 
-	// Determine campaign ID from most recent attempt
+	// Determine campaign ID from most recent attempt. A coverage pass keeps
+	// the job in its own campaign so the coverage set stays whole.
 	var campaignID *int64
+	if cfg.coverageCampaign != nil {
+		campaignID = &cfg.coverageCampaign.ID
+	}
 	for _, j := range eligible {
+		if campaignID != nil {
+			break
+		}
 		attempts, err := db.GetLaunchAttempts(cfg.Database, j.ID)
 		if err != nil || len(attempts) == 0 {
 			continue
@@ -898,6 +922,9 @@ func resolveRelaunchCreateOpts(cfg RelaunchConfig, provider cloud.Provider) (clo
 
 func relaunchFreshOffer(cfg RelaunchConfig, group InstanceGroup, minReliability float64, strategy bidding.SelectionStrategy, r2Client *r2.Client) (*cloud.Offer, error) {
 	raw := FetchGroupRawOffers(cfg.Clients, []InstanceGroup{group}, minReliability)
+	if err := applyCoverageExclusions(cfg, raw); err != nil {
+		return nil, err
+	}
 	applyDriverFailureExclusions(cfg.Database, r2Client, raw)
 	ranked := RankGroupOffersWithPredictor(raw, cfg.PredictorConfig, cfg.SurvivalModel, cfg.SetupFactory, strategy, cfg.MinSurvival)
 	if len(ranked) == 0 {

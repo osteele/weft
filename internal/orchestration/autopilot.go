@@ -1111,6 +1111,15 @@ func fillReusableInstances(
 				oplog.WithDetail(reason))
 			continue
 		}
+		// Coverage jobs relaunch on a fresh distinct machine through
+		// RelaunchOrphanedJobs; they never fill an existing rental.
+		if c, err := campaign.JobCoverageCampaign(database, job); err != nil || c != nil {
+			if err != nil {
+				oplog.LogJob("auto_pilot.reuse_fill_skipped", job.ID, "", oplog.WithError(err),
+					oplog.WithDetail("coverage status unknown"))
+			}
+			continue
+		}
 		candidates = append(candidates, job)
 	}
 	sendDeferredDemandHandoffs(ctx, database, r2Client, jobs, capacities)
