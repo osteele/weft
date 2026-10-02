@@ -106,7 +106,54 @@ type CampaignManifest struct {
 	// Publication bounds deferred post-job work on the agent. Zero fields use
 	// the agent defaults.
 	Publication PublicationSettings `json:"publication,omitempty"`
+	// Supervisor configures the on-instance supervisor (ADR 0029). Zero
+	// fields use the agent defaults, which equal the reconciler's.
+	Supervisor SupervisorSettings `json:"supervisor,omitempty"`
 }
+
+// SupervisorSettings are the thresholds the on-instance supervisor applies
+// to the agent's own reported state. They mirror the reconciler's so the two
+// adjudicators agree; see campaign-lifecycle.allium § RentalSelfSupervision.
+type SupervisorSettings struct {
+	// Disabled turns every on-instance rule off. The reconciler is then the
+	// only adjudicator, as before ADR 0029.
+	Disabled bool `json:"disabled,omitempty"`
+	// SetupStallSeconds bounds how long the agent may report one pre-command
+	// phase (setup:<job> or gpu_warmup:<job>) without changing it. The
+	// launcher sends the learned setup-survival terminate threshold when one
+	// exists. Zero uses 45 minutes, the reconciler's fallback.
+	SetupStallSeconds int `json:"setup_stall_seconds,omitempty"`
+	// StagingSeconds bounds how long the agent may report staging:<job> —
+	// source recovery and cloud artifact staging before the job's .started
+	// marker — without changing it. The per-copy rclone operations inside
+	// staging are already bounded (sourceTarballCopyTimeout in
+	// cmd/agent/source_registry.go and copyTimeout in cmd/agent/cloud_needs.go
+	// are both 20 minutes); this is the backstop for a staging
+	// step that hangs overall. Zero uses 60 minutes.
+	StagingSeconds int `json:"staging_seconds,omitempty"`
+	// StartingSeconds bounds how long the agent may report "starting", the
+	// phase from process start until it records its first job phase. Zero
+	// uses 30 minutes.
+	StartingSeconds int `json:"starting_seconds,omitempty"`
+	// AgentDeadGraceSeconds is how long the supervisor waits after the agent
+	// process disappears before destroying the instance. Zero uses 60s.
+	AgentDeadGraceSeconds int `json:"agent_dead_grace_seconds,omitempty"`
+	// MaxLifetimeSeconds bounds the whole rental, measured from agent start.
+	// Zero means no lifetime bound. The launcher sets it from the launch's
+	// MaxTimeSeconds (which `max_runtime` populates) plus its grace period
+	// plus SupervisorDrainAllowanceSeconds. It is the fallback bound: the
+	// live bound is the authorized end time the agent publishes beside the
+	// supervisor markers, which moves when the agent extends the rental
+	// (grace extension, grace resubmit).
+	MaxLifetimeSeconds int `json:"max_lifetime_seconds,omitempty"`
+}
+
+// SupervisorDrainAllowanceSeconds is the post-budget slack both sides add
+// to the rental's lifetime bound: the launcher adds it to MaxTime plus the
+// grace period when it computes MaxLifetimeSeconds, and the on-instance
+// supervisor fires its Lifetime rule this long after the agent's published
+// authorized end. One constant so the two adjudicators cannot disagree.
+const SupervisorDrainAllowanceSeconds = 20 * 60
 
 type PublicationSettings struct {
 	Workers          int   `json:"workers,omitempty"`
@@ -133,3 +180,8 @@ type DrainSettings struct {
 	// drain lifetime) after warmup. Negative disables. Zero → r2upload default.
 	MinThroughputFraction float64 `json:"min_throughput_fraction,omitempty"`
 }
+
+// AgentReadyFile is written by the agent once it has loaded its manifest and
+// started its supervisor sidecar. The bootstrap shell's ready deadline
+// destroys the instance if the file has not appeared (ADR 0029).
+const AgentReadyFile = "/var/run/weft-agent-ready"

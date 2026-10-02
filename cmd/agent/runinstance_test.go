@@ -3,11 +3,14 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/osteele/weft/internal/artifacts"
+	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/runner"
@@ -66,7 +69,6 @@ func TestTerminalOutcomeForSequence(t *testing.T) {
 // been superseded by the stall-watchdog + ceiling drain gate in
 // internal/r2upload; see TestComputeCeiling there for the equivalent
 // regression coverage.
-
 func TestUploadLiveFileSnapshotUsesRcatFromSnapshot(t *testing.T) {
 	dir := t.TempDir()
 	sourcePath := filepath.Join(dir, "telemetry.jsonl")
@@ -567,5 +569,72 @@ func TestMergeUploadResults_CarriesDirsAndCombinesStatus(t *testing.T) {
 	}
 	if dst.StartedAtUnix != 90 || dst.CompletedAtUnix != 120 {
 		t.Errorf("timing = %d..%d, want 90..120", dst.StartedAtUnix, dst.CompletedAtUnix)
+	}
+}
+
+// A resumed agent (docker restart on the same disk) restarts with a fresh
+// startTime, but its MaxTime budget is anchored at the rental's firstStart —
+// the same anchor as the published authorized end. Once that budget is
+// spent, the sequence skips the remaining jobs instead of granting a full
+// fresh MaxTime.
+func TestResumedAgentBudgetAnchoredAtFirstStart(t *testing.T) {
+	objectDir := t.TempDir()
+	installFakeRcloneForSourceTarballs(t, objectDir)
+	resetSourceUpdateState(t)
+
+	workDir := filepath.Join(t.TempDir(), "workspace", "project")
+	sourceKey := "sources/resumed.tar.gz"
+	writeTestTarGz(t, sourceCachePath(sourceKey), map[string]string{"main.py": "print('ok')\n"})
+	missingHash := contentSHA256("missing job blob")
+	sources.recordWithBlobs(workDir, sourceKey, []controlplane.SourceBlob{{
+		R2Key: "assets/" + missingHash, RelPath: "data/job.bin", SHA256: missingHash,
+	}})
+
+	prevList, prevPut := graceR2List, r2PutForAgent
+	t.Cleanup(func() { graceR2List = prevList; r2PutForAgent = prevPut })
+	graceR2List = func(_ string, _ string) ([]string, error) { return nil, nil }
+	r2PutForAgent = func(_, _, _ string) error { return nil }
+
+	job := cloud.AgentJob{
+		ID: 91, RunID: 910, Dir: workDir,
+		Command:      "true",
+		SourceMounts: []cloud.SourceMount{{RemoteDir: workDir, R2Key: sourceKey}},
+	}
+
+	// Resumed: the restart happened twice the 1h budget after firstStart.
+	// The spent budget skips the job before any phase is reported.
+	var phases []string
+	result := runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+		R2Bucket:            "",
+		LogDir:              t.TempDir(),
+		MaxTime:             time.Hour,
+		StartTime:           time.Now().Add(-2 * time.Hour), // firstStart
+		DisableJobPolling:   true,
+		SkipWorkdirDeletion: true,
+		OnPhase:             func(phase string) { phases = append(phases, phase) },
+	})
+	if result.StartedJobCount != 0 {
+		t.Fatalf("resumed agent ran with a spent budget: result %+v, phases %v", result, phases)
+	}
+	for _, phase := range phases {
+		if strings.HasPrefix(phase, "staging:") || strings.HasPrefix(phase, "setup:") {
+			t.Fatalf("resumed agent entered %q with a spent budget (phases %v)", phase, phases)
+		}
+	}
+
+	// Anchoring at the restart time — the pre-fix behavior — grants a full
+	// fresh budget: the same job reaches its staging phase (then fails source
+	// recovery, which this harness arranges to keep the run hermetic).
+	result = runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+		R2Bucket:            "",
+		LogDir:              t.TempDir(),
+		MaxTime:             time.Hour,
+		StartTime:           time.Now(), // restart time
+		DisableJobPolling:   true,
+		SkipWorkdirDeletion: true,
+		OnPhase:             func(phase string) { phases = append(phases, phase) },
+	})
+	if result.StartedJobCount != 0 || !slices.Contains(phases, "staging:91") {
+		t.Fatalf("restart-anchored budget did not reach the job: result %+v, phases %v", result, phases)
 	}
 }

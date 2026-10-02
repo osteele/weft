@@ -2290,6 +2290,20 @@ func LaunchInstance(
 	if policyErr != nil {
 		return 0, policyErr
 	}
+	// Apply the provider's max_runtime as the launch's time budget when no
+	// explicit one was set. max_runtime also caps job time on the agent;
+	// that is the documented "auto-kill" meaning, so it is not worked
+	// around here. The launch funnel is the single place the provider is
+	// known for every launch path (autopilot, relaunch, move, interactive).
+	if opts.MaxTimeSeconds == 0 {
+		if cfg, err := config.Load(); err != nil {
+			slog.Debug("load config for max_runtime", "component", "launch", "error", err)
+		} else if maxRuntime, err := cfg.ProviderMaxRuntime(client.Provider()); err != nil {
+			slog.Error("invalid max_runtime ignored — fix the config value", "component", "launch", "provider", client.Provider(), "error", err)
+		} else if maxRuntime > 0 {
+			opts.MaxTimeSeconds = int(maxRuntime.Seconds())
+		}
+	}
 	if err := validateOfferHourlyRateCap(group, offer); err != nil {
 		return 0, err
 	}
@@ -3054,6 +3068,7 @@ func LaunchInstance(
 		RequiredDriverMajor: group.MinDriverVersion,
 		Drain:               drainSettingsFromConfig(),
 		Publication:         publicationSettingsFromConfig(),
+		Supervisor:          supervisorSettingsForLaunch(database, group, opts),
 	}
 	manifestJSON, err := json.Marshal(manifest)
 	if err != nil {
@@ -3078,15 +3093,17 @@ func LaunchInstance(
 	}
 
 	bootstrapScript := GenerateBootstrapScript(BootstrapManifest{
-		AgentR2Key:         r2Assets.AgentR2Key,
-		Sources:            sources,
-		Image:              createOpts.Image,
-		HFModels:           collectHFModels([]InstanceGroup{group}),
-		HFDatasets:         collectHFDatasets([]InstanceGroup{group}),
-		DBInstanceID:       instanceID,
-		MaxTimeSeconds:     opts.MaxTimeSeconds,
-		GracePeriodSeconds: opts.GracePeriodSeconds,
-		AgentForeground:    client.Provider() == cloud.ProviderRunpod && createOpts.TemplateID != "",
+		AgentR2Key:           r2Assets.AgentR2Key,
+		Sources:              sources,
+		Image:                createOpts.Image,
+		HFModels:             collectHFModels([]InstanceGroup{group}),
+		HFDatasets:           collectHFDatasets([]InstanceGroup{group}),
+		DBInstanceID:         instanceID,
+		MaxTimeSeconds:       opts.MaxTimeSeconds,
+		GracePeriodSeconds:   opts.GracePeriodSeconds,
+		AgentForeground:      client.Provider() == cloud.ProviderRunpod && createOpts.TemplateID != "",
+		SelfDestructCmd:      selfDestructCmd,
+		ReadyDeadlineSeconds: int(bootstrapTimeout.Seconds()),
 	})
 
 	if err := r2Assets.Client.PutObject(ctx, bootstrapKey, strings.NewReader(bootstrapScript), "text/x-shellscript"); err != nil {
@@ -3321,6 +3338,31 @@ func drainSettingsFromConfig() cloud.DrainSettings {
 		PaceCheckAfterSeconds:      d.PaceCheckAfterSeconds,
 		MinThroughputFraction:      d.MinThroughputFraction,
 	}
+}
+
+// supervisorSettingsForLaunch builds the on-instance supervisor thresholds
+// (ADR 0029) that travel in the campaign manifest. SetupStallSeconds carries
+// only a LEARNED setup-survival terminate threshold: the unlearned default
+// must not be sent, or the agent's deliberately loosened fallback would be
+// displaced by a default that fires on sight (see setupStallThresholds in
+// instance_check.go). MaxLifetimeSeconds bounds the whole rental when the
+// launch has a time budget: budget plus grace plus the drain allowance. It
+// is the fallback for the agent's published authorized end, which moves
+// when the agent extends the rental.
+func supervisorSettingsForLaunch(database *sql.DB, group InstanceGroup, opts LaunchOpts) cloud.SupervisorSettings {
+	var s cloud.SupervisorSettings
+	if len(group.Jobs) > 0 && group.Jobs[0] != nil {
+		job := group.Jobs[0]
+		if survival, err := db.ComputeSetupSurvival(database, job.Command, job.WorkingDir); err != nil {
+			slog.Debug("compute setup survival for supervisor settings", "component", "launch", "job_id", job.ID, "error", err)
+		} else if learned, ok := survival.LearnedTerminate(); ok {
+			s.SetupStallSeconds = int(learned.Seconds())
+		}
+	}
+	if opts.MaxTimeSeconds > 0 {
+		s.MaxLifetimeSeconds = opts.MaxTimeSeconds + opts.GracePeriodSeconds + cloud.SupervisorDrainAllowanceSeconds
+	}
+	return s
 }
 
 func publicationSettingsFromConfig() cloud.PublicationSettings {

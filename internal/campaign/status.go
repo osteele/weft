@@ -114,6 +114,7 @@ type HeartbeatSample struct {
 	observationUnknown bool
 	Ts                 int64   `json:"ts"`
 	Phase              string  `json:"phase"`
+	ProgressAt         *int64  `json:"progress_at,omitempty"`
 	GPUUtilPct         int     `json:"gpu_util_pct"`
 	GPUMemUsedMiB      int     `json:"gpu_mem_used_mib"`
 	GPUMemTotalMiB     int     `json:"gpu_mem_total_mib"`
@@ -293,6 +294,7 @@ func inferInitialPhaseChangedAt(phase string, ci *db.Launch, jobs []*db.Job, tim
 // Phase verb constants for R2 instance phase strings (format "verb:jobID").
 const (
 	PhaseSetup            = "setup"
+	PhaseStaging          = "staging"
 	PhaseGPUWarmup        = "gpu_warmup"
 	PhaseRunning          = "running"
 	PhaseFinalizing       = "finalizing"
@@ -335,6 +337,11 @@ func ParsePhaseJobID(phase string) (string, int64, bool) {
 	return verb, jobID, true
 }
 
+// Staging (staging:<job>) is deliberately not active. It precedes the job's
+// .started marker, so for a rental's first job the reconciler's idle-after-ready
+// rule (5a, 15 minutes) is the laptop-side bound on it; making staging active
+// would blank that rule with nothing laptop-side in its place. Later jobs'
+// staging is bounded by the on-instance supervisor (StagingSeconds).
 func isActiveInstancePhase(phase string) bool {
 	phase = strings.TrimSpace(phase)
 	switch phase {
@@ -907,6 +914,8 @@ func InstancePhaseLabel(phase string) string {
 		verb := phase[:colon]
 		jobID := phase[colon+1:]
 		switch verb {
+		case PhaseStaging:
+			return fmt.Sprintf("staging inputs (job %s)", jobID)
 		case PhaseSetup:
 			return fmt.Sprintf("setup (job %s)", jobID)
 		case PhaseGPUWarmup:

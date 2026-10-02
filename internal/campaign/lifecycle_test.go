@@ -2209,3 +2209,36 @@ func TestLaunchInstance_LabelsInstancePerLaunchEvenInCampaign(t *testing.T) {
 		t.Fatalf("create label = %q, want %q", gotLabel, want)
 	}
 }
+
+// TestSupervisorSettingsForLaunch_LearnedOnly verifies the manifest carries
+// the learned setup-survival terminate threshold, never the unlearned
+// default, and derives the lifetime bound from the launch time budget.
+func TestSupervisorSettingsForLaunch_LearnedOnly(t *testing.T) {
+	job := &db.Job{ID: 42, Command: setupSurvivalTestCommand, WorkingDir: setupSurvivalTestWorkdir}
+	group := InstanceGroup{Jobs: []*db.Job{job}}
+
+	t.Run("no history sends no setup threshold", func(t *testing.T) {
+		database := setupTestDB(t)
+		defer database.Close()
+		s := supervisorSettingsForLaunch(database, group, LaunchOpts{MaxTimeSeconds: 3600, GracePeriodSeconds: 300})
+		if s.SetupStallSeconds != 0 {
+			t.Errorf("SetupStallSeconds = %d, want 0 (unlearned default must not be sent)", s.SetupStallSeconds)
+		}
+		if want := 3600 + 300 + cloud.SupervisorDrainAllowanceSeconds; s.MaxLifetimeSeconds != want {
+			t.Errorf("MaxLifetimeSeconds = %d, want %d (budget + grace + drain allowance)", s.MaxLifetimeSeconds, want)
+		}
+	})
+
+	t.Run("learned threshold is sent", func(t *testing.T) {
+		database := setupTestDB(t)
+		defer database.Close()
+		insertSetupSurvivalFixture(t, database)
+		s := supervisorSettingsForLaunch(database, group, LaunchOpts{})
+		if s.SetupStallSeconds != 600 {
+			t.Errorf("SetupStallSeconds = %d, want 600 (learned 10m terminate)", s.SetupStallSeconds)
+		}
+		if s.MaxLifetimeSeconds != 0 {
+			t.Errorf("MaxLifetimeSeconds = %d, want 0 without a time budget", s.MaxLifetimeSeconds)
+		}
+	})
+}

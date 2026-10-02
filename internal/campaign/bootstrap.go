@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/dataplane"
 )
@@ -22,6 +23,13 @@ type BootstrapManifest struct {
 	MaxTimeSeconds     int             // instance time budget (0 = unlimited)
 	GracePeriodSeconds int             // grace period after job failure (0 = disabled)
 	AgentForeground    bool            // run agent as the container command instead of backgrounding it
+	// SelfDestructCmd destroys the instance via provider-injected
+	// credentials; it carries a provider API key and must never be echoed.
+	// Empty disables the bootstrap's on-instance self-destruction.
+	SelfDestructCmd string
+	// ReadyDeadlineSeconds bounds how long the bootstrap waits for the
+	// agent's ready file before destroying the instance (0 = no deadline).
+	ReadyDeadlineSeconds int
 }
 
 // SourceMapping maps an R2 key to a target directory on the instance.
@@ -84,7 +92,7 @@ func GenerateBootstrapScript(manifest BootstrapManifest) string {
 	b.WriteString("export HUGGINGFACE_HUB_CACHE=/workspace/.cache/huggingface/hub\n")
 	b.WriteString("export UV_CACHE_DIR=/workspace/.cache/uv\n\n")
 	writeStageHelper(&b)
-	writeFailureTrap(&b, manifest.DBInstanceID)
+	writeFailureTrap(&b, manifest.DBInstanceID, manifest.SelfDestructCmd)
 	writeHFDownloadHelpers(&b)
 
 	// Download and install agent binary
@@ -230,16 +238,31 @@ func writeHFDownloads(b *strings.Builder, models, datasets []string, instanceID 
 	b.WriteString(`find "${HF_HOME:-/root/.cache/huggingface}" -type l ! -exec test -e {} \; -delete 2>/dev/null || true` + "\n\n")
 }
 
-func writeFailureTrap(b *strings.Builder, instanceID int64) {
-	if instanceID == 0 {
+func writeFailureTrap(b *strings.Builder, instanceID int64, selfDestructCmd string) {
+	if instanceID == 0 && selfDestructCmd == "" {
 		return
 	}
-	// Trailing `|| true` keeps the trap itself crash-proof if the helper
-	// ever changes shape.
-	b.WriteString(fmt.Sprintf(
-		"trap '_weft_rc=$?; _weft_mark_stage %d \"failed:${_weft_rc}\" >/dev/null 2>&1 || true; exit ${_weft_rc}' ERR\n\n",
-		instanceID,
-	))
+	// A bootstrap that hit ERR will never start an agent, so when a
+	// self-destruct command is set the trap destroys the instance after
+	// marking the failed stage. Trailing `exit ${_weft_rc}` keeps the
+	// original failure code even if the destroy call fails.
+	//
+	// The command is defined once as a function and called by name: it
+	// carries its own single quotes (vast.ai's quoted key and curl format),
+	// so splicing it into the single-quoted trap body splits the trap into
+	// several arguments, and `trap` then fails with "invalid signal
+	// specification" — fatal under `set -e`.
+	if selfDestructCmd != "" {
+		b.WriteString("_weft_self_destruct() {\n" + selfDestructCmd + "\n}\n")
+	}
+	b.WriteString("trap '_weft_rc=$?; ")
+	if instanceID != 0 {
+		b.WriteString(fmt.Sprintf("_weft_mark_stage %d \"failed:${_weft_rc}\" >/dev/null 2>&1 || true; ", instanceID))
+	}
+	if selfDestructCmd != "" {
+		b.WriteString("_weft_self_destruct >/dev/null 2>&1 || true; ")
+	}
+	b.WriteString("exit ${_weft_rc}' ERR\n\n")
 }
 
 func writeHFDownloadHelpers(b *strings.Builder) {
@@ -326,6 +349,24 @@ func generateDonorBootstrapTail(b *strings.Builder, manifest BootstrapManifest) 
 func generateWorkerBootstrapTail(b *strings.Builder, manifest BootstrapManifest) {
 	b.WriteString("# Launch instance agent\n")
 	writeStageMarker(b, manifest.DBInstanceID, "agent_starting")
+	if manifest.SelfDestructCmd != "" && manifest.ReadyDeadlineSeconds > 0 {
+		// Ready deadline (ADR 0029): if the agent has not written its ready
+		// file within the bootstrap terminate threshold, no agent will ever
+		// run, so mark the stage and destroy the instance. Started before
+		// the agent launch line and detached from the script's
+		// stdin/stdout so it survives the `exec` used in foreground mode.
+		// The ready file lives on the instance disk and survives a container
+		// restart; a stale one would disarm this deadline on the next boot.
+		b.WriteString(fmt.Sprintf("rm -f %s\n", cloud.AgentReadyFile))
+		b.WriteString(fmt.Sprintf("(\n  sleep %d\n  if [ ! -f %s ]; then\n",
+			manifest.ReadyDeadlineSeconds, cloud.AgentReadyFile))
+		if manifest.DBInstanceID != 0 {
+			b.WriteString(fmt.Sprintf("    _weft_mark_stage %d \"failed:agent-not-ready\" >/dev/null 2>&1 || true\n",
+				manifest.DBInstanceID))
+		}
+		b.WriteString("    _weft_self_destruct || true\n")
+		b.WriteString("  fi\n) </dev/null >>/tmp/weft-ready-deadline.log 2>&1 &\n")
+	}
 	if manifest.AgentForeground {
 		b.WriteString("exec ")
 	} else {

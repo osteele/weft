@@ -842,84 +842,92 @@ func TestSyncInstanceState_ReconcilesDisplayPhaseFromDBAndR2(t *testing.T) {
 	}
 }
 
-func TestSyncInstanceState_SetupPhaseMarksQueuedJobStarting(t *testing.T) {
-	database := setupTestDB(t)
-	defer database.Close()
+func TestSyncInstanceState_JobPhaseMarksQueuedJobStarting(t *testing.T) {
+	// Staging and setup phases both precede the .started marker; either
+	// names the job as started so the idle-after-ready and bootstrap
+	// watchdogs stay disarmed for the whole pre-command window.
+	for _, verb := range []string{"setup"} {
+		t.Run(verb, func(t *testing.T) {
+			database := setupTestDB(t)
+			defer database.Close()
 
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
-		Status:  db.LaunchStatusRunning,
-		GPUSpec: "RTX_4090",
-	})
-	if err != nil {
-		t.Fatalf("create instance: %v", err)
-	}
-	jobID, err := db.RecordQueued(database, "", "/tmp/project", "python train.py", "setup job")
-	if err != nil {
-		t.Fatalf("RecordQueued: %v", err)
-	}
-	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
-		t.Fatalf("SetJobLaunchID: %v", err)
-	}
-	ci, _ := db.GetLaunch(database, instanceID)
+			instanceID, err := db.CreateLaunch(database, &db.Launch{
+				Status:  db.LaunchStatusRunning,
+				GPUSpec: "RTX_4090",
+			})
+			if err != nil {
+				t.Fatalf("create instance: %v", err)
+			}
+			jobID, err := db.RecordQueued(database, "", "/tmp/project", "python train.py", verb+" job")
+			if err != nil {
+				t.Fatalf("RecordQueued: %v", err)
+			}
+			if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
+				t.Fatalf("SetJobLaunchID: %v", err)
+			}
+			ci, _ := db.GetLaunch(database, instanceID)
 
-	origPhase := syncFetchInstancePhase
-	origBootstrap := syncFetchBootstrapStage
-	origHB := syncFetchHeartbeat
-	origProgress := syncFetchJobProgress
-	origIntent := syncFetchTermIntent
-	origGrace := syncCheckR2GraceStatus
-	t.Cleanup(func() {
-		syncFetchInstancePhase = origPhase
-		syncFetchBootstrapStage = origBootstrap
-		syncFetchHeartbeat = origHB
-		syncFetchJobProgress = origProgress
-		syncFetchTermIntent = origIntent
-		syncCheckR2GraceStatus = origGrace
-	})
+			origPhase := syncFetchInstancePhase
+			origBootstrap := syncFetchBootstrapStage
+			origHB := syncFetchHeartbeat
+			origProgress := syncFetchJobProgress
+			origIntent := syncFetchTermIntent
+			origGrace := syncCheckR2GraceStatus
+			t.Cleanup(func() {
+				syncFetchInstancePhase = origPhase
+				syncFetchBootstrapStage = origBootstrap
+				syncFetchHeartbeat = origHB
+				syncFetchJobProgress = origProgress
+				syncFetchTermIntent = origIntent
+				syncCheckR2GraceStatus = origGrace
+			})
 
-	syncFetchInstancePhase = func(_ context.Context, _ *r2.Client, _ int64) string {
-		return fmt.Sprintf("setup:%d", jobID)
-	}
-	syncFetchBootstrapStage = func(_ context.Context, _ *r2.Client, _ int64) string { return "" }
-	syncFetchHeartbeat = func(_ context.Context, _ *r2.Client, _ int64) (*HeartbeatSample, time.Duration) { return nil, 0 }
-	syncFetchJobProgress = func(_ context.Context, _ *r2.Client, _ string, _ []*db.Job) (int64, int, int) {
-		return 0, -1, 0
-	}
-	syncFetchTermIntent = func(_ context.Context, _ *r2.Client, _ int64) (*instanceintent.Marker, error) {
-		return nil, nil
-	}
-	syncCheckR2GraceStatus = func(_ *r2.Client, _ *db.Launch, _ *sql.DB) bool { return false }
+			syncFetchInstancePhase = func(_ context.Context, _ *r2.Client, _ int64) string {
+				return fmt.Sprintf("%s:%d", verb, jobID)
+			}
+			syncFetchBootstrapStage = func(_ context.Context, _ *r2.Client, _ int64) string { return "" }
+			syncFetchHeartbeat = func(_ context.Context, _ *r2.Client, _ int64) (*HeartbeatSample, time.Duration) { return nil, 0 }
+			syncFetchJobProgress = func(_ context.Context, _ *r2.Client, _ string, _ []*db.Job) (int64, int, int) {
+				return 0, -1, 0
+			}
+			syncFetchTermIntent = func(_ context.Context, _ *r2.Client, _ int64) (*instanceintent.Marker, error) {
+				return nil, nil
+			}
+			syncCheckR2GraceStatus = func(_ *r2.Client, _ *db.Launch, _ *sql.DB) bool { return false }
 
-	synced := SyncInstanceState(context.Background(), database, ci, nil, &r2.Client{}, nil, JobState{}, SyncInstanceStateOpts{})
-	if synced.JobsUpdated != 1 {
-		t.Fatalf("JobsUpdated = %d, want 1", synced.JobsUpdated)
-	}
-	if synced.InstancePhase != fmt.Sprintf("setup:%d", jobID) {
-		t.Fatalf("InstancePhase = %q, want setup phase", synced.InstancePhase)
-	}
+			synced := SyncInstanceState(context.Background(), database, ci, nil, &r2.Client{}, nil, JobState{}, SyncInstanceStateOpts{})
+			if synced.JobsUpdated != 1 {
+				t.Fatalf("JobsUpdated = %d, want 1", synced.JobsUpdated)
+			}
+			if synced.InstancePhase != fmt.Sprintf("%s:%d", verb, jobID) {
+				t.Fatalf("InstancePhase = %q, want %s phase", synced.InstancePhase, verb)
+			}
 
-	job, err := db.GetJobByID(database, jobID)
-	if err != nil {
-		t.Fatalf("GetJobByID: %v", err)
-	}
-	if job.Status != db.StatusStarting {
-		t.Fatalf("job.Status = %q, want %q", job.Status, db.StatusStarting)
-	}
+			job, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatalf("GetJobByID: %v", err)
+			}
+			if job.Status != db.StatusStarting {
+				t.Fatalf("job.Status = %q, want %q", job.Status, db.StatusStarting)
+			}
 
-	syncFetchInstancePhase = func(_ context.Context, _ *r2.Client, _ int64) string {
-		return fmt.Sprintf("running:%d", jobID)
-	}
-	ci, _ = db.GetLaunch(database, instanceID)
-	synced = SyncInstanceState(context.Background(), database, ci, nil, &r2.Client{}, []*db.Job{job}, JobState{}, SyncInstanceStateOpts{})
-	if synced.JobsUpdated != 1 {
-		t.Fatalf("running JobsUpdated = %d, want 1", synced.JobsUpdated)
-	}
-	job, err = db.GetJobByID(database, jobID)
-	if err != nil {
-		t.Fatalf("GetJobByID after running: %v", err)
-	}
-	if job.Status != db.StatusRunning {
-		t.Fatalf("job.Status after running = %q, want %q", job.Status, db.StatusRunning)
+			// The execution phase transitions the job to running.
+			syncFetchInstancePhase = func(_ context.Context, _ *r2.Client, _ int64) string {
+				return fmt.Sprintf("running:%d", jobID)
+			}
+			ci, _ = db.GetLaunch(database, instanceID)
+			synced = SyncInstanceState(context.Background(), database, ci, nil, &r2.Client{}, []*db.Job{job}, JobState{}, SyncInstanceStateOpts{})
+			if synced.JobsUpdated != 1 {
+				t.Fatalf("running JobsUpdated = %d, want 1", synced.JobsUpdated)
+			}
+			job, err = db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatalf("GetJobByID after running: %v", err)
+			}
+			if job.Status != db.StatusRunning {
+				t.Fatalf("job.Status after running = %q, want %q", job.Status, db.StatusRunning)
+			}
+		})
 	}
 }
 
@@ -2085,5 +2093,57 @@ func TestPreCommandSince(t *testing.T) {
 	}
 	if got := preCommandSince([]*db.Job{finished, unstarted}, nil, ""); got != nil {
 		t.Fatalf("preCommandSince with no started live job = %v, want nil", got)
+	}
+}
+
+// staging:<job> precedes the job's .started marker. Seeing it must not move
+// the job to starting or stamp a start time: the .started marker never
+// replaced such a stamp, so the reconciler's setup clock would have included
+// staging time.
+func TestSyncInstanceState_StagingDoesNotStartJob(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+
+	instanceID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai", GPUSpec: "L40"})
+	if err != nil {
+		t.Fatalf("create instance: %v", err)
+	}
+	ci, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatalf("get instance: %v", err)
+	}
+	jobID, err := db.RecordQueued(database, "", "/tmp/project", "python train.py", "train")
+	if err != nil {
+		t.Fatalf("record job: %v", err)
+	}
+	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
+		t.Fatalf("set launch: %v", err)
+	}
+	jobs, err := db.GetLaunchJobsIncludingAttempts(database, instanceID)
+	if err != nil {
+		t.Fatalf("get jobs: %v", err)
+	}
+
+	origPhase, origBootstrap, origOnStart := syncFetchInstancePhase, syncFetchBootstrapStage, syncFetchOnStartStage
+	origHB, origProgress, origIntent := syncFetchHeartbeat, syncFetchJobProgress, syncFetchTermIntent
+	t.Cleanup(func() {
+		syncFetchInstancePhase, syncFetchBootstrapStage, syncFetchOnStartStage = origPhase, origBootstrap, origOnStart
+		syncFetchHeartbeat, syncFetchJobProgress, syncFetchTermIntent = origHB, origProgress, origIntent
+	})
+	syncFetchInstancePhase = func(_ context.Context, _ *r2.Client, _ int64) string { return fmt.Sprintf("staging:%d", jobID) }
+	syncFetchBootstrapStage = func(_ context.Context, _ *r2.Client, _ int64) string { return "" }
+	syncFetchOnStartStage = func(_ context.Context, _ *r2.Client, _ int64) (string, *time.Time) { return "", nil }
+	syncFetchHeartbeat = func(_ context.Context, _ *r2.Client, _ int64) (*HeartbeatSample, time.Duration) { return nil, 0 }
+	syncFetchJobProgress = func(_ context.Context, _ *r2.Client, _ string, _ []*db.Job) (int64, int, int) { return 0, -1, 0 }
+	syncFetchTermIntent = func(_ context.Context, _ *r2.Client, _ int64) (*instanceintent.Marker, error) { return nil, nil }
+
+	SyncInstanceState(context.Background(), database, ci, nil, &r2.Client{}, jobs, JobState{}, SyncInstanceStateOpts{AgentVersionFetched: true})
+
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+	if job.Status != db.StatusQueued || job.StartTime != 0 {
+		t.Fatalf("after staging: status %q start_time %d, want queued with no start time", job.Status, job.StartTime)
 	}
 }

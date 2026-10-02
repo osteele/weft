@@ -220,13 +220,16 @@ printf 'ok' > "$dir/source-applied.txt"
 			t.Fatalf("ack = %+v, want accepted", ack)
 		}
 	}
+	// Sources applied for a grace job before its .started marker are staging,
+	// not setup: the setup timers of the reconciler and the on-instance
+	// supervisor both start at .started.
 	for i, phase := range phases {
-		if phase != "setup:99" {
-			t.Fatalf("phase[%d] = %q, want setup:99 in %v", i, phase, phases)
+		if phase != "staging:99" {
+			t.Fatalf("phase[%d] = %q, want staging:99 in %v", i, phase, phases)
 		}
 	}
 	if len(phases) == 0 {
-		t.Fatal("phases is empty, want setup attribution")
+		t.Fatal("phases is empty, want staging attribution")
 	}
 }
 
@@ -914,5 +917,77 @@ func TestApplySourceUpdateRejectsUpdateToSiblingMountOfRunningJob(t *testing.T) 
 	}
 	if string(got) != "second\n" {
 		t.Fatalf("lib.py = %q, want updated tree after release", got)
+	}
+}
+
+// An accepted grace extension rewrites the published authorized end: the
+// sidecar's Lifetime rule must move with the extension instead of firing at
+// the static launch bound.
+func TestApplyGraceExtendRequestsPublishesAuthorizedEnd(t *testing.T) {
+	instanceID := int64(77)
+	prefix := controlplane.GraceExtendPrefix(instanceID)
+
+	endPath := filepath.Join(t.TempDir(), supervisorAuthorizedEndMarker)
+	prevPath := supervisorAuthorizedEndPath
+	t.Cleanup(func() { supervisorAuthorizedEndPath = prevPath })
+	supervisorAuthorizedEndPath = endPath
+
+	prevList, prevGet, prevPut, prevDelete := graceR2List, graceR2Get, graceR2Put, graceR2Delete
+	t.Cleanup(func() { graceR2List, graceR2Get, graceR2Put, graceR2Delete = prevList, prevGet, prevPut, prevDelete })
+	graceR2List = func(_ string, gotPrefix string) ([]string, error) {
+		if gotPrefix != prefix {
+			t.Fatalf("prefix = %q, want %q", gotPrefix, prefix)
+		}
+		return []string{"req-a.json"}, nil
+	}
+	graceR2Get = func(_ string, _ string) (string, error) { return "2h", nil }
+	graceR2Put = func(_ string, _ string, _ string) error { return nil }
+	graceR2Delete = func(_ string, _ string) error { return nil }
+
+	before := time.Now()
+	deadline, err := applyGraceExtendRequests("test-bucket", instanceID, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	published, _ := readSupervisorAuthorizedEnd(endPath)
+	if published.IsZero() {
+		t.Fatal("accepted extension did not publish an authorized end")
+	}
+	if published.Unix() != deadline.Unix() {
+		t.Fatalf("published end = %s, want the extended deadline %s", published, deadline)
+	}
+	if !deadline.After(before.Add(2*time.Hour - time.Minute)) {
+		t.Fatalf("deadline = %s, want now + the requested 2h", deadline)
+	}
+}
+
+// An invalid extension is not accepted and moves nothing: no rewrite, no
+// published end.
+func TestApplyGraceExtendRequestsInvalidDurationPublishesNothing(t *testing.T) {
+	instanceID := int64(78)
+
+	endPath := filepath.Join(t.TempDir(), supervisorAuthorizedEndMarker)
+	prevPath := supervisorAuthorizedEndPath
+	t.Cleanup(func() { supervisorAuthorizedEndPath = prevPath })
+	supervisorAuthorizedEndPath = endPath
+
+	prevList, prevGet, prevPut, prevDelete := graceR2List, graceR2Get, graceR2Put, graceR2Delete
+	t.Cleanup(func() { graceR2List, graceR2Get, graceR2Put, graceR2Delete = prevList, prevGet, prevPut, prevDelete })
+	graceR2List = func(_ string, _ string) ([]string, error) { return []string{"req-bad.json"}, nil }
+	graceR2Get = func(_ string, _ string) (string, error) { return "soon", nil }
+	graceR2Put = func(_ string, _ string, _ string) error { return nil }
+	graceR2Delete = func(_ string, _ string) error { return nil }
+
+	deadline := time.Now().Add(15 * time.Minute)
+	got, err := applyGraceExtendRequests("test-bucket", instanceID, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Equal(deadline) {
+		t.Fatalf("deadline = %s, want unchanged %s", got, deadline)
+	}
+	if published, _ := readSupervisorAuthorizedEnd(endPath); !published.IsZero() {
+		t.Fatalf("rejected extension published an authorized end: %s", published)
 	}
 }

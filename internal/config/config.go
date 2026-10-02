@@ -1199,6 +1199,31 @@ func (c *Config) CloudCreateOpts(provider cloud.Provider) (cloud.CreateOpts, err
 	}
 }
 
+// ProviderMaxRuntime parses the provider's max_runtime auto-kill threshold
+// (e.g. "4h"). An empty setting returns 0 (no bound). A malformed value is a
+// config error, not a silent ignore.
+func (c *Config) ProviderMaxRuntime(provider cloud.Provider) (time.Duration, error) {
+	if c == nil {
+		return 0, nil
+	}
+	raw := ""
+	switch provider {
+	case cloud.ProviderVastai:
+		raw = c.Vastai.MaxRuntime
+	case cloud.ProviderRunpod:
+		raw = c.Runpod.MaxRuntime
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s.max_runtime %q: %w", provider, raw, err)
+	}
+	return d, nil
+}
+
 // RunpodCloudType returns the normalized RunPod cloud type for searches and
 // pod creation. Empty config defaults to community.
 func (c *Config) RunpodCloudType() (string, error) {

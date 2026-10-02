@@ -402,8 +402,15 @@ func SyncInstanceState(
 						slog.Warn("failed to refresh phase job", "component", "sync", "job_id", phaseJobID, "error", err)
 					}
 				}
+				// staging:<job> precedes the job's .started marker. It must not
+				// move the job's status or stamp its start time: the
+				// reconciler's setup clock starts at .started, and a start
+				// time stamped here was never replaced by the marker's.
+				staging := verb == PhaseStaging
 				if j != nil {
-					if verb == PhaseSetup || verb == PhaseGPUWarmup {
+					if staging {
+						// Adoption and re-linking below still apply.
+					} else if verb == PhaseSetup || verb == PhaseGPUWarmup {
 						if j.Status == db.StatusQueued || j.Status == db.StatusPendingPlacement {
 							if err := db.MarkQueuedJobStarting(database, phaseJobID); err != nil {
 								slog.Warn("failed to mark job starting from R2 phase", "component", "sync", "job_id", phaseJobID, "error", err)
@@ -425,7 +432,9 @@ func SyncInstanceState(
 							slog.Warn("failed to re-associate job with launch", "component", "sync", "job_id", phaseJobID, "launch_id", instanceID, "error", err)
 						}
 					}
-					jobState.HasStartedJob = true
+					if !staging {
+						jobState.HasStartedJob = true
+					}
 				}
 			}
 		}
@@ -554,7 +563,7 @@ func SyncInstanceState(
 
 func phaseAdoptsMoveTarget(verb string) bool {
 	switch verb {
-	case PhaseSetup, PhaseGPUWarmup, PhaseRunning, PhaseUploading, PhaseUploadingResults, PhaseFinalizing:
+	case PhaseStaging, PhaseSetup, PhaseGPUWarmup, PhaseRunning, PhaseUploading, PhaseUploadingResults, PhaseFinalizing:
 		return true
 	default:
 		return false

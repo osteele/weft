@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/instanceintent"
@@ -37,6 +38,15 @@ type graceWaitConfig struct {
 	SelfDestructCmd     string
 	LogDir              string
 	SkipWorkdirDeletion bool
+	// OnPhase records a phase transition on every surface the supervisor
+	// reads, not just R2. runInstance passes its onPhase closure so grace
+	// phases reach the local phase file the heartbeat sidecar polls (and
+	// force a fresh heartbeat). Nil falls back to writing the phase file
+	// under LogDir directly, so the standalone grace-wait subcommand also
+	// keeps the sidecar's file current: without this, a rental entering
+	// grace with a stall phase (staging:<job>, setup:<job>) still on disk
+	// would be destroyed by the sidecar's PhaseStall rule mid-grace.
+	OnPhase func(string)
 }
 
 // parseGraceWaitArgs parses CLI args into a graceWaitConfig for the grace-wait subcommand.
@@ -84,6 +94,10 @@ func graceWait(args []string) {
 	graceWaitLoop(parseGraceWaitArgs(args))
 }
 
+// graceWaitPollInterval is the grace-wait loop's R2 poll cadence. A var (not
+// a const) so tests can shorten it without sleeping real seconds.
+var graceWaitPollInterval = 10 * time.Second
+
 // graceWaitLoop polls R2 for control messages and keeps the instance alive for resubmission.
 func graceWaitLoop(cfg graceWaitConfig) {
 	instanceID := cfg.InstanceID
@@ -104,10 +118,24 @@ func graceWaitLoop(cfg graceWaitConfig) {
 	oplog.Log(oplog.OpAgentStart, oplog.WithDetailf("grace-wait instance=%s", instanceID))
 
 	deadline := time.Now().Add(cfg.Timeout)
+	// The grace deadline is now the agent's own authorized end: publish it
+	// so the sidecar's Lifetime rule measures against it, not the static
+	// launch bound.
+	writeSupervisorAuthorizedEnd(deadline)
 	prefix := controlplane.GracePrefix(instanceIDInt)
 	phaseKey := controlplane.InstancePhase(instanceIDInt)
 
-	recordPhase(r2Bucket, phaseKey, "grace", 0, nil)
+	// Every phase this loop records must reach the local phase file the
+	// sidecar reads, not just R2. Default to writing the file under LogDir
+	// so the standalone subcommand path is covered too.
+	setPhase := cfg.OnPhase
+	if setPhase == nil {
+		phaseFile := filepath.Join(logDir, "instance-phase.txt")
+		setPhase = func(phase string) { writeLocalPhaseFile(phaseFile, phase) }
+	}
+	cfg.OnPhase = setPhase
+
+	recordPhase(r2Bucket, phaseKey, "grace", 0, setPhase)
 
 	// Write initial status
 	writeGraceStatus(r2Bucket, prefix, graceStatus{
@@ -116,10 +144,9 @@ func graceWaitLoop(cfg graceWaitConfig) {
 	})
 
 	fmt.Printf("Grace period started. Deadline: %s\n", deadline.Format(time.RFC3339))
-	fmt.Printf("Polling R2 at %s/ every 10s\n", prefix)
+	fmt.Printf("Polling R2 at %s/ every %s\n", prefix, graceWaitPollInterval)
 
-	pollInterval := 10 * time.Second
-	ticker := time.NewTicker(pollInterval)
+	ticker := time.NewTicker(graceWaitPollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -130,7 +157,8 @@ func graceWaitLoop(cfg graceWaitConfig) {
 			fmt.Println("Grace period expired. Self-destructing.")
 			uploadOpslog(r2Bucket, instanceIDInt, logDir)
 			selfDestruct(selfDestructOpts{
-				Bucket: r2Bucket, InstanceID: instanceID, SelfDestructCmd: selfDestructCmd,
+				OnPhase: setPhase,
+				Bucket:  r2Bucket, InstanceID: instanceID, SelfDestructCmd: selfDestructCmd,
 				TerminalStatus: db.LaunchStatusFailed, TerminationReason: db.TerminationReasonJobFailure,
 				Phase: "destroying", CompletionManifest: collectCompletionManifest(logDir, nil),
 			})
@@ -145,7 +173,8 @@ func graceWaitLoop(cfg graceWaitConfig) {
 			fmt.Println("Release signal received. Self-destructing.")
 			uploadOpslog(r2Bucket, instanceIDInt, logDir)
 			selfDestruct(selfDestructOpts{
-				Bucket: r2Bucket, InstanceID: instanceID, SelfDestructCmd: selfDestructCmd,
+				OnPhase: setPhase,
+				Bucket:  r2Bucket, InstanceID: instanceID, SelfDestructCmd: selfDestructCmd,
 				TerminalStatus: db.LaunchStatusFailed, TerminationReason: db.TerminationReasonJobFailure,
 				Phase: "destroying", CompletionManifest: collectCompletionManifest(logDir, nil),
 			})
@@ -166,9 +195,16 @@ func graceWaitLoop(cfg graceWaitConfig) {
 		}
 
 		// Check for resubmitted jobs.
+		sourcePhaseWritten := false
 		jobs, err := drainGraceJobRequests(r2Bucket, instanceIDInt, func(phase string) {
-			recordPhase(r2Bucket, phaseKey, phase, currentJobIDFromPhase(phase), nil)
+			sourcePhaseWritten = true
+			recordPhase(r2Bucket, phaseKey, phase, currentJobIDFromPhase(phase), setPhase)
 		})
+		// A rejected source update can leave staging:<job> on disk even
+		// though no job will run. Restore grace before the next poll.
+		if sourcePhaseWritten && (err != nil || len(jobs) == 0) {
+			recordPhase(r2Bucket, phaseKey, "grace", 0, setPhase)
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "poll grace jobs: %v\n", err)
 			continue
@@ -190,24 +226,20 @@ func graceWaitLoop(cfg graceWaitConfig) {
 		// finishes (and leaves grace_deadline < grace_started_at on
 		// the sync side once the next grace entry refreshes
 		// grace_started_at against a stale R2 deadline).
-		jobStart := time.Now()
-		seqResult := runJobSequence(jobs, jobSequenceConfig{
-			R2Bucket:            r2Bucket,
-			InstanceID:          instanceIDInt,
-			PhaseKey:            phaseKey,
-			LogDir:              logDir,
-			StartTime:           jobStart,
-			SkipWorkdirDeletion: cfg.SkipWorkdirDeletion,
-		})
+		var seqResult jobSequenceResult
+		seqResult, deadline = runGraceResubmission(cfg, instanceIDInt, phaseKey, deadline, jobs)
 		failedJobs := seqResult.FailedJobs
-		deadline = extendGraceDeadlineForJobs(deadline, jobStart, time.Now())
+		// The pushed deadline is the authorized end again: publish it so
+		// the sidecar's Lifetime bound tracks the agent's own commitment.
+		writeSupervisorAuthorizedEnd(deadline)
 
 		if len(failedJobs) == 0 {
 			// All jobs succeeded — self-destruct
 			fmt.Println("All resubmitted jobs succeeded. Self-destructing.")
 			uploadOpslog(r2Bucket, instanceIDInt, logDir)
 			selfDestruct(selfDestructOpts{
-				Bucket: r2Bucket, InstanceID: instanceID, SelfDestructCmd: selfDestructCmd,
+				OnPhase: setPhase,
+				Bucket:  r2Bucket, InstanceID: instanceID, SelfDestructCmd: selfDestructCmd,
 				TerminalStatus: db.LaunchStatusCompleted, TerminationReason: db.TerminationReasonCompleted,
 				Phase: "destroying", CompletionManifest: seqResult.CompletionManifest,
 			})
@@ -224,7 +256,7 @@ func graceWaitLoop(cfg graceWaitConfig) {
 			Deadline:   deadline.Format(time.RFC3339),
 			FailedJobs: failedJobs,
 		})
-		recordPhase(r2Bucket, phaseKey, "grace", 0, nil)
+		recordPhase(r2Bucket, phaseKey, "grace", 0, setPhase)
 	}
 }
 
@@ -247,6 +279,53 @@ func extendGraceDeadlineForJobs(deadline, jobStart, jobEnd time.Time) time.Time 
 		return deadline
 	}
 	return deadline.Add(jobEnd.Sub(jobStart))
+}
+
+// runJobSequenceForGrace is the job runner for resubmitted jobs. A var so
+// tests can stand in for the real sequence.
+var runJobSequenceForGrace = runJobSequence
+
+// runGraceResubmission publishes an authorized end covering the resubmitted
+// jobs, runs them, and returns the result with the grace deadline pushed
+// forward by the time they ran. The publish must precede the run: the
+// sidecar's Lifetime rule reads the published end on every tick, and
+// resubmitted jobs run with no MaxTime — legitimately past the static
+// launch bound the published end starts at.
+func runGraceResubmission(cfg graceWaitConfig, instanceID int64, phaseKey string, deadline time.Time, jobs []cloud.AgentJob) (jobSequenceResult, time.Time) {
+	if budget, bounded := graceResubmitWallBudget(jobs); bounded {
+		writeSupervisorAuthorizedEnd(deadline.Add(budget))
+	} else {
+		writeSupervisorUnboundedEnd()
+	}
+	jobStart := time.Now()
+	seqResult := runJobSequenceForGrace(jobs, jobSequenceConfig{
+		R2Bucket:            cfg.R2Bucket,
+		InstanceID:          instanceID,
+		PhaseKey:            phaseKey,
+		LogDir:              cfg.LogDir,
+		StartTime:           jobStart,
+		SkipWorkdirDeletion: cfg.SkipWorkdirDeletion,
+		// Job phases recorded during the resubmission must reach the local
+		// phase file too; graceWaitLoop resolves cfg.OnPhase before calling.
+		OnPhase: cfg.OnPhase,
+	})
+	return seqResult, extendGraceDeadlineForJobs(deadline, jobStart, time.Now())
+}
+
+// graceResubmitWallBudget is how far past the grace deadline the resubmitted
+// jobs may legitimately keep the rental alive: their declared wall times,
+// which the runner enforces per job, run sequentially. bounded is false when
+// any job declares no wall time: the agent runs such jobs with no time cap,
+// so the rental has no authorized end until they finish, and the stall and
+// liveness watchdogs are what bound them.
+func graceResubmitWallBudget(jobs []cloud.AgentJob) (total time.Duration, bounded bool) {
+	for _, job := range jobs {
+		if job.WallTimeSeconds <= 0 {
+			return 0, false
+		}
+		total += time.Duration(job.WallTimeSeconds) * time.Second
+	}
+	return total, true
 }
 
 func uploadJobResults(bucket string, jobID, runID int64, logDir string) runner.UploadSummary {
@@ -282,6 +361,7 @@ func uploadJobResults(bucket string, jobID, runID int64, logDir string) runner.U
 var uploadJobResultsForAgent = uploadJobResults
 
 type selfDestructOpts struct {
+	OnPhase            func(string)
 	Bucket             string
 	InstanceID         string
 	SelfDestructCmd    string
@@ -312,7 +392,7 @@ func selfDestruct(opts selfDestructOpts) {
 		}
 	}
 	r2Put(opts.Bucket, controlplane.CampaignComplete(instanceIDInt), completionPayload)
-	recordPhase(opts.Bucket, phaseKey, "destroying", opts.JobID, nil)
+	recordPhase(opts.Bucket, phaseKey, "destroying", opts.JobID, opts.OnPhase)
 	writeTerminationIntent(opts.Bucket, instanceIDInt, *marker)
 
 	// Clean up grace keys
@@ -333,8 +413,24 @@ func writeTerminationIntent(bucket string, instanceID int64, marker instanceinte
 	}
 }
 
+// writeSelfDestructMarker stamps the fixed marker path just before the
+// destroy command runs. Best-effort: a missing marker only means the sidecar
+// may later write its own intent, which is correct when the agent never
+// self-destructed. The marker lives beside the /var/run/weft-agent-started
+// sentinel, not in the log dir, because cleanLogDir wipes the log dir
+// between jobs: a destroy that failed and outlived a job boundary must still
+// suppress the sidecar's own termination intent.
+func writeSelfDestructMarker() {
+	path := selfDestructMarkerPath()
+	content := fmt.Sprintf("%d\n", time.Now().Unix())
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write self-destruct marker: %v\n", err)
+	}
+}
+
 func executeSelfDestruct(bucket string, instanceID int64, selfDestructCmd string, marker *instanceintent.Marker) {
 	fmt.Printf("Executing self-destruct: %s\n", selfDestructCmd)
+	writeSelfDestructMarker()
 	if marker != nil && marker.DestroyStartedAtUnix == 0 {
 		marker.State = instanceintent.StateDestroying
 		marker.DestroyStartedAtUnix = time.Now().Unix()

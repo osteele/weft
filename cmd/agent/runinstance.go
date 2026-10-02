@@ -162,12 +162,29 @@ func runInstance(args []string) {
 	// docker stop because it lives on the instance disk.
 	resumed := false
 	const resumeSentinel = "/var/run/weft-agent-started"
-	if _, err := os.Stat(resumeSentinel); err == nil {
+	// firstStart is the rental's first agent start: the sentinel's time when
+	// this is a restart, so the supervisor's Lifetime bound survives a
+	// container pause (campaign-lifecycle.allium § RentalSelfSupervision).
+	// It is also the anchor for the agent's own MaxTime budget, so a resumed
+	// agent and the supervisor agree on how much budget is left.
+	firstStart := startTime
+	if data, err := os.ReadFile(resumeSentinel); err == nil {
 		resumed = true
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(string(data))); err == nil {
+			firstStart = t
+		}
 	} else {
 		_ = os.MkdirAll(filepath.Dir(resumeSentinel), 0o755)
 		_ = os.WriteFile(resumeSentinel, []byte(startTime.UTC().Format(time.RFC3339)), 0o644)
 	}
+
+	// Publish the authorized end the sidecar's Lifetime rule measures
+	// against, before the sidecar starts below (resetSupervisorAuthorizedEnd
+	// documents why the reset is unconditional).
+	resetSupervisorAuthorizedEnd(firstStart, maxTime, gracePeriod)
+	// A progress time left by a previous container predates this one's
+	// sidecar; the reporter must not publish it before the sidecar's first tick.
+	_ = os.Remove(supervisorProgressAtPath())
 
 	// Upload agent startup timestamp to R2 for boot timing analysis
 	fatalAgentGo("agent-startup-upload", func() {
@@ -177,8 +194,22 @@ func runInstance(args []string) {
 
 	// Start heartbeat reporter (writes host metrics to R2 every 30s, plus
 	// an immediate first heartbeat and one on every phase transition).
-	stopHeartbeatSidecar := startHeartbeatSidecarProcess(r2Bucket, instanceIDInt, diskPath, phaseFile, fatalFile)
+	// The supervisor settings ride the sidecar's environment as JSON (like
+	// the self-destruct command), not a file in the log dir: cleanLogDir
+	// wipes the log dir between jobs, and a sidecar started afterwards must
+	// still see the launch's settings.
+	stopHeartbeatSidecar := startHeartbeatSidecarProcess(r2Bucket, instanceIDInt, diskPath, phaseFile, fatalFile, manifest.Supervisor, manifest.SelfDestructCmd, firstStart)
 	defer stopHeartbeatSidecar()
+
+	// Signal readiness to the bootstrap shell's ready deadline (ADR 0029).
+	// A failed write is logged rather than fatal, but it is not harmless:
+	// without the file the bootstrap deadline destroys this rental as one
+	// whose agent never became ready.
+	if err := os.MkdirAll(filepath.Dir(cloud.AgentReadyFile), 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "prepare agent ready file dir: %v\n", err)
+	} else if err := os.WriteFile(cloud.AgentReadyFile, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write agent ready file: %v\n", err)
+	}
 	publication := &publicationState{}
 	forceHeartbeat, stopHeartbeat := startHeartbeatReporter(r2Bucket, instanceIDInt, diskPath, currentPhase.Get, publication)
 	defer stopHeartbeat()
@@ -239,13 +270,15 @@ func runInstance(args []string) {
 					continue
 				}
 				_ = runJobSequence(newJobs, jobSequenceConfig{
-					R2Bucket:                 r2Bucket,
-					InstanceID:               instanceIDInt,
-					PhaseKey:                 phaseKey,
-					LogDir:                   logDir,
-					DiskPath:                 diskPath,
+					R2Bucket:   r2Bucket,
+					InstanceID: instanceIDInt,
+					PhaseKey:   phaseKey,
+					LogDir:     logDir,
+					DiskPath:   diskPath,
+					// Budget anchored at firstStart, not this restart: see
+					// the sequenceCfg comment below.
 					MaxTime:                  maxTime,
-					StartTime:                startTime,
+					StartTime:                firstStart,
 					OnPhase:                  onPhase,
 					SkipWorkdirDeletion:      manifest.SkipWorkdirDeletion || skipWorkdirDeletion,
 					GPUWarmup:                manifest.GPUWarmup,
@@ -260,6 +293,12 @@ func runInstance(args []string) {
 		}
 	}
 
+	// The MaxTime budget is anchored at firstStart, not this restart: after
+	// a container pause/resume the agent restarts with a fresh startTime,
+	// but its authorized budget was fixed at firstStart — the same anchor
+	// the published authorized end uses — so a resumed agent stops taking
+	// work when the budget the supervisor sees is spent, not a full MaxTime
+	// later.
 	sequenceCfg := jobSequenceConfig{
 		R2Bucket:                 r2Bucket,
 		InstanceID:               instanceIDInt,
@@ -267,7 +306,7 @@ func runInstance(args []string) {
 		LogDir:                   logDir,
 		DiskPath:                 diskPath,
 		MaxTime:                  maxTime,
-		StartTime:                startTime,
+		StartTime:                firstStart,
 		OnPhase:                  onPhase,
 		SkipWorkdirDeletion:      manifest.SkipWorkdirDeletion || skipWorkdirDeletion,
 		GPUWarmup:                manifest.GPUWarmup,
@@ -295,6 +334,11 @@ func runInstance(args []string) {
 				SelfDestructCmd:     manifest.SelfDestructCmd,
 				LogDir:              logDir,
 				SkipWorkdirDeletion: manifest.SkipWorkdirDeletion || skipWorkdirDeletion,
+				// Grace phases must reach the local phase file the
+				// sidecar reads; without this the sidecar keeps measuring
+				// the failed job's last stall phase and PhaseStall can
+				// destroy the rental mid-grace.
+				OnPhase: onPhase,
 			})
 			return
 		}
@@ -303,9 +347,12 @@ func runInstance(args []string) {
 				InstanceID: instanceIDInt,
 				R2Bucket:   r2Bucket,
 				PhaseKey:   phaseKey,
-				MaxTime:    maxTime,
-				StartTime:  startTime,
-				OnPhase:    onPhase,
+				// Same anchor as the job budget above: the handoff hold is
+				// capped at firstStart + MaxTime, the budget the
+				// supervisor's published bound agrees with.
+				MaxTime:   maxTime,
+				StartTime: firstStart,
+				OnPhase:   onPhase,
 			})
 			if len(jobs) > 0 {
 				continue
@@ -313,7 +360,8 @@ func runInstance(args []string) {
 		}
 		terminalStatus, terminationReason := terminalOutcomeForSequence(seqResult)
 		selfDestruct(selfDestructOpts{
-			Bucket: r2Bucket, InstanceID: instanceID, SelfDestructCmd: manifest.SelfDestructCmd,
+			OnPhase: onPhase,
+			Bucket:  r2Bucket, InstanceID: instanceID, SelfDestructCmd: manifest.SelfDestructCmd,
 			TerminalStatus: terminalStatus, TerminationReason: terminationReason,
 			Phase: currentPhase.Get(), CompletionManifest: seqResult.CompletionManifest,
 		})
@@ -1064,6 +1112,7 @@ func startHeartbeatReporter(r2Bucket string, instanceID int64, diskPath string, 
 	heartbeatKey := r2keys.InstanceHeartbeat(instanceID)
 	emit := func() {
 		sample := collectHeartbeatWithPublication(getPhase(), diskPath, publication)
+		sample.ProgressAt = readSupervisorProgressAt()
 		data, err := json.Marshal(sample)
 		if err != nil {
 			return

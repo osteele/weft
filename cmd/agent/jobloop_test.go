@@ -870,6 +870,116 @@ func TestRunJobSequenceSourceRecoveryFailurePreventsCommand(t *testing.T) {
 	}
 }
 
+// TestRunJobSequenceSourceRecoveryFailureReportsStagingPhase asserts the
+// staging:<job> phase is reported before source recovery runs, so a recovery
+// failure for job N≥2 still leaves the pre-command phase named (ADRs
+// PreCommandStall / RentalSelfSupervision: source recovery and artifact
+// staging must not run under the previous job's phase), and that the
+// abandoned job leaves a non-stall phase behind for the on-instance
+// supervisor, which bounds staging:<job> as a stall phase.
+func TestRunJobSequenceSourceRecoveryFailureReportsStagingPhase(t *testing.T) {
+	objectDir := t.TempDir()
+	installFakeRcloneForSourceTarballs(t, objectDir)
+	resetSourceUpdateState(t)
+
+	workDir := filepath.Join(t.TempDir(), "workspace", "project")
+	sourceKey := "sources/source.tar.gz"
+	writeTestTarGz(t, sourceCachePath(sourceKey), map[string]string{"main.py": "print('ok')\n"})
+	missingHash := contentSHA256("missing job blob")
+	missingKey := "assets/" + missingHash
+	sources.recordWithBlobs(workDir, sourceKey, []controlplane.SourceBlob{{
+		R2Key: missingKey, RelPath: "data/job.bin", SHA256: missingHash,
+	}})
+
+	prevList := graceR2List
+	prevPut := r2PutForAgent
+	t.Cleanup(func() {
+		graceR2List = prevList
+		r2PutForAgent = prevPut
+	})
+	graceR2List = func(_ string, _ string) ([]string, error) { return nil, nil }
+	r2PutForAgent = func(_, _, _ string) error { return nil }
+
+	job := cloud.AgentJob{
+		ID: 83, RunID: 830, Dir: workDir,
+		Command:      "true",
+		SourceMounts: []cloud.SourceMount{{RemoteDir: workDir, R2Key: sourceKey}},
+	}
+	var phases []string
+	result := runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+		R2Bucket: "",
+		LogDir:   t.TempDir(), StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+		OnPhase: func(phase string) { phases = append(phases, phase) },
+	})
+	if !result.AnyFailed || !result.AnyInfraFailed || result.StartedJobCount != 0 {
+		t.Fatalf("job sequence result = %+v, want source recovery failure before start", result)
+	}
+	if !slices.Contains(phases, "staging:83") {
+		t.Fatalf("phases = %v, want staging:83 reported before source recovery", phases)
+	}
+	if slices.Contains(phases, "setup:83") {
+		t.Fatalf("phases = %v, want no setup:83 before the .started marker", phases)
+	}
+	stagingIdx := slices.Index(phases, "staging:83")
+	if !slices.Contains(phases[stagingIdx+1:], "ready_for_next_job") || phases[len(phases)-1] != "ready_for_next_job" {
+		t.Fatalf("phases = %v, want ready_for_next_job left after the abandoned job", phases)
+	}
+}
+
+// A cloud artifact staging failure abandons the job before its command
+// runs. The sequence must leave a non-stall phase behind: staging:<job> is
+// a stall phase for the on-instance supervisor, and without the recovery
+// write a following grace period (or the next sequence) would inherit it
+// and eventually be destroyed by PhaseStall.
+func TestRunJobSequenceStagingFailureLeavesNonStallPhase(t *testing.T) {
+	resetSourceUpdateState(t)
+	prevList := graceR2List
+	prevPut := r2PutForAgent
+	prevCopy := copyCloudNeedFromR2Func
+	t.Cleanup(func() {
+		graceR2List = prevList
+		r2PutForAgent = prevPut
+		copyCloudNeedFromR2Func = prevCopy
+	})
+	graceR2List = func(_ string, _ string) ([]string, error) { return nil, nil }
+	r2PutForAgent = func(_, _, _ string) error { return nil }
+	t.Setenv("HOME", t.TempDir())
+	copyCloudNeedFromR2Func = func(_, _, _ string) error {
+		return errors.New("r2: object not found")
+	}
+
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "main.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sources.recordWithBlobs(workDir, "sources/staging-fail.tar.gz", nil)
+	job := cloud.AgentJob{
+		ID: 85, RunID: 850, Dir: workDir, Command: "true",
+		CloudNeeds: []cloud.CloudNeed{{
+			Spec: "output/model.pt:85", Path: "output/model.pt",
+			R2Key: "jobs/85/runs/850/artifacts/files/output/model.pt",
+		}},
+	}
+	var phases []string
+	result := runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+		LogDir: t.TempDir(), StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+		OnPhase: func(phase string) { phases = append(phases, phase) },
+	})
+	if !result.AnyFailed || result.StartedJobCount != 0 {
+		t.Fatalf("job sequence result = %+v, want staging failure before start", result)
+	}
+	if !slices.Contains(phases, "staging:85") {
+		t.Fatalf("phases = %v, want staging:85 reported before staging", phases)
+	}
+	if slices.Contains(phases, "setup:85") {
+		t.Fatalf("phases = %v, want no setup:85 before the .started marker", phases)
+	}
+	stagingIdx := slices.Index(phases, "staging:85")
+	if !slices.Contains(phases[stagingIdx+1:], "ready_for_next_job") || phases[len(phases)-1] != "ready_for_next_job" {
+		t.Fatalf("phases = %v, want ready_for_next_job left after the abandoned job", phases)
+	}
+}
+
 func TestRunSetupPrewarmExplicitHFFailureRemainsFatal(t *testing.T) {
 	restore := stubPrewarmRunner(t, func(script string, jobID int64, workDir string, env []string, paths runner.JobPaths, timeout time.Duration) (runner.ExitInfo, error) {
 		return runner.ExitInfo{ExitCode: 1}, errors.New("download failed")
@@ -1372,6 +1482,9 @@ func TestSingleJobConfigForAgentJob_JobWatchdogOverride(t *testing.T) {
 // The heartbeat must name a started job as pre-command from its .started
 // marker onward, so the controller's pre-command stall rule can see an agent
 // that wedges in input prewarm before the runner reports setup (wb186).
+// Specified phase order per job: staging:<job> (before source recovery and
+// artifact staging), then setup:<job> immediately after the .started
+// marker, so the setup clocks of both adjudicators start at .started.
 func TestRunJobSequenceReportsSetupPhaseBeforePrewarm(t *testing.T) {
 	resetSourceUpdateState(t)
 	prevList := graceR2List
@@ -1381,7 +1494,13 @@ func TestRunJobSequenceReportsSetupPhaseBeforePrewarm(t *testing.T) {
 		r2PutForAgent = prevPut
 	})
 	graceR2List = func(_ string, _ string) ([]string, error) { return nil, nil }
-	r2PutForAgent = func(_, _, _ string) error { return nil }
+	var events []string
+	r2PutForAgent = func(_, key, _ string) error {
+		if key == r2keys.JobAttemptStarted(84, 840) {
+			events = append(events, ".started")
+		}
+		return nil
+	}
 
 	var phasesAtPrewarm []string
 	var phases []string
@@ -1399,12 +1518,22 @@ func TestRunJobSequenceReportsSetupPhaseBeforePrewarm(t *testing.T) {
 	job := cloud.AgentJob{ID: 84, RunID: 840, Dir: workDir, Command: "true", Inputs: []string{"hf:org/model"}}
 	runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
 		LogDir: t.TempDir(), StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
-		OnPhase: func(phase string) { phases = append(phases, phase) },
+		OnPhase: func(phase string) {
+			phases = append(phases, phase)
+			events = append(events, phase)
+		},
 	})
 	if phasesAtPrewarm == nil {
 		t.Fatal("prewarm never ran")
 	}
 	if !slices.Contains(phasesAtPrewarm, "setup:84") {
 		t.Fatalf("phases before prewarm = %v, want setup:84", phasesAtPrewarm)
+	}
+	if !slices.Contains(phasesAtPrewarm, "staging:84") {
+		t.Fatalf("phases before prewarm = %v, want staging:84", phasesAtPrewarm)
+	}
+	staging, started, setup := slices.Index(events, "staging:84"), slices.Index(events, ".started"), slices.Index(events, "setup:84")
+	if staging < 0 || started < 0 || setup < 0 || !(staging < started && started < setup) {
+		t.Fatalf("events = %v, want staging:84 → .started → setup:84", events)
 	}
 }

@@ -91,7 +91,7 @@ func singleJobID(jobs []cloud.AgentJob) int64 {
 
 func sourceUpdatePhase(jobID int64, fallback string) string {
 	if jobID > 0 {
-		return fmt.Sprintf("setup:%d", jobID)
+		return fmt.Sprintf("staging:%d", jobID)
 	}
 	return fallback
 }
@@ -139,6 +139,7 @@ func applyGraceExtendRequests(bucket string, instanceID int64, deadline time.Tim
 	if err != nil {
 		return deadline, err
 	}
+	extended := false
 	for _, req := range requests {
 		dur, err := time.ParseDuration(strings.TrimSpace(req.Body))
 		if err != nil {
@@ -147,8 +148,15 @@ func applyGraceExtendRequests(bucket string, instanceID int64, deadline time.Tim
 			continue
 		}
 		deadline = time.Now().Add(dur)
+		extended = true
 		ackGraceRequest(bucket, instanceID, req.RequestID, controlplane.GraceCommandExtend, true, "received")
 		_ = graceR2Delete(bucket, req.Key)
+	}
+	if extended {
+		// The extended grace deadline is the agent's authorized end:
+		// publish it so the sidecar's Lifetime rule moves with the
+		// extension instead of firing at the static launch bound.
+		writeSupervisorAuthorizedEnd(deadline)
 	}
 	return deadline, nil
 }

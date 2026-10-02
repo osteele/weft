@@ -210,6 +210,7 @@ func TestInstancePhaseLabel(t *testing.T) {
 		want  string
 	}{
 		{"setup:42", "setup (job 42)"},
+		{"staging:42", "staging inputs (job 42)"},
 		{"gpu_warmup:42", "gpu warmup (job 42)"},
 		{"running:123", "running job 123"},
 		{"finalizing:7", "finalizing job 7"},
@@ -232,6 +233,7 @@ func TestIsActiveInstancePhase(t *testing.T) {
 		want  bool
 	}{
 		{"setup:42", true},
+		{"staging:42", false}, // staging must not count as post-start activity
 		{"gpu_warmup:42", true},
 		{"running:123", true},
 		{"finalizing:7", true},

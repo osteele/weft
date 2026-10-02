@@ -13,8 +13,10 @@ import (
 
 // HeartbeatSample is the JSON payload written to the instance heartbeat R2 key.
 type HeartbeatSample struct {
-	Ts             int64  `json:"ts"`
-	Phase          string `json:"phase"`
+	Ts    int64  `json:"ts"`
+	Phase string `json:"phase"`
+	// Non-nil even before the first byte change: presence identifies a measuring agent.
+	ProgressAt     *int64 `json:"progress_at,omitempty"`
 	GPUUtilPct     int    `json:"gpu_util_pct"`
 	GPUMemUsedMiB  int    `json:"gpu_mem_used_mib"`
 	GPUMemTotalMiB int    `json:"gpu_mem_total_mib"`

@@ -2610,23 +2610,33 @@ rule PreCommandStall {
     requires: AgentReportsPreCommand(instance)
     requires: PreCommandSince(instance) != null
 
-    ensures: StallWarningShown(instance)
+    -- legacy: ensures (warn): StallWarningShown(instance)
+    -- legacy: ensures (terminate, only with progress evidence):
+    --   instance.status = failed, termination_reason = phase_stall,
+    --   jobs reset to queued with attempt outcome orphaned
 
     -- legacy annotation: @guidance
-        -- DISPLAY-ONLY. A fresh heartbeat in a pre-command phase shows the
-        -- command has not started; it does not show the agent is stuck,
-        -- because HF input prewarm runs in this window. A job declaring
+        -- Elapsed time in a pre-command phase is not evidence of a stall.
+        -- A fresh heartbeat in that phase shows the command has not
+        -- started; it does not show the agent is stuck, because HF input
+        -- prewarm and environment setup run in this window. A job declaring
         -- several large models (wj9762: six, including gpt2-xl whose repo
         -- holds ~32 GB across five weight formats) downloads for longer
-        -- than the setup threshold while healthy, and the terminating form
-        -- of this rule destroyed it three times at ~47m. Termination needs
-        -- evidence of no progress (download bytes not growing), not elapsed
-        -- time alone. Until then the warning surfaces the condition and the
-        -- agent's own prewarm bounds (per-attempt timeout, 10m stall, three
-        -- attempts) end a genuinely hung download.
+        -- than the setup threshold while healthy; a time-only version of
+        -- this rule destroyed it three times at ~47m.
         --
-        -- A job's .started marker is written before input staging, HF
-        -- prewarm and environment setup, and it is what moves the job to
+        -- The evidence is HeartbeatSample.progress_at: the unix time at
+        -- which the agent's heartbeat sidecar last saw pre-command work
+        -- write bytes (RentalSelfSupervision § progress). The stall age is
+        -- now − max(PreCommandSince, progress_at). The rule warns at the
+        -- setup warn threshold and terminates at the setup terminate
+        -- threshold, both measured on that age. A heartbeat that does not
+        -- carry progress_at, or carries 0, is no evidence of a stall, and
+        -- the rule only warns for it, whatever the age.
+        --
+        -- A job's .started marker is written after source recovery and cloud
+        -- artifact staging, but before HF input prewarm and environment
+        -- setup, and it is what moves the job to
         -- running in the DB. From that marker on, has_started_job disarms
         -- BootstrapTimeout and IdleAfterReadyTimeout, phase reconciliation
         -- reports running:<job> and disarms SetupStall, and
@@ -2662,6 +2672,105 @@ rule PreCommandStall {
         -- Implementation: internal/campaign/instance_check.go
         -- §5c (agentReportsPreCommand); PreCommandSince is computed by
         -- preCommandSince in internal/campaign/sync_state.go.
+}
+
+rule RentalSelfSupervision {
+    when: EvaluateOnInstanceSupervisor(instance)
+    requires: not instance.manifest.supervisor.disabled
+
+    ensures: TerminationIntentWritten(instance)
+    ensures: ProviderDestroyRequestedFromInstance(instance)
+
+    -- legacy annotation: @guidance
+        -- ADR 0029. The rental bounds itself; the reconciler is not required
+        -- to be running. Four rules, each acting only on the instance's own
+        -- positive observations:
+        --
+        --   ReadyDeadline — the bootstrap shell starts a background timer
+        --     when it launches the agent. If the agent has not written its
+        --     ready file within the bootstrap terminate threshold, the shell
+        --     writes stage "failed:agent-not-ready" and destroys the
+        --     instance. A bootstrap ERR also destroys it after marking the
+        --     stage, since no agent will ever run. OnStart, which runs before
+        --     the instance knows its provider id, destroys it on
+        --     rclone-missing-exit using the provider's injected credentials.
+        --   AgentDead — the sidecar observes the agent process gone for
+        --     supervisor.agent_dead_grace_seconds.
+        --   PhaseStall — the agent's phase file holds "starting" longer than
+        --     supervisor.starting_seconds, one staging:<job> value longer
+        --     than supervisor.staging_seconds (zero defaults to 60 minutes;
+        --     source recovery and cloud
+        --     artifact staging before the job's .started marker; the
+        --     per-copy rclone timeouts bound individual copies, this is
+        --     the backstop for a hung staging step overall), or one
+        --     setup:<job> / gpu_warmup:<job> value longer than
+        --     supervisor.setup_stall_seconds. The setup clock starts at
+        --     the .started marker, the same anchor the reconciler's
+        --     pre-command rules measure from. Mirrors PreCommandStall.
+        --     For staging:, setup: and gpu_warmup: the stall age is
+        --     measured from the later of the phase change and the last
+        --     progress (below), never from the phase change alone.
+        --
+        --   progress — on every tick the sidecar sums the bytes under the
+        --     directories pre-command work writes to: the Hugging Face
+        --     cache roots (runner.HFDownloadProgressBytes, which resolves
+        --     the environment the download sees), the uv cache, the
+        --     setup-prewarm log directory, and the agent's log directory
+        --     less its operations log (agent-ops.jsonl), which the agent
+        --     writes whether or not job work advances — on wi8040 it gained
+        --     a failed-heartbeat entry every few minutes while the job loop
+        --     was wedged.
+        --     A change in the sum since the previous tick is progress; the
+        --     sidecar records its time and publishes it in every heartbeat
+        --     as progress_at (unix seconds). The clock starts at the
+        --     sidecar's own start, so a restarted sidecar never reports a
+        --     stall it has not measured. The agent's own heartbeat reporter
+        --     writes the same key and carries the sidecar's latest value
+        --     from a local file beside the supervisor markers, removed at
+        --     agent start so a previous container's value is never sent. A
+        --     sum it cannot compute is no change, never progress. Growth
+        --     anywhere in those trees counts: the rule needs evidence of no
+        --     work, so a false "progress" only delays a kill, while a false
+        --     "no progress" destroys live work.
+        --   Lifetime — the agent publishes its authorized end time (unix
+        --     seconds, initially the launch's MaxTime plus grace period) to
+        --     a marker beside the other supervisor markers, and rewrites it
+        --     whenever its authorized end moves: a grace extension, a
+        --     grace resubmit (published before the resubmitted jobs run,
+        --     covering their declared wall time), and the post-run
+        --     deadline push. The sidecar fires when now passes that end
+        --     plus cloud.SupervisorDrainAllowanceSeconds, the same drain
+        --     allowance the launcher adds to
+        --     supervisor.max_lifetime_seconds. Without a published end —
+        --     a launch with no time budget has none — the rule falls back
+        --     to supervisor.max_lifetime_seconds elapsed since agent
+        --     start.
+        --
+        -- Every rule writes the termination intent first (reason, phase, job,
+        -- and a bounded diagnostics bundle: log tails, process list, disk
+        -- usage, last heartbeat) and then runs the manifest's self-destruct
+        -- command. AgentDead and PhaseStall use termination_reason
+        -- infra_failure and phase_stall respectively, so the reconciler
+        -- resets jobs to queued exactly as for its own rules.
+        --
+        -- Elapsed time is measured on ticks. A tick gap longer than three
+        -- tick intervals means the container was paused (interruptible
+        -- preemption, account pause); the stall anchors restart at the
+        -- resume, since a paused agent made no progress because it could
+        -- not, not because it is wedged. Lifetime is exempt: a rental paused
+        -- past its lifetime has still exceeded it.
+        --
+        -- Grace and handoff phases are not stall phases; their own deadlines
+        -- govern them. The agent restarts a sidecar that exits unexpectedly,
+        -- at most three times, so a dead sidecar does not leave the agent
+        -- unsupervised and a crash-looping one does not spin.
+        --
+        -- Implementation: cmd/agent/heartbeat_sidecar.go (supervisor),
+        -- cmd/agent/runinstance.go (ready file, sidecar restart),
+        -- internal/campaign/bootstrap.go (ready deadline, ERR destroy),
+        -- internal/cloud/types.go (OnStart destroy),
+        -- cloud.SupervisorSettings (thresholds), populated in
+        -- internal/campaign/lifecycle.go.
 }
 
 rule HedgeCohortCull {
@@ -3154,6 +3263,13 @@ rule ProviderStatusUnknownDefersTermination {
         -- continuously unknown that long, the watchdogs terminate as usual.
         -- The unknown window is tracked per launch across reconcile passes
         -- and resets on any poll that returns instance data.
+        --
+        -- Two exemptions. A fresh heartbeat (read, not unknown, within the
+        -- effective heartbeat_stale_threshold) is positive evidence the
+        -- container is running, not paused, so an unknown provider status
+        -- gives no reason to wait. And the spend-cap rule is never
+        -- deferred: a ceiling the user declared is not conditional on
+        -- provider status.
         --
         -- Non-interruptible launches are never deferred, and nothing
         -- changes when polls succeed. Provider-dead detection

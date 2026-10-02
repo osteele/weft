@@ -251,6 +251,19 @@ _weft_stage() {
   (command -v curl >/dev/null && curl -fsS -m 10 -X PUT --data "$body" "${WEFT_STAGE_URL}" >/dev/null 2>&1) || \
     (command -v wget >/dev/null && wget -q --method=PUT --body-data="$body" -O /dev/null "${WEFT_STAGE_URL}") || true
 }
+_weft_self_destroy() {
+  # Destroy this instance using only the provider-injected instance-scoped
+  # credentials (ADR 0029). Called from paths where no agent will ever run;
+  # without it the rental bills until the laptop-side reconciler notices.
+  if [ -n "${CONTAINER_API_KEY:-}" ] && [ -n "${CONTAINER_ID:-}" ]; then
+    (command -v curl >/dev/null && curl -fsS -m 20 -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" >/dev/null 2>&1) || \
+      (command -v wget >/dev/null && wget -q --method=DELETE --header="Authorization: Bearer $CONTAINER_API_KEY" -O /dev/null "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/") || true
+  elif [ -n "${RUNPOD_POD_ID:-}" ] && [ -n "${RUNPOD_API_KEY:-}" ]; then
+    # REST v2 "Terminate a pod": DELETE /v2/pods/{id} on api.runpod.io (v1 retires 2026-11-15)
+    (command -v curl >/dev/null && curl -fsS -m 20 -X DELETE -H "Authorization: Bearer $RUNPOD_API_KEY" "https://api.runpod.io/v2/pods/$RUNPOD_POD_ID" >/dev/null 2>&1) || \
+      (command -v wget >/dev/null && wget -q --method=DELETE --header="Authorization: Bearer $RUNPOD_API_KEY" -O /dev/null "https://api.runpod.io/v2/pods/$RUNPOD_POD_ID") || true
+  fi
+}
 if [ -n "${WEFT_PROBE_URL:-}" ]; then
   probe_body="onstart-started $(date -u +%FT%TZ)"
   (command -v curl >/dev/null && curl -fsS -m 10 -X PUT --data "$probe_body" "${WEFT_PROBE_URL}" >/dev/null 2>&1) || \
@@ -278,7 +291,7 @@ if ! command -v rclone >/dev/null; then
 else
   _weft_stage rclone-skipped
 fi
-command -v rclone >/dev/null || { _weft_stage rclone-missing-exit; echo 'rclone install failed after retries' >&2; exit 1; }
+command -v rclone >/dev/null || { _weft_stage rclone-missing-exit; _weft_self_destroy; echo 'rclone install failed after retries' >&2; exit 1; }
 _weft_stage onstart-deps-ready`
 
 // R2BootstrapKeyEnvVar is the env var a template-managed startup command reads

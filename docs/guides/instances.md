@@ -743,6 +743,16 @@ instances:
   the early-life window). This is a control-plane liveness warning, not a claim
   that the task is stalled. The reconciler's SSH probe logic handles actual
   agent-loss termination.
+- **On-instance supervision**: The watchdogs above run inside a weft process
+  on your laptop, so none of them fires while it is asleep or the daemon is
+  down. Each rental also supervises itself: the startup scripts destroy the
+  instance when rclone cannot be installed, when the bootstrap hits an error,
+  or when the agent has not written its ready file by the bootstrap deadline
+  (the learned per-provider threshold, default 20m); once the agent runs, a
+  heartbeat sidecar bounds its phases and its total lifetime using the
+  thresholds delivered in the launch manifest. The lifetime bound is the
+  launch's time budget plus grace plus 20 minutes of drain allowance. See
+  `docs/decisions/0029-rentals-enforce-their-own-lifetime.md`.
 
 Terminated instances have their jobs reset to queued for automatic retry.
 
@@ -779,8 +789,15 @@ secret_access_key = "..."
 ```
 
 Retry limits apply to both automatic relaunch and manual `r` retries in
-watch mode. Each retry tier stops when either its time limit or cost limit
-is reached, whichever happens first.
+watch mode. Each retry tier stops when either its time limit or cost limit is
+reached, whichever happens first.
+
+`max_runtime` (per provider) bounds each rental of that provider: a launch
+with no explicit time budget inherits it as the instance's `max_time`. It
+also caps job time on the agent, which is the documented "auto-kill
+threshold" meaning. A malformed value is reported as a config error and
+ignored. The on-instance lifetime bound adds the grace period plus 20
+minutes of drain allowance on top of it.
 
 `campaign.reliability` is used during provider offer search. The default is
 `0.95`; set it to `0` to allow offers regardless of provider reliability.

@@ -24,6 +24,8 @@ import (
 	"github.com/osteele/weft/internal/runner"
 )
 
+const setupPrewarmLogDir = "weft-setup-prewarm"
+
 // jobSequenceConfig holds parameters for runJobSequence.
 type jobSequenceConfig struct {
 	R2Bucket            string
@@ -427,7 +429,7 @@ func runSetupPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir string, 
 	}
 	doneUsingSource := activeSourceWorkdirs.beginMounts(job.ID, jobMounts)
 	defer doneUsingSource()
-	logDir := filepath.Join(os.TempDir(), "weft-setup-prewarm", fmt.Sprintf("%d-%d", job.ID, job.RunID))
+	logDir := filepath.Join(os.TempDir(), setupPrewarmLogDir, fmt.Sprintf("%d-%d", job.ID, job.RunID))
 	_ = os.RemoveAll(logDir)
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		return setupPrewarmResult{err: err}
@@ -938,6 +940,7 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			remaining := cfg.MaxTime - time.Since(cfg.StartTime)
 			if remaining <= 0 {
 				fmt.Println("Instance time budget exhausted, skipping remaining jobs")
+				setSequencePhase(cfg, "ready_for_next_job", job.ID)
 				break
 			}
 		}
@@ -955,8 +958,20 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 
 			appendFailureDiagnostic(cfg.LogDir, job.ID, reason)
 			recordEarlyJobFailure(cfg, job, db.FailureReasonCloudAfterFailed, 1)
+			setSequencePhase(cfg, "ready_for_next_job", job.ID)
 			continue
 		}
+
+		// Report the staging phase at the start of per-job work, before
+		// source recovery and artifact staging, so the heartbeat and the
+		// on-instance supervisor name this job as pre-command throughout —
+		// not the previous job's upload phase
+		// (campaign-lifecycle.allium § PreCommandStall,
+		// § RentalSelfSupervision). The on-instance supervisor bounds
+		// staging with its own threshold: setup:<job> is not written until
+		// the .started marker below, so the setup clocks of both
+		// adjudicators start at the same anchor.
+		setSequencePhase(cfg, fmt.Sprintf("staging:%d", job.ID), job.ID)
 
 		workDir := job.Dir
 		expandedWorkDir := runner.ExpandTilde(workDir)
@@ -974,6 +989,11 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			result.FailedJobs = append(result.FailedJobs, job.ID)
 			appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("source recovery failed: %v", err))
 			recordEarlyJobFailure(cfg, job, reason, 1)
+			// The job is abandoned before its command runs; leave a
+			// non-stall phase so the on-instance supervisor does not
+			// measure staging:<job> (a stall phase) across the failure
+			// and whatever phase follows this sequence.
+			setSequencePhase(cfg, "ready_for_next_job", job.ID)
 			continue
 		}
 		doneUsingSource := activeSourceWorkdirs.beginMounts(job.ID, jobMounts)
@@ -999,6 +1019,11 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			}
 			appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("cloud artifact staging failed: %v", stageErr))
 			recordEarlyJobFailure(cfg, job, failureReason, exitCode)
+			// The job is abandoned before its command runs; leave a
+			// non-stall phase so the on-instance supervisor does not
+			// measure staging:<job> (a stall phase) across the failure
+			// and whatever phase follows this sequence.
+			setSequencePhase(cfg, "ready_for_next_job", job.ID)
 			if infra && cfg.SelfDestructCmd != "" && !cfg.ConcurrentSlot {
 				terminateInstanceWithReason(
 					cfg.R2Bucket, cfg.InstanceID, cfg.SelfDestructCmd,
@@ -1014,11 +1039,13 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 		// Write .started marker to R2
 		attemptStartedAt := time.Now()
 		attemptStartUnix := attemptStartedAt.Unix()
-		r2Put(cfg.R2Bucket, r2keys.JobAttemptStarted(job.ID, job.RunID), fmt.Sprintf("%d", attemptStartUnix))
-		// Input prewarm and environment setup run before the runner reports
-		// its own setup phase. Report it now so the heartbeat names this job
-		// as pre-command from .started onward, not the previous job's phase
-		// or "starting" (campaign-lifecycle.allium § PreCommandStall).
+		r2PutForAgent(cfg.R2Bucket, r2keys.JobAttemptStarted(job.ID, job.RunID), fmt.Sprintf("%d", attemptStartUnix))
+		// Report setup:<job> immediately after the .started marker so the
+		// setup clocks of both adjudicators start at the same anchor: the
+		// reconciler's pre-command rules measure from .started, and the
+		// learned setup-stall thresholds were fitted on the post-.started
+		// window (campaign-lifecycle.allium § PreCommandStall,
+		// § RentalSelfSupervision).
 		setSequencePhase(cfg, fmt.Sprintf("setup:%d", job.ID), job.ID)
 		outputWindowStartUnix := outputWindowStartForJob(job, attemptStartUnix)
 		result.StartedJobCount++

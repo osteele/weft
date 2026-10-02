@@ -4226,11 +4226,89 @@ func TestCheckInstance_PreCommandStall_RequiresPositiveEvidence(t *testing.T) {
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			p := preCommandParams(110*time.Minute, 30*time.Second, PhaseStarting)
+			lastProgress := p.Now.Add(-50 * time.Minute).Unix()
+			p.Heartbeat.ProgressAt = &lastProgress
 			mutate(&p)
 			action := newPreCommandReconciler().CheckInstance(p)
-			if strings.Contains(action.StallMessage, "its command has not launched") {
+			if action.Kind == ActionSetupStalled || strings.Contains(action.StallMessage, "its command has not launched") {
 				t.Fatalf("pre-command rule fired without positive evidence: %q", action.StallMessage)
 			}
 		})
+	}
+}
+
+// TestCheckInstance_ProviderUnknownDeferralFreshHeartbeatNotDeferred: a fresh
+// heartbeat is positive evidence the container is running, so an unknown
+// provider status must not defer termination.
+func TestCheckInstance_ProviderUnknownDeferralFreshHeartbeatNotDeferred(t *testing.T) {
+	now := time.Now()
+	providerErr := errors.New("provider status unavailable")
+	base := CheckInstanceParams{
+		CI: &db.Launch{
+			ID:           1,
+			Status:       db.LaunchStatusRunning,
+			InstanceType: cloud.InstanceTypeInterruptible,
+		},
+		ProviderErr:              providerErr,
+		ProviderStatusUnknownFor: time.Hour,
+		Heartbeat:                &HeartbeatSample{Ts: now.Add(-30 * time.Second).Unix()},
+		HeartbeatAge:             30 * time.Second,
+		Now:                      now,
+	}
+	if _, ok := deferTerminationForUnknownStatus(base, "test watchdog"); ok {
+		t.Fatal("fresh heartbeat: termination deferred on unknown provider status")
+	}
+
+	stale := base
+	stale.HeartbeatAge = heartbeatStaleThreshold + time.Minute
+	if _, ok := deferTerminationForUnknownStatus(stale, "test watchdog"); !ok {
+		t.Fatal("stale heartbeat should keep the deferral")
+	}
+
+	unknown := base
+	unknown.HeartbeatUnknown = true
+	if _, ok := deferTerminationForUnknownStatus(unknown, "test watchdog"); !ok {
+		t.Fatal("unknown heartbeat read should keep the deferral")
+	}
+
+	noHeartbeat := base
+	noHeartbeat.Heartbeat = nil
+	noHeartbeat.HeartbeatAge = 0
+	if _, ok := deferTerminationForUnknownStatus(noHeartbeat, "test watchdog"); !ok {
+		t.Fatal("absent heartbeat should keep the deferral")
+	}
+}
+
+// TestCheckInstance_SpendCapNeverDeferredOnUnknownStatus: a declared spend
+// ceiling is not conditional on provider status, so the spend-cap rule
+// terminates even while status polls fail.
+func TestCheckInstance_SpendCapNeverDeferredOnUnknownStatus(t *testing.T) {
+	launchedAt := time.Now().Add(-2 * time.Hour).Unix()
+	action := (&Reconciler{
+		firstDeadAt:        make(map[int64]time.Time),
+		probeFailures:      make(map[int64]probeFailureState),
+		lastProviderStatus: make(map[int64]string),
+		deadConfirmTime:    -1,
+	}).CheckInstance(CheckInstanceParams{
+		CI: &db.Launch{
+			ID:               1,
+			Status:           db.LaunchStatusRunning,
+			LaunchedAt:       &launchedAt,
+			InstanceType:     cloud.InstanceTypeInterruptible,
+			MaxSpendCents:    250, // $4.00 spent against a $2.50 ceiling
+			CostPerHourCents: 200,
+		},
+		ProviderErr:              errors.New("provider status unavailable"),
+		ProviderStatusUnknownFor: time.Hour,
+		InstancePhase:            "running:531",
+		HeartbeatAge:             65 * time.Minute, // stale: not fresh-heartbeat evidence
+		JobState:                 JobState{HasStartedJob: true},
+		Now:                      time.Now(),
+	})
+	if action.Kind != ActionSpendCapReached {
+		t.Fatalf("action.Kind = %v, want ActionSpendCapReached — spend cap deferred on unknown status: %+v", action.Kind, action)
+	}
+	if !action.DestroyProvider {
+		t.Error("expected DestroyProvider = true")
 	}
 }

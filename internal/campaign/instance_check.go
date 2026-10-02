@@ -427,8 +427,13 @@ func (p CheckInstanceParams) effectiveOnStartTotalActiveTimeout() time.Duration 
 // from "dead", so they defer instead of destroying a recoverable rental.
 // Past stalePauseTimeout — the same bound the pause-wait path uses — the
 // caller terminates as usual. Non-interruptible launches and passes where
-// the poll succeeded are never deferred. context describes the watchdog
-// condition that would have fired (e.g. "agent heartbeat stale for 5m").
+// the poll succeeded are never deferred. Two further exemptions: a fresh
+// heartbeat (read, not unknown, within the effective stale threshold) is
+// positive evidence the container is running, so unknown provider status
+// gives no reason to wait; and the spend-cap rule is never deferred at all
+// (a declared ceiling is not conditional on provider status). context
+// describes the watchdog condition that would have fired (e.g. "agent
+// heartbeat stale for 5m").
 func deferTerminationForUnknownStatus(p CheckInstanceParams, context string) (InstanceAction, bool) {
 	if p.CI == nil || p.CI.InstanceType != cloud.InstanceTypeInterruptible {
 		return InstanceAction{}, false
@@ -443,6 +448,13 @@ func deferTerminationForUnknownStatus(p CheckInstanceParams, context string) (In
 		return InstanceAction{}, false
 	}
 	if p.ProviderStatusUnknownFor >= stalePauseTimeout {
+		return InstanceAction{}, false
+	}
+	if p.Heartbeat != nil && !p.HeartbeatUnknown && p.HeartbeatAge > 0 &&
+		p.HeartbeatAge <= effectiveHeartbeatStaleThreshold(p.CI.AgentReadyAtUnix, p.Now) {
+		// A fresh heartbeat is positive evidence the container is running,
+		// not paused: the agent is ticking, so a failed provider status poll
+		// gives no reason to wait. (ProviderStatusUnknownDefersTermination.)
 		return InstanceAction{}, false
 	}
 	return InstanceAction{
@@ -461,6 +473,11 @@ func deferTerminationForUnknownStatus(p CheckInstanceParams, context string) (In
 func (r *Reconciler) CheckInstance(p CheckInstanceParams) InstanceAction {
 	action := r.checkInstance(p)
 	if !isDestructiveLivenessAction(action.Kind) {
+		return action
+	}
+	if action.Kind == ActionSpendCapReached {
+		// A ceiling the user declared is not conditional on provider status:
+		// unknown status never defers the spend cap.
 		return action
 	}
 	context := action.StallMessage
@@ -512,9 +529,6 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 	// of a missing rate.
 	if ci.MaxSpendCents > 0 && !db.IsTerminalLaunchStatus(ci.Status) {
 		if _, spentCents := launchElapsedAndSpendCents(ci, p.Now); spentCents > 0 && spentCents >= ci.MaxSpendCents {
-			if action, ok := deferTerminationForUnknownStatus(p, fmt.Sprintf("spend $%.2f reached the $%.2f ceiling", float64(spentCents)/100, float64(ci.MaxSpendCents)/100)); ok {
-				return action
-			}
 			return InstanceAction{
 				Kind:              ActionSpendCapReached,
 				TerminalStatus:    db.LaunchStatusFailed,
@@ -1003,16 +1017,27 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 	// on wi8040 with a fresh heartbeat in phase "starting".
 	// See campaign-lifecycle.allium § PreCommandStall.
 	//
-	// Display-only for now. The pre-command window includes HF input prewarm,
-	// and a fresh heartbeat in setup:<job> shows that the command has not
-	// started, not that nothing is progressing: a job declaring several large
-	// models downloads for well over the setup threshold while healthy. Until
-	// the rule has evidence of progress (download bytes), terminating on time
-	// alone destroys live downloads (wj9762, killed three times at ~47m).
+	// Only an agent carrying progress_at can establish an absence of byte
+	// progress. Older agents may warn on elapsed time but cannot justify a kill.
 	if ci.Status == db.LaunchStatusRunning && p.JobState.HasStartedJob &&
 		p.PreCommandSince != nil && p.agentReportsPreCommand() {
-		age := p.Now.Sub(*p.PreCommandSince)
-		warnTimeout, _ := p.setupStallThresholds()
+		anchor := *p.PreCommandSince
+		if p.Heartbeat.ProgressAt != nil && *p.Heartbeat.ProgressAt > anchor.Unix() {
+			anchor = time.Unix(*p.Heartbeat.ProgressAt, 0)
+		}
+		age := p.Now.Sub(anchor)
+		warnTimeout, termTimeout := p.setupStallThresholds()
+		if p.Heartbeat.ProgressAt != nil && *p.Heartbeat.ProgressAt > 0 && age >= termTimeout {
+			return InstanceAction{
+				Kind:              ActionSetupStalled,
+				TerminalStatus:    db.LaunchStatusFailed,
+				TerminationReason: db.TerminationReasonPhaseStall,
+				StallMessage:      fmt.Sprintf("job started but its command has not launched (agent phase %q); no byte progress for %s — terminating instance", strings.TrimSpace(p.Heartbeat.Phase), age.Truncate(time.Second)),
+				DestroyProvider:   true,
+				ResetJobs:         true,
+				AttemptOutcome:    db.AttemptOutcomeOrphaned,
+			}
+		}
 		if age >= warnTimeout {
 			return InstanceAction{
 				Kind:         ActionDisplayOnly,
