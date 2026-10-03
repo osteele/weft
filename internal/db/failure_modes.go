@@ -72,6 +72,16 @@ const (
 	// an infrastructure-side termination reason.
 	FailureReasonInfraPrewarmDownloadFailed = "infra_prewarm_download_failed"
 
+	// FailureReasonInputUnavailable marks a weft-owned input staging failure
+	// that is the job's fault, not the rental's: the declared HF model or
+	// dataset cannot be had from anywhere (gated, private, renamed, or
+	// misspelled), so retrying on a fresh rental fails identically. The HF
+	// client signals this with authorization, gated-repo, or not-found
+	// errors in the prewarm log (see hfInputUnavailablePhrases). Recorded
+	// as job-attributed: the job's retry budget pays, the breaker and the
+	// survival model do not. See docs/design/failure-classification.md.
+	FailureReasonInputUnavailable = "input_unavailable"
+
 	// FailureReasonInfraCloudArtifactStageFailed marks a weft-owned artifact
 	// staging failure that happened before the user command started.
 	FailureReasonInfraCloudArtifactStageFailed = "infra_cloud_artifact_stage_failed"
@@ -101,6 +111,38 @@ const (
 )
 
 var dynamicFailureReasonPattern = regexp.MustCompile(`^(?:exit_-?\d+|signal_[a-z0-9 ]+)$`)
+
+// hfInputUnavailablePhrases match log-tail evidence that the HF client
+// rejected the download because the declared repo cannot be had at all:
+// authorization failures (a gated or private repo), not-found errors (a
+// renamed or misspelled repo), or bad credentials. These fail identically
+// on any rental, so the failure is the job's, not the rental's. Matched
+// case-insensitively as substrings; every phrase must be an HF-client error
+// signature, not a bare transport symptom (connection resets, 5xx and
+// timeouts stay infrastructure-side).
+var hfInputUnavailablePhrases = []string{
+	"401 client error",
+	"403 client error",
+	"404 client error",
+	"repository not found",
+	"repositorynotfounderror",
+	"gatedrepoerror",
+	"cannot access gated repo",
+	"invalid username or password",
+}
+
+// hfInputUnavailableText reports whether a prewarm log tail carries
+// HF-client evidence that the declared input is unavailable everywhere
+// (gated, private, renamed, or misspelled).
+func hfInputUnavailableText(text string) bool {
+	text = strings.ToLower(text)
+	for _, phrase := range hfInputUnavailablePhrases {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
+}
 
 // IsKnownFailureReason reports whether reason satisfies the closed vocabulary
 // in specs/job-lifecycle.allium. Empty means that no failure was classified.
@@ -136,6 +178,7 @@ func IsKnownFailureReason(reason string) bool {
 		FailureReasonCloudAfterFailed,
 		FailureReasonDependencyFailed,
 		FailureReasonInfraPrewarmDownloadFailed,
+		FailureReasonInputUnavailable,
 		FailureReasonInfraCloudArtifactStageFailed,
 		FailureReasonInfraCUDAHardwareFault,
 		FailureReasonInfraTorchPreflightFailed,
@@ -200,10 +243,19 @@ const (
 func ClassifyInfraFailure(phase FailurePhase, exitCode int, logTail string) (reason string, infra bool) {
 	switch phase {
 	case PhasePrewarmDownload:
-		// Any failure of weft-owned HF input staging, regardless of exit
-		// code: the user command never started, so the fault cannot be
-		// user code. The download already survived bounded retries with
-		// xet fallback before reaching this classification.
+		// Weft-owned HF input staging, which runs before the user command —
+		// but the deciding question is whether the same failure recurs on
+		// any rental (docs/design/failure-classification.md). An
+		// authorization, gated-repo, or not-found error from the HF client
+		// means the job's declared input cannot be had anywhere: that is
+		// the job's fault (stop; the job's retry budget pays, never the
+		// breaker or the survival model). A transport, 5xx, or timeout
+		// error stays infrastructure-side: the download already survived
+		// bounded retries with xet fallback before reaching this
+		// classification.
+		if hfInputUnavailableText(logTail) {
+			return FailureReasonInputUnavailable, false
+		}
 		return FailureReasonInfraPrewarmDownloadFailed, true
 	case PhaseCloudArtifactStaging:
 		// Artifact staging is weft-owned and happens before the user

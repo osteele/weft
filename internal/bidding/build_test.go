@@ -247,6 +247,58 @@ func TestClassifySurvivalTrainingOutcome(t *testing.T) {
 			want:   SurvivalTrainSurvived,
 		},
 		{
+			// No machine ran: a sell-out says nothing about survival.
+			name:   "offer sold out before create",
+			reason: jobdb.TerminationReasonOfferUnavailable,
+			detail: "instance creation failed: offer unavailable: There are no longer any instances available",
+			diskGB: 163,
+			want:   SurvivalTrainExcludedOfferRace,
+		},
+		{
+			// The user's spend ceiling stopped it, not the machine.
+			name:   "spend cap reached",
+			reason: jobdb.TerminationReasonSpendCapReached,
+			diskGB: 100,
+			want:   SurvivalTrainExcludedPolicyStop,
+		},
+		{
+			// Preemption ended a running interruptible: the survival
+			// model's core signal.
+			name:   "preempted outbid",
+			reason: jobdb.TerminationReasonPreempted,
+			diskGB: 100,
+			want:   SurvivalTrainProviderFailure,
+		},
+		{
+			// Rental attribution but provider-API transient: explicitly
+			// excluded from the survival model.
+			name:   "provider API timeout",
+			reason: jobdb.TerminationReasonProviderTimeout,
+			diskGB: 100,
+			want:   SurvivalTrainExcludedProviderAPI,
+		},
+		{
+			// The machine stayed up until the job failed.
+			name:   "job failure",
+			reason: jobdb.TerminationReasonJobFailure,
+			diskGB: 100,
+			want:   SurvivalTrainSurvived,
+		},
+		{
+			// The machine stayed up; the disk estimate was wrong.
+			name:   "disk full from undersized weft estimate",
+			reason: jobdb.TerminationReasonDiskFull,
+			diskGB: 100,
+			want:   SurvivalTrainSurvived,
+		},
+		{
+			// Unexplained deaths keep training as failures.
+			name:   "unknown reason",
+			reason: jobdb.TerminationReasonUnknown,
+			diskGB: 100,
+			want:   SurvivalTrainProviderFailure,
+		},
+		{
 			name:   "provider stale offer",
 			reason: jobdb.TerminationReasonInfraFailure,
 			detail: "This machine does not have the resources to deploy your pod",

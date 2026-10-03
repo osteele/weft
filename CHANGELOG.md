@@ -43,6 +43,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Two-axis failure classification**: A failed attempt's label now answers
+  two independent questions per `docs/design/failure-classification.md`:
+  attribution (whose fault — who pays: the job's retry budget, the runaway
+  breaker, or the survival model) and disposition (retry, wait, or stop).
+  `db.ClassifyTermination` is the single source of the
+  termination-reason table; `IsInfrastructureTermination`,
+  `IsRetryableTermination`, `InfrastructureTerminationReasons`, the
+  breaker's tallies, and `bidding.ClassifySurvivalTrainingOutcome` derive
+  from it. Set changes: `preempted`, `phase_stall`, and
+  `account_credit_exhausted` leave the infrastructure set (attribution
+  market/unknown/provider-account) and their orphaned attempts now count
+  toward the breaker's orphan tallies. The survival model no longer trains
+  on offers that sold out before create or on spend-cap stops.
+
 - **Read-only TUI follows the daemon**: `weft tui --read-only` learns of
   changes from the daemon's `scoped_jobs` feed instead of waking on every
   write to the shared database. It starts a missing daemon but never restarts
@@ -60,6 +74,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Gated or missing HF models no longer burn rentals**: An HF prewarm
+  failure whose log shows an authorization, gated-repo, or not-found error
+  from the Hugging Face client (401/403/404, `GatedRepoError`,
+  `RepositoryNotFoundError`) is recorded as `input_unavailable` —
+  job-attributed, stop. The job is not requeued, the rental is not
+  terminated as infrastructure, and the failure no longer counts toward the
+  runaway breaker or the survival model. Transport, 5xx, and timeout
+  prewarm failures remain infrastructure-side.
+- **Missing secret references fail as the job's fault**: A launch whose job
+  env references a secret the store does not have ends
+  `failed/invalid_request` (job/stop) instead of `infra_failure`, matching
+  the needs-resolution path.
 - **Idle dashboard CPU**: The loading spinner ticks only while a loading
   state is visible, and the status bar's daemon check runs on a 15-second
   timer instead of on every redraw (it spawned `ps` each frame). An idle

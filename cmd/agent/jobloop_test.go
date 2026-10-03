@@ -1001,6 +1001,100 @@ func TestRunSetupPrewarmExplicitHFFailureRemainsFatal(t *testing.T) {
 	}
 }
 
+// A gated, private, renamed, or misspelled HF repo fails identically on any
+// rental: the prewarm failure is the job's fault (input_unavailable), not
+// infrastructure, even though the user command never started.
+func TestRunSetupPrewarmGatedRepoIsJobAttributed(t *testing.T) {
+	restore := stubPrewarmRunner(t, func(_ string, _ int64, _ string, _ []string, paths runner.JobPaths, _ time.Duration) (runner.ExitInfo, error) {
+		appendPrewarmStatus(paths.Log, "huggingface_hub.utils._errors.GatedRepoError: 401 Client Error: Unauthorized for url: https://huggingface.co/api/models/org/gated\n")
+		return runner.ExitInfo{ExitCode: 1}, errors.New("download failed")
+	})
+	defer restore()
+
+	result := runSetupPrewarm(cloud.AgentJob{
+		ID:      74,
+		RunID:   1,
+		Command: "python train.py",
+		Inputs:  []string{"hf:org/gated"},
+	}, jobSequenceConfig{}, t.TempDir(), false, time.Time{})
+
+	if result.ok {
+		t.Fatal("gated HF prewarm failure should be fatal")
+	}
+	if result.infraFailure {
+		t.Fatalf("gated HF prewarm failure should be job-attributed, not infra, got result: %+v", result)
+	}
+	if result.failureReason != db.FailureReasonInputUnavailable {
+		t.Fatalf("failure reason = %q, want %q", result.failureReason, db.FailureReasonInputUnavailable)
+	}
+}
+
+// End to end at the job-sequence level: a gated-model prewarm failure must
+// fail the job without terminating the rental as infrastructure — the
+// reconciler only requeues jobs from infra-terminated rentals, so a
+// job-attributed prewarm failure must not self-destruct the instance.
+func TestRunJobSequenceGatedHFPrewarmDoesNotTerminateRental(t *testing.T) {
+	objectDir := t.TempDir()
+	installFakeRcloneForSourceTarballs(t, objectDir)
+	resetSourceUpdateState(t)
+
+	workDir := filepath.Join(t.TempDir(), "workspace", "project")
+	sourceKey := "sources/gated-prewarm.tar.gz"
+	writeTestTarGz(t, sourceCachePath(sourceKey), map[string]string{"main.py": "print('ok')\n"})
+	sources.recordWithBlobs(workDir, sourceKey, nil)
+
+	prevList := graceR2List
+	prevPut := r2PutForAgent
+	t.Cleanup(func() {
+		graceR2List = prevList
+		r2PutForAgent = prevPut
+	})
+	graceR2List = func(_ string, _ string) ([]string, error) { return nil, nil }
+	r2PutForAgent = func(_, _, _ string) error { return nil }
+
+	restore := stubPrewarmRunner(t, func(_ string, _ int64, _ string, _ []string, paths runner.JobPaths, _ time.Duration) (runner.ExitInfo, error) {
+		appendPrewarmStatus(paths.Log, "huggingface_hub.utils._errors.GatedRepoError: 401 Client Error: Unauthorized for url: https://huggingface.co/api/models/org/gated\n")
+		return runner.ExitInfo{ExitCode: 1}, errors.New("download failed")
+	})
+	defer restore()
+
+	prevMarkerDir := supervisorMarkerDir
+	supervisorMarkerDir = t.TempDir()
+	t.Cleanup(func() { supervisorMarkerDir = prevMarkerDir })
+
+	commandMarker := filepath.Join(t.TempDir(), "command-ran")
+	selfDestructMarker := filepath.Join(supervisorMarkerDir, supervisorSelfDestructMarker)
+	job := cloud.AgentJob{
+		ID: 84, RunID: 840, Dir: workDir,
+		Command:      fmt.Sprintf("printf ran > %q", commandMarker),
+		Inputs:       []string{"hf:org/gated"},
+		SourceMounts: []cloud.SourceMount{{RemoteDir: workDir, R2Key: sourceKey}},
+	}
+	logDir := t.TempDir()
+	result := runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+		R2Bucket:          "",
+		LogDir:            logDir,
+		StartTime:         time.Now(),
+		DisableJobPolling: true, SkipWorkdirDeletion: true,
+		SelfDestructCmd: fmt.Sprintf("printf destructed > %q", selfDestructMarker),
+	})
+	// StartedJobCount counts the .started marker, which is written before
+	// the prewarm runs; the command-not-run guarantee is the command marker.
+	if !result.AnyFailed || result.AnyInfraFailed || !slices.Contains(result.FailedJobs, job.ID) {
+		t.Fatalf("job sequence result = %+v, want job-attributed prewarm failure without infra termination", result)
+	}
+	if _, err := os.Stat(commandMarker); !os.IsNotExist(err) {
+		t.Fatalf("command marker stat error = %v, want command not run", err)
+	}
+	if _, err := os.Stat(selfDestructMarker); !os.IsNotExist(err) {
+		t.Fatalf("self-destruct marker stat error = %v, want rental not terminated as infra", err)
+	}
+	reason := runner.ReadFailureReasonFile(runner.NewJobPaths(logDir, job.ID).FailureReason)
+	if reason != db.FailureReasonInputUnavailable {
+		t.Fatalf("failure reason = %q, want %q", reason, db.FailureReasonInputUnavailable)
+	}
+}
+
 func TestRunSetupPrewarmBestEffortKeepsXetFallback(t *testing.T) {
 	var envs [][]string
 	restore := stubPrewarmRunner(t, func(script string, jobID int64, workDir string, env []string, paths runner.JobPaths, timeout time.Duration) (runner.ExitInfo, error) {

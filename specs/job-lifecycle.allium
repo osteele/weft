@@ -605,6 +605,12 @@ enum ExternalExecutor { skypilot }
 -- infra_prewarm_download_failed: weft-owned input staging (HF prewarm)
 --   failed before the user command started — infrastructure-side, auto-
 --   retried when the launch ends with a retryable termination reason.
+-- input_unavailable: weft-owned input staging (HF prewarm) failed before
+--   the user command started because the job's declared input cannot be
+--   had anywhere (gated, private, renamed, or misspelled repo: HF client
+--   401/403/404, GatedRepoError, RepositoryNotFoundError). Job-attributed
+--   (docs/design/failure-classification.md): never retried as
+--   infrastructure, never counted toward the breaker or the survival model.
 -- infra_cuda_hardware_fault: runtime CUDA failure whose log signature
 --   indicates a bad rental GPU/interconnect (peer GPU memory, NVLink,
 --   uncorrectable ECC, Xid) rather than user code.
@@ -625,6 +631,7 @@ enum FailureReason {
                     | source_provenance_mismatch
                     | cloud_after_failed
                     | infra_prewarm_download_failed
+                    | input_unavailable
                     | infra_cloud_artifact_stage_failed
                     | infra_cuda_hardware_fault
                     | infra_torch_preflight_failed
@@ -2317,10 +2324,18 @@ rule DetectFailureReason {
 -- autopilot re-places them on a different rental — when any of these hold:
 --   * HF prewarm download failure: weft-owned input staging failed before
 --     the user command started, REGARDLESS of exit code (not just exit
---     124). Recorded as failure_reason infra_prewarm_download_failed. The
+--     124). Recorded as failure_reason infra_prewarm_download_failed —
+--     EXCEPT when the prewarm log tail shows an HF-client authorization,
+--     gated-repo, or not-found error (401/403/404 Client Error,
+--     GatedRepoError, RepositoryNotFoundError, "Cannot access gated repo",
+--     "Invalid username or password"): the job's declared input cannot be
+--     had anywhere, so the failure is job-attributed and recorded as
+--     failure_reason input_unavailable (never retried as infrastructure,
+--     never counted toward the breaker or the survival model). The
 --     download itself already survived bounded retries with xet fallback
 --     (source-data-sync.allium § HFAssetsPrestagedOnCloud), so an
---     exhausted prewarm signals rental network/Hub trouble, not user code.
+--     exhausted prewarm otherwise signals rental network/Hub trouble, not
+--     user code.
 --   * Setup-phase timeout: a prewarm RunSetupCommand exceeded
 --     setup_timeout (default 1h on rentals); agent exit code 124. The 124
 --     exit code is preserved through recordPrewarmFailure into the R2

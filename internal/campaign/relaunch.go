@@ -1599,10 +1599,10 @@ func queryRunawayMetrics(database *sql.DB, campaignID int64, jobIDs []int64, sin
 
 	countClause, countCampaignArgs := campaignFilter("l", campaignID)
 	// Completed counts every cloud_outcome=completed attempt; orphaned counts
-	// only orphans whose launch wasn't an infrastructure-side failure
-	// (provider/infra/bootstrap-timeout/phase-stall/preempted). Infra failures
-	// count distinct failed launches rather than job attempts, so one bad rental
-	// carrying many queued jobs contributes one infrastructure-weather sample.
+	// orphans whose launch was not attributed to the rental (db.ClassifyTermination):
+	// infra failures count distinct failed launches rather than job attempts, so
+	// one bad rental carrying many queued jobs contributes one
+	// infrastructure-weather sample.
 	countArgs := append([]any{db.AttemptOutcomeCompleted, db.AttemptOutcomeOrphaned}, infraArgs...)
 	countArgs = append(countArgs, db.AttemptOutcomeOrphaned)
 	countArgs = append(countArgs, infraArgs...)

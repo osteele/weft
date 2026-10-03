@@ -169,7 +169,11 @@ type setupPrewarmResult struct {
 	failureReason string
 	// infraFailure marks prewarm work owned by weft (HF input staging) that
 	// failed before the user command started and should terminate the rental
-	// as retryable infrastructure.
+	// as retryable infrastructure. Exception: a declared HF input that
+	// cannot be had anywhere (gated/private/missing repo, see
+	// db.FailureReasonInputUnavailable) is the job's fault — infraFailure is
+	// false, the job fails with input_unavailable, and the rental is not
+	// terminated as infrastructure.
 	infraFailure bool
 	// exitInfo carries the underlying RunSetupCommand exit info when the
 	// prewarm failed. Specifically used downstream to distinguish setup-
@@ -586,7 +590,8 @@ func runHFDownloadPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir str
 				hfDownloadedBytes: downloaded, hfDownloadDuration: time.Since(startedAt),
 			}
 		}
-		failureReason, infra := db.ClassifyInfraFailure(db.PhasePrewarmDownload, ei.ExitCode, "")
+		tail := prewarmLogTail(paths.Log)
+		failureReason, infra := db.ClassifyInfraFailure(db.PhasePrewarmDownload, ei.ExitCode, tail)
 		last = setupPrewarmResult{
 			didWork:       true,
 			logPath:       paths.Log,
@@ -594,7 +599,7 @@ func runHFDownloadPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir str
 			err:           fmt.Errorf("hf prewarm failed exit %d: %w", ei.ExitCode, err),
 			failureReason: failureReason,
 			infraFailure:  infra,
-			logTail:       prewarmLogTail(paths.Log),
+			logTail:       tail,
 		}
 		if attempt == hfPrewarmMaxAttempts {
 			break

@@ -32,6 +32,7 @@ import (
 	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/retrypolicy"
 	"github.com/osteele/weft/internal/runpod"
+	"github.com/osteele/weft/internal/secrets"
 	weftsync "github.com/osteele/weft/internal/sync"
 	"github.com/osteele/weft/internal/vastai"
 	"github.com/osteele/weft/internal/workdir"
@@ -2587,8 +2588,9 @@ func LaunchInstance(
 	}
 	failLaunchBeforeCreate := func(detail string, err error) (int64, error) {
 		reason := db.TerminationReasonInfraFailure
-		// Dependency resolution has its own non-infrastructure disposition
-		// below; this closure handles actual launch preparation failures.
+		// Dependency resolution and missing secrets have their own
+		// job-attributed disposition below; this closure handles actual
+		// launch preparation failures.
 		_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusFailed, reason, detail+": "+err.Error())
 		resetLaunchJobsForFailure(db.AttemptOutcomeOrphaned, "new instance "+detail+" before destination acceptance")
 		oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
@@ -2609,6 +2611,17 @@ func LaunchInstance(
 	var agentJobs []cloud.AgentJob
 	for _, job := range group.Jobs {
 		agentJob, err := newCloudAgentJob(job, remoteDirForLaunchAgentJob(group, job, localToRemote))
+		if errors.Is(err, secrets.ErrNotFound) {
+			// The job references a secret the store does not have: the job's
+			// fault, failing identically on every rental (invalid_request,
+			// job/stop). Fail the job like a confirmed missing --needs input
+			// rather than requeueing it, which would retry forever.
+			diagnosis := fmt.Errorf("job %s references a missing secret: %w", ids.FormatJobID(job.ID), err)
+			if cancelErr := db.CancelLaunchForCloudDependency(database, instanceID, job, diagnosis.Error()); cancelErr != nil {
+				return instanceID, errors.Join(diagnosis, fmt.Errorf("finalize secret-rejected launch: %w", cancelErr))
+			}
+			return instanceID, diagnosis
+		}
 		if err != nil {
 			return failLaunchBeforeCreate("agent job payload failed", fmt.Errorf("build agent job payload for job %s: %w", ids.FormatJobID(job.ID), err))
 		}

@@ -26,6 +26,53 @@ func TestClassifyInfraFailure(t *testing.T) {
 			wantInfra:  true,
 		},
 		{
+			// A gated/private/renamed HF repo fails identically on any
+			// rental: job-attributed, not infrastructure.
+			name:       "prewarm gated repo is job attributed",
+			phase:      PhasePrewarmDownload,
+			exitCode:   1,
+			logTail:    "\nprewarm log tail:\nhuggingface_hub.utils._errors.GatedRepoError: 401 Client Error: Unauthorized for url: https://huggingface.co/api/models/org/gated",
+			wantReason: FailureReasonInputUnavailable,
+		},
+		{
+			name:       "prewarm repository not found is job attributed",
+			phase:      PhasePrewarmDownload,
+			exitCode:   1,
+			logTail:    "\nprewarm log tail:\nhuggingface_hub.utils._errors.RepositoryNotFoundError: 404 Client Error: Not Found for url: https://huggingface.co/api/models/org/typo",
+			wantReason: FailureReasonInputUnavailable,
+		},
+		{
+			name:       "prewarm invalid credentials is job attributed",
+			phase:      PhasePrewarmDownload,
+			exitCode:   1,
+			logTail:    "\nprewarm log tail:\nrequests.exceptions.HTTPError: 403 Client Error: Forbidden for url: https://huggingface.co/api/models/org/private — Invalid username or password",
+			wantReason: FailureReasonInputUnavailable,
+		},
+		{
+			name:       "prewarm transport failure stays infra",
+			phase:      PhasePrewarmDownload,
+			exitCode:   1,
+			logTail:    "\nprewarm log tail:\nhuggingface_hub.errors.ConnectionError: Network error: Connection reset by peer",
+			wantReason: FailureReasonInfraPrewarmDownloadFailed,
+			wantInfra:  true,
+		},
+		{
+			name:       "prewarm hub 503 stays infra",
+			phase:      PhasePrewarmDownload,
+			exitCode:   1,
+			logTail:    "\nprewarm log tail:\nrequests.exceptions.HTTPError: 503 Client Error: Service Unavailable for url: https://huggingface.co/api/models/org/model",
+			wantReason: FailureReasonInfraPrewarmDownloadFailed,
+			wantInfra:  true,
+		},
+		{
+			name:       "prewarm download timeout log stays infra",
+			phase:      PhasePrewarmDownload,
+			exitCode:   ExitCodeSetupTimeout,
+			logTail:    "\nprewarm log tail:\nDownloading shards: 0%| | 0/8 [10:00<?, ?it/s]",
+			wantReason: FailureReasonInfraPrewarmDownloadFailed,
+			wantInfra:  true,
+		},
+		{
 			name:       "cloud artifact staging is infra",
 			phase:      PhaseCloudArtifactStaging,
 			exitCode:   1,
@@ -134,12 +181,44 @@ func TestClassifyInfraFailure(t *testing.T) {
 	}
 }
 
+func TestHFInputUnavailableText(t *testing.T) {
+	jobAttributed := []string{
+		"401 Client Error: Unauthorized for url: https://huggingface.co/api/models/org/gated",
+		"403 Client Error: Forbidden for url: https://huggingface.co/api/models/org/private",
+		"404 Client Error: Not Found for url: https://huggingface.co/api/models/org/typo",
+		"Repository Not Found for url: https://huggingface.co/api/datasets/org/missing",
+		"huggingface_hub.utils._errors.RepositoryNotFoundError: 404 Client Error",
+		"huggingface_hub.utils._errors.GatedRepoError: 401 Client Error",
+		"Cannot access gated repo https://huggingface.co/org/gated",
+		"Invalid username or password.",
+	}
+	for _, text := range jobAttributed {
+		if !hfInputUnavailableText(text) {
+			t.Errorf("hfInputUnavailableText(%q) = false, want true", text)
+		}
+	}
+
+	infraSymptoms := []string{
+		"Connection reset by peer",
+		"503 Client Error: Service Unavailable",
+		"ReadTimeoutError: HTTPSConnectionPool(host='huggingface.co')",
+		"Network is unreachable",
+		"",
+	}
+	for _, text := range infraSymptoms {
+		if hfInputUnavailableText(text) {
+			t.Errorf("hfInputUnavailableText(%q) = true, want false", text)
+		}
+	}
+}
+
 func TestIsInfraFailureReason(t *testing.T) {
 	for reason, want := range map[string]bool{
 		FailureReasonInfraPrewarmDownloadFailed:    true,
 		FailureReasonInfraCloudArtifactStageFailed: true,
 		FailureReasonInfraCUDAHardwareFault:        true,
 		FailureReasonInfraTorchPreflightFailed:     true,
+		FailureReasonInputUnavailable:              false,
 		"setup_timeout":                            false,
 		"error":                                    false,
 		"":                                         false,

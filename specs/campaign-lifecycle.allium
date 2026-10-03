@@ -312,11 +312,24 @@ entity Instance {
     -- observed, costing one extra watchdog cycle for that launch.
     has_started_job: jobs.any(j =>
         j.latest_attempt.start_time != null and j.latest_attempt.start_time > 0)
+    -- is_retryable is derived, not enumerated: per
+    -- docs/design/failure-classification.md (invariant
+    -- FailureClassificationHasTwoAxes) a failed launch is retryable when
+    -- db.ClassifyTermination(reason).disposition is retry or wait — the
+    -- set is {provider_failure, infra_failure, bootstrap_timeout,
+    -- phase_stall, preempted, provider_timeout, upload_stall,
+    -- account_credit_exhausted, offer_unavailable, unknown, empty}.
+    -- offer_unavailable is a market wait; account_credit_exhausted is a
+    -- provider-account wait (the jobs requeue for another provider or a
+    -- topped-up account). disk_full stays a stop until resize-and-retry is
+    -- bounded. Job failures, invalid requests, policy stops (canceled,
+    -- spend_cap_reached) and weft_bug are not retryable.
     is_retryable: termination_reason in {provider_failure, infra_failure,
-                                          bootstrap_timeout, phase_stall,
-                                          preempted, provider_timeout,
-                                          upload_stall, account_credit_exhausted,
-                                          unknown}
+                                          bootstrap_timeout,
+                                          phase_stall, preempted,
+                                          provider_timeout, upload_stall,
+                                          account_credit_exhausted,
+                                          offer_unavailable, unknown}
 
     -- Status
     --
@@ -1357,6 +1370,34 @@ invariant OfferRaceDoesNotTripCircuitBreaker {
     --
     -- Implementation: internal/campaign/lifecycle.go
     -- offerSoldOutBeforeCreate; db.TerminationReasonOfferUnavailable.
+}
+
+invariant FailureClassificationHasTwoAxes {
+    -- Every consequence weft draws from a failure label (a launch's
+    -- termination_reason, a job attempt's failure_reason) answers one of
+    -- two independent questions: attribution (whose fault — who pays: the
+    -- job's retry budget, the runaway breaker, or the survival model) and
+    -- disposition (what happens next — retry, wait for a signal, or stop
+    -- for a human). Fusing the two is what produced the 2026-10-02
+    -- defects: infra_failure meant both "the rental did it" and "retry
+    -- for free", so a gated Hugging Face model (the job's fault, never
+    -- going to succeed) was retried on fresh rentals and counted toward
+    -- the global breaker, while a sold-out offer (the market, no rental
+    -- existed) was charged to the breaker and the survival model.
+    --
+    -- The termination-reason table in
+    -- docs/design/failure-classification.md is the contract;
+    -- db.ClassifyTermination is its single source in code. Every derived
+    -- consequence — db.IsInfrastructureTermination (attribution rental),
+    -- db.IsRetryableTermination (disposition retry or wait),
+    -- db.InfrastructureTerminationReasons, the breaker's infra/orphan
+    -- tallies, and bidding.ClassifySurvivalTrainingOutcome — derives from
+    -- db.ClassifyTermination rather than keeping its own reason lists.
+    -- No consumer may maintain a parallel classification table.
+    --
+    -- Implementation: internal/db/failure_classification.go
+    -- (db.ClassifyTermination); internal/db/cloud_instances.go,
+    -- internal/bidding/build.go, internal/campaign/relaunch.go.
 }
 
 -- --------------------------------------------------------------------------

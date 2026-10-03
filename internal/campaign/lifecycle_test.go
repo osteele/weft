@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/retrypolicy"
+	"github.com/osteele/weft/internal/secrets"
 	weftsync "github.com/osteele/weft/internal/sync"
 )
 
@@ -2319,5 +2321,67 @@ func TestOfferSoldOutBeforeCreateExcludesPostCreateRejections(t *testing.T) {
 		if offerSoldOutBeforeCreate(err) {
 			t.Fatalf("%v classified as a pre-create sell-out", err)
 		}
+	}
+}
+
+// A job referencing a secret the store does not have fails the same way on
+// every rental: the launch ends invalid_request and the job fails instead of
+// being requeued, which would retry forever.
+func TestLaunchInstanceMissingSecretFailsJobWithoutRequeue(t *testing.T) {
+	t.Setenv("WEFT_SECRET_BACKEND", "file")
+	t.Setenv("WEFT_SECRET_STORE", filepath.Join(t.TempDir(), "secrets.json"))
+	database := setupTestDB(t)
+	defer database.Close()
+
+	created := false
+	mockClient := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		CreateInstanceFunc: func(string, cloud.CreateOpts) (*cloud.Instance, error) {
+			created = true
+			return nil, errors.New("must not create")
+		},
+	}
+	workDir := t.TempDir()
+	jobID, err := db.RecordQueuedWithGPU(database, "", workDir, "python train.py", "secret job", "")
+	if err != nil {
+		t.Fatalf("record job: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET env_vars = ? WHERE id = ?`, `["HF_TOKEN=secret:missing-token"]`, jobID); err != nil {
+		t.Fatalf("set env: %v", err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job == nil {
+		t.Fatalf("get job: %v", err)
+	}
+	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24, Jobs: []*db.Job{job}}
+
+	instanceID, err := LaunchInstance(
+		mockClient, nil, database, nil, group,
+		cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai},
+		LaunchOpts{},
+		cloud.R2Config{Bucket: "test", AccountID: "test"},
+		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
+		R2Assets{Client: &r2.Client{}},
+		nil, func(string) {}, nil,
+	)
+	if err == nil || !errors.Is(err, secrets.ErrNotFound) {
+		t.Fatalf("err = %v, want a missing-secret error", err)
+	}
+	if created {
+		t.Fatal("provider create ran for a job that can never start")
+	}
+	ci, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatalf("get launch: %v", err)
+	}
+	if ci.Status != db.LaunchStatusFailed || ci.TerminationReason != db.TerminationReasonInvalidRequest {
+		t.Fatalf("launch = %s/%s, want failed/%s", ci.Status, ci.TerminationReason, db.TerminationReasonInvalidRequest)
+	}
+	after, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job after: %v", err)
+	}
+	if after.Status != db.StatusFailed {
+		t.Fatalf("job status = %s, want failed (not requeued)", after.Status)
 	}
 }

@@ -116,57 +116,44 @@ const (
 )
 
 // IsRetryableTermination reports whether a failed cloud instance should be
-// automatically relaunched. Returns true for infrastructure-level failures
-// (provider failure, infra failure, failed to launch) where retrying on a different
-// instance is likely to succeed. Returns false for job-level failures, disk
-// full, user cancellations, and completed instances.
+// automatically relaunched. Derived from db.ClassifyTermination: the launch
+// must have failed, and its disposition must be retry (try again on a fresh
+// rental with backoff) or wait (requeue the jobs; the autopilot places them
+// on the next market observation). Job-level failures, policy stops (user
+// cancellation, spend cap), account credit exhaustion, weft_bug and
+// completed instances are not retryable.
 func IsRetryableTermination(ci *Launch) bool {
 	if ci == nil || ci.Status != LaunchStatusFailed {
 		return false
 	}
-	switch ci.TerminationReason {
-	case TerminationReasonProviderFailure, TerminationReasonInfraFailure, TerminationReasonBootstrapTimeout, TerminationReasonPhaseStall, TerminationReasonPreempted, TerminationReasonProviderTimeout, TerminationReasonOfferUnavailable, TerminationReasonUploadStall, TerminationReasonAccountCreditExhausted, TerminationReasonUnknown, "":
-		return true
-	default:
-		return false
-	}
+	_, disposition := ClassifyTermination(ci.TerminationReason)
+	return disposition == FailureDispositionRetry || disposition == FailureDispositionWait
 }
 
 // IsInfrastructureTermination reports whether a failed cloud instance ended
 // for an infrastructure-side reason that should NOT count against the
-// runaway breaker's orphan-churn or no-progress-chain tallies. Tighter than
-// IsRetryableTermination: Unknown and empty reasons are excluded so the
-// breaker still trips on unexplained failures.
+// runaway breaker's orphan-churn or no-progress-chain tallies. Derived from
+// db.ClassifyTermination: the reason's attribution must be rental (the
+// machine or the provider's delivery of it). Unknown and empty reasons are
+// excluded so the breaker still trips on unexplained failures.
 func IsInfrastructureTermination(reason string) bool {
-	switch reason {
-	case TerminationReasonProviderFailure,
-		TerminationReasonInfraFailure,
-		TerminationReasonBootstrapTimeout,
-		TerminationReasonPhaseStall,
-		TerminationReasonPreempted,
-		TerminationReasonProviderTimeout,
-		TerminationReasonUploadStall,
-		TerminationReasonAccountCreditExhausted:
-		return true
-	default:
-		return false
-	}
+	attribution, _ := ClassifyTermination(reason)
+	return attribution == FailureAttributionRental
 }
 
 // InfrastructureTerminationReasons returns the termination_reason values that
 // IsInfrastructureTermination treats as infrastructure-side, suitable for
-// constructing SQL `NOT IN (...)` filters with sqlPlaceholders.
+// constructing SQL `NOT IN (...)` filters with sqlPlaceholders. Computed from
+// the ClassifyTermination table in the declaration order of the
+// TerminationReason* constants, so the order is stable.
 func InfrastructureTerminationReasons() []string {
-	return []string{
-		TerminationReasonProviderFailure,
-		TerminationReasonInfraFailure,
-		TerminationReasonBootstrapTimeout,
-		TerminationReasonPhaseStall,
-		TerminationReasonPreempted,
-		TerminationReasonProviderTimeout,
-		TerminationReasonUploadStall,
-		TerminationReasonAccountCreditExhausted,
+	var reasons []string
+	for _, tc := range terminationClassifications {
+		if tc.attribution == FailureAttributionRental {
+			reasons = append(reasons, tc.reason)
+		}
 	}
+	return reasons
 }
 
 // IsTransientInstanceTermination reports whether a termination reason reflects
