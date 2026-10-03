@@ -1587,6 +1587,19 @@ func TestRenderJobListGroupedStatusPlainAt_LaunchingGroupsMultiJobInstance(t *te
 	}
 }
 
+// bubbles' Dot spinner frames end in a space; the launching glyph must still
+// occupy one cell so the job ID lines up with the ⌂/☁ rows.
+func TestGroupedStatusLaunchingGlyphTrimsSpinnerPadding(t *testing.T) {
+	launchID := int64(2340)
+	job := &db.Job{ID: 1760, Status: db.StatusQueued, LaunchID: &launchID}
+	if got := groupedStatusLaunchingGlyph(job, nil, "⣾ "); got != "⣾" {
+		t.Fatalf("glyph = %q, want %q", got, "⣾")
+	}
+	if got := groupedStatusLaunchingGlyph(job, nil, " "); got != "" {
+		t.Fatalf("blank spinner glyph = %q, want empty", got)
+	}
+}
+
 func TestRenderJobListGroupedStatusPlainAt_LaunchingReadySuppressesZeroRemaining(t *testing.T) {
 	now := time.Unix(5_000, 0)
 	launchID := int64(2332)
@@ -2427,7 +2440,7 @@ func TestRenderJobListGroupedStatusPlainWithOptions_DimsFallbackMoveRowsAfterTru
 	if fallbackLine == stripANSI(fallbackLine) {
 		t.Fatalf("expected fallback row to be styled dim after truncation, got %q", fallbackLine)
 	}
-	if placingLine != stripANSI(placingLine) {
+	if isVisibleDimLine(placingLine) {
 		t.Fatalf("expected active placing row to remain full contrast, got %q", placingLine)
 	}
 }
@@ -2766,7 +2779,7 @@ func TestBuildInstanceHealthFooter(t *testing.T) {
 			jobOutcomeByLaunchID: map[int64]db.LaunchJobOutcome{1: {JobID: 1, Status: db.StatusFailed}},
 		}
 		out := line(buildInstanceHealthFooter(failures, 120, now))
-		for _, want := range []string{"Launch failures: 1 failed", "latest 5m ago", "$0.37 wasted", "(f:diagnose)"} {
+		for _, want := range []string{"Launch failures: 1 failed", "latest 5m ago", "$0.37 wasted", "(f:instance failures)"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("footer line missing %q:\n%s", want, out)
 			}
@@ -2817,7 +2830,7 @@ func TestBuildInstanceHealthFooter(t *testing.T) {
 		if strings.Contains(out, "⚠") {
 			t.Fatalf("clustered line should carry no warning icon (colour conveys severity):\n%s", out)
 		}
-		for _, want := range []string{"Clustered instance failures", "provider vastai", "(3)", "latest 5m ago", "$0.31 wasted", "(f:diagnose)"} {
+		for _, want := range []string{"Clustered instance failures", "provider vastai", "(3)", "latest 5m ago", "$0.31 wasted", "(f:instance failures)"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("clustered footer line missing %q:\n%s", want, out)
 			}

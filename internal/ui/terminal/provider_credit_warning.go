@@ -86,7 +86,7 @@ func renderProviderCreditWarningLine(width int) string {
 // renderSharedTUIStatusLine returns a dim status line shared by TUIs,
 // prefixed with "System: " so it sits next to the per-job "Job:" and
 // per-host "Host:" footer lines as a sibling. When targetCents > 0 the
-// auto-pilot run-rate target is appended next to the current burn rate.
+// autopilot run-rate target is appended next to the current burn rate.
 func renderSharedTUIStatusLine(database *sql.DB, width int, targetCents int) string {
 	return renderSystemLine(database, width, -1, targetCents)
 }

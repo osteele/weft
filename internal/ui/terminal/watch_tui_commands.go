@@ -89,7 +89,7 @@ func (m watchModel) countRetryableFailedInstances() int {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-pilot commands
+// Autopilot commands
 // ---------------------------------------------------------------------------
 
 // autopilotEnabled reports whether the singleton autopilot is enabled,

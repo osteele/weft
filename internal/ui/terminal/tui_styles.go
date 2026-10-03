@@ -25,4 +25,7 @@ var (
 	tuiWarnStyle        = lipgloss.NewStyle().Foreground(tuiWarnColor)
 	tuiSelectedRowStyle = lipgloss.NewStyle().Background(tuiSelectedBg)
 	tuiCursorStyle      = lipgloss.NewStyle().Foreground(tuiAccentColor).Bold(true)
+	// tuiFaintStyle marks secondary text — content the eye should reach only
+	// after the primary description (e.g. the project column in job rows).
+	tuiFaintStyle = lipgloss.NewStyle().Faint(true)
 )

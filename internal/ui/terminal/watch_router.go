@@ -378,7 +378,7 @@ func (m watchRouterModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case switchToLaunchMsg:
-		// Clean up watch model and sync auto-pilot state
+		// Clean up watch model and sync autopilot state
 		if w, ok := m.active.(watchModel); ok {
 			if m.homeMode.isInstanceBased() {
 				m.instanceIDs = append([]int64(nil), w.instanceIDs...)

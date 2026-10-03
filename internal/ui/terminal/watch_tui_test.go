@@ -1161,7 +1161,7 @@ func TestWatchAutoPilotStatusLineShowsDisabledState(t *testing.T) {
 		t.Fatalf("auto-pilot line = %q, want disabled to override transient states", line)
 	}
 
-	if hint := m.autoModeHint(); !strings.Contains(hint, "OFF") {
-		t.Fatalf("auto mode hint = %q, want OFF", hint)
+	if hint := m.autoModeHint(); !strings.Contains(hint, "off") {
+		t.Fatalf("auto mode hint = %q, want off", hint)
 	}
 }

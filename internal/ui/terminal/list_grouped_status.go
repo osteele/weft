@@ -50,6 +50,9 @@ type groupedStatusRow struct {
 	// count. Wrap continuations keep it, so a click on any line of a wrapped
 	// header copies the whole reason rather than that line's fragment.
 	copyText string
+	// waiting marks a bucket header whose jobs are waiting rather than
+	// blocked. Waiting is expected progress, so it is not drawn as a warning.
+	waiting bool
 	// collapsible marks a section header the TUI lets the user collapse and
 	// expand. Only set on interactive renders; plain output has no notion of
 	// collapsed sections.
@@ -82,6 +85,45 @@ func (r groupedStatusRow) renderText() string {
 	default:
 		return r.text
 	}
+}
+
+// colorGroupedStatusInteractiveRow applies the interactive-only status
+// coloring on top of renderText: section headers are bold and colored by
+// section so status is scannable without coloring whole job rows, and
+// blocked/waiting bucket headers render in the warning color. Plain
+// (non-TTY) output never runs through this — it keeps renderText alone, so
+// it stays uncolored.
+func colorGroupedStatusInteractiveRow(row groupedStatusRow, line string) string {
+	switch {
+	case row.isHeader:
+		style := lipgloss.NewStyle().Bold(true)
+		if color := groupedSectionHeaderColor(row.section); color != "" {
+			style = style.Foreground(color)
+		}
+		return style.Render(line)
+	case row.isBlocked && row.wrap && !row.waiting:
+		return tuiWarnStyle.Render(line)
+	default:
+		return line
+	}
+}
+
+// groupedSectionHeaderColor maps a grouped-status section key to its header
+// color. Keys outside the map get bold only. Red is kept for conditions that
+// need intervention (the footer's instance-failure alert); a failed job is
+// routine in this workload, so the Failed header is not red. Jobs awaiting
+// placement are progressing, so their sections are not drawn as warnings;
+// a blocked-reason bucket inside them is.
+func groupedSectionHeaderColor(section string) lipgloss.Color {
+	switch section {
+	case "running", "completions":
+		return tuiRunningColor
+	case "paused", "unresolved":
+		return tuiWarnColor
+	case "killed_canceled":
+		return tuiCompletedColor
+	}
+	return ""
 }
 
 type groupedStatusRenderOptions struct {
@@ -448,6 +490,7 @@ func computeLaunchesWithActiveJob(jobs []*db.Job, launchLiveByID map[int64]*db.L
 // blockedDetailStyle dims the per-avenue disclosure lines so they recede
 // beneath the job row they belong to.
 var blockedDetailStyle = lipgloss.NewStyle().Faint(true)
+var groupedExceptionStyle = lipgloss.NewStyle().Bold(true)
 var moveAttemptDimStyle = tuiDimStyle.Faint(true)
 
 // appendBlockedGroupedJobRows renders an Unplaced/Queued section, grouping
@@ -526,6 +569,7 @@ func appendBlockedGroupedJobRows(
 			section:   section.key,
 			jobIDs:    sortedRowJobIDs(jobs),
 			copyText:  fmt.Sprintf("%s: %s", key.kind, blockreason.DisplayReasonForKind(key.kind, key.reason)),
+			waiting:   key.kind != blockreason.KindBlocked,
 		})
 		for _, job := range jobs {
 			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, groupedNestedRowIndent, opts.overloadedHostsByName)
@@ -1149,7 +1193,22 @@ func appendGroupedStatusJobRow(
 	overloadedHostsByName map[string]bool,
 ) []groupedStatusRow {
 	project, desc := groupedStatusJobParts(job)
+	// The project column is secondary text and renders faint — unless the
+	// row already carries a row-level style (move-dim, overloaded-host
+	// warning): nesting a faint span inside would emit an inner SGR reset
+	// that terminates the row-level style mid-line, so styled rows keep the
+	// plain column.
+	rowStyle := groupedStatusRowStyleNone
+	if job != nil && job.TargetKind() == db.JobTargetInventoryHost && overloadedHostsByName[strings.TrimSpace(job.Host)] {
+		rowStyle = groupedStatusRowStyleBlocked
+	}
+	if job != nil && job.DisplayMoveDim {
+		rowStyle = groupedStatusRowStyleMoveDim
+	}
 	projectCol := formatProjectColumn(project, projectWidth)
+	if rowStyle == groupedStatusRowStyleNone {
+		projectCol = tuiFaintStyle.Render(projectCol)
+	}
 
 	var suffixParts []string
 	if section.key == "launching" && indent == groupedNestedRowIndent {
@@ -1170,6 +1229,13 @@ func appendGroupedStatusJobRow(
 			suffixParts = append(suffixParts, moveText)
 		}
 		if outcome := groupedStatusOutcomeSuffix(job, section); outcome != "" {
+			// In the Failed section the status word appears only for the
+			// unusual cases, so it is the exception the eye should land on:
+			// bold rather than red, which is kept for alerts. Same
+			// row-level-style caveat as the project column.
+			if section.key == "failures" && rowStyle == groupedStatusRowStyleNone {
+				outcome = groupedExceptionStyle.Render(outcome)
+			}
 			suffixParts = append(suffixParts, outcome)
 		}
 	}
@@ -1205,16 +1271,9 @@ func appendGroupedStatusJobRow(
 	} else if suffix != "" {
 		line += "  " + suffix
 	}
-	style := groupedStatusRowStyleNone
-	if job != nil && job.TargetKind() == db.JobTargetInventoryHost && overloadedHostsByName[strings.TrimSpace(job.Host)] {
-		style = groupedStatusRowStyleBlocked
-	}
-	if job != nil && job.DisplayMoveDim {
-		style = groupedStatusRowStyleMoveDim
-	}
 	return append(rows, groupedStatusRow{
 		text:    line,
-		style:   style,
+		style:   rowStyle,
 		job:     job,
 		section: section.key,
 	})
@@ -1432,6 +1491,8 @@ func groupedStatusRemainingText(elapsed time.Duration, p50 time.Duration, durati
 }
 
 func groupedStatusLaunchingGlyph(job *db.Job, launchLiveByID map[int64]*db.LaunchLiveState, spinner string) string {
+	// bubbles' Dot frames carry a trailing space; the glyph slot is one cell.
+	spinner = strings.TrimSpace(spinner)
 	if spinner == "" {
 		return ""
 	}
@@ -2031,9 +2092,10 @@ func buildInstanceHealthFooter(failures *recentFailedInstances, width int, now t
 	}
 
 	// The action hint is parenthesized so it reads as an aside, not another data
-	// field in the · -separated row. The key is sourced from the binding so it
-	// tracks any rebind; "diagnose" is a friendlier label than the binding action.
-	hint := "  (" + listKeyInstanceFailures.keys + ":diagnose)"
+	// field in the · -separated row. The token comes from the binding so the
+	// label tracks any rebind and always names the overlay the key opens —
+	// the same token the "Host:" footer line uses for this target.
+	hint := "  (" + listKeyInstanceFailures.footerToken() + ")"
 	line := strings.Join(parts, " · ") + hint
 	return instanceHealthFooterView{lines: []string{style.Render(truncateDisplayWidth(line, width))}}
 }

@@ -39,6 +39,36 @@ func TestAutoPilotBlockSummaryWithCountReturnsEmptyForWaitOnlyReasons(t *testing
 	}
 }
 
+// Both summary shapes carry the job count inside the summary text itself;
+// autopilotStatusLine relies on that to render the count without appending
+// its own "(%d jobs)" suffix.
+func TestAutoPilotBlockSummaryWithCountShapes(t *testing.T) {
+	multi := map[int64]string{
+		3342: "planner: no offers from providers",
+		3343: "planner: no offers from providers",
+		3344: "planner: GPU memory insufficient",
+	}
+	summary, count := AutoPilotBlockSummaryWithCount(multi)
+	if summary != "3 jobs blocked" || count != 3 {
+		t.Fatalf("multi-reason summary/count = %q/%d, want %q/%d", summary, count, "3 jobs blocked", 3)
+	}
+
+	shared := map[int64]string{
+		3342: "planner: no offers from providers",
+		3343: "planner: no offers from providers",
+	}
+	summary, count = AutoPilotBlockSummaryWithCount(shared)
+	if summary != "planner: no offers from providers (2 jobs)" || count != 2 {
+		t.Fatalf("shared-reason summary/count = %q/%d, want reason with (2 jobs)/2", summary, count)
+	}
+
+	single := map[int64]string{3342: "planner: no offers from providers"}
+	summary, count = AutoPilotBlockSummaryWithCount(single)
+	if summary != "planner: no offers from providers" || count != 1 {
+		t.Fatalf("single-job summary/count = %q/%d, want bare reason/1", summary, count)
+	}
+}
+
 func TestFormatRunRateTargetExceededReasonSingleJobNamesRequest(t *testing.T) {
 	reason := FormatRunRateTargetExceededReason(400, 69, 457, 526, 331, 457, []int64{3362})
 

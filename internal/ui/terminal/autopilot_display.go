@@ -36,9 +36,12 @@ type autopilotDisplayInput struct {
 	persistentError string
 
 	// blockedSummary describes jobs the autopilot cannot place; blockedJobs
-	// is the count, or 0 to omit the "(N jobs)" suffix.
+	// is the count, or 0 to omit the "(N jobs)" suffix. summaryCounted says
+	// the summary already states the count (orchestration.
+	// AutoPilotBlockSummaryWithCount output), so the suffix would repeat it.
 	blockedSummary string
 	blockedJobs    int
+	summaryCounted bool
 
 	nextPassAt time.Time
 	nextSyncAt time.Time
@@ -50,7 +53,7 @@ type autopilotDisplayInput struct {
 	suppressTarget bool
 }
 
-// autopilotStatusLine renders the "Auto-pilot: ..." status line, or "" only
+// autopilotStatusLine renders the "Autopilot: ..." status line, or "" only
 // while the budget prompt is open. The disabled state is checked before every
 // transient state so a disabled autopilot never renders as "evaluating" or
 // "blocked" — both of which imply it is working.
@@ -59,7 +62,7 @@ func autopilotStatusLine(in autopilotDisplayInput) string {
 		return ""
 	}
 	if in.paused {
-		line := "Auto-pilot: off — press A to enable"
+		line := "Autopilot: off — press A to enable"
 		if reason := strings.TrimSpace(in.pausedReason); reason != "" {
 			line += " (" + reason + ")"
 		}
@@ -71,9 +74,9 @@ func autopilotStatusLine(in autopilotDisplayInput) string {
 	target := formatAutoRunRateTarget(in.targetCents)
 	if in.syncing {
 		if len(in.syncHosts) > 0 {
-			return fmt.Sprintf("Auto-pilot: syncing %s...%s", strings.Join(in.syncHosts, ", "), autopilotTargetParen(target, in.suppressTarget))
+			return fmt.Sprintf("Autopilot: syncing %s...%s", strings.Join(in.syncHosts, ", "), autopilotTargetParen(target, in.suppressTarget))
 		}
-		return "Auto-pilot: syncing cloud state..." + autopilotTargetParen(target, in.suppressTarget)
+		return "Autopilot: syncing cloud state..." + autopilotTargetParen(target, in.suppressTarget)
 	}
 	if in.inFlight {
 		elapsed := ""
@@ -81,31 +84,34 @@ func autopilotStatusLine(in autopilotDisplayInput) string {
 			elapsed = fmt.Sprintf(" (%s)", time.Since(in.passStartedAt).Round(time.Second))
 		}
 		phase := activePassPhase(in.passPhase, in.passStartedAt)
-		return fmt.Sprintf("Auto-pilot: evaluating %s%s%s...%s",
+		return fmt.Sprintf("Autopilot: evaluating %s%s%s...%s",
 			pluralize(in.unplaced, "unplaced job", "unplaced jobs"), phase, elapsed, autopilotTargetParen(target, in.suppressTarget))
 	}
 	if in.launching {
-		return "Auto-pilot: launching instance..." + autopilotTargetParen(target, in.suppressTarget)
+		return "Autopilot: launching instance..." + autopilotTargetParen(target, in.suppressTarget)
 	}
 	if err := strings.TrimSpace(in.persistentError); err != "" {
-		return "Auto-pilot: failed — " + err
+		return "Autopilot: failed — " + err
 	}
 	if summary := strings.TrimSpace(in.blockedSummary); summary != "" {
 		if in.blockedJobs > 0 && (in.unplaced <= 0 || in.blockedJobs >= in.unplaced) {
-			return fmt.Sprintf("Auto-pilot: blocked — %s (%d jobs)", summary, in.blockedJobs)
+			if in.summaryCounted {
+				return "Autopilot: blocked — " + summary
+			}
+			return fmt.Sprintf("Autopilot: blocked — %s (%d jobs)", summary, in.blockedJobs)
 		}
 		if in.blockedJobs <= 0 {
-			return "Auto-pilot: blocked — " + summary
+			return "Autopilot: blocked — " + summary
 		}
 	}
 	if !in.nextPassAt.IsZero() && time.Now().Before(in.nextPassAt) {
 		return formatAutoPilotNextPass(in.nextPassAt, in.unplaced)
 	}
 	if !in.nextSyncAt.IsZero() && time.Now().Before(in.nextSyncAt) {
-		return fmt.Sprintf("Auto-pilot: idle — next sync in %s · watching DB (%d unplaced, %d running%s)",
+		return fmt.Sprintf("Autopilot: idle — next sync in %s · watching DB (%d unplaced, %d running%s)",
 			waitUntil(in.nextSyncAt), in.unplaced, in.running, autopilotTargetClause(target, in.suppressTarget))
 	}
-	return fmt.Sprintf("Auto-pilot: monitoring (%d unplaced, %d running%s)", in.unplaced, in.running, autopilotTargetClause(target, in.suppressTarget))
+	return fmt.Sprintf("Autopilot: monitoring (%d unplaced, %d running%s)", in.unplaced, in.running, autopilotTargetClause(target, in.suppressTarget))
 }
 
 func autopilotTargetParen(target string, suppress bool) string {
@@ -123,12 +129,13 @@ func autopilotTargetClause(target string, suppress bool) string {
 }
 
 // autopilotFooterState returns the A-key footer token for the single global
-// autopilot enabled/disabled state.
+// autopilot enabled/disabled state, lowercase to read as a state word rather
+// than a shout.
 func autopilotFooterState(paused bool) string {
 	if paused {
-		return "OFF"
+		return "off"
 	}
-	return "ON"
+	return "on"
 }
 
 // autopilotActor identifies who toggled the autopilot, recorded as paused_by.

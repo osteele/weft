@@ -860,7 +860,7 @@ func TestGroupedJobsWithAutoReasonsUsesPersistedPlacementReason(t *testing.T) {
 	}
 
 	line := m.groupedAutoPilotStatusText(0)
-	if !strings.Contains(line, "Auto-pilot: blocked") || !strings.Contains(line, "no offers from providers") {
+	if !strings.Contains(line, "Autopilot: blocked") || !strings.Contains(line, "no offers from providers") {
 		t.Fatalf("auto-pilot line = %q, want persisted block reason", line)
 	}
 }
@@ -883,10 +883,10 @@ func TestGroupedAutoPilotStatusTextDoesNotGlobalBlockMixedQueue(t *testing.T) {
 
 	line := m.groupedAutoPilotStatusText(0)
 
-	if strings.Contains(line, "Auto-pilot: blocked") {
+	if strings.Contains(line, "Autopilot: blocked") {
 		t.Fatalf("auto-pilot line = %q, mixed wait/block queue must keep monitoring", line)
 	}
-	if !strings.Contains(line, "Auto-pilot: monitoring") {
+	if !strings.Contains(line, "Autopilot: monitoring") {
 		t.Fatalf("auto-pilot line = %q, want monitoring for mixed wait/block queue", line)
 	}
 	if strings.Contains(line, "3 jobs blocked") {
@@ -909,10 +909,10 @@ func TestGroupedAutoPilotStatusTextActiveDaemonPassBeatsBlockedSummary(t *testin
 
 	line := m.groupedAutoPilotStatusText(0)
 
-	if !strings.Contains(line, "Auto-pilot: evaluating") {
+	if !strings.Contains(line, "Autopilot: evaluating") {
 		t.Fatalf("auto-pilot line = %q, want active daemon pass to render evaluating", line)
 	}
-	if strings.Contains(line, "Auto-pilot: blocked") {
+	if strings.Contains(line, "Autopilot: blocked") {
 		t.Fatalf("auto-pilot line = %q, stale blocked summary must not beat active pass", line)
 	}
 }
@@ -995,18 +995,18 @@ func TestGroupedControlsTextShowsDisabledAutoState(t *testing.T) {
 	m := listTUIModel{
 		groupedByStatus: true,
 		autopilotPaused: true,
-		width:           100,
+		width:           400,
 		height:          20,
 		jobs:            []*db.Job{{ID: 202, Status: db.StatusQueued, Description: "queued"}},
 	}
 	m.rebuildGroupedRows()
 
-	line := m.groupedControlsText(true)
-	if !strings.Contains(line, "(OFF)") {
-		t.Fatalf("controls line = %q, want auto state OFF", line)
+	line := m.groupedControlsText(true, m.width)
+	if !strings.Contains(line, "(off)") {
+		t.Fatalf("controls line = %q, want auto state off", line)
 	}
-	if strings.Contains(line, "(ON)") {
-		t.Fatalf("controls line = %q, want OFF not ON", line)
+	if strings.Contains(line, "(on)") {
+		t.Fatalf("controls line = %q, want off not on", line)
 	}
 }
 
@@ -1237,7 +1237,7 @@ func TestListTUIGroupedViewShowsBudgetPromptAfterDollarKey(t *testing.T) {
 		t.Fatal("expected $ to activate the budget input")
 	}
 	out := stripANSI(got.View())
-	if !strings.Contains(out, "Auto-pilot budget") {
+	if !strings.Contains(out, "Autopilot budget") {
 		t.Fatalf("expected budget panel header in view after $, got:\n%s", out)
 	}
 	if !strings.Contains(out, "Hourly target") || !strings.Contains(out, "Daily cap") || !strings.Contains(out, "Reset runaway breaker") {
@@ -1260,14 +1260,14 @@ func TestListTUIGroupedViewShowsStatusAndControlsOnSeparateLines(t *testing.T) {
 		jobs: []*db.Job{
 			{ID: 733, Status: db.StatusQueued, Description: "retry pending", Project: "proj"},
 		},
-		statusMessage: "Auto-pilot failed: submit jobs to instance control plane: get object grace/686/acks/17755648...",
+		statusMessage: "Autopilot failed: submit jobs to instance control plane: get object grace/686/acks/17755648...",
 	}
 
 	out := stripANSI(m.View())
-	if strings.Contains(out, "Auto-pilot failed:") {
+	if strings.Contains(out, "Autopilot failed:") {
 		t.Fatalf("expected auto-pilot message to be rendered only in the dedicated auto line, got:\n%s", out)
 	}
-	if !strings.Contains(out, "A:auto (ON)") {
+	if !strings.Contains(out, "A:autopilot (on)") {
 		t.Fatalf("expected controls line with auto state, got:\n%s", out)
 	}
 	if !strings.Contains(out, "q:quit") {
@@ -1288,11 +1288,11 @@ func TestListTUIGroupedViewKeepsControlsVisibleWhenStatusIsLong(t *testing.T) {
 		jobs: []*db.Job{
 			{ID: 733, Status: db.StatusQueued, Description: "retry pending", Project: "proj"},
 		},
-		statusMessage: "Auto-pilot failed: no cloud providers available: vastai: vastai CLI availability check failed: timeout",
+		statusMessage: "Autopilot failed: no cloud providers available: vastai: vastai CLI availability check failed: timeout",
 	}
 
 	out := stripANSI(m.View())
-	if !strings.Contains(out, "A:auto (ON)") || !strings.Contains(out, "q:quit") {
+	if !strings.Contains(out, "A:autopilot (on)") || !strings.Contains(out, "q:quit") {
 		t.Fatalf("expected controls line to remain visible even with long status, got:\n%s", out)
 	}
 }
@@ -1464,7 +1464,7 @@ func TestListTUIInstanceHealthFooterToken(t *testing.T) {
 	if strings.Contains(out, "Recent failed instances") {
 		t.Fatalf("interactive view must not render the inline section, got:\n%s", out)
 	}
-	for _, want := range []string{"Launch failures: 1 failed", "f:diagnose"} {
+	for _, want := range []string{"Launch failures: 1 failed", "f:instance failures"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected %q in one-line footer, got:\n%s", want, out)
 		}
@@ -1547,7 +1547,7 @@ func TestListTUIInstanceFailuresOverlayContent(t *testing.T) {
 	// The one-line footer leads with the attention bucket (the dud); the
 	// recovered detail belongs in the overlay, not the footer.
 	footer := stripANSI(m.View())
-	if !strings.Contains(footer, "Launch failures: 1 dud") || !strings.Contains(footer, "f:diagnose") {
+	if !strings.Contains(footer, "Launch failures: 1 dud") || !strings.Contains(footer, "f:instance failures") {
 		t.Fatalf("footer should be a one-line dud token:\n%s", footer)
 	}
 	if strings.Contains(footer, "recovered") {
@@ -2068,7 +2068,7 @@ func TestListTUIGroupedViewPinsFooterAtBottom(t *testing.T) {
 		t.Fatalf("last line = %q, want controls footer", lines[len(lines)-1])
 	}
 	// The auto-pilot status line sits directly above the controls footer.
-	if !strings.Contains(lines[len(lines)-2], "Auto-pilot:") {
+	if !strings.Contains(lines[len(lines)-2], "Autopilot:") {
 		t.Fatalf("expected auto-pilot status line above footer, got %q", lines[len(lines)-2])
 	}
 }
@@ -2084,7 +2084,7 @@ func TestListTUIGroupedViewPlacesSharedStatusAboveControls(t *testing.T) {
 		jobs: []*db.Job{
 			{ID: 733, Status: db.StatusQueued, Description: "retry pending", Project: "proj"},
 		},
-		statusMessage: "Auto-pilot: monitoring",
+		statusMessage: "Autopilot: monitoring",
 	}
 
 	// Seed shared-status cache: View() is async-refresh and would otherwise
@@ -2097,8 +2097,8 @@ func TestListTUIGroupedViewPlacesSharedStatusAboveControls(t *testing.T) {
 
 	out := stripANSI(m.View())
 	sharedIdx := strings.Index(out, "0 jobs running")
-	statusIdx := strings.Index(out, "Auto-pilot: monitoring")
-	controlsIdx := strings.Index(out, "A:auto (ON)")
+	statusIdx := strings.Index(out, "Autopilot: monitoring")
+	controlsIdx := strings.Index(out, "A:autopilot (on)")
 	if sharedIdx < 0 || statusIdx < 0 || controlsIdx < 0 {
 		t.Fatalf("missing grouped footer parts, got:\n%s", out)
 	}
@@ -2123,7 +2123,7 @@ func TestListTUIAutoPilotFailureSchedulesCooldown(t *testing.T) {
 	if got.autoInProgress {
 		t.Fatal("autoInProgress should be cleared after autopilot failure")
 	}
-	if !strings.Contains(got.statusMessage, "Auto-pilot failed: boom") {
+	if !strings.Contains(got.statusMessage, "Autopilot failed: boom") {
 		t.Fatalf("statusMessage = %q, want failure text", got.statusMessage)
 	}
 	if got.autoNextPassAt.IsZero() || time.Until(got.autoNextPassAt) <= 0 {
@@ -2166,7 +2166,7 @@ func TestListTUIAutoPilotUpgradeHandsOffWithoutRetry(t *testing.T) {
 	if !got.autoUpgradePending {
 		t.Fatal("upgrade handoff should permanently stop this TUI's autopilot loop")
 	}
-	if got.statusMessage != "Auto-pilot handed off to upgraded Weft daemon" {
+	if got.statusMessage != "Autopilot handed off to upgraded Weft daemon" {
 		t.Fatalf("statusMessage = %q, want upgrade handoff", got.statusMessage)
 	}
 	if got.autoPersistentError != "" || got.lastAutoPilotErrorRaw != "" || len(got.autoBlockReasons) != 0 {
@@ -2469,7 +2469,7 @@ func TestListTUIGroupedKeyETogglesErrorDetailsPanel(t *testing.T) {
 		t.Fatal("expected error details panel to be enabled")
 	}
 	out := stripANSI(got.View())
-	if !strings.Contains(out, "Auto-pilot error details:") {
+	if !strings.Contains(out, "Autopilot error details:") {
 		t.Fatalf("expected details header in view, got:\n%s", out)
 	}
 	if !strings.Contains(out, "line one") || !strings.Contains(out, "  line two") {
@@ -2496,7 +2496,7 @@ func TestListTUIAutoPilotStatusUsesSingularInstanceWordingAndClass(t *testing.T)
 		launchedClass: "A100 80GB",
 	})
 	got := next.(listTUIModel)
-	if got.statusMessage != "Auto-pilot: launched 1 A100 80GB instance" {
+	if got.statusMessage != "Autopilot: launched 1 A100 80GB instance" {
 		t.Fatalf("statusMessage = %q", got.statusMessage)
 	}
 }
@@ -2508,7 +2508,7 @@ func TestListTUIAutoPilotStatusUsesPluralInstancesWording(t *testing.T) {
 
 	next, _ := m.Update(listAutoPilotDoneMsg{launched: 2})
 	got := next.(listTUIModel)
-	if got.statusMessage != "Auto-pilot: launched 2 instances" {
+	if got.statusMessage != "Autopilot: launched 2 instances" {
 		t.Fatalf("statusMessage = %q", got.statusMessage)
 	}
 }
@@ -2581,7 +2581,7 @@ func TestListTUIGroupedRebuildPreservesSelectedJob(t *testing.T) {
 func TestListTUIGroupedControlsShowMoveForQueuedSelection(t *testing.T) {
 	m := listTUIModel{
 		groupedByStatus: true,
-		width:           100,
+		width:           400,
 		height:          20,
 		jobs: []*db.Job{
 			{ID: 202, Status: db.StatusQueued, Description: "queued"},
@@ -2589,7 +2589,7 @@ func TestListTUIGroupedControlsShowMoveForQueuedSelection(t *testing.T) {
 	}
 	m.rebuildGroupedRows()
 
-	line := m.groupedControlsText(true)
+	line := m.groupedControlsText(true, m.width)
 	if !strings.Contains(line, "x:kill/cancel") || !strings.Contains(line, "u:unplace") || !strings.Contains(line, "p:toggle processed") || !strings.Contains(line, "m:move") || !strings.Contains(line, "N:new for selected") {
 		t.Fatalf("controls line missing queued-job actions: %q", line)
 	}
@@ -4001,7 +4001,7 @@ func TestListTUIHelpOverlayShowsGroupedActions(t *testing.T) {
 	if !strings.Contains(out, "m move selected") {
 		t.Fatalf("expected grouped move keybinding, got:\n%s", out)
 	}
-	if !strings.Contains(out, "e auto-pilot error details") {
+	if !strings.Contains(out, "e autopilot error details") {
 		t.Fatalf("expected grouped error-details keybinding, got:\n%s", out)
 	}
 }

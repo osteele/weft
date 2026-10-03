@@ -39,7 +39,7 @@ const DefaultPendingPlacementReason = "autopilot"
 // Options controls blocker resolution for a UI surface.
 type Options struct {
 	// AutoPilotReason is the latest in-memory blocker returned by an
-	// auto-pilot pass. It is current state, unlike PlacementReasons.
+	// autopilot pass. It is current state, unlike PlacementReasons.
 	AutoPilotReason string
 
 	// CloudConfigured hides routine on-prem rejection handoff reasons from

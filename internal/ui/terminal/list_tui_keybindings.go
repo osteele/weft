@@ -185,7 +185,7 @@ var (
 	listKeyRefresh           = listKeyBinding{keys: "r", action: "refresh"}
 	listKeyProjectFilter     = listKeyBinding{keys: "/", action: "project filter"}
 	listKeyToggleStatusArea  = listKeyBinding{keys: "S", action: "status area"}
-	listKeyGroupedAuto       = listKeyBinding{keys: "A", action: "auto"}
+	listKeyGroupedAuto       = listKeyBinding{keys: "A", action: "autopilot"}
 	listKeyLaunchQueued      = listKeyBinding{keys: "n", action: "new instance"}
 	listKeyRebalance         = listKeyBinding{keys: "R", action: "rebalance"}
 	listKeyAutoErrorDetails  = listKeyBinding{keys: "e", action: "error details"}
@@ -371,7 +371,7 @@ func (m listTUIModel) hasExpandableAutoBlockers() bool {
 // autopilot error details block.
 func (m listTUIModel) toggleAutoErrorDetails() (listTUIModel, tea.Cmd) {
 	if strings.TrimSpace(m.lastAutoPilotErrorRaw) == "" {
-		m.statusMessage = "No auto-pilot error details."
+		m.statusMessage = "No autopilot error details."
 		return m, nil
 	}
 	m.showAutoPilotErrorDetails = !m.showAutoPilotErrorDetails
@@ -469,7 +469,7 @@ func listGroupedKeyBindings() []listKeyBinding {
 		}},
 		listKeyBinding{keys: listKeyGroupedAuto.keys, action: listKeyGroupedAuto.action, handler: func(m listTUIModel) (tea.Model, tea.Cmd) {
 			if !m.isStatusGroupedView() {
-				m.statusMessage = "Auto-pilot is available in grouped-by-status view"
+				m.statusMessage = "Autopilot is available in grouped-by-status view"
 				return m, nil
 			}
 			return m.toggleAutopilot()

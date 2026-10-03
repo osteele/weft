@@ -199,7 +199,7 @@ func (j *Job) IsRentalJob() bool {
 
 // IsUnplacedQueued reports whether the job is queued and not yet assigned to
 // any host or rental instance. This is the canonical predicate for "work the
-// auto-pilot still needs to act on".
+// autopilot still needs to act on".
 func (j *Job) IsUnplacedQueued() bool {
 	return j != nil && j.EffectiveStatus() == StatusQueued && j.TargetKind() == JobTargetUnplaced
 }
@@ -207,7 +207,7 @@ func (j *Job) IsUnplacedQueued() bool {
 // IsUnplacedAwaitingPlacement is like IsUnplacedQueued but also accepts
 // pending_placement, the transient state used while a relaunch pass is
 // processing the job. Use this for read paths (UI, blocked-reason hydration,
-// auto-pilot planner input) that must not lose sight of jobs mid-placement.
+// autopilot planner input) that must not lose sight of jobs mid-placement.
 func (j *Job) IsUnplacedAwaitingPlacement() bool {
 	if j == nil || j.TargetKind() != JobTargetUnplaced {
 		return false

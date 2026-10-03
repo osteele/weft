@@ -25,12 +25,12 @@ func (m watchModel) handleToggleAutoPilot() (tea.Model, tea.Cmd) {
 	}
 	if m.autopilotPaused {
 		if _, err := db.ResumeAutopilot(m.database); err != nil {
-			return m, m.flash.Set("Auto-pilot resume failed: "+err.Error(), true)
+			return m, m.flash.Set("Autopilot resume failed: "+err.Error(), true)
 		}
 		m.autopilotPaused = false
 		m.autopilotPausedReason = ""
 		m.clearAutoPilotPersistentState()
-		cmds := []tea.Cmd{m.flash.Set("Auto-pilot enabled", false)}
+		cmds := []tea.Cmd{m.flash.Set("Autopilot enabled", false)}
 		if cmd := m.runAutoPilot(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -43,14 +43,14 @@ func (m watchModel) handleToggleAutoPilot() (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 	}
 	if _, err := db.PauseAutopilot(m.database, autopilotActor(), ""); err != nil {
-		return m, m.flash.Set("Auto-pilot pause failed: "+err.Error(), true)
+		return m, m.flash.Set("Autopilot pause failed: "+err.Error(), true)
 	}
 	m.autopilotPaused = true
 	m.autoNoopReasons = map[int64]string{}
 	m.resetAutoLaunchBackoff()
 	m.autoPassInFlight = false
 	m.clearAutoPilotPersistentState()
-	return m, m.flash.Set("Auto-pilot paused", false)
+	return m, m.flash.Set("Autopilot paused", false)
 }
 
 func (m watchModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {

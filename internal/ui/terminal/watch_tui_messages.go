@@ -148,7 +148,7 @@ type watchInstanceDBRefreshTriggeredMsg struct{}
 type watchProjectSyncTickMsg struct{}
 
 // ---------------------------------------------------------------------------
-// Auto-pilot messages
+// Autopilot messages
 // ---------------------------------------------------------------------------
 
 // autoPlaceDoneMsg carries the result of auto-placing a single job.

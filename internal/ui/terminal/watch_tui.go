@@ -114,7 +114,7 @@ type watchModel struct {
 	projectStatus  string
 	projectOffset  int // top visible line (offset-based scroll)
 
-	// --- Auto-pilot mode ---
+	// --- Autopilot mode ---
 	autoLaunching     bool // true while an auto-launch is in progress
 	autoPlacing       bool // true while an auto-place is in progress
 	autoPassInFlight  bool
@@ -126,7 +126,7 @@ type watchModel struct {
 	// expandedBlocked records which unplaced job rows the user has opened for
 	// an in-place structured launch/reuse disclosure.
 	expandedBlocked map[int64]bool
-	// Auto-pilot diagnostics and relaunch backoff.
+	// Autopilot diagnostics and relaunch backoff.
 	autoNoopReasons         map[int64]string
 	autoLastUnplacedSig     string
 	autoLaunchBackoffUntil  time.Time
@@ -361,7 +361,7 @@ func newProjectWatchModel(database *sql.DB, cfg *config.Config, recentWindow tim
 		planCache:              new(screenPlan),
 	}
 
-	// Load unplaced jobs so Init auto-pilot can act on them immediately.
+	// Load unplaced jobs so Init autopilot can act on them immediately.
 	if unplaced, err := db.ListUnplacedJobs(database); err == nil {
 		orchestration.HydrateUnplacedBlockedReasons(database, unplaced)
 		model.unplacedJobs = filterInstanceModeUnplacedJobs(unplaced, projectFilter)
@@ -413,7 +413,7 @@ func (m watchModel) Init() tea.Cmd {
 		}
 	}
 
-	// Schedule an auto-pilot pass on startup; runAutoPilot self-gates on the
+	// Schedule an autopilot pass on startup; runAutoPilot self-gates on the
 	// global enabled state.
 	if len(m.unplacedJobs) > 0 {
 		if cmd := m.runAutoPilot(); cmd != nil {
@@ -565,7 +565,7 @@ func (m watchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case moveExecuteDoneMsg:
 		return m.handleMoveExecuteDone(msg)
 
-	// --- Auto-pilot messages ---
+	// --- Autopilot messages ---
 	case autoPlaceDoneMsg:
 		return m.handleAutoPlaceDone(msg)
 

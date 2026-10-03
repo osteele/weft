@@ -24,7 +24,7 @@ import (
 const AutopilotPassStaleAfter = 30 * time.Second
 const autopilotHeartbeatInterval = 5 * time.Second
 
-// Cooldowns between auto-pilot passes; shared by every runner (TUI and CLI)
+// Cooldowns between autopilot passes; shared by every runner (TUI and CLI)
 // so dispatch policy is defined once.
 const (
 	AutopilotCooldownProgress = 5 * time.Second

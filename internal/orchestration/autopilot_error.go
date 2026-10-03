@@ -30,11 +30,11 @@ func SummarizeAutoPilotError(err error) string {
 	if strings.Contains(msg, "submit jobs to instance control plane:") {
 		if matches := graceAckKeyPattern.FindStringSubmatch(msg); len(matches) == 2 {
 			if instanceID, err := strconv.ParseInt(matches[1], 10, 64); err == nil {
-				return NormalizeStatusLineText(fmt.Sprintf("instance %s did not acknowledge queued jobs; auto-pilot will retry (run `weft sync` to force reconcile)", ids.FormatInstanceID(instanceID)))
+				return NormalizeStatusLineText(fmt.Sprintf("instance %s did not acknowledge queued jobs; autopilot will retry (run `weft sync` to force reconcile)", ids.FormatInstanceID(instanceID)))
 			}
-			return NormalizeStatusLineText(fmt.Sprintf("instance %s did not acknowledge queued jobs; auto-pilot will retry (run `weft sync` to force reconcile)", matches[1]))
+			return NormalizeStatusLineText(fmt.Sprintf("instance %s did not acknowledge queued jobs; autopilot will retry (run `weft sync` to force reconcile)", matches[1]))
 		}
-		return NormalizeStatusLineText("instance control plane did not acknowledge queued jobs; auto-pilot will retry (run `weft sync` to force reconcile)")
+		return NormalizeStatusLineText("instance control plane did not acknowledge queued jobs; autopilot will retry (run `weft sync` to force reconcile)")
 	}
 	return capStatusLine(NormalizeStatusLineText(msg))
 }

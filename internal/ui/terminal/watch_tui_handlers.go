@@ -303,7 +303,7 @@ func (m watchModel) handleMoveExecuteDone(msg moveExecuteDoneMsg) (tea.Model, te
 }
 
 // ---------------------------------------------------------------------------
-// Update handlers: auto-pilot
+// Update handlers: autopilot
 // ---------------------------------------------------------------------------
 
 func (m watchModel) handleAutoPlaceDone(msg autoPlaceDoneMsg) (tea.Model, tea.Cmd) {
@@ -688,7 +688,7 @@ func (m watchModel) handleSystemRefreshed(msg watchAllRefreshedMsg) (tea.Model, 
 	}
 	m.clampCursor()
 
-	// Trigger an auto-pilot pass; runAutoPilot self-gates on the global state.
+	// Trigger an autopilot pass; runAutoPilot self-gates on the global state.
 	if cmd := m.runAutoPilot(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
@@ -713,7 +713,7 @@ func (m watchModel) handleProjectLoaded(msg watchProjectLoadedMsg) (tea.Model, t
 	m.clampCursor()
 	m.adjustProjectOffset()
 
-	// Trigger an auto-pilot pass; runAutoPilot self-gates on the global state.
+	// Trigger an autopilot pass; runAutoPilot self-gates on the global state.
 	if cmd := m.runAutoPilot(); cmd != nil {
 		return m, cmd
 	}

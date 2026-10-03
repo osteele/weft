@@ -23,5 +23,5 @@ func waitUntil(t time.Time) time.Duration {
 }
 
 func formatAutoPilotNextPass(until time.Time, unplaced int) string {
-	return fmt.Sprintf("Auto-pilot: next pass in %s (%d unplaced)", waitUntil(until), unplaced)
+	return fmt.Sprintf("Autopilot: next pass in %s (%d unplaced)", waitUntil(until), unplaced)
 }

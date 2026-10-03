@@ -217,10 +217,18 @@ type groupedViewLayout struct {
 	autoPilotTarget     clickTarget
 	errorDetailsLines   []string
 	instanceHealthLines []string
-	selectedDetails     []string
+	selectedDetails     []detailPlanLine
 	budgetPanelLines    []string
 	controlsLine        string
 	maxBodyLines        int
+}
+
+// detailPlanLine is one selected-job footer line with its click target
+// already resolved. Resolving happens before the layout counts footer lines
+// so a wrapped "Job:" line reserves its second row up front.
+type detailPlanLine struct {
+	text   string
+	target clickTarget
 }
 
 type groupedSelectionKey struct {
@@ -416,9 +424,13 @@ type listMoveOptionsReadyMsg struct {
 
 var (
 	listTUITitleStyle    = lipgloss.NewStyle().Bold(true)
-	listTUIHeaderStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	listTUIHeaderStyle   = lipgloss.NewStyle().Foreground(listTUISecondaryColor)
 	listTUISelectedStyle = lipgloss.NewStyle().Reverse(true)
 )
+
+// listTUISecondaryColor is the footer/header foreground. ANSI 245 is nearly
+// invisible on light terminal backgrounds, so the light variant darkens it.
+var listTUISecondaryColor = lipgloss.AdaptiveColor{Light: "240", Dark: "245"}
 
 // renderSelectedRow applies the selected-row highlight to a row that may
 // already contain inner ANSI escape sequences (e.g. the cyan rental glyph
@@ -445,10 +457,20 @@ func renderSelectedGroupedRow(row string, job *db.Job, width int) string {
 }
 
 var (
-	listTUIFooterStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	listTUIFooterStyle = lipgloss.NewStyle().Foreground(listTUISecondaryColor)
+	listTUIRuleStyle   = lipgloss.NewStyle().Foreground(tuiCompletedColor)
 	listTUIPromptStyle = lipgloss.NewStyle().Reverse(true).Bold(true)
 	listTUIEmptyStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("246")).Italic(true)
 )
+
+// footerRuleLine is the horizontal rule drawn between the job list and the
+// footer block: one line, faint, exactly the terminal width.
+func footerRuleLine(width int) string {
+	if width < 0 {
+		width = 0
+	}
+	return listTUIRuleStyle.Render(strings.Repeat("─", width))
+}
 
 func runListTUI(database *sql.DB, args []string, jobs []*db.Job, title string, syncEnabled bool, groupedByStatus bool, projectFilter string) error {
 	cfg, _ := config.Load()
@@ -1017,7 +1039,7 @@ func (m listTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.autoUpgradePending = true
 			m.autoNextPassAt = time.Time{}
 			if !m.quickLaunchStatusProtected() {
-				m.statusMessage = "Auto-pilot handed off to upgraded Weft daemon"
+				m.statusMessage = "Autopilot handed off to upgraded Weft daemon"
 			}
 			m.rebuildGroupedRows()
 			return m, nil
@@ -1028,7 +1050,7 @@ func (m listTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.showAutoPilotErrorDetails = false
 			m.autoPersistentError = orchestration.SummarizeAutoPilotError(msg.err)
 			if !m.quickLaunchStatusProtected() {
-				m.statusMessage = "Auto-pilot failed: " + orchestration.SummarizeAutoPilotError(msg.err)
+				m.statusMessage = "Autopilot failed: " + orchestration.SummarizeAutoPilotError(msg.err)
 			}
 			m.recordAutoPilotPassOutcome(nil, msg.err)
 			m.rebuildGroupedRows()
@@ -1038,7 +1060,7 @@ func (m listTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.showAutoPilotErrorDetails = false
 		m.autoPersistentError = ""
 		if msg.paused {
-			// The auto-pilot status line already reports the paused state
+			// The autopilot status line already reports the paused state
 			// from autopilot_state (loaded in reloadJobs); don't duplicate
 			// it in statusMessage.
 			m.recordAutoPilotPassOutcome(nil, orchestration.ErrAutopilotPaused)
@@ -1046,7 +1068,7 @@ func (m listTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.anotherHolding {
 			if !m.quickLaunchStatusProtected() {
-				m.statusMessage = "Auto-pilot: another runner is active"
+				m.statusMessage = "Autopilot: another runner is active"
 			}
 			m.recordAutoPilotPassOutcome(nil, orchestration.ErrAutopilotBusy)
 			return m, nil
@@ -1067,20 +1089,20 @@ func (m listTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.quickLaunchStatusProtected() {
 			switch {
 			case msg.placed > 0 && msg.rebalanced > 0 && msg.launched > 0:
-				m.statusMessage = fmt.Sprintf("Auto-pilot: placed %d, rebalanced %d, %s", msg.placed, msg.rebalanced, formatAutoPilotLaunchedSummary(msg.launched, msg.launchedClass))
+				m.statusMessage = fmt.Sprintf("Autopilot: placed %d, rebalanced %d, %s", msg.placed, msg.rebalanced, formatAutoPilotLaunchedSummary(msg.launched, msg.launchedClass))
 			case msg.placed > 0 && msg.rebalanced > 0:
-				m.statusMessage = fmt.Sprintf("Auto-pilot: placed %d, rebalanced %d", msg.placed, msg.rebalanced)
+				m.statusMessage = fmt.Sprintf("Autopilot: placed %d, rebalanced %d", msg.placed, msg.rebalanced)
 			case msg.rebalanced > 0 && msg.launched > 0:
-				m.statusMessage = fmt.Sprintf("Auto-pilot: rebalanced %d, %s", msg.rebalanced, formatAutoPilotLaunchedSummary(msg.launched, msg.launchedClass))
+				m.statusMessage = fmt.Sprintf("Autopilot: rebalanced %d, %s", msg.rebalanced, formatAutoPilotLaunchedSummary(msg.launched, msg.launchedClass))
 			case msg.placed > 0 && msg.launched > 0:
-				m.statusMessage = fmt.Sprintf("Auto-pilot: placed %d, %s", msg.placed, formatAutoPilotLaunchedSummary(msg.launched, msg.launchedClass))
+				m.statusMessage = fmt.Sprintf("Autopilot: placed %d, %s", msg.placed, formatAutoPilotLaunchedSummary(msg.launched, msg.launchedClass))
 			case msg.placed > 0:
-				m.statusMessage = fmt.Sprintf("Auto-pilot: placed %d", msg.placed)
+				m.statusMessage = fmt.Sprintf("Autopilot: placed %d", msg.placed)
 			case msg.rebalanced > 0:
-				m.statusMessage = fmt.Sprintf("Auto-pilot: rebalanced %d queued job(s).", msg.rebalanced)
+				m.statusMessage = fmt.Sprintf("Autopilot: rebalanced %d queued job(s).", msg.rebalanced)
 			case msg.launched > 0:
-				m.statusMessage = "Auto-pilot: " + formatAutoPilotLaunchedSummary(msg.launched, msg.launchedClass)
-			case strings.HasPrefix(m.statusMessage, "Auto-pilot:"):
+				m.statusMessage = "Autopilot: " + formatAutoPilotLaunchedSummary(msg.launched, msg.launchedClass)
+			case strings.HasPrefix(m.statusMessage, "Autopilot:"):
 				m.statusMessage = ""
 			}
 		}
@@ -1451,7 +1473,7 @@ func (m listTUIModel) baseView() string {
 // so the rows the frame draws and the rows the scroller pages by cannot disagree.
 type flatFrameParts struct {
 	sharedStatus        sharedTUIStatusLinesView
-	selectedDetailLines []string
+	selectedDetailLines []detailPlanLine
 	promptLines         []string
 	bodyRows            int
 }
@@ -1460,7 +1482,7 @@ func (m listTUIModel) flatFrameParts() flatFrameParts {
 	parts := flatFrameParts{sharedStatus: emptySharedTUIStatusLinesView()}
 	if !m.hideStatusArea {
 		parts.sharedStatus = renderSharedTUIStatusLinesView(m.database, m.width, -1, m.autoRunRateTargetCents, false)
-		parts.selectedDetailLines = m.selectedJobDetailLines()
+		parts.selectedDetailLines = m.selectedDetailPlanLines(m.width)
 	}
 	if m.projectInputActive {
 		parts.promptLines = m.projectFilterPromptLines()
@@ -1517,13 +1539,12 @@ func (m listTUIModel) buildFlatScreenPlan() screenPlan {
 	}
 
 	// Always keep a visible separator above the status/footer block.
-	plan.Add("", -1, clickTarget{})
+	plan.Add(footerRuleLine(m.width), -1, clickTarget{})
 	for _, line := range parts.promptLines {
 		plan.Add(listTUIPromptStyle.Render(truncateDisplayWidth(line, m.width)), -1, clickTarget{})
 	}
 	for _, line := range parts.selectedDetailLines {
-		text, target := m.selectedDetailPlanLine(line)
-		plan.Add(listTUIFooterStyle.Render(truncateDisplayWidth(text, m.width)), -1, target)
+		plan.Add(listTUIFooterStyle.Render(truncateDisplayWidth(line.text, m.width)), -1, line.target)
 	}
 	for i := range parts.sharedStatus.lines {
 		line, target := sharedStatusPlanLine(parts.sharedStatus, i, m.width)
@@ -1589,6 +1610,30 @@ func (m listTUIModel) selectedDetailPlanLine(line string) (string, clickTarget) 
 	}
 }
 
+// selectedDetailPlanLines resolves hints and targets for the selected-job
+// footer lines and lets the "Job:" line wrap onto a second line when the
+// terminal is narrow, so the blocker reason — the most important fact on the
+// line — survives instead of being truncated mid-sentence. The continuation
+// is indented two spaces, truncated there, and carries the same click target
+// as the first line. Wrapping happens here, before the layout counts footer
+// lines, so both rows are reserved.
+func (m listTUIModel) selectedDetailPlanLines(width int) []detailPlanLine {
+	lines := m.selectedJobDetailLines()
+	out := make([]detailPlanLine, 0, len(lines)+1)
+	for _, line := range lines {
+		text, target := m.selectedDetailPlanLine(line)
+		if strings.HasPrefix(line, "Job: ") && width > 0 && lipgloss.Width(text) > width {
+			wrapped := wrapDisplayWidth(text, width)
+			out = append(out, detailPlanLine{text: wrapped[0], target: target})
+			rest := truncateDisplayWidth(strings.Join(wrapped[1:], " "), max(width-2, 1))
+			out = append(out, detailPlanLine{text: "  " + rest, target: target})
+			continue
+		}
+		out = append(out, detailPlanLine{text: text, target: target})
+	}
+	return out
+}
+
 // hostDetailPlanLine resolves the "Host:" footer line's target from the
 // selected job's placement kind: rental instances travel to the instances
 // view (or the failures overlay when the launch failed), inventory hosts to
@@ -1613,7 +1658,7 @@ func (m listTUIModel) hostDetailPlanLine(line string, job *db.Job) (string, clic
 			// summarized, so the hint and the target gate on it together: a
 			// hint that lies about clickability is worse than none.
 			if m.hasRecentInstanceFailures() {
-				return line + " (f:diagnose)", clickTarget{kind: targetInstanceFailures}
+				return line + " (" + listKeyInstanceFailures.footerToken() + ")", clickTarget{kind: targetInstanceFailures}
 			}
 			return line, clickTarget{}
 		}
@@ -1623,7 +1668,7 @@ func (m listTUIModel) hostDetailPlanLine(line string, job *db.Job) (string, clic
 	}
 }
 
-// autoPilotLineAction resolves the Auto-pilot status line's click target and
+// autoPilotLineAction resolves the Autopilot status line's click target and
 // its inline hint. Toggling the autopilot is deliberately never one of the
 // outcomes: pausing placement produces no visible failure, and the symptom
 // surfaces minutes later looking like a weft bug rather than a misclick.
@@ -1845,6 +1890,7 @@ func (m listTUIModel) buildGroupedScreenPlan() screenPlan {
 			styled := *sourceRow
 			styled.text = line
 			line = styled.renderText()
+			line = colorGroupedStatusInteractiveRow(*sourceRow, line)
 		}
 		target := clickTarget{}
 		if sourceRow != nil {
@@ -1863,7 +1909,7 @@ func (m listTUIModel) buildGroupedScreenPlan() screenPlan {
 	}
 
 	// Visually separate grouped job rows from footer lines.
-	plan.Add("", -1, clickTarget{})
+	plan.Add(footerRuleLine(m.width), -1, clickTarget{})
 	if m.projectInputActive {
 		for _, line := range m.projectFilterPromptLines() {
 			plan.Add(listTUIPromptStyle.Render(truncateDisplayWidth(line, m.width)), -1, clickTarget{})
@@ -1874,8 +1920,7 @@ func (m listTUIModel) buildGroupedScreenPlan() screenPlan {
 		plan.Add(listTUIFooterStyle.Render(truncateDisplayWidth(line, m.width)), -1, clickTarget{kind: targetAutoErrorToggle})
 	}
 	for _, line := range layout.selectedDetails {
-		text, target := m.selectedDetailPlanLine(line)
-		plan.Add(listTUIFooterStyle.Render(truncateDisplayWidth(text, m.width)), -1, target)
+		plan.Add(listTUIFooterStyle.Render(truncateDisplayWidth(line.text, m.width)), -1, line.target)
 	}
 	if layout.statusLine != "" {
 		plan.Add(listTUIFooterStyle.Render(truncateDisplayWidth(layout.statusLine, m.width)), -1, clickTarget{kind: targetDismissStatus})
@@ -1921,7 +1966,7 @@ func (m listTUIModel) buildGroupedViewLayout(rows []groupedStatusRow, groupedJob
 		autoPilotLine += hint
 	}
 	errorDetailsLines := m.groupedErrorDetailsLines()
-	selectedDetailLines := m.selectedJobDetailLines()
+	selectedDetailLines := m.selectedDetailPlanLines(m.width)
 	instanceHealthLines := buildInstanceHealthFooter(m.recentFailedInstances, m.width, time.Now()).lines
 	if m.hideStatusArea {
 		statusLine = ""
@@ -1972,7 +2017,7 @@ func (m listTUIModel) buildGroupedViewLayout(rows []groupedStatusRow, groupedJob
 		instanceHealthLines: instanceHealthLines,
 		selectedDetails:     selectedDetailLines,
 		budgetPanelLines:    budgetPanelLines,
-		controlsLine:        m.groupedControlsText(eta.HasQueued),
+		controlsLine:        m.groupedControlsText(eta.HasQueued, m.width),
 		maxBodyLines:        maxBodyLines,
 	}
 }
@@ -2121,9 +2166,9 @@ func (m listTUIModel) groupedStatusText() string {
 	var parts []string
 	status := orchestration.NormalizeStatusLineText(m.statusMessage)
 	if status != "" &&
-		!strings.HasPrefix(status, "Auto-pilot") &&
-		status != "Auto-pilot ON" &&
-		status != "Auto-pilot OFF" {
+		!strings.HasPrefix(status, "Autopilot") &&
+		status != "Autopilot ON" &&
+		status != "Autopilot OFF" {
 		parts = append(parts, status)
 	}
 	if len(parts) == 0 {
@@ -2238,68 +2283,114 @@ func (m listTUIModel) groupedAutoPilotStatusText(visibleRunning int) string {
 		persistentError: m.autoPersistentError,
 		blockedSummary:  blockedSummary,
 		blockedJobs:     blockedJobs,
-		nextPassAt:      m.autoNextPassAt,
-		nextSyncAt:      m.nextSyncTickAt,
-		unplaced:        m.countUnplacedQueuedJobs(),
-		running:         visibleRunning,
-		targetCents:     m.autoRunRateTargetCents,
-		suppressTarget:  true,
+		// Both sources above are AutoPilotBlockSummaryWithCount output.
+		summaryCounted: true,
+		nextPassAt:     m.autoNextPassAt,
+		nextSyncAt:     m.nextSyncTickAt,
+		unplaced:       m.countUnplacedQueuedJobs(),
+		running:        visibleRunning,
+		targetCents:    m.autoRunRateTargetCents,
+		suppressTarget: true,
 	})
 }
 
-func (m listTUIModel) groupedControlsText(hasQueued bool) string {
+// groupedControlsText builds the footer controls line as a priority-ordered
+// token list and emits tokens in that order while they fit the terminal
+// width, always reserving room for a final "?:help". Tokens that don't fit
+// are dropped whole — never truncated mid-token, so every emitted "key:action"
+// pair stays clickable. The two-space separator is load-bearing:
+// controlsLineSpans splits the rendered line on it to recover click targets.
+func (m listTUIModel) groupedControlsText(hasQueued bool, width int) string {
 	if m.autoRunRateInputActive {
 		// While the budget panel is open, the panel itself shows the
 		// applicable keys; suppress the regular controls so they don't
 		// muddle the picture.
 		return ""
 	}
-	autoState := autopilotFooterState(m.autopilotPaused)
-	// The group-mode indicator lives on the title line; the controls line is
-	// keyboard shortcuts only.
-	line := ""
+	// Priority order, highest first. The autopilot token leads in the
+	// status-grouped view; diagnose/attempts/kill/toggle processed lead
+	// among the selection-scoped keys; project filter, refresh, and quit
+	// outrank the rest of the remainder.
+	var priority []string
 	if m.isStatusGroupedView() {
-		line = fmt.Sprintf("%s (%s)  ", listKeyGroupedAuto.footerToken(), autoState)
+		priority = append(priority, fmt.Sprintf("%s (%s)", listKeyGroupedAuto.footerToken(), autopilotFooterState(m.autopilotPaused)))
 	}
-	line += listKeyRefresh.footerToken()
-	if m.selectedGroupedJob() != nil {
-		line += "  " + listKeyDiagnose.footerToken()
-		line += "  " + listKeyAttempts.footerToken()
-		line += "  " + listKeyKillCancel.footerToken()
-		if selected := m.selectedGroupedJob(); selected != nil && selected.TargetKind() != db.JobTargetExternal {
-			line += "  " + listKeyUnplace.footerToken()
+	selected := m.selectedGroupedJob()
+	if selected != nil {
+		priority = append(priority,
+			listKeyDiagnose.footerToken(),
+			listKeyAttempts.footerToken(),
+			listKeyKillCancel.footerToken(),
+			listKeyToggleProcessed.footerToken(),
+		)
+	}
+	priority = append(priority,
+		listKeyProjectFilter.footerToken(),
+		listKeyRefresh.footerToken(),
+		"q:quit",
+	)
+
+	// Remainder, in the order the line has always shown them. Each token
+	// keeps its existing applicability condition.
+	var remainder []string
+	if selected != nil {
+		if selected.TargetKind() != db.JobTargetExternal {
+			remainder = append(remainder, listKeyUnplace.footerToken())
 		}
-		line += "  " + listKeyToggleProcessed.footerToken()
-		if selected := m.selectedGroupedJob(); m.isStatusGroupedView() && selected != nil && selected.TargetKind() != db.JobTargetExternal && selected.EffectiveStatus() == db.StatusQueued {
-			line += "  " + listKeyMove.footerToken()
-			line += "  " + listKeyLaunchSelected.footerToken()
+		if m.isStatusGroupedView() && selected.TargetKind() != db.JobTargetExternal && selected.EffectiveStatus() == db.StatusQueued {
+			remainder = append(remainder, listKeyMove.footerToken(), listKeyLaunchSelected.footerToken())
 		}
 		if m.isStatusGroupedView() {
-			line += "  " + listKeyPriority.footerToken()
+			remainder = append(remainder, listKeyPriority.footerToken())
 		}
 	}
 	if m.isStatusGroupedView() && hasQueued {
-		line += "  " + listKeyLaunchQueued.footerToken()
+		remainder = append(remainder, listKeyLaunchQueued.footerToken())
 	}
-	line += "  q:quit"
 	if m.isStatusGroupedView() {
-		line += "  " + listKeyRebalance.footerToken()
+		remainder = append(remainder, listKeyRebalance.footerToken())
 	}
 	if m.isStatusGroupedView() && strings.TrimSpace(m.lastAutoPilotErrorRaw) != "" {
 		if m.showAutoPilotErrorDetails {
-			line += "  " + listKeyAutoHideError.footerToken()
+			remainder = append(remainder, listKeyAutoHideError.footerToken())
 		} else {
-			line += "  " + listKeyAutoErrorDetails.footerToken()
+			remainder = append(remainder, listKeyAutoErrorDetails.footerToken())
 		}
 	}
-	line += "  " + listKeyProjectFilter.footerToken()
-	line += "  " + listKeyToggleStatusArea.footerToken()
-	line += "  " + listKeyListView.footerToken()
-	line += "  " + listKeyInstances.footerToken()
-	line += "  " + listKeyCopyID.footerToken()
-	line += "  " + listKeyCopyDetails.footerToken()
-	line += "  ?:help"
-	return line
+	remainder = append(remainder,
+		listKeyToggleStatusArea.footerToken(),
+		listKeyListView.footerToken(),
+		listKeyInstances.footerToken(),
+		listKeyCopyID.footerToken(),
+		listKeyCopyDetails.footerToken(),
+	)
+
+	const separator = "  "
+	help := "?:help"
+	helpWidth := lipgloss.Width(help)
+	used := 0
+	var emitted []string
+	for _, token := range append(priority, remainder...) {
+		w := lipgloss.Width(token)
+		sep := 0
+		if len(emitted) > 0 {
+			sep = len(separator)
+		}
+		// Reserve room for the separator and "?:" help that always follow.
+		// A token that doesn't fit is skipped, not a stop signal: a small
+		// lower-priority token (q:quit) may still deserve the remaining
+		// columns.
+		if width > 0 && used+sep+w+len(separator)+helpWidth > width {
+			continue
+		}
+		emitted = append(emitted, token)
+		used += sep + w
+	}
+	line := strings.Join(emitted, separator)
+	if line != "" {
+		line += separator
+	}
+	return line + help
 }
 
 func (m listTUIModel) selectedJobDetailLines() []string {
@@ -3234,8 +3325,12 @@ func (m listTUIModel) beginAutoRunRateInput() (tea.Model, tea.Cmd) {
 func (m listTUIModel) handleAutoRunRateInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	next, eff := handleAutoBudgetKey(m.currentBudgetState(), msg, m.database)
 	m.applyBudgetState(next)
+	// A completed budget edit is the result of a synchronous action, so it
+	// self-expires via flash rather than sitting in statusMessage until
+	// dismissed — and the System line already shows the target durably.
+	var flashCmd tea.Cmd
 	if eff.StatusText != "" {
-		m.statusMessage = eff.StatusText
+		flashCmd = m.flash.Set(eff.StatusText, eff.StatusIsError)
 	}
 	if eff.BreakerReset {
 		m.clearAutoPilotPersistentState()
@@ -3245,10 +3340,13 @@ func (m listTUIModel) handleAutoRunRateInputKey(msg tea.KeyMsg) (tea.Model, tea.
 	if eff.RetriggerPilot {
 		m.resumeAutoPilotNow()
 		if cmd := m.runAutoPilot(); cmd != nil {
+			if flashCmd != nil {
+				return m, tea.Batch(flashCmd, cmd)
+			}
 			return m, cmd
 		}
 	}
-	return m, nil
+	return m, flashCmd
 }
 
 func (m listTUIModel) requestGroupedMoveOptions(requestID int64, jobID int64) tea.Cmd {
@@ -3531,8 +3629,8 @@ func (m listTUIModel) renderListHelpView() string {
 		{
 			Title: "General",
 			Lines: []string{
-				"  r refresh",
-				"  q quit",
+				"  r refresh  q quit",
+				"  y copy job id  Y copy details",
 			},
 		},
 	}
@@ -3569,10 +3667,10 @@ func (m listTUIModel) renderListHelpView() string {
 			keyHelpSection{
 				Title: "Automation",
 				Lines: []string{
-					"  A toggle auto-pilot",
+					"  A toggle autopilot",
 					"  $ set run-rate + daily cap",
 					"    H/D clear; r resets breaker",
-					"  e auto-pilot error details",
+					"  e autopilot error details",
 				},
 			},
 		)
@@ -3608,7 +3706,7 @@ func (m listTUIModel) emptyStateText() string {
 
 // emptyStateBaseText is the sync-aware empty-view message without the
 // statusMessage variant. The grouped view uses it directly because its footer
-// already carries the status and auto-pilot lines.
+// already carries the status and autopilot lines.
 func (m listTUIModel) emptyStateBaseText() string {
 	if m.syncInProgress() {
 		return "No jobs in this view yet. Waiting for startup sync and DB updates..."
@@ -4307,18 +4405,18 @@ func (m listTUIModel) toggleAutopilot() (tea.Model, tea.Cmd) {
 	}
 	if m.autopilotPaused {
 		if _, err := db.ResumeAutopilot(m.database); err != nil {
-			m.statusMessage = "Auto-pilot: resume failed: " + err.Error()
+			m.statusMessage = "Autopilot: resume failed: " + err.Error()
 			return m, nil
 		}
 		m.autopilotPaused = false
 		m.autopilotPausedReason = ""
 		m.clearAutoPilotPersistentState()
 		m.resumeAutoPilotNow()
-		m.statusMessage = "Auto-pilot enabled"
+		m.statusMessage = "Autopilot enabled"
 		return m, tea.Batch(m.runAutoPilot(), m.requestReloadJobs())
 	}
 	if _, err := db.PauseAutopilot(m.database, autopilotActor(), ""); err != nil {
-		m.statusMessage = "Auto-pilot: pause failed: " + err.Error()
+		m.statusMessage = "Autopilot: pause failed: " + err.Error()
 		return m, nil
 	}
 	m.autopilotPaused = true
@@ -4326,7 +4424,7 @@ func (m listTUIModel) toggleAutopilot() (tea.Model, tea.Cmd) {
 	m.autoBlockReasons = nil
 	m.clearAutoPilotPersistentState()
 	_ = db.ReleaseAutoLease(m.database, m.autoLeaseScope, m.autoLeaseOwner)
-	m.statusMessage = "Auto-pilot paused"
+	m.statusMessage = "Autopilot paused"
 	return m, m.requestReloadJobs()
 }
 
@@ -4390,7 +4488,7 @@ func (m *listTUIModel) runAutoPilot() tea.Cmd {
 		defer func() {
 			if r := recover(); r != nil {
 				oplog.Log("auto_pilot.panic", oplog.WithErrorStr(fmt.Sprintf("%v", r)))
-				msg = listAutoPilotDoneMsg{err: fmt.Errorf("auto-pilot panic: %v", r)}
+				msg = listAutoPilotDoneMsg{err: fmt.Errorf("autopilot panic: %v", r)}
 			}
 		}()
 		acquired, err := db.AcquireAutoLease(database, scope, owner, listAutoLeaseTTL)
@@ -4426,7 +4524,7 @@ func (m *listTUIModel) runAutoPilot() tea.Cmd {
 }
 
 // listAutoPilotMinDisplayDuration is the minimum time the "evaluating..."
-// auto-pilot status line stays visible, even when the pass completes sooner.
+// autopilot status line stays visible, even when the pass completes sooner.
 // Prevents rapid flicker between "evaluating" and idle text on every sync tick.
 const listAutoPilotMinDisplayDuration = 1200 * time.Millisecond
 
@@ -4929,7 +5027,7 @@ func (m listTUIModel) groupedErrorDetailsLines() []string {
 	}
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	raw = strings.ReplaceAll(raw, "\r", "\n")
-	lines := []string{"Auto-pilot error details:"}
+	lines := []string{"Autopilot error details:"}
 	lines = append(lines, strings.Split(raw, "\n")...)
 	return lines
 }

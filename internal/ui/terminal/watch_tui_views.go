@@ -719,11 +719,11 @@ func (m watchModel) truncateFooterDetail(detail string, prefixWidth int) string 
 	return truncate(detail, available)
 }
 
-// autoModeHint returns a short hint for the current auto-pilot state.
+// autoModeHint returns a short hint for the current autopilot state.
 func (m watchModel) autoModeHint() string {
-	// The target value lives on the Auto-pilot status line; keep only the
+	// The target value lives on the Autopilot status line; keep only the
 	// `[$]` key hint here so the binding is still discoverable.
-	return fmt.Sprintf("[A] auto: %s  [$] target", autopilotFooterState(m.autopilotPaused))
+	return fmt.Sprintf("[A] autopilot: %s  [$] target", autopilotFooterState(m.autopilotPaused))
 }
 
 func (m watchModel) autoPilotUnplacedCount() int {
@@ -807,7 +807,7 @@ func formatAgentBuildStatus() string {
 	for _, h := range hosts {
 		parts = append(parts, fmt.Sprintf("%s: %s", h, phases[h]))
 	}
-	return "Auto-pilot: building agent (" + strings.Join(parts, ", ") + ")"
+	return "Autopilot: building agent (" + strings.Join(parts, ", ") + ")"
 }
 
 func (m watchModel) autoPilotStatusLine() string {
@@ -955,7 +955,7 @@ func (m watchModel) renderProjectHelpView() string {
 		"  u unplace selected queued job",
 		"  r refresh",
 		"  l open launch planner",
-		"  A toggle auto-pilot",
+		"  A toggle autopilot",
 		"  $ set run-rate + daily cap (H/D clear; r resets breaker)",
 		"",
 		"Help:",
@@ -1020,7 +1020,7 @@ func (m watchModel) renderWatchHelpView() string {
 		{
 			Title: "Automation",
 			Lines: []string{
-				"  A toggle auto-pilot",
+				"  A toggle autopilot",
 				"  $ set run-rate + daily cap",
 				"    H/D clear; r resets breaker",
 			},

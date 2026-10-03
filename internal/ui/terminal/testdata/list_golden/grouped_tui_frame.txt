@@ -6,7 +6,7 @@ Jobs (6) • group:status
     wj501  alpha  open move source and target      placing 3m ago · move pending wi6201 → wi6202
 
 ▾ Launching (1)
-  ⣾  wj503  beta   launching setup                                      deps installing · 4m ago
+  ⣾ wj503  beta   launching setup                                       deps installing · 4m ago
 
 ▾ Unplaced (1)
   ▾ waiting: planner: provider offer fetch unavailable: cached offer snapshot missing; market
@@ -22,9 +22,9 @@ Jobs (6) • group:status
 ▾ Canceled (1)
     wj506  gamma  operator canceled                                               placed 10m ago
 
-
+────────────────────────────────────────────────────────────────────────────────────────────────
 Job: wj501 · elapsed 4m · ETA ~1h44 (34m–4h) (z:diagnose)
 Host: wi6201 (i:instances)
 Move: wi6201 → wi6202 · waiting for destination acceptance
-Auto-pilot: monitoring (1 unplaced, 1 running)
-A:auto (ON)  r:refresh  z:diagnose  a:attempts  x:kill/cancel  u:unplace  p:toggle processed  P…
+Autopilot: monitoring (1 unplaced, 1 running)
+A:autopilot (on)  z:diagnose  a:attempts  x:kill/cancel  p:toggle processed  r:refresh  ?:help
