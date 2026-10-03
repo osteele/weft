@@ -621,6 +621,19 @@ const (
 	runpodSSHFinishedPhase  = "RunPod SSH bootstrap finished"
 )
 
+// offerSoldOutBeforeCreate reports a create that failed because the offer was
+// gone, with no provider instance created. The post-create rejections also
+// wrap ErrOfferUnavailable (to steer the replacement loop to another offer),
+// but a rental existed for them, so they stay infrastructure failures.
+func offerSoldOutBeforeCreate(err error) bool {
+	if !errors.Is(err, cloud.ErrOfferUnavailable) {
+		return false
+	}
+	var conflict *distinctMachinePostCreateConflictError
+	var driver *postCreateDriverCompatibilityError
+	return !errors.As(err, &conflict) && !errors.As(err, &driver)
+}
+
 // isRetryableCreateError returns true if the error warrants trying a different offer.
 func isRetryableCreateError(err error) bool {
 	return errors.Is(err, cloud.ErrOfferUnavailable) ||
@@ -2831,12 +2844,18 @@ func LaunchInstance(
 		// the clustered-failures banner can ignore them — see
 		// db.IsTransientInstanceTermination and internal/ui/terminal/list_grouped_status.go.
 		reason := db.TerminationReasonInfraFailure
+		outcome := db.AttemptOutcomeOrphaned
 		if errors.Is(err, cloud.ErrProviderCommandTimeout) {
 			reason = db.TerminationReasonProviderTimeout
+		} else if offerSoldOutBeforeCreate(err) {
+			// Every offer tried was gone; no rental ever existed. See
+			// spec OfferRaceDoesNotTripCircuitBreaker.
+			reason = db.TerminationReasonOfferUnavailable
+			outcome = db.AttemptOutcomeCancelled
 		}
 		detail := "instance creation failed: " + err.Error()
 		_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusFailed, reason, detail)
-		resetLaunchJobsForFailure(db.AttemptOutcomeOrphaned, "new instance creation failed before destination acceptance")
+		resetLaunchJobsForFailure(outcome, "new instance creation failed before destination acceptance")
 		oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
 			"launch_id=%d provider=%s offer_id=%s error=%s",
 			instanceID, client.Provider(), finalOffer.ProviderID, err,

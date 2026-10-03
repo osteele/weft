@@ -1012,6 +1012,7 @@ func launchEndedBeforeLogArchive(launch *db.Launch, jobStatus string) bool {
 		db.TerminationReasonPhaseStall,
 		db.TerminationReasonPreempted,
 		db.TerminationReasonProviderTimeout,
+		db.TerminationReasonOfferUnavailable,
 		db.TerminationReasonCancelled,
 		db.TerminationReasonUnknown:
 		return true

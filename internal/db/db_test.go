@@ -4074,3 +4074,38 @@ func TestRewriteQueryForMissingCLIOverrides(t *testing.T) {
 		t.Fatalf("rewrite missing NULL alias: %q", rewritten)
 	}
 }
+
+// A sell-out before create or a price-authorization hold ends the attempt
+// canceled with no start time. Neither is the job's failure: five of them must
+// not exhaust the per-job cloud attempt budget.
+func TestCountLaunchAttempts_ExcludesCanceledBeforeStart(t *testing.T) {
+	database := SetupTestDB(t)
+	jobID, err := RecordQueuedWithGPU(database, "", "/tmp/project", "python train.py", "test job", "")
+	if err != nil {
+		t.Fatalf("record job: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		if i > 0 {
+			if _, err := CreateAttempt(database, jobID, "", nil, StatusQueued); err != nil {
+				t.Fatalf("create attempt %d: %v", i, err)
+			}
+		}
+		launchID, err := CreateLaunch(database, &Launch{Status: LaunchStatusFailed, Provider: "runpod", GPUSpec: "A100-PCIE"})
+		if err != nil {
+			t.Fatalf("create launch %d: %v", i, err)
+		}
+		if err := SetJobLaunchID(database, jobID, launchID); err != nil {
+			t.Fatalf("set launch %d: %v", i, err)
+		}
+		if err := CloseLaunchAttempt(database, jobID, AttemptOutcomeCancelled); err != nil {
+			t.Fatalf("close attempt %d: %v", i, err)
+		}
+	}
+	count, err := CountLaunchAttempts(database, jobID)
+	if err != nil {
+		t.Fatalf("CountLaunchAttempts: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("CountLaunchAttempts = %d after five canceled-before-start attempts, want 0", count)
+	}
+}

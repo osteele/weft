@@ -78,6 +78,14 @@ const (
 	// signal (see IsTransientInstanceTermination) while remaining visible
 	// in the recent-failed-instances table for cost/postmortem accounting.
 	TerminationReasonProviderTimeout = "provider_timeout"
+	// TerminationReasonOfferUnavailable labels a launch whose provider create
+	// failed because every offer tried was gone (sold out between search and
+	// create), so no rental ever existed. That is a market race, not an
+	// infrastructure fault: it is retryable but deliberately not in
+	// InfrastructureTerminationReasons, and its job attempts are recorded
+	// cancelled rather than orphaned, so the runaway breaker and the
+	// orphan-streak warning do not count it.
+	TerminationReasonOfferUnavailable = "offer_unavailable"
 	// TerminationReasonUploadStall labels self-destructs triggered by the
 	// agent's upload-drain layer when R2 uploads stall repeatedly with no
 	// progress, indicating that this instance has lost effective R2
@@ -117,7 +125,7 @@ func IsRetryableTermination(ci *Launch) bool {
 		return false
 	}
 	switch ci.TerminationReason {
-	case TerminationReasonProviderFailure, TerminationReasonInfraFailure, TerminationReasonBootstrapTimeout, TerminationReasonPhaseStall, TerminationReasonPreempted, TerminationReasonProviderTimeout, TerminationReasonUploadStall, TerminationReasonAccountCreditExhausted, TerminationReasonUnknown, "":
+	case TerminationReasonProviderFailure, TerminationReasonInfraFailure, TerminationReasonBootstrapTimeout, TerminationReasonPhaseStall, TerminationReasonPreempted, TerminationReasonProviderTimeout, TerminationReasonOfferUnavailable, TerminationReasonUploadStall, TerminationReasonAccountCreditExhausted, TerminationReasonUnknown, "":
 		return true
 	default:
 		return false
@@ -3333,9 +3341,10 @@ func repairCompletedCloudAttemptsWithoutEvidence(database *sql.DB) error {
 }
 
 // CountLaunchAttempts returns the number of cloud-associated attempts for a job.
-// Attempts where the job was orphaned before it started (instance failed during
-// provisioning) are excluded — infrastructure failures should not count against
-// the job's retry budget.
+// Attempts that ended orphaned or canceled before the job started are excluded:
+// an instance that failed during provisioning, an offer that sold out before
+// create, or a price-authorization hold is not the job's failure and must not
+// spend its retry budget.
 func CountLaunchAttempts(database *sql.DB, jobID int64) (int, error) {
 	var count int
 	err := database.QueryRow(
@@ -3343,9 +3352,9 @@ func CountLaunchAttempts(database *sql.DB, jobID int64) (int, error) {
 		 WHERE job_id = ?
 		   AND launch_id IS NOT NULL
 		   AND COALESCE(cloud_outcome, '') != ?
-		   AND NOT (COALESCE(cloud_outcome, '') = ? AND start_time IS NULL)`,
+		   AND NOT (COALESCE(cloud_outcome, '') IN (?, ?) AND start_time IS NULL)`,
 		jobID, AttemptOutcomeSuperseded,
-		AttemptOutcomeOrphaned,
+		AttemptOutcomeOrphaned, AttemptOutcomeCancelled,
 	).Scan(&count)
 	return count, err
 }
@@ -3354,7 +3363,7 @@ func CountLaunchAttempts(database *sql.DB, jobID int64) (int, error) {
 // for a job within a specific campaign. This prevents attempts from earlier
 // campaigns (e.g. a previous `launch` command) from counting against the retry
 // budget of the current campaign.
-// Attempts where the job was orphaned before it started are excluded.
+// Attempts orphaned or canceled before the job started are excluded.
 func CountLaunchAttemptsInCampaign(database *sql.DB, jobID int64, campaignID int64) (int, error) {
 	var count int
 	err := database.QueryRow(
@@ -3364,9 +3373,9 @@ func CountLaunchAttemptsInCampaign(database *sql.DB, jobID int64, campaignID int
 		   AND ja.launch_id IS NOT NULL
 		   AND l.campaign_id = ?
 		   AND COALESCE(ja.cloud_outcome, '') != ?
-		   AND NOT (COALESCE(ja.cloud_outcome, '') = ? AND ja.start_time IS NULL)`,
+		   AND NOT (COALESCE(ja.cloud_outcome, '') IN (?, ?) AND ja.start_time IS NULL)`,
 		jobID, campaignID, AttemptOutcomeSuperseded,
-		AttemptOutcomeOrphaned,
+		AttemptOutcomeOrphaned, AttemptOutcomeCancelled,
 	).Scan(&count)
 	return count, err
 }

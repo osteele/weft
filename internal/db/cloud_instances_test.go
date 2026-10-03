@@ -4226,3 +4226,26 @@ func TestConsecutiveInterruptibleOrphans(t *testing.T) {
 		})
 	}
 }
+
+// Every termination reason weft writes must pass the launches CHECK
+// constraint. UpdateLaunchStatus errors are often discarded at call sites, so
+// a reason missing from the CHECK fails silently (spend_cap_reached did).
+func TestEveryTerminationReasonPassesLaunchesCheck(t *testing.T) {
+	database := SetupTestDB(t)
+	for _, reason := range []string{
+		TerminationReasonCompleted, TerminationReasonProviderFailure, TerminationReasonJobFailure,
+		TerminationReasonDiskFull, TerminationReasonInfraFailure, TerminationReasonBootstrapTimeout,
+		TerminationReasonCancelled, TerminationReasonPhaseStall, TerminationReasonSpendCapReached,
+		TerminationReasonPreempted, TerminationReasonUnknown, TerminationReasonWeftBug,
+		TerminationReasonProviderTimeout, TerminationReasonOfferUnavailable, TerminationReasonUploadStall,
+		TerminationReasonAccountCreditExhausted, TerminationReasonInvalidRequest,
+	} {
+		id, err := CreateLaunch(database, &Launch{Status: LaunchStatusRunning})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := UpdateLaunchStatus(database, id, LaunchStatusFailed, reason, "test"); err != nil {
+			t.Errorf("termination reason %q rejected: %v", reason, err)
+		}
+	}
+}

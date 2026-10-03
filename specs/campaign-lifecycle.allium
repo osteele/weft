@@ -1341,6 +1341,24 @@ invariant PriceAuthorizationDoesNotTripCircuitBreaker {
     -- a distinct tag that the breaker filters out.
 }
 
+invariant OfferRaceDoesNotTripCircuitBreaker {
+    -- An offer can sell out between the search that found it and the
+    -- create that tries to rent it. When every offer the launch tried was
+    -- gone and no provider instance was created, the launch ends
+    -- failed/offer_unavailable and its job attempts are recorded
+    -- cancelled, not orphaned. It is retryable, but it is not an
+    -- infrastructure failure: no rental existed, nothing was spent, and
+    -- nothing about a machine or provider failed. Counting it tripped the
+    -- breaker on 2026-10-02 (four RunPod sell-outs for one job in 90s).
+    --
+    -- A rejection after a rental existed (duplicate machine, driver too
+    -- old) remains an infrastructure failure even though it also steers
+    -- the replacement loop to another offer.
+    --
+    -- Implementation: internal/campaign/lifecycle.go
+    -- offerSoldOutBeforeCreate; db.TerminationReasonOfferUnavailable.
+}
+
 -- --------------------------------------------------------------------------
 -- Interruptible placement
 -- --------------------------------------------------------------------------

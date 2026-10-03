@@ -2242,3 +2242,82 @@ func TestSupervisorSettingsForLaunch_LearnedOnly(t *testing.T) {
 		}
 	})
 }
+
+// wb-breaker 2026-10-02: four RunPod sell-outs for one job in 90s tripped the
+// infra-failure breaker. A create where every offer was gone made no rental:
+// it is offer_unavailable with a cancelled attempt, which the breaker's
+// orphan and infra tallies do not count.
+func TestLaunchInstanceOfferSoldOutIsNotInfrastructure(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+
+	soldOut := fmt.Errorf("%w: pod create --gpu-id: failed to create pod: graphql error: There are no longer any instances available", cloud.ErrOfferUnavailable)
+	mockClient := &cloud.MockClient{
+		ProviderVal: cloud.ProviderRunpod,
+		CreateInstanceFunc: func(string, cloud.CreateOpts) (*cloud.Instance, error) {
+			return nil, soldOut
+		},
+	}
+	job := &db.Job{ID: 103, Status: db.StatusQueued, Command: "python train.py"}
+	group := InstanceGroup{GPUClass: "A100-PCIE", GPUMemGB: 80, Jobs: []*db.Job{job}}
+	if _, err := database.Exec(
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
+		 VALUES (?, '/tmp', ?, ?, ?, 0)`,
+		job.ID, group.GPUClass, group.GPUMemGB, job.Command,
+	); err != nil {
+		t.Fatalf("insert job: %v", err)
+	}
+
+	instanceID, err := LaunchInstance(
+		mockClient, nil, database, nil, group,
+		cloud.Offer{ProviderID: "999", Provider: cloud.ProviderRunpod},
+		LaunchOpts{},
+		cloud.R2Config{Bucket: "test", AccountID: "test"},
+		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
+		R2Assets{Client: &r2.Client{}},
+		nil,
+		func(string) {},
+		nil,
+	)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	ci, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatalf("get launch: %v", err)
+	}
+	if ci.Status != db.LaunchStatusFailed || ci.TerminationReason != db.TerminationReasonOfferUnavailable {
+		t.Fatalf("launch = %s/%s, want failed/%s", ci.Status, ci.TerminationReason, db.TerminationReasonOfferUnavailable)
+	}
+	if db.IsInfrastructureTermination(ci.TerminationReason) {
+		t.Fatal("offer sell-out counted as an infrastructure termination")
+	}
+	if !db.IsRetryableTermination(ci) {
+		t.Fatal("offer sell-out is not retryable")
+	}
+	attempts, err := db.GetLaunchAttempts(database, job.ID)
+	if err != nil {
+		t.Fatalf("get attempts: %v", err)
+	}
+	if len(attempts) != 1 || attempts[0].Outcome != db.AttemptOutcomeCancelled {
+		t.Fatalf("attempts = %+v, want one cancelled attempt", attempts)
+	}
+}
+
+// Rejections after a rental existed also wrap ErrOfferUnavailable to steer the
+// replacement loop; they remain infrastructure failures.
+func TestOfferSoldOutBeforeCreateExcludesPostCreateRejections(t *testing.T) {
+	if !offerSoldOutBeforeCreate(fmt.Errorf("%w: gone", cloud.ErrOfferUnavailable)) {
+		t.Fatal("plain sell-out not recognized")
+	}
+	for _, err := range []error{
+		fmt.Errorf("replacement exhausted: %w", &distinctMachinePostCreateConflictError{ProviderID: "p1", MachineKey: "m1"}),
+		fmt.Errorf("replacement exhausted: %w", &postCreateDriverCompatibilityError{ProviderID: "p2", RequiredMajor: 570, ActualMajor: 535}),
+		cloud.ErrProviderCommandTimeout,
+		errors.New("insufficient balance"),
+	} {
+		if offerSoldOutBeforeCreate(err) {
+			t.Fatalf("%v classified as a pre-create sell-out", err)
+		}
+	}
+}
