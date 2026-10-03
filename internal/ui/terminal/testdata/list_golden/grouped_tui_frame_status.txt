@@ -1,23 +1,23 @@
-Jobs (6) • group:status
-▾ Running (1):
--   wj501 — alpha  — ETA ~1h44 (34m–4h) — started 4m ago — move source wi6201 → wi6202 (non-aut…
+Jobs (5) • group:status
+▾ Running (1)
+    wj501  alpha    ETA ~1h44 (34m–4h) · started 4m ago · move source wi6201 → wi6202 (non-auth…
 
-▾ Placing (1):
--   wj501 — alpha open move source and target    — placing 3m ago — move pending wi6201 → wi6202
+▾ Placing (1)
+    wj501  alpha  open move source and target      placing 3m ago · move pending wi6201 → wi6202
 
-▾ Launching (1):
-- ⣾  wj503 — beta  launching setup                                    — deps installing · 4m ago
+▾ Launching (1)
+  ⣾  wj503  beta   launching setup                                      deps installing · 4m ago
 
-▾ Unplaced (1):
-▾ waiting: planner: provider offer fetch unavailable: cached offer snapshot missing; market
-  unknown; Weft will retry
-  -   wj502 — alpha blocked rental offer                                        — created 3m ago
+▾ Unplaced (1)
+  ▾ waiting: planner: provider offer fetch unavailable: cached offer snapshot missing; market
+    unknown; Weft will retry — 1 job
+      wj502  alpha  blocked rental offer                                          created 3m ago
 
-▾ Completed (1):
-- ⌂ wj504 — beta  finished cleanly                            — completed 15m ago — completed ok
+▾ Completed (1)
+  ⌂ wj504  beta   finished cleanly                                                       15m ago
 
-▾ Failed (1):
-- ⌂ wj505 — gamma finished with nonzero exit               — failed 25m ago — completed (exit 2)
+▾ Failed (1)
+  ⌂ wj505  gamma  finished with nonzero exit                        25m ago · completed (exit 2)
 
 
 

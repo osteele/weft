@@ -93,27 +93,33 @@ type listTUIModel struct {
 	hideStatusArea           bool
 	groupedRows              []groupedStatusRow
 	groupedSelectableRows    []int
-	autoInProgress           bool
-	autoUpgradePending       bool
-	autoPassStartedAt        time.Time
-	autoPassPhase            autoPilotPhaseHint
-	autoPersistentError      string
-	autoPersistentBlocked    string
-	autoPersistentBlockedN   int
-	autoRunRateTargetCents   int
-	autoRunRateInputActive   bool
-	autoRunRateInputValue    string
-	autoRunRateInputPhase    autoBudgetPhase
-	autoDailyCapCents        int
-	autoNextPassAt           time.Time
-	autoTimerRunsPass        bool
-	autoWakeSnapshot         orchestration.WakeSnapshot
-	autoLastPassAt           time.Time
-	autoLeaseOwner           string
-	autoLeaseScope           string
-	autoBlockReasons         map[int64]string
-	autoBlockDetail          map[int64]*blockreason.Structured
-	expandedBlocked          map[int64]bool
+	// groupedJobCount is the number of jobs that actually land in a grouped
+	// section (set by rebuildGroupedRows). It can differ from len(m.jobs):
+	// the unprocessed status view drops canceled jobs and draft-status jobs
+	// classify into no section, so the title count must come from the
+	// grouping, not the raw job list.
+	groupedJobCount        int
+	autoInProgress         bool
+	autoUpgradePending     bool
+	autoPassStartedAt      time.Time
+	autoPassPhase          autoPilotPhaseHint
+	autoPersistentError    string
+	autoPersistentBlocked  string
+	autoPersistentBlockedN int
+	autoRunRateTargetCents int
+	autoRunRateInputActive bool
+	autoRunRateInputValue  string
+	autoRunRateInputPhase  autoBudgetPhase
+	autoDailyCapCents      int
+	autoNextPassAt         time.Time
+	autoTimerRunsPass      bool
+	autoWakeSnapshot       orchestration.WakeSnapshot
+	autoLastPassAt         time.Time
+	autoLeaseOwner         string
+	autoLeaseScope         string
+	autoBlockReasons       map[int64]string
+	autoBlockDetail        map[int64]*blockreason.Structured
+	expandedBlocked        map[int64]bool
 	// collapsedSections holds the session-scoped set of grouped-status section
 	// keys the user has collapsed to their header row.
 	collapsedSections          map[string]bool
@@ -1682,8 +1688,9 @@ func controlsLineSpans(line string) []hitSpan {
 // Asian Ambiguous, so terminals disagree on their width by one cell, and a
 // span computed from the assumed glyph width could sit one cell off from what
 // was drawn — silently selecting when the user meant to copy. The decoration
-// left of the ID has no competing target and the " — " after it is dead
-// space, so glyph-width drift moves the ID within the span, never outside it.
+// left of the ID has no competing target and the two-space gap after it is
+// dead space, so glyph-width drift moves the ID within the span, never
+// outside it.
 func jobIDCopySpan(line string, job *db.Job, width int) (hitSpan, bool) {
 	plain := ansi.Strip(line)
 	id := ids.FormatJobID(job.ID)
@@ -1807,7 +1814,7 @@ func (m listTUIModel) buildGroupedScreenPlan() screenPlan {
 	rowWidth := m.width
 	plan := newScreenPlan(m.width, m.height)
 
-	title := fmt.Sprintf("%s (%d) • group:%s", m.displayTitle(), len(m.jobs), listGroupModeLabel(m.effectiveGroupMode()))
+	title := fmt.Sprintf("%s (%d) • group:%s", m.displayTitle(), m.groupedJobCount, listGroupModeLabel(m.effectiveGroupMode()))
 	plan.Add(listTUITitleStyle.Render(truncateDisplayWidth(title, m.width)), -1, clickTarget{})
 
 	bodyLinesWritten := 0
@@ -2763,13 +2770,16 @@ func (m listTUIModel) selectedCollapsibleSection() string {
 
 // blockedBucketCopyPayload renders a blocked/waiting bucket header row as the
 // two-line text to paste into a bug report: the reason, then the compact job
-// ID list. The header's display count (" (N)") is redundant with the ID list,
-// so it is stripped, as is the disclosure triangle the interactive render
-// prefixes the header with.
+// ID list. The header's display count (" — N jobs") is redundant with the ID
+// list, so it is stripped, as is the disclosure triangle the interactive
+// render prefixes the header with.
 func blockedBucketCopyPayload(row groupedStatusRow) string {
+	if row.copyText != "" {
+		return row.copyText + "\n" + ids.FormatJobIDListCompact(row.jobIDs)
+	}
 	text := stripDisclosureMarker(row.text)
-	if n := len(row.jobIDs); n > 1 {
-		text = strings.TrimSuffix(text, fmt.Sprintf(" (%d)", n))
+	if n := len(row.jobIDs); n > 0 {
+		text = strings.TrimSuffix(text, " — "+blockreason.Plural(n, "job", "jobs"))
 	}
 	return text + "\n" + ids.FormatJobIDListCompact(row.jobIDs)
 }
@@ -3636,7 +3646,7 @@ func (m *listTUIModel) rebuildGroupedRows() {
 	if m.isStatusGroupedView() {
 		groupedJobs := m.groupedJobsWithAutoReasons()
 		autopilotActive, autopilotPassStartedAt := m.pendingPlacementPassState(time.Now())
-		m.groupedRows = buildGroupedStatusRowsWithOptions(groupedJobs, m.width, groupedStatusRenderOptions{
+		opts := groupedStatusRenderOptions{
 			launchLiveByID:         m.launchLiveByID,
 			launchStatusByID:       m.launchStatusByID,
 			placingJobIDs:          m.placingJobIDs,
@@ -3663,9 +3673,12 @@ func (m *listTUIModel) rebuildGroupedRows() {
 			autopilotPaused:            m.autopilotPaused,
 			autopilotActive:            autopilotActive,
 			autopilotPassStartedAtUnix: unixIfNonZero(autopilotPassStartedAt),
-		})
+		}
+		m.groupedRows = buildGroupedStatusRowsWithOptions(groupedJobs, m.width, opts)
+		m.groupedJobCount = countGroupedStatusSectionJobs(groupedJobs, opts)
 	} else {
 		m.groupedRows = buildListGroupedRows(m.jobs, m.effectiveGroupMode(), m.width, m.layout)
+		m.groupedJobCount = len(m.jobs)
 	}
 	m.groupedSelectableRows = m.groupedSelectableRows[:0]
 	for i, row := range m.groupedRows {
@@ -4966,9 +4979,17 @@ func parseGroupedViewportSections(rows []groupedStatusRow) []groupedViewportSect
 				current.shownRows = len(current.rows)
 				sections = append(sections, current)
 			}
-			title := strings.TrimSpace(strings.TrimSuffix(row.text, ":"))
-			if idx := strings.Index(title, " ("); idx > 0 {
-				title = strings.TrimSpace(title[:idx])
+			// Section headers carry their title on the row; fall back to
+			// parsing the rendered text (disclosure marker + " (N)") for
+			// rows built without one.
+			title := row.title
+			if title == "" {
+				title = strings.TrimSpace(strings.TrimPrefix(row.text, "▾ "))
+				title = strings.TrimSpace(strings.TrimPrefix(title, "▸ "))
+				title = strings.TrimSpace(strings.TrimSuffix(title, ":"))
+				if idx := strings.Index(title, " ("); idx > 0 {
+					title = strings.TrimSpace(title[:idx])
+				}
 			}
 			current = groupedViewportSection{
 				title:          title,
@@ -5067,6 +5088,24 @@ func capViewportKeepingRow(lines []groupedViewportLine, maxLines, rowIdx int) []
 	return lines[start:end]
 }
 
+// groupedHiddenRowsIndicator renders the single-line stand-in for rows a
+// section window hides from the viewport. N counts the hidden job rows
+// (the itemCount predicate: rows carrying a job or launch that are not
+// blocked headers); when only non-job rows are hidden it falls back to a
+// bare indented ellipsis.
+func groupedHiddenRowsIndicator(hidden []groupedStatusRow, direction string) string {
+	n := 0
+	for _, row := range hidden {
+		if (row.job != nil || row.launch != nil) && !row.isBlocked {
+			n++
+		}
+	}
+	if n == 0 {
+		return "  …"
+	}
+	return fmt.Sprintf("  … %d %s", n, direction)
+}
+
 // selectGroupedRowsForViewport keeps grouped sections in order and abbreviates
 // them to fit maxLines. The cursor-aware abbreviation contract (which rows and
 // sections survive, and in what priority) is specified in specs/status-sync.allium
@@ -5110,7 +5149,11 @@ func selectGroupedRowsForViewport(rows []groupedStatusRow, maxLines, cursorRowId
 			} else {
 				out = append(out, groupedViewportLine{text: rows[section.headerRowIndex].text, rowIdx: section.headerRowIndex})
 				if section.leadingEllipsis {
-					out = append(out, groupedViewportLine{text: "...", rowIdx: -1})
+					end := section.windowStart
+					if end > len(section.rows) {
+						end = len(section.rows)
+					}
+					out = append(out, groupedViewportLine{text: groupedHiddenRowsIndicator(section.rows[:end], "above"), rowIdx: -1})
 				}
 				for i := 0; i < section.shownRows; i++ {
 					ri := section.windowStart + i
@@ -5120,7 +5163,11 @@ func selectGroupedRowsForViewport(rows []groupedStatusRow, maxLines, cursorRowId
 					out = append(out, groupedViewportLine{text: section.rows[ri].text, rowIdx: section.rowIdxs[ri]})
 				}
 				if section.ellipsis {
-					out = append(out, groupedViewportLine{text: "...", rowIdx: -1})
+					start := section.windowStart + section.shownRows
+					if start > len(section.rows) {
+						start = len(section.rows)
+					}
+					out = append(out, groupedViewportLine{text: groupedHiddenRowsIndicator(section.rows[start:], "more"), rowIdx: -1})
 				}
 			}
 			prevAbbreviated = currAbbreviated

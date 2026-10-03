@@ -682,10 +682,10 @@ func TestPrintJobsGroupedStatus(t *testing.T) {
 		}
 	})
 
-	if !strings.Contains(out, "Running (1):") {
+	if !strings.Contains(out, "Running (1)") {
 		t.Fatalf("expected grouped running section, got:\n%s", out)
 	}
-	if !strings.Contains(out, "Queued (1):") {
+	if !strings.Contains(out, "Queued (1)") {
 		t.Fatalf("expected grouped queued section, got:\n%s", out)
 	}
 }
@@ -749,8 +749,8 @@ func TestPrintJobsGroupedStatusUnprocessedExcludesCanceledKeepsKilled(t *testing
 		}
 	})
 
-	if !strings.Contains(out, "Killed/Canceled (1):") {
-		t.Fatalf("expected grouped killed/canceled section with one job, got:\n%s", out)
+	if !strings.Contains(out, "Killed (1)") {
+		t.Fatalf("expected grouped killed section with one job, got:\n%s", out)
 	}
 	if !strings.Contains(out, "killed") {
 		t.Fatalf("expected killed job line, got:\n%s", out)

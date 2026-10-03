@@ -156,7 +156,7 @@ func TestCopySelectionIDCopiesBlockedBucket(t *testing.T) {
 		width:           96,
 		height:          30,
 		groupedRows: []groupedStatusRow{
-			{text: "  blocked: no offers (2)", isBlocked: true, jobIDs: []int64{750, 751}},
+			{text: "  blocked: no offers — 2 jobs", isBlocked: true, jobIDs: []int64{750, 751}},
 		},
 		groupedSelectableRows: []int{0},
 	}

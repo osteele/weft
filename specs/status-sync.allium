@@ -1784,10 +1784,12 @@ rule TUIPeriodicSync {
         --   - Status/footer block is bottom-anchored.
         --   - Keep at least one blank separator line above the footer block.
         --   - If the viewport is too short, abbreviate grouped job rows by
-        --     replacing the tail of a section with "..." (only when 2+ lines
-        --     are elided). If all jobs in a section are elided, render
-        --     "Section (N)" (without a colon), preserving section order and
-        --     omitting blank separator lines between abbreviated sections.
+        --     replacing the tail of a section with a single "  … N more" line
+        --     counting the hidden job rows (only when 2+ lines are elided;
+        --     "  …" alone when only non-job rows are hidden). If all jobs in
+        --     a section are elided, render "Section (N)" (without a colon),
+        --     preserving section order and omitting blank separator lines
+        --     between abbreviated sections.
         --
         -- When a row is selected (cursor navigation), the abbreviation is
         -- cursor-aware and obeys these guarantees, in priority order:
@@ -1808,8 +1810,9 @@ rule TUIPeriodicSync {
         --      section stays collapsed.
         --   4. Sections farther (by display-order distance) from the cursor
         --      section collapse before nearer ones.
-        -- A selected section that runs off the top shows a leading "..." and a
-        -- window containing the cursor; otherwise it is anchored at the section
+        -- A selected section that runs off the top shows a leading
+        -- "  … N above" line counting the hidden job rows and a window
+        -- containing the cursor; otherwise it is anchored at the section
         -- head. Implementation: selectGroupedRowsForViewport in
         -- internal/ui/terminal/list_tui.go.
         --
@@ -1882,14 +1885,17 @@ rule TUIPeriodicSync {
         -- Blocked/waiting-reason consolidation (Queued and Unplaced sections
         -- only): within each of these sections, jobs carrying a visible
         -- reason are grouped by that reason and emitted under a subheader of
-        -- the form "  blocked: <reason> (<count>)" for actionable blockers or
-        -- "  waiting: <reason> (<count>)" for routine handoff/wait states,
-        -- followed by their indented job rows ("  - wj<id> — …"). Reason
-        -- groups appear in first-seen order (matching the section's job
-        -- order). Jobs without a visible reason trail the grouped output at
-        -- the normal indent, without a subheader. No per-job
-        -- "    blocked: …" line is emitted — the reason is surfaced once per
-        -- group, not per job.
+        -- the form "  blocked: <reason> — N jobs" for actionable blockers or
+        -- "  waiting: <reason> — N jobs" for routine handoff/wait states (the
+        -- count is always shown, even for a single job), followed by their
+        -- job rows indented one level deeper than the subheader. In the
+        -- interactive TUI the subheader renders as "  ▾ blocked: …" — the
+        -- disclosure marker sits after the two-space indent so the header
+        -- lands at column 2. Reason groups appear in first-seen order
+        -- (matching the section's job order). Jobs without a visible reason
+        -- trail the grouped output at the normal indent, without a
+        -- subheader. No per-job "    blocked: …" line is emitted — the
+        -- reason is surfaced once per group, not per job.
         -- Implementation: appendBlockedGroupedJobRows in
         -- internal/ui/terminal/list_grouped_status.go.
         --

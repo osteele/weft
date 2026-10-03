@@ -32,6 +32,10 @@ type groupedStatusRow struct {
 	job       *db.Job
 	launch    *db.Launch
 	section   string
+	// title carries the section's display title on section-header rows so
+	// viewport parsing never has to re-derive it from the rendered text
+	// (which carries a disclosure marker and count in interactive mode).
+	title string
 	// expandToggle, when non-empty, marks a selectable row that toggles an
 	// in-place disclosure. The value identifies what it toggles (e.g.
 	// failedInstancesSectionKey).
@@ -42,6 +46,10 @@ type groupedStatusRow struct {
 	jobIDs []int64
 	// incidentFingerprint identifies the incident a rollup row summarizes.
 	incidentFingerprint string
+	// copyText is a bucket header's full reason, without its marker or job
+	// count. Wrap continuations keep it, so a click on any line of a wrapped
+	// header copies the whole reason rather than that line's fragment.
+	copyText string
 	// collapsible marks a section header the TUI lets the user collapse and
 	// expand. Only set on interactive renders; plain output has no notion of
 	// collapsed sections.
@@ -266,6 +274,33 @@ func buildGroupedStatusRowsWithOptions(jobs []*db.Job, width int, opts groupedSt
 	for _, s := range [][]*db.Job{running, paused, unresolved, placing, launching, queued, unplaced, completions, failedJobs, killedCanceled} {
 		sort.SliceStable(s, func(i, j int) bool { return s[i].ID < s[j].ID })
 	}
+	// The Failed section is a triage surface: newest failure first. Fall back
+	// to job ID (descending) when an end time is missing or equal.
+	sort.SliceStable(failedJobs, func(i, j int) bool {
+		a, b := failedJobs[i], failedJobs[j]
+		at, bt := jobEndUnix(a), jobEndUnix(b)
+		if at != bt {
+			return at > bt
+		}
+		return a.ID > b.ID
+	})
+	// The killed/canceled section merges killed, canceled, and skipped jobs.
+	// Title it by the status it actually holds when homogeneous; a mixed
+	// section keeps the combined title and per-row status words.
+	kcTitle := "Killed/Canceled"
+	if len(killedCanceled) > 0 {
+		status := killedCanceled[0].EffectiveStatus()
+		homogeneous := status != ""
+		for _, job := range killedCanceled[1:] {
+			if job.EffectiveStatus() != status {
+				homogeneous = false
+				break
+			}
+		}
+		if homogeneous {
+			kcTitle = strings.ToUpper(status[:1]) + status[1:]
+		}
+	}
 
 	sections := []groupedStatusSection{
 		{title: "Running", key: "running", jobs: running},
@@ -277,7 +312,7 @@ func buildGroupedStatusRowsWithOptions(jobs []*db.Job, width int, opts groupedSt
 		{title: "Unplaced", key: "unplaced", jobs: unplaced},
 		{title: "Completed", key: "completions", jobs: completions},
 		{title: "Failed", key: "failures", jobs: failedJobs},
-		{title: "Killed/Canceled", key: "killed_canceled", jobs: killedCanceled},
+		{title: kcTitle, key: "killed_canceled", jobs: killedCanceled},
 	}
 
 	// Compute uniform project column width across all jobs.
@@ -289,13 +324,14 @@ func buildGroupedStatusRowsWithOptions(jobs []*db.Job, width int, opts groupedSt
 			continue
 		}
 		collapsed := opts.interactive && opts.collapsedSections[section.key]
-		headerText := fmt.Sprintf("%s (%d):", section.title, len(section.jobs))
+		headerText := fmt.Sprintf("%s (%d)", section.title, len(section.jobs))
 		if opts.interactive {
 			headerText = applyDisclosureMarker(headerText, !collapsed)
 		}
 		rows = append(rows, groupedStatusRow{
 			text:        headerText,
 			isHeader:    true,
+			title:       section.title,
 			section:     section.key,
 			collapsible: opts.interactive,
 			jobIDs:      sortedRowJobIDs(section.jobs),
@@ -310,7 +346,7 @@ func buildGroupedStatusRowsWithOptions(jobs []*db.Job, width int, opts groupedSt
 			rows = appendLaunchingGroupedJobRows(rows, section, projectWidth, width, opts)
 		} else {
 			for _, job := range section.jobs {
-				rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, false, opts.overloadedHostsByName)
+				rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, groupedRowIndent, opts.overloadedHostsByName)
 			}
 		}
 		rows = append(rows, groupedStatusRow{text: ""})
@@ -365,8 +401,9 @@ func buildListGroupedRows(jobs []*db.Job, mode listGroupMode, width int, layout 
 		}
 		groupJobs := groups[key]
 		rows = append(rows, groupedStatusRow{
-			text:     fmt.Sprintf("%s (%d):", key, len(groupJobs)),
+			text:     fmt.Sprintf("%s (%d)", key, len(groupJobs)),
 			isHeader: true,
+			title:    key,
 			section:  string(mode),
 		})
 		header := "  " + formatJobListHeader(layout)
@@ -415,9 +452,9 @@ var moveAttemptDimStyle = tuiDimStyle.Faint(true)
 
 // appendBlockedGroupedJobRows renders an Unplaced/Queued section, grouping
 // jobs by their blocked or waiting reason. Each distinct reason becomes a
-// subheader ("  blocked: <reason> (N)" or "  waiting: <reason> (N)") followed
-// by indented job rows. Jobs with no reason are emitted last without a
-// subheader at the normal indent.
+// subheader ("  blocked: <reason> — N jobs" or "  waiting: <reason> — N jobs")
+// followed by job rows indented one level deeper. Jobs with no reason are
+// emitted last without a subheader at the normal indent.
 //
 // When every placement-failure job in the section shares the same launch
 // blocker, that blocker is hoisted to a single section-level line and the
@@ -466,7 +503,7 @@ func appendBlockedGroupedJobRows(
 		if key.reason == "" {
 			if sharedLaunch != "" {
 				for _, job := range buckets[key] {
-					rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, true, opts.overloadedHostsByName)
+					rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, groupedNestedRowIndent, opts.overloadedHostsByName)
 					rows = appendBlockedDisclosureRows(rows, job, opts, section.key, width)
 				}
 			}
@@ -477,7 +514,9 @@ func appendBlockedGroupedJobRows(
 		if opts.interactive {
 			// The triangle marks the header as the line that reveals the
 			// bucket's jobs; they are always shown, so it stays expanded.
-			header = applyDisclosureMarker(header, true)
+			// It sits after the two-space indent so bucket headers land at
+			// column 2, one level in from the section header.
+			header = "  " + applyDisclosureMarker(strings.TrimPrefix(header, "  "), true)
 		}
 		rows = append(rows, groupedStatusRow{
 			text:      header,
@@ -486,15 +525,16 @@ func appendBlockedGroupedJobRows(
 			wrap:      true,
 			section:   section.key,
 			jobIDs:    sortedRowJobIDs(jobs),
+			copyText:  fmt.Sprintf("%s: %s", key.kind, blockreason.DisplayReasonForKind(key.kind, key.reason)),
 		})
 		for _, job := range jobs {
-			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, true, opts.overloadedHostsByName)
+			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, groupedNestedRowIndent, opts.overloadedHostsByName)
 			rows = appendBlockedDisclosureRows(rows, job, opts, section.key, width)
 		}
 	}
 	if sharedLaunch == "" {
 		for _, job := range buckets[blockedReasonBucketKey{}] {
-			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, false, opts.overloadedHostsByName)
+			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, groupedRowIndent, opts.overloadedHostsByName)
 			rows = appendBlockedDisclosureRows(rows, job, opts, section.key, width)
 		}
 	}
@@ -503,10 +543,7 @@ func appendBlockedGroupedJobRows(
 
 func groupedStatusBlockedBucketHeader(key blockedReasonBucketKey, jobs []*db.Job) (string, groupedStatusRowStyle) {
 	reason := blockreason.DisplayReasonForKind(key.kind, key.reason)
-	text := fmt.Sprintf("  %s: %s", key.kind, reason)
-	if len(jobs) != 1 {
-		text += fmt.Sprintf(" (%d)", len(jobs))
-	}
+	text := fmt.Sprintf("  %s: %s — %s", key.kind, reason, blockreason.Plural(len(jobs), "job", "jobs"))
 	if len(jobs) == 0 {
 		return text, groupedStatusRowStyleNone
 	}
@@ -929,15 +966,21 @@ func appendBlockedDisclosureRows(
 	return rows
 }
 
-// applyDisclosureMarker swaps the two-space indent of an expandable blocked
-// job row for a disclosure triangle, preserving display width.
+// applyDisclosureMarker swaps the two spaces immediately before a row's
+// first non-space character for a disclosure triangle, preserving display
+// width, so the marker sits in the gutter just left of the glyph slot at
+// any indent level. Rows with no two-space gutter before their first
+// character (section headers at column 0) get the marker prepended, growing
+// the row by the marker's two cells as before.
 func applyDisclosureMarker(text string, expanded bool) string {
 	marker := "▸ "
 	if expanded {
 		marker = "▾ "
 	}
-	if strings.HasPrefix(text, "  ") {
-		return marker + text[2:]
+	trimmed := strings.TrimLeft(text, " ")
+	first := len(text) - len(trimmed)
+	if first >= 2 && text[first-2:first] == "  " {
+		return text[:first-2] + marker + trimmed
 	}
 	return marker + text
 }
@@ -992,16 +1035,16 @@ func appendLaunchingGroupedJobRows(
 		bucket := buckets[launchID]
 		sort.SliceStable(bucket.jobs, func(i, j int) bool { return bucket.jobs[i].ID < bucket.jobs[j].ID })
 		if len(bucket.jobs) == 1 {
-			rows = appendGroupedStatusJobRow(rows, bucket.jobs[0], section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, opts.launchSpinner, opts.launchingETA, false, opts.overloadedHostsByName)
+			rows = appendGroupedStatusJobRow(rows, bucket.jobs[0], section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, opts.launchSpinner, opts.launchingETA, groupedRowIndent, opts.overloadedHostsByName)
 			continue
 		}
 		rows = append(rows, launchingInstanceHeaderRow(bucket, section.key, width, opts))
 		for _, job := range bucket.jobs {
-			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, "", groupedStatusLaunchingETA{}, true, opts.overloadedHostsByName)
+			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, "", groupedStatusLaunchingETA{}, groupedNestedRowIndent, opts.overloadedHostsByName)
 		}
 	}
 	for _, job := range ungrouped {
-		rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, opts.launchSpinner, opts.launchingETA, false, opts.overloadedHostsByName)
+		rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, opts.launchSpinner, opts.launchingETA, groupedRowIndent, opts.overloadedHostsByName)
 	}
 	return rows
 }
@@ -1081,6 +1124,15 @@ func groupedStatusPendingPlacementReason(job *db.Job, opts groupedStatusRenderOp
 	}
 }
 
+// Job rows sit one level in from their section header, which also leaves
+// column 0 blank for the host-mate marker to overlay without hiding the
+// placement glyph. Rows under a sub-header (a blocked-reason bucket, a shared
+// launching instance) sit one level further in.
+const (
+	groupedRowIndent       = "  "
+	groupedNestedRowIndent = "    "
+)
+
 func appendGroupedStatusJobRow(
 	rows []groupedStatusRow,
 	job *db.Job,
@@ -1093,19 +1145,17 @@ func appendGroupedStatusJobRow(
 	now time.Time,
 	launchSpinner string,
 	launchingETA groupedStatusLaunchingETA,
-	indented bool,
+	indent string,
 	overloadedHostsByName map[string]bool,
 ) []groupedStatusRow {
 	project, desc := groupedStatusJobParts(job)
 	projectCol := formatProjectColumn(project, projectWidth)
 
 	var suffixParts []string
-	suffixJoin := " — "
-	if section.key == "launching" && indented {
+	if section.key == "launching" && indent == groupedNestedRowIndent {
 		suffixParts = nil
 	} else if section.key == "launching" {
 		suffixParts = groupedStatusLaunchingSuffixParts(job, launchLiveByID, launchByID, now, launchingETA)
-		suffixJoin = " · "
 	} else {
 		if progressText := groupedStatusProgressSuffix(job, section.key, launchLiveByID); progressText != "" {
 			suffixParts = append(suffixParts, progressText)
@@ -1119,43 +1169,41 @@ func appendGroupedStatusJobRow(
 		if moveText := groupedStatusMoveSuffix(job); moveText != "" {
 			suffixParts = append(suffixParts, moveText)
 		}
-		if outcome := groupedStatusOutcomeSuffix(job, section.title); outcome != "" {
+		if outcome := groupedStatusOutcomeSuffix(job, section); outcome != "" {
 			suffixParts = append(suffixParts, outcome)
 		}
 	}
-	suffix := ""
-	if len(suffixParts) > 0 {
-		suffix = " — " + strings.Join(suffixParts, suffixJoin)
-	}
+	suffix := strings.Join(suffixParts, " · ")
 
-	indent := ""
-	if indented {
-		indent = "  "
-	}
 	glyph, jobID := groupedStatusPlacementMarker(job)
 	if section.key == "launching" {
 		if launchGlyph := groupedStatusLaunchingGlyph(job, launchLiveByID, launchSpinner); launchGlyph != "" {
 			glyph = launchGlyph
 		}
 	}
-	prefix := fmt.Sprintf("%s- %s %s — %s ", indent, glyph, jobID, projectCol)
-	line := prefix + desc + suffix
+	// Two spaces separate the ID, project column, and description; the
+	// right-aligned suffix is guaranteed at least a two-space gap.
+	prefix := fmt.Sprintf("%s%s %s  %s  ", indent, glyph, jobID, projectCol)
+	line := prefix + desc
 	if width > 0 {
 		prefixWidth := lipgloss.Width(prefix)
 		suffixWidth := lipgloss.Width(suffix)
-		descWidth := width - prefixWidth - suffixWidth
+		reserve := suffixWidth
+		if suffix != "" {
+			reserve += 2
+		}
+		descWidth := width - prefixWidth - reserve
 		if descWidth < 0 {
 			descWidth = 0
 		}
 		desc = truncateDisplayWidth(desc, descWidth)
 		line = prefix + desc
 		if suffix != "" {
-			padding := descWidth - lipgloss.Width(desc)
-			if padding < 0 {
-				padding = 0
-			}
+			padding := descWidth - lipgloss.Width(desc) + 2
 			line += strings.Repeat(" ", padding) + suffix
 		}
+	} else if suffix != "" {
+		line += "  " + suffix
 	}
 	style := groupedStatusRowStyleNone
 	if job != nil && job.TargetKind() == db.JobTargetInventoryHost && overloadedHostsByName[strings.TrimSpace(job.Host)] {
@@ -1199,16 +1247,16 @@ func computeProjectColumnWidth(jobs []*db.Job, termWidth int) int {
 	if maxLen == 0 {
 		return 0
 	}
-	// Cap at 30% of terminal width, min 8, max 30.
-	cap := 30
+	// Cap at 30% of terminal width, min 8, max 16.
+	cap := 16
 	if termWidth > 0 {
 		cap = termWidth * 30 / 100
 	}
 	if cap < 8 {
 		cap = 8
 	}
-	if cap > 30 {
-		cap = 30
+	if cap > 16 {
+		cap = 16
 	}
 	if maxLen < cap {
 		return maxLen
@@ -1427,10 +1475,12 @@ func groupedStatusTimingSuffix(job *db.Job, sectionKey string, placementQueuedAt
 		return "instance starting"
 	}
 	if sectionKey == "completions" && job.EndTime != nil && *job.EndTime > 0 {
-		return "completed " + shortRelativeTime(now.Unix()-*job.EndTime)
+		// The section header already says "Completed" — the bare age suffices.
+		return shortRelativeTime(now.Unix() - *job.EndTime)
 	}
 	if sectionKey == "failures" && job.EndTime != nil && *job.EndTime > 0 {
-		return "failed " + shortRelativeTime(now.Unix()-*job.EndTime)
+		// Same for Failed: no leading "failed" word.
+		return shortRelativeTime(now.Unix() - *job.EndTime)
 	}
 	if sectionKey == "unplaced" {
 		if event, ok := attemptOutcomeByJob[job.ID]; ok && event.Outcome == db.AttemptOutcomeOrphaned && event.AtUnix > 0 {
@@ -1516,6 +1566,25 @@ func groupedStatusBucketWithOptions(job *db.Job, launchesWithActiveJob map[int64
 	return string(jobview.DisplayBucket(job, input, opts.placementStatusByJob))
 }
 
+// countGroupedStatusSectionJobs returns the number of jobs that land in a
+// grouped-status section — every job whose bucket classification is
+// non-empty (draft-status jobs classify to no section). The TUI title count
+// uses this so the title always agrees with the sections the view renders.
+func countGroupedStatusSectionJobs(jobs []*db.Job, opts groupedStatusRenderOptions) int {
+	launchesWithActiveJob := computeLaunchesWithActiveJob(jobs, opts.launchLiveByID)
+	launchesEverReady := jobview.LaunchesEverReady(opts.launchByID)
+	n := 0
+	for _, job := range jobs {
+		if job == nil {
+			continue
+		}
+		if groupedStatusBucketWithOptions(job, launchesWithActiveJob, launchesEverReady, opts) != "" {
+			n++
+		}
+	}
+	return n
+}
+
 // groupedStatusJobParts returns the project name and description separately.
 func groupedStatusJobParts(job *db.Job) (project, desc string) {
 	project = strings.TrimSpace(campaign.JobProjectLabel(job))
@@ -1523,7 +1592,26 @@ func groupedStatusJobParts(job *db.Job) (project, desc string) {
 	if desc == "" && project == "" {
 		desc = job.EffectiveCommand()
 	}
+	if strings.TrimSpace(job.Description) == "" && strings.TrimSpace(job.GeneratedDescription) == "" {
+		// The text is the command. Its runner prefix is the same on every
+		// row, so drop it before truncation eats the part that differs.
+		desc = elideRunnerPrefix(desc)
+	}
 	return project, desc
+}
+
+// runnerPrefixes are command prefixes shared by most jobs, longest first so
+// "uv run python3 " wins over "uv run ". Weft Status elides the same set.
+var runnerPrefixes = []string{"uv run python3 ", "uv run python ", "uv run ", "python3 ", "python "}
+
+func elideRunnerPrefix(command string) string {
+	lower := strings.ToLower(command)
+	for _, prefix := range runnerPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return command[len(prefix):]
+		}
+	}
+	return command
 }
 
 func groupedStatusJobLabel(job *db.Job) string {
@@ -1574,17 +1662,29 @@ func countVisibleRunningJobs(jobs []*db.Job) int {
 	return n
 }
 
-func groupedStatusOutcomeSuffix(job *db.Job, sectionTitle string) string {
-	switch sectionTitle {
-	case "Completed":
-		return "completed ok"
-	case "Failed":
+// groupedStatusOutcomeSuffix appends a status word only when the section
+// header doesn't already say it. Completed rows carry nothing; Failed rows
+// carry nothing for an ordinary StatusFailed job but keep the unusual cases
+// (completed-with-nonzero-exit, dead, anything else); a homogeneous
+// Killed/Canceled section (titled "Killed"/"Canceled"/"Skipped") carries
+// nothing, while a mixed one keeps the per-row status word.
+func groupedStatusOutcomeSuffix(job *db.Job, section groupedStatusSection) string {
+	switch section.key {
+	case "completions":
+		return ""
+	case "failures":
 		status := job.EffectiveStatus()
+		if status == db.StatusFailed {
+			return ""
+		}
 		if status == db.StatusCompleted && job.ExitCode != nil {
 			return fmt.Sprintf("completed (exit %d)", *job.ExitCode)
 		}
 		return status
-	case "Killed/Canceled":
+	case "killed_canceled":
+		if section.title != "Killed/Canceled" {
+			return ""
+		}
 		return job.EffectiveStatus()
 	default:
 		return ""
@@ -1681,6 +1781,14 @@ func classifyFailureOutcome(f *db.Launch, failures *recentFailedInstances) failu
 func launchEndedAt(f *db.Launch) int64 {
 	if f != nil && f.EndedAt != nil {
 		return *f.EndedAt
+	}
+	return 0
+}
+
+// jobEndUnix returns the job's end time in unix seconds, or 0 when unset.
+func jobEndUnix(job *db.Job) int64 {
+	if job != nil && job.EndTime != nil {
+		return *job.EndTime
 	}
 	return 0
 }
@@ -1950,10 +2058,11 @@ func appendRecentFailedInstanceRows(
 	if s.headerSpan != "" {
 		headerText += " — " + s.headerSpan
 	}
-	headerText += fmt.Sprintf(" (%d):", s.total)
+	headerText += fmt.Sprintf(" (%d)", s.total)
 	rows = append(rows, groupedStatusRow{
 		text:     headerText,
 		isHeader: true,
+		title:    "Recent failed instances",
 		section:  failedInstancesSectionKey,
 	})
 
@@ -1994,7 +2103,7 @@ func appendRecentFailedInstanceRows(
 			header += " — " + span
 		}
 		rows = append(rows, groupedStatusRow{
-			text:      header + ":",
+			text:      header,
 			isBlocked: true,
 			section:   failedInstancesSectionKey,
 		})
@@ -2055,7 +2164,7 @@ func formatLaunchFailureRow(
 		suffix = " — " + shortRelativeTime(now.Unix()-*f.EndedAt)
 	}
 
-	prefix := fmt.Sprintf("    - %s %s  %s  ", rentalGlyphCloud, idStyled, projectCol)
+	prefix := fmt.Sprintf("    %s %s  %s  ", rentalGlyphCloud, idStyled, projectCol)
 	line := prefix + detail + suffix
 
 	if width > 0 {

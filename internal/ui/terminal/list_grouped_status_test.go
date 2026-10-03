@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -32,13 +33,13 @@ func TestRenderJobListGroupedStatusPlainSectionsAndOrder(t *testing.T) {
 	out := renderJobListGroupedStatusPlain(jobs, 0)
 
 	wantOrder := []string{
-		"Running (2):",
-		"Unresolved (1):",
-		"Queued (1):",
-		"Unplaced (2):",
-		"Completed (1):",
-		"Failed (3):",
-		"Killed/Canceled (2):",
+		"Running (2)",
+		"Unresolved (1)",
+		"Queued (1)",
+		"Unplaced (2)",
+		"Completed (1)",
+		"Failed (3)",
+		"Killed/Canceled (2)",
 	}
 	if strings.Contains(out, "Launching") {
 		t.Fatalf("did not expect Launching section for pending-placement job with no launch, got:\n%s", out)
@@ -55,16 +56,16 @@ func TestRenderJobListGroupedStatusPlainSectionsAndOrder(t *testing.T) {
 		last = idx
 	}
 
-	if !strings.Contains(out, "- ⌂ wj12 — proj outcome unknown") {
+	if !strings.Contains(out, "⌂ wj12  proj  outcome unknown") {
 		t.Fatalf("missing unresolved line in output:\n%s", out)
 	}
-	if !strings.Contains(out, "- ⌂ wj4 — proj ok — completed ok") {
+	if !strings.Contains(out, "⌂ wj4  proj  ok") {
 		t.Fatalf("missing completion line in output:\n%s", out)
 	}
-	if !strings.Contains(out, "- ⌂ wj7 — proj bad exit — completed (exit 2)") {
+	if !strings.Contains(out, "⌂ wj7  proj  bad exit  completed (exit 2)") {
 		t.Fatalf("missing failed-completed line in output:\n%s", out)
 	}
-	if !strings.Contains(out, "-   wj9 — proj canceled — canceled") {
+	if !strings.Contains(out, "  wj9  proj  canceled  canceled") {
 		t.Fatalf("missing rental canceled line in output:\n%s", out)
 	}
 }
@@ -197,9 +198,9 @@ func TestRenderJobListGroupedStatusPlainAt_ShowsProgressAndTiming(t *testing.T) 
 	}, nil, nil, nil, nil, now)
 
 	for _, want := range []string{
-		"-   wj42 — proj python train.py — running 75% — ETA ~57m (20m–2h53) — started 10m ago",
-		"-   wj43 — proj queued — created 16m ago",
-		"-   wj44 — proj done — completed 1m ago — completed ok",
+		"  wj42  proj  train.py  running 75% · ETA ~57m (20m–2h53) · started 10m ago",
+		"  wj43  proj  queued  created 16m ago",
+		"  wj44  proj  done  1m ago",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in output:\n%s", want, out)
@@ -222,14 +223,14 @@ func TestRenderJobListGroupedStatusPlainAt_RunningWithoutProgressDoesNotDuplicat
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	want := "-   wj99 — proj python worker.py"
+	want := "  wj99  proj  worker.py"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
-	if !strings.Contains(out, "— started 10m ago") {
+	if !strings.Contains(out, "started 10m ago") {
 		t.Fatalf("missing started timing in output:\n%s", out)
 	}
-	if strings.Contains(out, " — running — ") {
+	if strings.Contains(out, " running · ") {
 		t.Fatalf("unexpected duplicate running label in output:\n%s", out)
 	}
 }
@@ -248,7 +249,7 @@ func TestRenderJobListGroupedStatusPlainAt_RunningDayScaleTimingShowsDayAndHour(
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	want := "— started 1d18h ago"
+	want := "started 1d18h ago"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
@@ -268,7 +269,7 @@ func TestRenderJobListGroupedStatusPlainAt_CompletionsFallbackToPlacedWhenEndMis
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	want := "-   wj53 — proj legacy completion — placed 5m ago — completed ok"
+	want := "  wj53  proj  legacy completion  placed 5m ago"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
@@ -299,8 +300,8 @@ func TestRenderJobListGroupedStatusPlainAt_FailuresUseEndTime(t *testing.T) {
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
 	for _, want := range []string{
-		"-   wj54 — proj failed run — failed 1m ago — failed",
-		"-   wj55 — proj bad exit — failed 1m ago — completed (exit 2)",
+		"  wj54  proj  failed run  1m ago",
+		"  wj55  proj  bad exit  1m ago · completed (exit 2)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in output:\n%s", want, out)
@@ -321,7 +322,7 @@ func TestRenderJobListGroupedStatusPlainAt_FailuresFallbackToPlacedWhenEndMissin
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	want := "-   wj56 — proj legacy failure — placed 5m ago — failed"
+	want := "  wj56  proj  legacy failure  placed 5m ago"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
@@ -342,7 +343,7 @@ func TestRenderJobListGroupedStatusPlainAt_QueuedUsesHydratedPlacementTime(t *te
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, map[int64]int64{1693: 4_000}, nil, now)
-	want := "-   wj1693 — proj restored move — placed 16m ago"
+	want := "  wj1693  proj  restored move  placed 16m ago"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
@@ -362,11 +363,11 @@ func TestRenderJobListGroupedStatusPlainAt_ShowsBlockedReason(t *testing.T) {
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	lineWant := "  -   wj50 — proj waiting — created 5m ago"
+	lineWant := "    wj50  proj  waiting  created 5m ago"
 	if !strings.Contains(out, lineWant) {
 		t.Fatalf("missing %q in output:\n%s", lineWant, out)
 	}
-	blockedWant := "  blocked: first retry budget exceeded: elapsed 1h2m >= limit 45m"
+	blockedWant := "  blocked: first retry budget exceeded: elapsed 1h2m >= limit 45m — 1 job"
 	if !strings.Contains(out, blockedWant) {
 		t.Fatalf("missing %q in output:\n%s", blockedWant, out)
 	}
@@ -568,7 +569,7 @@ func TestRenderJobListGroupedStatusPlainAt_HidesStaleReuseFailureForPlacedQueued
 	if strings.Contains(out, "blocked:") {
 		t.Fatalf("unexpected stale reuse blocker for placed queued job:\n%s", out)
 	}
-	if !strings.Contains(out, "Queued (1):") {
+	if !strings.Contains(out, "Queued (1)") {
 		t.Fatalf("missing queued section:\n%s", out)
 	}
 }
@@ -676,11 +677,8 @@ func TestRenderJobListGroupedStatusPlainAt_SourceSyncInFlightIsWaiting(t *testin
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	if !strings.Contains(out, "  waiting: source sync already in flight\n") {
+	if !strings.Contains(out, "  waiting: source sync already in flight — 1 job\n") {
 		t.Fatalf("missing waiting source-sync header:\n%s", out)
-	}
-	if strings.Contains(out, "  waiting: source sync already in flight (1)") {
-		t.Fatalf("single-job waiting header should omit count:\n%s", out)
 	}
 	if strings.Contains(out, "  blocked: source sync already in flight") {
 		t.Fatalf("source sync in flight rendered as blocked:\n%s", out)
@@ -703,7 +701,7 @@ func TestRenderJobListGroupedStatusPlainAt_SourceSyncFailureIsWaiting(t *testing
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	if !strings.Contains(out, "  waiting: "+reason+"\n") {
+	if !strings.Contains(out, "  waiting: "+reason+" — 1 job\n") {
 		t.Fatalf("missing waiting source-sync failure header:\n%s", out)
 	}
 	if strings.Contains(out, "  blocked: "+reason) {
@@ -764,9 +762,9 @@ func TestRenderJobListGroupedStatusPlainAt_GroupsUnplacedByBlockedReason(t *test
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
 
 	// Subheaders present with correct counts, in first-seen order.
-	ampereHead := "  blocked: " + reasonAmpere + " (2)"
-	nvidiaHead := "  blocked: " + reasonNvidia
-	hunk3090 := "  blocked: " + reason3090 + " (3)"
+	ampereHead := "  blocked: " + reasonAmpere + " — 2 jobs"
+	nvidiaHead := "  blocked: " + reasonNvidia + " — 1 job"
+	hunk3090 := "  blocked: " + reason3090 + " — 3 jobs"
 	for _, want := range []string{ampereHead, nvidiaHead, hunk3090} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing subheader %q in output:\n%s", want, out)
@@ -779,12 +777,12 @@ func TestRenderJobListGroupedStatusPlainAt_GroupsUnplacedByBlockedReason(t *test
 	// Jobs are indented under their subheader, and the old per-job
 	// "    blocked: ..." form is gone.
 	for _, want := range []string{
-		"  -   wj1394 — ",
-		"  -   wj1392 — ",
-		"  -   wj1388 — ",
-		"  -   wj1387 — ",
-		"  -   wj1386 — ",
-		"  -   wj1383 — ",
+		"    wj1394  ",
+		"    wj1392  ",
+		"    wj1388  ",
+		"    wj1387  ",
+		"    wj1386  ",
+		"    wj1383  ",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing grouped job row %q in output:\n%s", want, out)
@@ -1110,9 +1108,9 @@ func TestBuildGroupedStatusRows_HoistedSubsetRowsPrecedeUnrelatedBuckets(t *test
 
 	hoist := "launch blocked for 2 of 3: no matching rental offers from providers"
 	otherBucket := "blocked: 1 offer rejected (predicted survival 43% < 80%)"
-	job4152 := "▸ -   wj4152"
-	job4166 := "▸ -   wj4166"
-	job4154 := "-   wj4154"
+	job4152 := " ▸ wj4152"
+	job4166 := " ▸ wj4166"
+	job4154 := "    wj4154"
 	for _, want := range []string{hoist, otherBucket, job4152, job4166, job4154} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q:\n%s", want, out)
@@ -1199,23 +1197,23 @@ func TestRenderJobListGroupedStatusPlainAt_UnplacedWithoutBlockedReasonStaysUngr
 		t.Fatalf("missing subheader %q in output:\n%s", headWant, out)
 	}
 	// Grouped job is indented; ungrouped job uses the base indent.
-	if !strings.Contains(out, "  -   wj201 — ") {
+	if !strings.Contains(out, "    wj201  ") {
 		t.Fatalf("missing indented grouped row for wj201 in output:\n%s", out)
 	}
 	lines := strings.Split(out, "\n")
 	foundUngrouped := false
 	for _, line := range lines {
-		if strings.HasPrefix(line, "-   wj202 — ") {
+		if strings.HasPrefix(line, "    wj202  ") {
 			foundUngrouped = true
 			break
 		}
 	}
 	if !foundUngrouped {
-		t.Fatalf("expected ungrouped row starting with '-   wj202 — ', got:\n%s", out)
+		t.Fatalf("expected ungrouped row starting with '    wj202  ', got:\n%s", out)
 	}
 
 	// Ungrouped row must follow the grouped subheader+job.
-	if strings.Index(out, "-   wj202") < strings.Index(out, headWant) {
+	if strings.Index(out, "wj202") < strings.Index(out, headWant) {
 		t.Fatalf("ungrouped row should trail grouped output in:\n%s", out)
 	}
 }
@@ -1238,7 +1236,7 @@ func TestRenderJobListGroupedStatusPlainAt_UnplacedShowsCreatedNotQueuedAge(t *t
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	want := "-   wj1561 — proj blocked job — created 40m ago"
+	want := "  wj1561  proj  blocked job  created 40m ago"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
@@ -1262,7 +1260,7 @@ func TestRenderJobListGroupedStatusPlainAt_ShowsRetryPendingTimingForUnplacedRet
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	want := "-   wj51 — proj retry me — retry pending 1m ago"
+	want := "  wj51  proj  retry me  retry pending 1m ago"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
@@ -1288,11 +1286,11 @@ func TestRenderJobListGroupedStatusPlainAt_ShowsBreakerPausedTimingForRunawayBre
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	want := "-   wj53 — proj infra breaker — breaker paused 1m ago"
+	want := "  wj53  proj  infra breaker  breaker paused 1m ago"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
-	if !strings.Contains(out, "  paused: repeated infrastructure failures without progress") {
+	if !strings.Contains(out, "  paused: repeated infrastructure failures without progress — 1 job") {
 		t.Fatalf("missing paused bucket header:\n%s", out)
 	}
 	if strings.Contains(out, "blocked: paused:") {
@@ -1316,7 +1314,7 @@ func TestRenderJobListGroupedStatusPlainAt_ShowsRetryRejectedTimingForBudgetGate
 	}
 
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	want := "-   wj52 — proj retry blocked — retry rejected 1m ago"
+	want := "  wj52  proj  retry blocked  retry rejected 1m ago"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
@@ -1346,13 +1344,13 @@ func TestRenderJobListGroupedStatusPlainAt_ReclassifiesPendingPlacementWhenLaunc
 		nil,
 		now,
 	)
-	if !strings.Contains(out, "Queued (1):") {
+	if !strings.Contains(out, "Queued (1)") {
 		t.Fatalf("expected queued section, got:\n%s", out)
 	}
-	if strings.Contains(out, "Launching (1):") {
+	if strings.Contains(out, "Launching (1)") {
 		t.Fatalf("did not expect launching section, got:\n%s", out)
 	}
-	if !strings.Contains(out, "wj70") || !strings.Contains(out, "— placed 5m ago") {
+	if !strings.Contains(out, "wj70") || !strings.Contains(out, "placed 5m ago") {
 		t.Fatalf("missing queued timing row in output:\n%s", out)
 	}
 }
@@ -1387,7 +1385,7 @@ func TestRenderJobListGroupedStatusPlainAt_AlignsTimingSuffixToRightEdge(t *test
 
 	row1 := lines[1]
 	row2 := lines[2]
-	token := "— ETA "
+	token := "  ETA "
 	idx1 := strings.Index(row1, token)
 	idx2 := strings.Index(row2, token)
 	if idx1 < 0 || idx2 < 0 {
@@ -1434,7 +1432,7 @@ func TestRenderJobListGroupedStatusPlainAt_PendingPlacementWithoutLaunchIsUnplac
 				},
 			}
 			out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-			if !strings.Contains(out, "Unplaced (1):") {
+			if !strings.Contains(out, "Unplaced (1)") {
 				t.Fatalf("expected unplaced section, got:\n%s", out)
 			}
 			if strings.Contains(out, "Launching") {
@@ -1473,11 +1471,11 @@ func TestRenderJobListGroupedStatusPlainAt_QueuedCloudJob_BucketsByLaunchStatus(
 		siblings     []*db.Job
 		wantSection  string
 	}{
-		{"planned", db.LaunchStatusPlanned, nil, nil, "Launching (1):"},
-		{"launching", db.LaunchStatusLaunching, nil, nil, "Launching (1):"},
+		{"planned", db.LaunchStatusPlanned, nil, nil, "Launching (1)"},
+		{"launching", db.LaunchStatusLaunching, nil, nil, "Launching (1)"},
 		// Instance VM is up but no sibling is genuinely running: treat as
 		// still launching (agent hasn't dispatched yet).
-		{"running_no_active_job", db.LaunchStatusRunning, nil, nil, "Launching (1):"},
+		{"running_no_active_job", db.LaunchStatusRunning, nil, nil, "Launching (1)"},
 		// Stale JobProgressID must not matter — without a genuinely
 		// running sibling we still bucket as launching.
 		{
@@ -1485,7 +1483,7 @@ func TestRenderJobListGroupedStatusPlainAt_QueuedCloudJob_BucketsByLaunchStatus(
 			db.LaunchStatusRunning,
 			map[int64]*db.LaunchLiveState{launchID: {LaunchID: launchID, JobProgressID: 99}},
 			nil,
-			"Launching (1):",
+			"Launching (1)",
 		},
 		// The active job may be filtered out of this view. The live phase
 		// still tells us the launch is running a job, so this job is queued
@@ -1495,7 +1493,7 @@ func TestRenderJobListGroupedStatusPlainAt_QueuedCloudJob_BucketsByLaunchStatus(
 			db.LaunchStatusRunning,
 			map[int64]*db.LaunchLiveState{launchID: {LaunchID: launchID, InstancePhase: "running:99"}},
 			nil,
-			"Queued (1):",
+			"Queued (1)",
 		},
 		// A sibling is actually Running on this launch, so this job is
 		// queued behind it.
@@ -1504,10 +1502,10 @@ func TestRenderJobListGroupedStatusPlainAt_QueuedCloudJob_BucketsByLaunchStatus(
 			db.LaunchStatusRunning,
 			nil,
 			[]*db.Job{siblingRunning},
-			"Queued (1):",
+			"Queued (1)",
 		},
-		{"failed", db.LaunchStatusFailed, nil, nil, "Unplaced (1):"},
-		{"cancelled", db.LaunchStatusCancelled, nil, nil, "Unplaced (1):"},
+		{"failed", db.LaunchStatusFailed, nil, nil, "Unplaced (1)"},
+		{"cancelled", db.LaunchStatusCancelled, nil, nil, "Unplaced (1)"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1548,7 +1546,7 @@ func TestRenderJobListGroupedStatusPlainAt_LaunchingShowsPhaseAndElapsed(t *test
 		launchByID:       map[int64]*db.Launch{launchID: {ID: launchID, CreatedAt: 4_700}},
 		now:              now,
 	})
-	want := "-   wj1725 — proj launching job — deps installing · 5m ago"
+	want := "    wj1725  proj  launching job  deps installing · 5m ago"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
@@ -1577,8 +1575,8 @@ func TestRenderJobListGroupedStatusPlainAt_LaunchingGroupsMultiJobInstance(t *te
 	})
 	for _, want := range []string{
 		"  ⠹ wi2329 — image pulling · 2m ago · ~2m remaining (2 jobs)",
-		"  -   wj1725 — proj first",
-		"  -   wj1734 — proj second",
+		"    wj1725  proj  first",
+		"    wj1734  proj  second",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in output:\n%s", want, out)
@@ -1606,7 +1604,7 @@ func TestRenderJobListGroupedStatusPlainAt_LaunchingReadySuppressesZeroRemaining
 			totalSamples: 8,
 		},
 	})
-	want := "- ✓ wj1749 — proj ready job — agent ready · 16m ago"
+	want := "  ✓ wj1749  proj  ready job  agent ready · 16m ago"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
@@ -1789,7 +1787,7 @@ func TestRenderJobListGroupedStatusPlainAt_EverReadyLaunchKeepsQueuedJobsInQueue
 		}},
 		now: now,
 	})
-	if !strings.Contains(out, "Queued (1):") {
+	if !strings.Contains(out, "Queued (1)") {
 		t.Fatalf("expected ever-ready running launch to bucket queued job into Queued, got:\n%s", out)
 	}
 	if strings.Contains(out, "Launching (") {
@@ -1907,7 +1905,7 @@ func TestRenderJobListGroupedStatusPlainAt_PausedJobBucketsToPausedSection(t *te
 		{ID: 81, Status: db.StatusPaused, Host: "cool30", Project: "proj", Description: "paused job"},
 	}
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
-	if !strings.Contains(out, "Paused (1):") {
+	if !strings.Contains(out, "Paused (1)") {
 		t.Fatalf("expected Paused section, got:\n%s", out)
 	}
 	if strings.Contains(out, "Running (") {
@@ -1931,10 +1929,10 @@ func TestRenderJobListGroupedStatusPlainAt_OpenIntentBucketsToPlacing(t *testing
 	}
 	placing := map[int64]struct{}{1657: {}, 1664: {}}
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, placing, map[int64]int64{1657: 4_000}, nil, now)
-	if !strings.Contains(out, "Placing (2):") {
+	if !strings.Contains(out, "Placing (2)") {
 		t.Fatalf("expected Placing section with 2 jobs, got:\n%s", out)
 	}
-	if !strings.Contains(out, "wj1657") || !strings.Contains(out, "— placing 16m ago") {
+	if !strings.Contains(out, "wj1657") || !strings.Contains(out, "placing 16m ago") {
 		t.Fatalf("expected Placing row to use open intent age, got:\n%s", out)
 	}
 	if strings.Contains(out, "Unplaced (") {
@@ -1943,7 +1941,7 @@ func TestRenderJobListGroupedStatusPlainAt_OpenIntentBucketsToPlacing(t *testing
 	if strings.Contains(out, "Launching (") {
 		t.Fatalf("did not expect Launching section for jobs with open intents, got:\n%s", out)
 	}
-	if !strings.Contains(out, "Queued (1):") {
+	if !strings.Contains(out, "Queued (1)") {
 		t.Fatalf("expected ordinary queued job to remain in Queued section, got:\n%s", out)
 	}
 }
@@ -1958,7 +1956,7 @@ func TestRenderJobListGroupedStatusPlainAt_OpenIntentDoesNotOverrideRunning(t *t
 	}
 	placing := map[int64]struct{}{42: {}}
 	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, placing, nil, nil, now)
-	if !strings.Contains(out, "Running (1):") {
+	if !strings.Contains(out, "Running (1)") {
 		t.Fatalf("expected Running section, got:\n%s", out)
 	}
 	if strings.Contains(out, "Placing (") {
@@ -1979,10 +1977,10 @@ func TestRenderJobListGroupedStatusPlainWithOptions_UsesPlacementStatusReadModel
 		placementQueuedAtByJob: map[int64]int64{1801: 4_000},
 		now:                    now,
 	})
-	if !strings.Contains(out, "Placing (1):") {
+	if !strings.Contains(out, "Placing (1)") {
 		t.Fatalf("expected Placing section from placement read model, got:\n%s", out)
 	}
-	if !strings.Contains(out, "— placing 16m ago") {
+	if !strings.Contains(out, "placing 16m ago") {
 		t.Fatalf("expected placement read-model time, got:\n%s", out)
 	}
 }
@@ -2025,10 +2023,10 @@ func TestRenderJobListGroupedStatusPlainWithOptions_ExpandsOpenMoveAttempts(t *t
 		},
 		now: time.Unix(10_000, 0),
 	})
-	if !strings.Contains(out, "Running (1):") {
+	if !strings.Contains(out, "Running (1)") {
 		t.Fatalf("expected non-authoritative source running row, got:\n%s", out)
 	}
-	if !strings.Contains(out, "Placing (1):") {
+	if !strings.Contains(out, "Placing (1)") {
 		t.Fatalf("expected authoritative target placing row, got:\n%s", out)
 	}
 	if !strings.Contains(out, "move source wi3656 → cool30 (non-authoritative)") {
@@ -2104,10 +2102,10 @@ func TestRenderJobListGroupedStatusPlainWithOptions_DimsQueuedSourceMoveAttempt(
 		},
 		now: time.Unix(10_000, 0),
 	})
-	if !strings.Contains(out, "Queued (1):") {
+	if !strings.Contains(out, "Queued (1)") {
 		t.Fatalf("expected pre-intent source row in Queued, got:\n%s", stripANSI(out))
 	}
-	if !strings.Contains(out, "Placing (1):") {
+	if !strings.Contains(out, "Placing (1)") {
 		t.Fatalf("expected active target row in Placing, got:\n%s", stripANSI(out))
 	}
 	var sourceLine, targetLine string
@@ -2186,7 +2184,7 @@ func TestRenderJobListGroupedStatusPlainWithOptions_OpenMoveWithoutSourceAttempt
 	if strings.Contains(out, "Launching (") {
 		t.Fatalf("did not expect missing source attempt to create a dim launching source row:\n%s", stripANSI(out))
 	}
-	if !strings.Contains(out, "Placing (1):") {
+	if !strings.Contains(out, "Placing (1)") {
 		t.Fatalf("expected active target row in Placing, got:\n%s", stripANSI(out))
 	}
 	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
@@ -2226,10 +2224,10 @@ func TestRenderJobListGroupedStatusPlainWithOptions_OpenMoveSourceFallbackShowsQ
 		now: time.Unix(10_000, 0),
 	})
 	plain := stripANSI(out)
-	if !strings.Contains(plain, "Placing (1):") {
+	if !strings.Contains(plain, "Placing (1)") {
 		t.Fatalf("expected active target row in Placing, got:\n%s", plain)
 	}
-	if !strings.Contains(plain, "Queued (1):") {
+	if !strings.Contains(plain, "Queued (1)") {
 		t.Fatalf("expected source context row in Queued, got:\n%s", plain)
 	}
 	if strings.Contains(plain, "Unplaced (") {
@@ -2275,7 +2273,7 @@ func TestRenderJobListGroupedStatusPlainWithOptions_OpenMoveWithoutSourceEndpoin
 		now: time.Unix(10_000, 0),
 	})
 	plain := stripANSI(out)
-	if !strings.Contains(plain, "Placing (1):") {
+	if !strings.Contains(plain, "Placing (1)") {
 		t.Fatalf("expected active target row in Placing, got:\n%s", plain)
 	}
 	if strings.Contains(plain, "Queued (") || strings.Contains(plain, "Unplaced (") {
@@ -2339,7 +2337,7 @@ func TestRenderJobListGroupedStatusPlainWithOptions_TerminalTargetAttemptStillSh
 		now: time.Unix(10_000, 0),
 	})
 	plain := stripANSI(out)
-	if !strings.Contains(plain, "Placing (1):") {
+	if !strings.Contains(plain, "Placing (1)") {
 		t.Fatalf("expected active target row in Placing, got:\n%s", plain)
 	}
 	if strings.Contains(plain, "Queued (") {
@@ -2348,8 +2346,12 @@ func TestRenderJobListGroupedStatusPlainWithOptions_TerminalTargetAttemptStillSh
 	if strings.Contains(plain, "Unplaced (") {
 		t.Fatalf("move source context should not appear under Unplaced, got:\n%s", plain)
 	}
-	if strings.Contains(plain, "Killed/Canceled (") {
-		t.Fatalf("infra-closed move rows should not appear under Killed/Canceled, got:\n%s", plain)
+	// The section is titled by its contents when homogeneous, so check
+	// every title it can take.
+	for _, title := range []string{"Killed/Canceled (", "Killed (", "Canceled (", "Skipped ("} {
+		if strings.Contains(plain, title) {
+			t.Fatalf("infra-closed move rows should not appear under %s, got:\n%s", strings.TrimSuffix(title, " ("), plain)
+		}
 	}
 	if !strings.Contains(plain, "move pending wi5001 → wi5003") {
 		t.Fatalf("expected active target move suffix, got:\n%s", plain)
@@ -2548,10 +2550,10 @@ func TestAppendRecentFailedInstanceRows_FiltersNormalTerminationsAndClassifies(t
 
 	out := stripANSI(renderJobListGroupedStatusPlainAt(nil, 0, nil, nil, nil, nil, failures, now))
 	for _, want := range []string{
-		"Recent failed instances — last 8m (2):",
+		"Recent failed instances — last 8m (2)",
 		"1 recovered · 1 dud — last 8m",
-		"recovered (1) — 6m ago:",
-		"dud (1) — 8m ago:",
+		"recovered (1) — 6m ago",
+		"dud (1) — 8m ago",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in output:\n%s", want, out)
@@ -2602,11 +2604,11 @@ func TestRenderJobListGroupedStatusPlainAt_RecentFailedInstancesSection(t *testi
 	out := stripANSI(renderJobListGroupedStatusPlainAt(nil, 0, nil, nil, nil, nil, failures, now))
 
 	for _, want := range []string{
-		"Recent failed instances — last 10m (3):",
+		"Recent failed instances — last 10m (3)",
 		"1 failed · 1 awaiting placement · 1 replaced/running — last 10m",
-		"failed (1) — 10m ago:",
-		"awaiting placement (1) — 6m ago:",
-		"replaced/running (1) — 8m ago:",
+		"failed (1) — 10m ago",
+		"awaiting placement (1) — 6m ago",
+		"replaced/running (1) — 8m ago",
 		"container exit 1",
 		"agent never reached ready",
 		// A replaced/running series annotates the row so the user knows work continues.
@@ -2728,7 +2730,7 @@ func TestAppendRecentFailedInstanceRows_OutcomesClusterAndCost(t *testing.T) {
 
 	out := stripANSI(renderJobListGroupedStatusPlainAt(nil, 0, nil, nil, nil, nil, failures, now))
 	for _, want := range []string{
-		"Recent failed instances — last 8m (3):",
+		"Recent failed instances — last 8m (3)",
 		"1 awaiting placement · 1 recovered · 1 dud — last 8m · $0.31 wasted",
 		"⚠ clustered failures — common factor: provider vastai",
 		"awaiting placement (1)",
@@ -2998,5 +3000,198 @@ func TestStripContractRef(t *testing.T) {
 				t.Fatalf("StripContractRef(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// The killed/canceled section merges killed, canceled, and skipped jobs.
+// When every job shares one status the header names it and rows carry no
+// status suffix; a mixed section keeps the combined title and per-row words.
+func TestRenderJobListGroupedStatusPlainAt_KilledCanceledHomogeneousTitle(t *testing.T) {
+	now := time.Unix(5_000, 0)
+	mk := func(id int64, status string) *db.Job {
+		return &db.Job{ID: id, Status: status, Project: "proj", Description: fmt.Sprintf("job %d", id)}
+	}
+
+	out := stripANSI(renderJobListGroupedStatusPlainAt([]*db.Job{mk(1, db.StatusKilled), mk(2, db.StatusKilled)}, 0, nil, nil, nil, nil, nil, now))
+	if !strings.Contains(out, "Killed (2)") {
+		t.Fatalf("homogeneous killed section should be titled Killed (2):\n%s", out)
+	}
+	if strings.Contains(out, "Killed/Canceled") {
+		t.Fatalf("homogeneous section should not use the combined title:\n%s", out)
+	}
+	if !strings.Contains(out, "  wj1  proj  job 1") || strings.Contains(out, "  wj1  proj  job 1  killed") {
+		t.Fatalf("homogeneous killed row should carry no status suffix:\n%s", out)
+	}
+
+	out = stripANSI(renderJobListGroupedStatusPlainAt([]*db.Job{mk(1, db.StatusKilled), mk(2, db.StatusCanceled)}, 0, nil, nil, nil, nil, nil, now))
+	if !strings.Contains(out, "Killed/Canceled (2)") {
+		t.Fatalf("mixed section should keep the combined title:\n%s", out)
+	}
+	if !strings.Contains(out, "  wj1  proj  job 1  killed") || !strings.Contains(out, "  wj2  proj  job 2  canceled") {
+		t.Fatalf("mixed section rows should carry per-row status words:\n%s", out)
+	}
+
+	out = stripANSI(renderJobListGroupedStatusPlainAt([]*db.Job{mk(1, db.StatusSkipped)}, 0, nil, nil, nil, nil, nil, now))
+	if !strings.Contains(out, "Skipped (1)") {
+		t.Fatalf("homogeneous skipped section should be titled Skipped (1):\n%s", out)
+	}
+}
+
+// A completed-with-nonzero-exit job lands in the Failed section but is not
+// an ordinary failure: the row must keep the explicit "completed (exit N)"
+// outcome so the exit code is not lost with the redundant status word.
+func TestRenderJobListGroupedStatusPlainAt_FailedExitRowKeepsCompletedExitSuffix(t *testing.T) {
+	now := time.Unix(5_000, 0)
+	end := int64(4_940)
+	jobs := []*db.Job{{
+		ID:          77,
+		Status:      db.StatusCompleted,
+		Project:     "proj",
+		Description: "exit one",
+		EndTime:     &end,
+		ExitCode:    testIntPtr(1),
+	}}
+
+	out := stripANSI(renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now))
+	if !strings.Contains(out, "Failed (1)") {
+		t.Fatalf("nonzero-exit completion should land in the Failed section:\n%s", out)
+	}
+	if !strings.Contains(out, "  wj77  proj  exit one  1m ago · completed (exit 1)") {
+		t.Fatalf("failed-exit row should keep the completed (exit 1) suffix:\n%s", out)
+	}
+}
+
+// The Failed section is triage: newest end time first, falling back to job
+// ID descending when the end time is missing or equal.
+func TestRenderJobListGroupedStatusPlainAt_FailedSectionOrdersNewestFirst(t *testing.T) {
+	now := time.Unix(5_000, 0)
+	mk := func(id, end int64) *db.Job {
+		return &db.Job{ID: id, Status: db.StatusFailed, Project: "proj", Description: fmt.Sprintf("f%d", id), EndTime: testInt64Ptr(end)}
+	}
+
+	out := stripANSI(renderJobListGroupedStatusPlainAt([]*db.Job{mk(1, 4_800), mk(2, 4_900), mk(3, 0)}, 0, nil, nil, nil, nil, nil, now))
+	i1, i2, i3 := strings.Index(out, "wj1"), strings.Index(out, "wj2"), strings.Index(out, "wj3")
+	if !(i2 >= 0 && i2 < i1 && i1 < i3) {
+		t.Fatalf("failed section should order newest end time first, then missing end time last:\n%s", out)
+	}
+
+	// Equal end times fall back to job ID descending.
+	out = stripANSI(renderJobListGroupedStatusPlainAt([]*db.Job{mk(4, 4_900), mk(2, 4_900)}, 0, nil, nil, nil, nil, nil, now))
+	if strings.Index(out, "wj4") > strings.Index(out, "wj2") {
+		t.Fatalf("equal end times should order by job ID descending:\n%s", out)
+	}
+}
+
+// Interactive bucket headers sit at column 2 (one level in from the section
+// header at column 0) and always carry a job count, even for a single job.
+func TestGroupedStatusBucketHeaderSitsAtColumnTwoWithSingleJobCount(t *testing.T) {
+	now := time.Unix(5_000, 0)
+	jobs := []*db.Job{{
+		ID:                 88,
+		Status:             db.StatusQueued,
+		Project:            "proj",
+		Description:        "blocked one",
+		CreatedAt:          4_400,
+		QueueBlockedReason: "no offers",
+	}}
+
+	rows := buildGroupedStatusRowsWithOptions(jobs, 120, groupedStatusRenderOptions{
+		now:         now,
+		interactive: true,
+	})
+	var sectionHeader, bucketHeader, jobRow string
+	for _, row := range rows {
+		switch {
+		case row.isHeader:
+			sectionHeader = stripANSI(row.text)
+		case row.isBlocked:
+			bucketHeader = stripANSI(row.text)
+		case row.job != nil:
+			jobRow = stripANSI(row.text)
+		}
+	}
+	if sectionHeader != "▾ Unplaced (1)" {
+		t.Fatalf("section header = %q, want marker at column 0", sectionHeader)
+	}
+	if bucketHeader != "  ▾ blocked: no offers — 1 job" {
+		t.Fatalf("bucket header = %q, want marker at column 2 with a single-job count", bucketHeader)
+	}
+	if !strings.HasPrefix(jobRow, "      wj88") {
+		t.Fatalf("bucket member row = %q, want it indented to column 4 (ID at column 6 after the glyph slot)", jobRow)
+	}
+}
+
+// Row layout: no leading "- " bullet and no " — " separator anywhere in a
+// job row — IDs, project, description, and suffixes are separated by spaces
+// and " · " alone.
+func TestGroupedStatusJobRowHasNoBulletOrEmDashSeparators(t *testing.T) {
+	now := time.Unix(5_000, 0)
+	end := int64(4_940)
+	jobs := []*db.Job{
+		{ID: 91, Status: db.StatusRunning, Host: "cool30", Project: "proj", Description: "running job", StartTime: 4_400},
+		{ID: 92, Status: db.StatusCompleted, Project: "proj", Description: "done job", EndTime: &end, ExitCode: testIntPtr(0)},
+		{ID: 93, Status: db.StatusCompleted, Project: "proj", Description: "exit job", EndTime: &end, ExitCode: testIntPtr(3)},
+		{ID: 94, Status: db.StatusKilled, Project: "proj", Description: "killed job"},
+	}
+
+	out := stripANSI(renderJobListGroupedStatusPlainAt(jobs, 120, nil, nil, nil, nil, nil, now))
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.Contains(line, "wj9") {
+			continue
+		}
+		if strings.Contains(line, "- ") || strings.Contains(line, " — ") {
+			t.Fatalf("job row contains a bullet or em-dash separator: %q\n%s", line, out)
+		}
+	}
+}
+
+// A row with no description shows its command; the runner prefix every job
+// shares is dropped so truncation keeps the part that tells jobs apart.
+func TestGroupedStatusJobPartsElidesRunnerPrefixFromCommand(t *testing.T) {
+	for _, tc := range []struct{ command, want string }{
+		{"uv run python3 scripts/train.py --seed 7", "scripts/train.py --seed 7"},
+		{"uv run scripts/eval.py", "scripts/eval.py"},
+		{"python -m pkg.main", "-m pkg.main"},
+		{"bash run.sh", "bash run.sh"},
+	} {
+		_, desc := groupedStatusJobParts(&db.Job{ID: 1, Project: "proj", Command: tc.command})
+		if desc != tc.want {
+			t.Fatalf("command %q shows %q, want %q", tc.command, desc, tc.want)
+		}
+	}
+	// A real description is shown as written, even when it starts like one.
+	if _, desc := groupedStatusJobParts(&db.Job{ID: 2, Project: "proj", Command: "x", Description: "python 3 upgrade"}); desc != "python 3 upgrade" {
+		t.Fatalf("description rewritten to %q", desc)
+	}
+}
+
+// A bucket header that wraps puts its job count on a continuation line. A
+// click on any line of the header copies the whole reason and the job IDs,
+// never just the fragment printed on that line.
+func TestBlockedBucketCopyPayloadSurvivesWrap(t *testing.T) {
+	jobs := []*db.Job{{
+		ID:                 2030,
+		Status:             db.StatusQueued,
+		Host:               "cool30",
+		Project:            "proj",
+		Description:        "waiting on source sync",
+		CreatedAt:          4_400,
+		QueueBlockedReason: "source sync already in flight",
+	}}
+	// Wide enough for the reason, too narrow for the reason plus its count.
+	rows := buildGroupedStatusRowsAt(jobs, 45, nil, nil, nil, nil, nil, time.Unix(5_000, 0))
+	want := "waiting: source sync already in flight\nwj2030"
+	lines := 0
+	for _, row := range rows {
+		if !row.isBlocked || len(row.jobIDs) == 0 {
+			continue
+		}
+		lines++
+		if got := blockedBucketCopyPayload(row); got != want {
+			t.Fatalf("payload for line %q = %q, want %q", row.text, got, want)
+		}
+	}
+	if lines < 2 {
+		t.Fatalf("header did not wrap at width 45 (%d lines); the test needs a continuation", lines)
 	}
 }

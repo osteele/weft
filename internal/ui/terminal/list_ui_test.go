@@ -1509,7 +1509,7 @@ func TestGroupedViewportCountsFailedInstanceRows(t *testing.T) {
 		t.Fatal("selectGroupedRowsForViewport returned no lines")
 	}
 	got := stripANSI(lines[0].text)
-	if !strings.HasPrefix(got, "Recent failed instances") || !strings.Contains(got, "(2):") {
+	if !strings.HasPrefix(got, "Recent failed instances") || !strings.Contains(got, "(2)") {
 		t.Fatalf("header = %q, want failed instance count of 2", got)
 	}
 	for _, line := range lines {
@@ -1657,6 +1657,35 @@ func TestListTUIGroupedViewOmitsStandaloneCampaignETA(t *testing.T) {
 	}
 }
 
+// The grouped title must count the jobs that actually land in a section.
+// The unprocessed status view drops canceled jobs before grouping, so a
+// canceled job in m.jobs must not inflate the title count.
+func TestListTUIGroupedTitleCountsJobsInSections(t *testing.T) {
+	m := listTUIModel{
+		groupedByStatus:        true,
+		groupedUnprocessedView: true,
+		width:                  100,
+		height:                 30,
+		title:                  "Jobs",
+		jobs: []*db.Job{
+			{ID: 7, Status: db.StatusRunning, Host: "cool30", Project: "proj", Description: "run", StartTime: time.Now().Add(-time.Minute).Unix()},
+			{ID: 8, Status: db.StatusCanceled, Project: "proj", Description: "canceled"},
+		},
+	}
+	m.rebuildGroupedRows()
+
+	if m.groupedJobCount != 1 {
+		t.Fatalf("groupedJobCount = %d, want 1 (canceled job excluded before grouping)", m.groupedJobCount)
+	}
+	out := stripANSI(m.View())
+	if !strings.Contains(out, "(1) • group:status") || strings.Contains(out, "(2) • group:status") {
+		t.Fatalf("title should count only jobs landing in a section:\n%s", out)
+	}
+	if strings.Contains(out, "wj8") {
+		t.Fatalf("canceled job should not render in the unprocessed view:\n%s", out)
+	}
+}
+
 func TestSelectGroupedRowsForViewport_EllidesSectionTailWithDots(t *testing.T) {
 	rows := buildGroupedStatusRows([]*db.Job{
 		{ID: 1, Status: db.StatusRunning, Host: "cool30", Description: "run 1", Project: "proj"},
@@ -1669,11 +1698,11 @@ func TestSelectGroupedRowsForViewport_EllidesSectionTailWithDots(t *testing.T) {
 	if len(lines) != 4 {
 		t.Fatalf("line count = %d, want 4", len(lines))
 	}
-	if lines[0].text != "Running (4):" {
+	if lines[0].text != "Running (4)" {
 		t.Fatalf("first line = %q, want Running header", lines[0].text)
 	}
-	if lines[3].text != "..." {
-		t.Fatalf("last line = %q, want %q", lines[3].text, "...")
+	if lines[3].text != "  … 2 more" {
+		t.Fatalf("last line = %q, want %q", lines[3].text, "  … 2 more")
 	}
 }
 
@@ -1853,7 +1882,7 @@ func TestSelectGroupedRowsForViewport_AnchorsWindowWithinSection(t *testing.T) {
 		if l.rowIdx == cursorRowIdx {
 			cursorLine = i
 		}
-		if firstEllipsis < 0 && strings.TrimSpace(l.text) == "..." {
+		if firstEllipsis < 0 && strings.HasPrefix(strings.TrimSpace(l.text), "…") {
 			firstEllipsis = i
 		}
 	}
@@ -1962,7 +1991,7 @@ func TestSelectGroupedRowsForViewport_ReopensSmallCollapsedRunningSection(t *tes
 
 	lines := selectGroupedRowsForViewport(rows, 24, cursorRowIdx)
 	text := joinViewportText(lines)
-	for _, want := range []string{"Running (2):", "wj3382", "wj3384", "Unplaced (2):", "wj3385"} {
+	for _, want := range []string{"Running (2)", "wj3382", "wj3384", "Unplaced (2)", "wj3385"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("viewport should keep small running section visible; missing %q:\n%s", want, text)
 		}
@@ -2002,7 +2031,7 @@ func TestSelectGroupedRowsForViewport_PreservesSelectedSectionBeforeOtherSection
 	lines := selectGroupedRowsForViewport(rows, 24, cursorRowIdx)
 	text := joinViewportText(lines)
 	for _, want := range []string{
-		"Unplaced (9):",
+		"Unplaced (9)",
 		"blocked: prepare R2 assets",
 		"waiting: autopilot",
 		"wj3395",
@@ -3417,6 +3446,33 @@ func TestListTUIFlatViewMarksSelectedRowWhenHostMatesActive(t *testing.T) {
 	}
 	if strings.HasPrefix(otherLine, hostMateMarker) {
 		t.Fatalf("unrelated row should not show host-mate marker, got: %q", otherLine)
+	}
+}
+
+// The host-mate marker overlays a row's first cell. That cell must be the
+// row's indent, not its placement glyph: a highlighted on-prem mate keeps ⌂.
+func TestListTUIGroupedViewHostMateMarkerKeepsPlacementGlyph(t *testing.T) {
+	m := listTUIModel{
+		title:           "Jobs",
+		groupedByStatus: true,
+		width:           100,
+		height:          20,
+		jobs: []*db.Job{
+			{ID: 101, Host: "cool30", Status: db.StatusRunning, Description: "selected", Tags: []string{db.TagInventory}},
+			{ID: 102, Host: "cool30", Status: db.StatusRunning, Description: "mate", Tags: []string{db.TagInventory}},
+		},
+	}
+	m.rebuildGroupedRows()
+
+	lines := strings.Split(stripANSI(m.View()), "\n")
+	for _, id := range []string{"wj101", "wj102"} {
+		line := lineContaining(t, lines, id)
+		if !strings.HasPrefix(line, hostMateMarker) {
+			t.Fatalf("%s should carry the host-mate marker, got %q", id, line)
+		}
+		if !strings.Contains(line, "⌂ "+id) {
+			t.Fatalf("%s lost its on-prem glyph under the host-mate marker, got %q", id, line)
+		}
 	}
 }
 
