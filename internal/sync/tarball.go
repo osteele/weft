@@ -39,6 +39,37 @@ func CreateSourceTarball(localDir string) (tmpPath string, sha256hex string, err
 	return createSourceTarballWithOverlays(localDir, excludes, nil)
 }
 
+// ErrSourceRootTooBroad reports a source directory that is a shared system
+// root (/, the home directory, or the temp root). Packaging one sweeps up
+// other programs' files: tests whose jobs ran in "/tmp" left 214 tarballs of
+// the whole temp root, 17.6 GiB, on 2026-10-02.
+var ErrSourceRootTooBroad = errors.New("source directory is a shared system root")
+
+// checkSourceRoot refuses a source directory that is a shared system root.
+func checkSourceRoot(localDir string) error {
+	dir, err := filepath.Abs(localDir)
+	if err != nil {
+		return err
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	broad := []string{"/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", os.TempDir()}
+	if home, err := os.UserHomeDir(); err == nil {
+		broad = append(broad, home)
+	}
+	for _, root := range broad {
+		r := filepath.Clean(root)
+		if resolved, err := filepath.EvalSymlinks(r); err == nil {
+			r = resolved
+		}
+		if dir == r {
+			return fmt.Errorf("%w: %s; run weft from the project directory", ErrSourceRootTooBroad, localDir)
+		}
+	}
+	return nil
+}
+
 // ErrSourceTooLarge reports that the source tree (plus any staged local:
 // input overlays) exceeds MaxSourceTarballBytes. Deterministic: retrying the
 // same working tree fails the same way.
@@ -59,6 +90,9 @@ func createSourceTarball(localDir string, excludes, overlayInputs []string, omit
 }
 
 func createSourceTarballWithWorkers(localDir string, excludes, overlayInputs []string, omittedPaths map[string]struct{}, maxBytes int64, workers int) (tmpPath string, sha256hex string, err error) {
+	if err := checkSourceRoot(localDir); err != nil {
+		return "", "", err
+	}
 	tmpFile, err := os.CreateTemp("", "weft-source-*.tar.gz")
 	if err != nil {
 		return "", "", fmt.Errorf("create temp file: %w", err)
