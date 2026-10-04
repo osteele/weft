@@ -113,24 +113,21 @@ type listTUIModel struct {
 	// money, so the first press arms the action and a second L within the
 	// deadline applies it. Anything else — another key, a cursor move, the
 	// window closing — disarms.
-	survivalAcceptJobID    int64
-	survivalAcceptFloor    float64
-	survivalAcceptDeadline time.Time
-	autoRunRateInputValue  string
-	autoRunRateInputPhase  autoBudgetPhase
-	autoDailyCapCents      int
-	autoNextPassAt         time.Time
-	autoTimerRunsPass      bool
-	autoWakeSnapshot       orchestration.WakeSnapshot
-	autoLastPassAt         time.Time
-	autoLeaseOwner         string
-	autoLeaseScope         string
-	autoBlockReasons       map[int64]string
-	autoBlockDetail        map[int64]*blockreason.Structured
-	expandedBlocked        map[int64]bool
-	// collapsedSections holds the session-scoped set of grouped-status section
-	// keys the user has collapsed to their header row.
-	collapsedSections          map[string]bool
+	survivalAcceptJobID        int64
+	survivalAcceptFloor        float64
+	survivalAcceptDeadline     time.Time
+	autoRunRateInputValue      string
+	autoRunRateInputPhase      autoBudgetPhase
+	autoDailyCapCents          int
+	autoNextPassAt             time.Time
+	autoTimerRunsPass          bool
+	autoWakeSnapshot           orchestration.WakeSnapshot
+	autoLastPassAt             time.Time
+	autoLeaseOwner             string
+	autoLeaseScope             string
+	autoBlockReasons           map[int64]string
+	autoBlockDetail            map[int64]*blockreason.Structured
+	expandedBlocked            map[int64]bool
 	showInstanceFailures       bool
 	instanceFailuresScroll     int
 	showJobDiagnosis           bool
@@ -1838,18 +1835,15 @@ func groupedRowClickable(row groupedStatusRow) bool {
 	if row.expandToggle != "" {
 		return true
 	}
-	// Collapsible section headers are cursor stops so enter can toggle them.
+	// Section headers are cursor stops for the viewport and section summary.
 	if row.isHeader {
-		return row.collapsible
+		return row.selectableHeader
 	}
 	return (row.job != nil || row.launch != nil) && !row.isBlocked
 }
 
 // groupedRowClickTarget resolves the click target for a grouped body row.
 func groupedRowClickTarget(row groupedStatusRow, rowIdx int) clickTarget {
-	if row.isHeader && row.collapsible {
-		return clickTarget{kind: targetToggleSection, toggle: row.section}
-	}
 	// A disclosure detail row collapses the per-avenue breakdown it belongs
 	// to, duplicating left on the parent job row.
 	if row.style == groupedStatusRowStyleDisclosure && row.parentJobID != 0 {
@@ -2506,7 +2500,7 @@ func groupedRowSelectionKey(row groupedStatusRow) groupedSelectionKey {
 	if row.expandToggle != "" {
 		return groupedSelectionKey{kind: "expand", name: row.expandToggle}
 	}
-	if row.isHeader && row.collapsible {
+	if row.isHeader && row.selectableHeader {
 		return groupedSelectionKey{kind: "section", name: row.section}
 	}
 	return groupedSelectionKey{}
@@ -2767,9 +2761,6 @@ func (m *listTUIModel) dispatchTarget(t clickTarget) tea.Cmd {
 			m.adjustOffset()
 		}
 		return nil
-	case targetToggleSection:
-		m.toggleSectionCollapse(t.toggle)
-		return nil
 	case targetCollapseBlocked:
 		if m.expandedBlocked[t.jobID] {
 			delete(m.expandedBlocked, t.jobID)
@@ -2859,37 +2850,6 @@ func (m *listTUIModel) dispatchTarget(t clickTarget) tea.Cmd {
 	default:
 		return nil
 	}
-}
-
-// toggleSectionCollapse flips one grouped-status section between its full row
-// list and its header-only collapsed form.
-func (m *listTUIModel) toggleSectionCollapse(section string) {
-	if section == "" {
-		return
-	}
-	if m.collapsedSections == nil {
-		m.collapsedSections = map[string]bool{}
-	}
-	if m.collapsedSections[section] {
-		delete(m.collapsedSections, section)
-	} else {
-		m.collapsedSections[section] = true
-	}
-	m.rebuildGroupedRows()
-}
-
-// selectedCollapsibleSection returns the section key of the collapsible
-// section header under the cursor, or "" when the cursor is on any other row.
-func (m listTUIModel) selectedCollapsibleSection() string {
-	rowIdx := m.selectedGroupedRow()
-	if rowIdx < 0 || rowIdx >= len(m.groupedRows) {
-		return ""
-	}
-	row := m.groupedRows[rowIdx]
-	if row.isHeader && row.collapsible {
-		return row.section
-	}
-	return ""
 }
 
 // blockedBucketCopyPayload renders a blocked/waiting bucket header row as the
@@ -3805,7 +3765,6 @@ func (m *listTUIModel) rebuildGroupedRows() {
 			},
 			blockedDetail:              m.effectiveBlockedDetail(),
 			expandedBlocked:            m.expandedBlocked,
-			collapsedSections:          m.collapsedSections,
 			interactive:                true,
 			daemonStopped:              m.placementDaemonStopped,
 			autopilotPaused:            m.autopilotPaused,
@@ -5297,7 +5256,7 @@ func selectGroupedRowsForViewport(rows []groupedStatusRow, maxLines, cursorRowId
 				// highlight and click target land on it; same one line.
 				out = append(out, groupedViewportLine{text: rows[section.headerRowIndex].text, rowIdx: section.headerRowIndex})
 			} else if section.summaryOnly {
-				out = append(out, groupedViewportLine{text: fmt.Sprintf("%s (%d)", section.title, section.itemCount), rowIdx: -1})
+				out = append(out, groupedViewportLine{text: fmt.Sprintf("%s (%d)", section.title, section.itemCount), rowIdx: section.headerRowIndex})
 			} else {
 				out = append(out, groupedViewportLine{text: rows[section.headerRowIndex].text, rowIdx: section.headerRowIndex})
 				if section.leadingEllipsis {

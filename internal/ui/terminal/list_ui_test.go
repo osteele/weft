@@ -1996,6 +1996,61 @@ func TestListTUIGroupedViewRevealsCursorInAbbreviatedSection(t *testing.T) {
 	}
 }
 
+func TestListTUIGroupedNavigationRevealsCompletedAfterHeaderInteraction(t *testing.T) {
+	resetProviderCreditWarningCacheForTest(t)
+	for _, tc := range []struct {
+		name  string
+		start groupedSelectionKey
+		key   tea.KeyType
+		want  groupedSelectionKey
+	}{
+		{"approach from above", groupedSelectionKey{kind: "section", name: "queued"}, tea.KeyDown, groupedSelectionKey{kind: "job", id: 50}},
+		{"enter from above", groupedSelectionKey{kind: "job", id: 50}, tea.KeyDown, groupedSelectionKey{kind: "section", name: "completions"}},
+		{"enter from below", groupedSelectionKey{kind: "section", name: "failures"}, tea.KeyUp, groupedSelectionKey{kind: "job", id: 104}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := listTUIModel{
+				title:           "Jobs",
+				groupedByStatus: true,
+				width:           120,
+				height:          26,
+				jobs:            reportedGroupedJobs(),
+			}
+			m.rebuildGroupedRows()
+			if !m.restoreGroupedSelection(groupedSelectionKey{kind: "section", name: "completions"}) {
+				t.Fatal("Completed header is not selectable")
+			}
+			next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+			m = next.(listTUIModel)
+			m.rebuildGroupedRows()
+			if !m.restoreGroupedSelection(tc.start) {
+				t.Fatalf("initial selection not found: %+v", tc.start)
+			}
+			next, _ = m.Update(tea.KeyMsg{Type: tc.key})
+			m = next.(listTUIModel)
+			if got := m.selectedGroupedSelectionKey(); got != tc.want {
+				t.Fatalf("selection = %+v, want %+v", got, tc.want)
+			}
+			if out := stripANSI(m.View()); !strings.Contains(out, "wj100") {
+				t.Fatalf("Completed jobs not revealed:\n%s", out)
+			}
+			if !m.restoreGroupedSelection(groupedSelectionKey{kind: "section", name: "completions"}) {
+				t.Fatal("Completed header lost after reveal")
+			}
+			for id := int64(100); id <= 104; id++ {
+				next, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+				m = next.(listTUIModel)
+				if job := m.selectedGroupedJob(); job == nil || job.ID != id {
+					t.Fatalf("down into Completed selected %+v, want wj%d", job, id)
+				}
+				if out := stripANSI(m.View()); !strings.Contains(out, fmt.Sprintf("wj%d", id)) {
+					t.Fatalf("selected Completed job not visible:\n%s", out)
+				}
+			}
+		})
+	}
+}
+
 func TestSelectGroupedRowsForViewport_DoesNotSpendEllipsisOnSingleHiddenRow(t *testing.T) {
 	launchID := int64(3816)
 	jobs := []*db.Job{
@@ -2596,7 +2651,7 @@ func TestListTUIGroupedSelectionIncludesSectionHeaders(t *testing.T) {
 	}
 	m.rebuildGroupedRows()
 
-	// Section headers are cursor stops so enter/click can collapse them.
+	// Section headers are cursor stops for the viewport and section summary.
 	if len(m.groupedSelectableRows) != 3 {
 		t.Fatalf("selectable rows = %d, want 3 (1 header + 2 jobs)", len(m.groupedSelectableRows))
 	}
@@ -2607,7 +2662,7 @@ func TestListTUIGroupedSelectionIncludesSectionHeaders(t *testing.T) {
 
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyUp})
 	got := next.(listTUIModel)
-	if section := got.selectedCollapsibleSection(); section == "" {
+	if selection := got.selectedGroupedSelectionKey(); selection.kind != "section" {
 		t.Fatalf("after up the selection should be a section header, row = %d", got.selectedGroupedRow())
 	}
 
@@ -2902,53 +2957,34 @@ func TestListTUIMouseClickSelectsGroupedJobRow(t *testing.T) {
 	}
 }
 
-func TestListTUIMouseClickTogglesGroupedSectionHeader(t *testing.T) {
+func TestListTUIMouseClickSelectsGroupedSectionHeader(t *testing.T) {
+	resetProviderCreditWarningCacheForTest(t)
 	m := listTUIModel{
 		title:           "Jobs",
 		groupedByStatus: true,
-		width:           100,
-		height:          20,
-		jobs: []*db.Job{
-			{ID: 101, Status: db.StatusRunning, Description: "running"},
-			{ID: 102, Status: db.StatusQueued, Description: "queued"},
-		},
+		width:           120,
+		height:          16,
+		jobs:            reportedGroupedJobs(),
 	}
 	m.rebuildGroupedRows()
-
-	// Y=1 is the Unplaced section header; clicking it collapses the section.
+	plan := m.buildGroupedScreenPlan()
+	y := planYForText(t, plan, "Completed (5)")
 	next, _ := m.Update(tea.MouseMsg{
 		Button: tea.MouseButtonLeft,
 		Action: tea.MouseActionPress,
-		Y:      1,
+		Y:      y,
 	})
 	got := next.(listTUIModel)
-	if !got.collapsedSections["unplaced"] {
-		t.Fatalf("header click should collapse the unplaced section, collapsed = %v", got.collapsedSections)
+	if selection := got.selectedGroupedSelectionKey(); selection.kind != "section" || selection.name != "completions" {
+		t.Fatalf("header click selected %+v, want Completed", selection)
 	}
-	for _, row := range got.groupedRows {
-		if row.job != nil {
-			t.Fatalf("collapsed section still shows job row: %+v", row)
-		}
+	if out := stripANSI(got.View()); !strings.Contains(out, "wj100") || !strings.Contains(out, "Section: Completed") {
+		t.Fatalf("header click must reveal Completed jobs and their summary:\n%s", out)
 	}
-
-	next, _ = got.Update(tea.MouseMsg{
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
-		Y:      1,
-	})
+	next, _ = got.Update(tea.KeyMsg{Type: tea.KeyDown})
 	got = next.(listTUIModel)
-	if got.collapsedSections["unplaced"] {
-		t.Fatalf("second header click should expand the unplaced section, collapsed = %v", got.collapsedSections)
-	}
-
-	next, _ = got.Update(tea.MouseMsg{
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
-		Y:      19,
-	})
-	got = next.(listTUIModel)
-	if len(got.collapsedSections) != 0 {
-		t.Fatalf("footer click must not change collapse state, collapsed = %v", got.collapsedSections)
+	if job := got.selectedGroupedJob(); job == nil || job.ID != 100 {
+		t.Fatalf("down from Completed selected %+v, want wj100", job)
 	}
 }
 

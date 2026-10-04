@@ -483,10 +483,6 @@ func listGroupedKeyBindings() []listKeyBinding {
 			return m.beginAutoRunRateInput()
 		}},
 		listKeyBinding{keys: "enter", action: "expand", handler: func(m listTUIModel) (tea.Model, tea.Cmd) {
-			if section := m.selectedCollapsibleSection(); section != "" {
-				m.toggleSectionCollapse(section)
-				return m, nil
-			}
 			return handleGroupedDisclosureKey(m, groupedDisclosureToggle)
 		}},
 		listKeyBinding{keys: "right", action: "expand", handler: func(m listTUIModel) (tea.Model, tea.Cmd) {

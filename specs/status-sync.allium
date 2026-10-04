@@ -1815,6 +1815,13 @@ rule TUIPeriodicSync {
         -- containing the cursor; otherwise it is anchored at the section
         -- head. Implementation: selectGroupedRowsForViewport in
         -- internal/ui/terminal/list_tui.go.
+        -- Section visibility belongs exclusively to this allocator. Every job
+        -- stays in the navigation model, including jobs in abbreviated
+        -- sections; there is no persistent manual section-collapse override.
+        -- Clicking a section header selects it, reveals its context through
+        -- the allocator, and shows its summary. Abbreviated headers retain
+        -- their selection targets. Enter and left/right control per-job
+        -- placement breakdowns, not section visibility.
         --
         -- Grouped status buckets (in display order):
         --   - Running:   job.status in {running, starting}.

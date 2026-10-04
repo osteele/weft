@@ -7,7 +7,6 @@ type targetKind uint8
 const (
 	targetNone targetKind = iota
 	targetSelectRow
-	targetToggleSection
 	targetOpenURL
 	targetRestartDaemon
 	targetCopy
@@ -26,7 +25,6 @@ const (
 type clickTarget struct {
 	kind    targetKind
 	rowIdx  int // index into m.groupedRows (grouped view) or m.jobs (flat view); -1 otherwise
-	toggle  string
 	url     string
 	label   string
 	payload string // copy payload when it is not derived from a grouped row

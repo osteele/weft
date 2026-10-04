@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/osteele/weft/internal/blockreason"
 	"github.com/osteele/weft/internal/db"
@@ -137,35 +136,6 @@ func TestJobIDCopySpanSurvivesSelectionPadding(t *testing.T) {
 		if target, ok := hitKind(p, end+2, py); !ok || target.kind != targetSelectRow {
 			t.Fatalf("hit(id end + 2) = %+v, %v; want select under padding", target, ok)
 		}
-	}
-}
-
-func TestSectionHeaderEnterTogglesCollapse(t *testing.T) {
-	m := clickTargetTestModel([]*db.Job{
-		{ID: 101, Status: db.StatusQueued, Description: "one"},
-		{ID: 102, Status: db.StatusQueued, Description: "two"},
-	})
-	// groupedRows[0] is the section header; select it and press enter.
-	m.selectGroupedRowByIndex(0)
-	if section := m.selectedCollapsibleSection(); section == "" {
-		t.Fatal("expected the cursor to sit on a collapsible section header")
-	}
-
-	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	got := next.(listTUIModel)
-	if len(got.collapsedSections) != 1 {
-		t.Fatalf("enter on a header should collapse its section, collapsed = %v", got.collapsedSections)
-	}
-	for _, row := range got.groupedRows {
-		if row.job != nil {
-			t.Fatalf("collapsed section still shows job row: %+v", row)
-		}
-	}
-
-	next, _ = got.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	got = next.(listTUIModel)
-	if len(got.collapsedSections) != 0 {
-		t.Fatalf("second enter should re-expand the section, collapsed = %v", got.collapsedSections)
 	}
 }
 

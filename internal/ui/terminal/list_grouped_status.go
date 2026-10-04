@@ -52,10 +52,9 @@ type groupedStatusRow struct {
 	// waiting marks a bucket header whose jobs are waiting rather than
 	// blocked. Waiting is expected progress, so it is not drawn as a warning.
 	waiting bool
-	// collapsible marks a section header the TUI lets the user collapse and
-	// expand. Only set on interactive renders; plain output has no notion of
-	// collapsed sections.
-	collapsible bool
+	// selectableHeader marks an interactive section header whose selection
+	// reveals its jobs through the viewport allocator and shows its summary.
+	selectableHeader bool
 	// parentJobID names the job whose per-avenue disclosure a detail row
 	// belongs to, so a click on the detail can collapse the parent.
 	parentJobID int64
@@ -148,9 +147,6 @@ type groupedStatusRenderOptions struct {
 	// hint in interactive renders. Zero job ID means no offer.
 	nearMissAcceptJobID int64
 	nearMissAcceptFloor float64
-	// collapsedSections names the section keys the TUI has collapsed to their
-	// header row. Consulted only on interactive renders.
-	collapsedSections map[string]bool
 	// interactive is true for the live TUI render and false for plain text
 	// output. The failed-instances section uses it to decide whether to
 	// collapse the FYI buckets behind an expand toggle (TUI) or render all
@@ -369,23 +365,18 @@ func buildGroupedStatusRowsWithOptions(jobs []*db.Job, width int, opts groupedSt
 		if len(section.jobs) == 0 {
 			continue
 		}
-		collapsed := opts.interactive && opts.collapsedSections[section.key]
 		headerText := fmt.Sprintf("%s (%d)", section.title, len(section.jobs))
 		if opts.interactive {
-			headerText = applyDisclosureMarker(headerText, !collapsed)
+			headerText = applyDisclosureMarker(headerText, true)
 		}
 		rows = append(rows, groupedStatusRow{
-			text:        headerText,
-			isHeader:    true,
-			title:       section.title,
-			section:     section.key,
-			collapsible: opts.interactive,
-			jobIDs:      sortedRowJobIDs(section.jobs),
+			text:             headerText,
+			isHeader:         true,
+			title:            section.title,
+			section:          section.key,
+			selectableHeader: opts.interactive,
+			jobIDs:           sortedRowJobIDs(section.jobs),
 		})
-		if collapsed {
-			rows = append(rows, groupedStatusRow{text: ""})
-			continue
-		}
 		if section.key == "unplaced" || section.key == "queued" {
 			rows = appendBlockedGroupedJobRows(rows, section, projectWidth, width, opts, now)
 		} else if section.key == "launching" {
