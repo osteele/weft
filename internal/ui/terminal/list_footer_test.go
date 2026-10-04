@@ -259,7 +259,7 @@ func TestGroupedStatusInteractiveColoring(t *testing.T) {
 		Status:      db.StatusRunning,
 		Project:     "alpha",
 		Description: "train model",
-	}, groupedStatusSection{title: "Running", key: "running"}, 5, 80, nil, nil, nil, nil, time.Now(), "", groupedStatusLaunchingETA{}, "", nil)
+	}, groupedStatusSection{title: "Running", key: "running"}, 5, 80, nil, nil, nil, nil, time.Now(), "", groupedStatusLaunchingETA{}, "", "", nil)
 	if len(rows) != 1 {
 		t.Fatalf("job rows = %d, want 1", len(rows))
 	}
@@ -280,7 +280,7 @@ func TestGroupedStatusInteractiveColoring(t *testing.T) {
 		ExitCode:    testIntPtr(2),
 		Project:     "alpha",
 		Description: "nonzero exit",
-	}, groupedStatusSection{title: "Failed", key: "failures"}, 5, 80, nil, nil, nil, nil, time.Now(), "", groupedStatusLaunchingETA{}, "", nil)
+	}, groupedStatusSection{title: "Failed", key: "failures"}, 5, 80, nil, nil, nil, nil, time.Now(), "", groupedStatusLaunchingETA{}, "", "", nil)
 	if want := groupedExceptionStyle.Render("completed (exit 2)"); !strings.Contains(exitRows[0].text, want) {
 		t.Fatalf("failed-section exception word should render bold, got %q", exitRows[0].text)
 	}
@@ -292,7 +292,7 @@ func TestGroupedStatusInteractiveColoring(t *testing.T) {
 		Status:      db.StatusKilled,
 		Project:     "alpha",
 		Description: "mixed section",
-	}, groupedStatusSection{title: "Killed/Canceled", key: "killed_canceled"}, 5, 80, nil, nil, nil, nil, time.Now(), "", groupedStatusLaunchingETA{}, "", nil)
+	}, groupedStatusSection{title: "Killed/Canceled", key: "killed_canceled"}, 5, 80, nil, nil, nil, nil, time.Now(), "", groupedStatusLaunchingETA{}, "", "", nil)
 	if strings.Contains(killedRows[0].text, tuiFailedStyle.Render("killed")) {
 		t.Fatalf("killed/canceled status words stay uncolored, got %q", killedRows[0].text)
 	}

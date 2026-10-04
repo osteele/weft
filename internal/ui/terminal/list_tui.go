@@ -108,6 +108,14 @@ type listTUIModel struct {
 	autoPersistentBlockedN int
 	autoRunRateTargetCents int
 	autoRunRateInputActive bool
+	// survivalAcceptArm carries the two-press confirmation for the L key
+	// (accept survival): lowering a near-miss job's survival floor spends
+	// money, so the first press arms the action and a second L within the
+	// deadline applies it. Anything else — another key, a cursor move, the
+	// window closing — disarms.
+	survivalAcceptJobID    int64
+	survivalAcceptFloor    float64
+	survivalAcceptDeadline time.Time
 	autoRunRateInputValue  string
 	autoRunRateInputPhase  autoBudgetPhase
 	autoDailyCapCents      int
@@ -793,6 +801,18 @@ func (m listTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case flash.ExpiredMsg:
+		m.flash.HandleExpired()
+		return m, nil
+
+	case survivalAcceptArmExpiredMsg:
+		// A tick cannot be cancelled, so an earlier arm's tick can arrive
+		// while a later arm's window is still open; only a tick at or past
+		// the current deadline closes the window. The arm flash shares the
+		// deadline, so it expires with it.
+		if m.survivalAcceptJobID != 0 && time.Now().Before(m.survivalAcceptDeadline) {
+			return m, nil
+		}
+		m.disarmSurvivalAccept()
 		m.flash.HandleExpired()
 		return m, nil
 
@@ -1703,7 +1723,8 @@ func controlsLineKeyExcludedFromClick(key string) bool {
 		listKeyPriority.keys,        // P: priority
 		listKeyRebalance.keys,       // R: rebalance
 		listKeyGroupedAuto.keys,     // A: autopilot toggle
-		listKeyToggleCordon.keys:    // C: cordon
+		listKeyToggleCordon.keys,    // C: cordon
+		listKeyAcceptSurvival.keys:  // L: accept survival — changes a policy that spends money
 		return true
 	}
 	return false
@@ -2323,6 +2344,9 @@ func (m listTUIModel) groupedControlsText(hasQueued bool, width int) string {
 			listKeyKillCancel.footerToken(),
 			listKeyToggleProcessed.footerToken(),
 		)
+		if _, _, ok := m.selectedNearMissSurvival(); ok {
+			priority = append(priority, listKeyAcceptSurvival.footerToken())
+		}
 	}
 	priority = append(priority,
 		listKeyProjectFilter.footerToken(),
@@ -2554,6 +2578,11 @@ func (m listTUIModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if m.rebalancePreview.active || m.movePicker.active || m.aiAssist != nil || m.showHelp || m.showInstanceFailures || m.showJobDiagnosis || m.autoRunRateInputActive {
 		m.dragging = false
 		return m, nil
+	}
+	// A click or a drag moves the selection, which disarms an armed survival
+	// accept just like a cursor-move key does; plain hover motion does not.
+	if m.survivalAcceptJobID != 0 && (msg.Action != tea.MouseActionMotion || m.dragging) {
+		m.disarmSurvivalAccept()
 	}
 	switch {
 	case msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress:
@@ -2992,6 +3021,12 @@ func (m listTUIModel) handleRebalancePreviewKey(msg tea.KeyMsg) (tea.Model, tea.
 func (m listTUIModel) handleGroupedKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.autoRunRateInputActive {
 		return m.handleAutoRunRateInputKey(msg)
+	}
+	// Any key other than the armed one's second press disarms the survival
+	// accept — cursor movement reaches this point through the navigation
+	// bindings, so this also covers "cursor move disarms".
+	if m.survivalAcceptJobID != 0 && msg.String() != listKeyAcceptSurvival.keys {
+		m.disarmSurvivalAccept()
 	}
 	if next, cmd, ok := handleListKeyBinding(m, msg.String(), listGroupedKeyBindings()); ok {
 		return next, cmd
@@ -3588,7 +3623,7 @@ func (m listTUIModel) renderListHelpView() string {
 			"  x kill/cancel  C cordon target",
 			"  u unplace selected",
 			"  p toggle processed tag",
-			"  m move selected",
+			"  m move selected  L accept survival (near miss)",
 		)
 	} else if m.isGroupedView() {
 		selectedJobLines = append(selectedJobLines,
@@ -3744,6 +3779,7 @@ func (m *listTUIModel) rebuildGroupedRows() {
 	if m.isStatusGroupedView() {
 		groupedJobs := m.groupedJobsWithAutoReasons()
 		autopilotActive, autopilotPassStartedAt := m.pendingPlacementPassState(time.Now())
+		nearMissJob, nearMissFloor, nearMissOK := m.selectedNearMissSurvival()
 		opts := groupedStatusRenderOptions{
 			launchLiveByID:         m.launchLiveByID,
 			launchStatusByID:       m.launchStatusByID,
@@ -3771,6 +3807,10 @@ func (m *listTUIModel) rebuildGroupedRows() {
 			autopilotPaused:            m.autopilotPaused,
 			autopilotActive:            autopilotActive,
 			autopilotPassStartedAtUnix: unixIfNonZero(autopilotPassStartedAt),
+		}
+		if nearMissOK {
+			opts.nearMissAcceptJobID = nearMissJob.ID
+			opts.nearMissAcceptFloor = nearMissFloor
 		}
 		m.groupedRows = buildGroupedStatusRowsWithOptions(groupedJobs, m.width, opts)
 		m.groupedJobCount = countGroupedStatusSectionJobs(groupedJobs, opts)

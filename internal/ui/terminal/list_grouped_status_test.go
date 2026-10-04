@@ -3158,6 +3158,119 @@ func TestGroupedStatusJobRowHasNoBulletOrEmDashSeparators(t *testing.T) {
 	}
 }
 
+func noOffersJob(id int64, reason, gpuClass string, vramGB, numGPUs int, provider string) *db.Job {
+	search := &blockreason.DiagnosisSearch{
+		GPUClass:  gpuClass,
+		VRAMGBMin: vramGB,
+		NumGPUs:   numGPUs,
+		Provider:  provider,
+	}
+	blocked := &blockreason.Structured{
+		Summary:   reason,
+		Launch:    reason,
+		Diagnosis: &blockreason.Diagnosis{Schema: blockreason.DiagnosisSchema, Category: blockreason.CategoryNoOffers, Search: search},
+	}
+	return &db.Job{
+		ID:                   id,
+		Status:               db.StatusQueued,
+		Project:              "proj",
+		Description:          "needs placement",
+		QueuedAt:             4_000,
+		QueueBlockedReason:   reason,
+		PlacementBlockedJSON: blocked.Marshal(),
+	}
+}
+
+func TestFormatDiagnosisSearchAsk(t *testing.T) {
+	if got := formatDiagnosisSearchAsk(nil); got != "" {
+		t.Fatalf("nil search = %q, want empty", got)
+	}
+	tests := []struct {
+		name string
+		in   *blockreason.DiagnosisSearch
+		want string
+	}{
+		{"full", &blockreason.DiagnosisSearch{GPUClass: "a100-pcie", VRAMGBMin: 80, NumGPUs: 2, Provider: "vastai"}, "a100-pcie ≥80GB ×2 vastai"},
+		{"single gpu omits count", &blockreason.DiagnosisSearch{GPUClass: "rtx-2080-ti", VRAMGBMin: 11, NumGPUs: 1}, "rtx-2080-ti ≥11GB"},
+		{"class only", &blockreason.DiagnosisSearch{GPUClass: "a100"}, "a100"},
+		{"empty", &blockreason.DiagnosisSearch{}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := formatDiagnosisSearchAsk(tt.in); got != tt.want {
+				t.Fatalf("formatDiagnosisSearchAsk() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRenderJobListGroupedStatusPlain_NoOffersAskUniformGoesToHeader(t *testing.T) {
+	now := time.Unix(5_000, 0)
+	reason := "planner: no offers from providers"
+	jobs := []*db.Job{
+		noOffersJob(9753, reason, "a100-pcie", 80, 2, ""),
+		noOffersJob(9754, reason, "a100-pcie", 80, 2, ""),
+	}
+	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
+	if !strings.Contains(out, "blocked: planner: no offers from providers — 2 jobs · wants a100-pcie ≥80GB ×2") {
+		t.Fatalf("missing hoisted ask in bucket header:\n%s", out)
+	}
+	if strings.Contains(out, "wants a100-pcie ≥80GB ×2  wants") || strings.Contains(out, "  wants a100-pcie ≥80GB ×2\n") {
+		t.Fatalf("uniform ask must not duplicate per-row:\n%s", out)
+	}
+}
+
+func TestRenderJobListGroupedStatusPlain_NoOffersAskMixedGoesPerRow(t *testing.T) {
+	now := time.Unix(5_000, 0)
+	reason := "planner: no offers from providers"
+	jobs := []*db.Job{
+		noOffersJob(9753, reason, "a100-pcie", 80, 2, ""),
+		noOffersJob(9754, reason, "rtx-2080-ti", 11, 1, ""),
+	}
+	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
+	if strings.Contains(out, "· wants ") {
+		t.Fatalf("mixed asks must not hoist to the header:\n%s", out)
+	}
+	for _, want := range []string{"wants a100-pcie ≥80GB ×2", "wants rtx-2080-ti ≥11GB"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing per-row ask %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestRenderJobListGroupedStatusPlain_NoOffersAskAbsentWithoutDiagnosis(t *testing.T) {
+	now := time.Unix(5_000, 0)
+	reason := "planner: no offers from providers"
+	jobs := []*db.Job{
+		{ID: 9753, Status: db.StatusQueued, Project: "proj", Description: "a", QueuedAt: 4_000, QueueBlockedReason: reason},
+		{ID: 9754, Status: db.StatusQueued, Project: "proj", Description: "b", QueuedAt: 4_000, QueueBlockedReason: reason},
+	}
+	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
+	if strings.Contains(out, "wants ") {
+		t.Fatalf("jobs without a diagnosis search must show no ask:\n%s", out)
+	}
+}
+
+func TestRenderJobListGroupedStatusPlain_NoOffersAskPartialCoverageGoesPerRow(t *testing.T) {
+	now := time.Unix(5_000, 0)
+	reason := "planner: no offers from providers"
+	withSearch := noOffersJob(9753, reason, "a100-pcie", 80, 2, "")
+	withoutSearch := noOffersJob(9754, reason, "", 0, 0, "")
+	withoutSearch.PlacementBlockedJSON = (&blockreason.Structured{
+		Summary:   reason,
+		Launch:    reason,
+		Diagnosis: &blockreason.Diagnosis{Schema: blockreason.DiagnosisSchema, Category: blockreason.CategoryNoOffers},
+	}).Marshal()
+	jobs := []*db.Job{withSearch, withoutSearch}
+	out := renderJobListGroupedStatusPlainAt(jobs, 0, nil, nil, nil, nil, nil, now)
+	if strings.Contains(out, "· wants ") {
+		t.Fatalf("partial coverage must not hoist to the header:\n%s", out)
+	}
+	if !strings.Contains(out, "wants a100-pcie ≥80GB ×2") {
+		t.Fatalf("missing per-row ask for the job that has a search:\n%s", out)
+	}
+}
+
 // A row with no description shows its command; the runner prefix every job
 // shares is dropped so truncation keeps the part that tells jobs apart.
 func TestGroupedStatusJobPartsElidesRunnerPrefixFromCommand(t *testing.T) {

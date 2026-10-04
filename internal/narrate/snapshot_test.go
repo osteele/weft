@@ -89,6 +89,11 @@ func TestJobViewCarriesPlacementDiagnosis(t *testing.T) {
 	diagnosis.Category = blockreason.CategoryNoOffers
 	diagnosis.Search = blockreason.DiagnosisSearchFromOfferConstraints(
 		cloud.OfferConstraints{GPUClass: "A100", MinGPUMemGB: 80}, "", 0, true)
+	diagnosis.FilterStage = "survival"
+	diagnosis.Survival = &blockreason.DiagnosisSurvival{
+		Threshold:    0.4,
+		BestRejected: 0.397,
+	}
 	blocked := &blockreason.Structured{
 		Summary:   "no offers from providers for gpu=A100",
 		Launch:    "no offers from providers for gpu=A100",
@@ -111,6 +116,27 @@ func TestJobViewCarriesPlacementDiagnosis(t *testing.T) {
 	if view.PlacementDiagnosis.Search == nil || view.PlacementDiagnosis.Search.GPUClass != "A100" {
 		t.Fatalf("placement_diagnosis.search = %+v, want gpu_class A100", view.PlacementDiagnosis.Search)
 	}
+	if view.PlacementDiagnosis.Survival == nil ||
+		view.PlacementDiagnosis.Survival.Threshold != 0.4 ||
+		view.PlacementDiagnosis.Survival.BestRejected != 0.397 {
+		t.Fatalf("placement_diagnosis.survival = %+v, want {0.4 0.397}", view.PlacementDiagnosis.Survival)
+	}
+	// The snapshot crosses a process boundary as JSON; the survival payload
+	// must survive that encoding too.
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("marshal view: %v", err)
+	}
+	var encoded struct {
+		Diagnosis *blockreason.Diagnosis `json:"placement_diagnosis"`
+	}
+	if err := json.Unmarshal(raw, &encoded); err != nil {
+		t.Fatalf("decode view: %v", err)
+	}
+	if encoded.Diagnosis == nil || encoded.Diagnosis.Survival == nil ||
+		encoded.Diagnosis.Survival.Threshold != 0.4 || encoded.Diagnosis.Survival.BestRejected != 0.397 {
+		t.Fatalf("placement_diagnosis.survival through snapshot JSON = %+v", encoded.Diagnosis)
+	}
 
 	// A job whose blocker predates the diagnosis carries none; the field is
 	// omitted, not zeroed.
@@ -119,7 +145,7 @@ func TestJobViewCarriesPlacementDiagnosis(t *testing.T) {
 	if view.PlacementDiagnosis != nil {
 		t.Fatalf("placement_diagnosis = %+v, want nil for a prose-only blocker", view.PlacementDiagnosis)
 	}
-	raw, err := json.Marshal(view)
+	raw, err = json.Marshal(view)
 	if err != nil {
 		t.Fatalf("marshal view: %v", err)
 	}

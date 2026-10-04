@@ -144,6 +144,11 @@ type groupedStatusRenderOptions struct {
 	// user has opened for an in-place per-avenue disclosure.
 	blockedDetail   map[int64]*blockreason.Structured
 	expandedBlocked map[int64]bool
+	// nearMissAccept carries the selected job's survival near-miss offer, if
+	// any: the bucket header holding that job gains the "(L: accept N%)"
+	// hint in interactive renders. Zero job ID means no offer.
+	nearMissAcceptJobID int64
+	nearMissAcceptFloor float64
 	// collapsedSections names the section keys the TUI has collapsed to their
 	// header row. Consulted only on interactive renders.
 	collapsedSections map[string]bool
@@ -388,7 +393,7 @@ func buildGroupedStatusRowsWithOptions(jobs []*db.Job, width int, opts groupedSt
 			rows = appendLaunchingGroupedJobRows(rows, section, projectWidth, width, opts)
 		} else {
 			for _, job := range section.jobs {
-				rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, groupedRowIndent, opts.overloadedHostsByName)
+				rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, "", groupedRowIndent, opts.overloadedHostsByName)
 			}
 		}
 		rows = append(rows, groupedStatusRow{text: ""})
@@ -546,7 +551,7 @@ func appendBlockedGroupedJobRows(
 		if key.reason == "" {
 			if sharedLaunch != "" {
 				for _, job := range buckets[key] {
-					rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, groupedNestedRowIndent, opts.overloadedHostsByName)
+					rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, "", groupedNestedRowIndent, opts.overloadedHostsByName)
 					rows = appendBlockedDisclosureRows(rows, job, opts, section.key, width)
 				}
 			}
@@ -554,6 +559,14 @@ func appendBlockedGroupedJobRows(
 		}
 		jobs := buckets[key]
 		header, headerStyle := groupedStatusBlockedBucketHeader(key, jobs)
+		headerAsk, rowAsks := bucketAskDisplay(jobs, opts.blockedDetail)
+		if headerAsk != "" {
+			header += " · wants " + headerAsk
+		}
+		if opts.interactive && opts.nearMissAcceptJobID != 0 && rowJobIDsContain(jobs, opts.nearMissAcceptJobID) {
+			// The header is not clickable for this action — L is keyboard-only.
+			header += fmt.Sprintf("  (L: accept %.0f%%)", opts.nearMissAcceptFloor*100)
+		}
 		if opts.interactive {
 			// The triangle marks the header as the line that reveals the
 			// bucket's jobs; they are always shown, so it stays expanded.
@@ -572,13 +585,17 @@ func appendBlockedGroupedJobRows(
 			waiting:   key.kind != blockreason.KindBlocked,
 		})
 		for _, job := range jobs {
-			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, groupedNestedRowIndent, opts.overloadedHostsByName)
+			rowAsk := ""
+			if job != nil {
+				rowAsk = rowAsks[job.ID]
+			}
+			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, rowAsk, groupedNestedRowIndent, opts.overloadedHostsByName)
 			rows = appendBlockedDisclosureRows(rows, job, opts, section.key, width)
 		}
 	}
 	if sharedLaunch == "" {
 		for _, job := range buckets[blockedReasonBucketKey{}] {
-			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, groupedRowIndent, opts.overloadedHostsByName)
+			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, nil, now, "", groupedStatusLaunchingETA{}, "", groupedRowIndent, opts.overloadedHostsByName)
 			rows = appendBlockedDisclosureRows(rows, job, opts, section.key, width)
 		}
 	}
@@ -610,6 +627,65 @@ func sortedRowJobIDs(jobs []*db.Job) []int64 {
 	}
 	sort.Slice(jobIDs, func(i, j int) bool { return jobIDs[i] < jobIDs[j] })
 	return jobIDs
+}
+
+// rowJobIDsContain reports whether jobs includes a non-nil job with id.
+func rowJobIDsContain(jobs []*db.Job, id int64) bool {
+	for _, job := range jobs {
+		if job != nil && job.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// bucketAskDisplay decides where a blocked bucket shows what its jobs asked
+// for. When every job carries a no_offers diagnosis with a search and all
+// searches format identically, the ask hoists to the bucket header; otherwise
+// each job that has one shows it as the first suffix part on its own row.
+// Jobs without a usable diagnosis contribute nothing — unknown is not "wants
+// nothing".
+func bucketAskDisplay(jobs []*db.Job, detail map[int64]*blockreason.Structured) (headerAsk string, rowAsks map[int64]string) {
+	asks := make(map[int64]string, len(jobs))
+	nonNil := 0
+	for _, job := range jobs {
+		if job == nil {
+			continue
+		}
+		nonNil++
+		d := detail[job.ID]
+		if d == nil {
+			// Plain renders carry no precomputed detail map; read the
+			// persisted blocker directly.
+			d = blockreason.ForJob(job)
+		}
+		if d == nil || d.Diagnosis == nil || d.Diagnosis.Category != blockreason.CategoryNoOffers || d.Diagnosis.Search == nil {
+			continue
+		}
+		if ask := formatDiagnosisSearchAsk(d.Diagnosis.Search); ask != "" {
+			asks[job.ID] = ask
+		}
+	}
+	if len(asks) == 0 {
+		return "", nil
+	}
+	first := ""
+	uniform := len(asks) == nonNil
+	for _, job := range jobs {
+		ask, ok := asks[job.ID]
+		if !ok {
+			continue
+		}
+		if first == "" {
+			first = ask
+		} else if ask != first {
+			uniform = false
+		}
+	}
+	if uniform {
+		return first, nil
+	}
+	return "", asks
 }
 
 // activeIncidentSummary describes one fingerprint affecting ≥2 jobs in the
@@ -1079,16 +1155,16 @@ func appendLaunchingGroupedJobRows(
 		bucket := buckets[launchID]
 		sort.SliceStable(bucket.jobs, func(i, j int) bool { return bucket.jobs[i].ID < bucket.jobs[j].ID })
 		if len(bucket.jobs) == 1 {
-			rows = appendGroupedStatusJobRow(rows, bucket.jobs[0], section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, opts.launchSpinner, opts.launchingETA, groupedRowIndent, opts.overloadedHostsByName)
+			rows = appendGroupedStatusJobRow(rows, bucket.jobs[0], section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, opts.launchSpinner, opts.launchingETA, "", groupedRowIndent, opts.overloadedHostsByName)
 			continue
 		}
 		rows = append(rows, launchingInstanceHeaderRow(bucket, section.key, width, opts))
 		for _, job := range bucket.jobs {
-			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, "", groupedStatusLaunchingETA{}, groupedNestedRowIndent, opts.overloadedHostsByName)
+			rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, "", groupedStatusLaunchingETA{}, "", groupedNestedRowIndent, opts.overloadedHostsByName)
 		}
 	}
 	for _, job := range ungrouped {
-		rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, opts.launchSpinner, opts.launchingETA, groupedRowIndent, opts.overloadedHostsByName)
+		rows = appendGroupedStatusJobRow(rows, job, section, projectWidth, width, opts.launchLiveByID, opts.placementQueuedAtByJob, opts.attemptOutcomeByJob, opts.launchByID, opts.now, opts.launchSpinner, opts.launchingETA, "", groupedRowIndent, opts.overloadedHostsByName)
 	}
 	return rows
 }
@@ -1189,6 +1265,7 @@ func appendGroupedStatusJobRow(
 	now time.Time,
 	launchSpinner string,
 	launchingETA groupedStatusLaunchingETA,
+	leadingSuffix string,
 	indent string,
 	overloadedHostsByName map[string]bool,
 ) []groupedStatusRow {
@@ -1216,6 +1293,12 @@ func appendGroupedStatusJobRow(
 	} else if section.key == "launching" {
 		suffixParts = groupedStatusLaunchingSuffixParts(job, launchLiveByID, launchByID, now, launchingETA)
 	} else {
+		if leadingSuffix != "" {
+			// The blocked-bucket "wants" ask leads the row's suffix parts:
+			// it is the placement-relevant fact, ahead of progress/timing
+			// trivia.
+			suffixParts = append(suffixParts, "wants "+leadingSuffix)
+		}
 		if progressText := groupedStatusProgressSuffix(job, section.key, launchLiveByID); progressText != "" {
 			suffixParts = append(suffixParts, progressText)
 		}

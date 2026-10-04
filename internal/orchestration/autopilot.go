@@ -2239,6 +2239,12 @@ func plannerDiagnosis(d *campaign.BlockDiagnosis) *blockreason.Diagnosis {
 	}
 	diag.Search = blockreason.DiagnosisSearchFromOfferConstraints(d.Search, d.SearchProvider, d.OffersFound, d.SearchCompleted)
 	diag.FilterStage = d.FilterStage
+	if d.FilterStage == campaign.FilterStageSurvival && d.SurvivalThreshold > 0 {
+		diag.Survival = &blockreason.DiagnosisSurvival{
+			Threshold:    d.SurvivalThreshold,
+			BestRejected: d.SurvivalBestRejected,
+		}
+	}
 	return diag
 }
 

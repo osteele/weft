@@ -81,6 +81,12 @@ type Diagnosis struct {
 	// offers existed but filtering removed them all. Taken from
 	// OfferFilterStats' own stages; omitted otherwise.
 	FilterStage string `json:"filter_stage,omitempty"`
+	// Survival carries the survival-filter outcome when FilterStage is
+	// "survival": the floor that rejected every offer and the best predicted
+	// survival among the rejects. Present only when the survival stage
+	// emptied the set; omitted means the survival filter did not block the
+	// job (or never ran).
+	Survival *DiagnosisSurvival `json:"survival,omitempty"`
 	// RejectedInstances carries the running instances that refused the job.
 	RejectedInstances []DiagnosisRejectedInstance `json:"rejected_instances,omitempty"`
 	// IncidentFingerprint mirrors Structured.Fingerprint.
@@ -91,6 +97,18 @@ type Diagnosis struct {
 	// the blocker is by construction transient.
 	Structural      *bool  `json:"structural,omitempty"`
 	StructuralBasis string `json:"structural_basis,omitempty"`
+}
+
+// DiagnosisSurvival records the survival-filter outcome that emptied the
+// offer set. Threshold is the survival floor the planner applied to the job's
+// launch group and BestRejected the highest predicted survival among the
+// offers it rejected. Launch groups are keyed on each job's rental policy,
+// survival override included, and an explicit per-job override replaces the
+// planner default even when lower, so writing a per-job floor at or below
+// BestRejected admits that offer on the next pass.
+type DiagnosisSurvival struct {
+	Threshold    float64 `json:"threshold"`
+	BestRejected float64 `json:"best_rejected"`
 }
 
 // DiagnosisSearch is the launch search the planner ran for the job's own

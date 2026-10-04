@@ -193,6 +193,7 @@ var (
 	listKeyCopyID            = listKeyBinding{keys: "y", action: "copy id"}
 	listKeyCopyDetails       = listKeyBinding{keys: "Y", action: "copy details"}
 	listKeyToggleMouse       = listKeyBinding{keys: "M", action: "mouse"}
+	listKeyAcceptSurvival    = listKeyBinding{keys: "L", action: "accept survival"}
 )
 
 func listFlatKeyBindings() []listKeyBinding {
@@ -634,6 +635,9 @@ func listGroupedKeyBindings() []listKeyBinding {
 				return m, nil
 			}
 			return m.beginGroupedMove()
+		}},
+		listKeyBinding{keys: listKeyAcceptSurvival.keys, action: listKeyAcceptSurvival.action, handler: func(m listTUIModel) (tea.Model, tea.Cmd) {
+			return m.handleAcceptSurvivalKey()
 		}},
 	)
 	return bindings

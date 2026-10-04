@@ -3572,3 +3572,40 @@ func TestFinalizeUnplacedBlockedReasons_SurfacesVerifyListError(t *testing.T) {
 		t.Fatalf("unclassified = %v, want none when the re-list failed", unclassified)
 	}
 }
+
+// The survival payload crosses from the planner carrier into the versioned
+// diagnosis only at the survival stage and only with a recorded threshold —
+// a bare stage code or another stage's stats must not fabricate one.
+func TestPlannerDiagnosisSurvivalOnlyAtSurvivalStage(t *testing.T) {
+	survival := plannerDiagnosis(&campaign.BlockDiagnosis{
+		Category:             campaign.PlannerBlockNoOffers,
+		SearchCompleted:      true,
+		FilterStage:          campaign.FilterStageSurvival,
+		SurvivalThreshold:    0.4,
+		SurvivalBestRejected: 0.397,
+	})
+	if survival.Survival == nil {
+		t.Fatal("Survival = nil, want the survival outcome at the survival stage")
+	}
+	if survival.Survival.Threshold != 0.4 || survival.Survival.BestRejected != 0.397 {
+		t.Fatalf("Survival = %+v, want {0.4 0.397}", survival.Survival)
+	}
+
+	vram := plannerDiagnosis(&campaign.BlockDiagnosis{
+		Category:             campaign.PlannerBlockNoOffers,
+		FilterStage:          campaign.FilterStageVRAM,
+		SurvivalThreshold:    0.4,
+		SurvivalBestRejected: 0.397,
+	})
+	if vram.Survival != nil {
+		t.Fatalf("Survival = %+v, want nil: the vram stage emptied the set", vram.Survival)
+	}
+
+	bare := plannerDiagnosis(&campaign.BlockDiagnosis{
+		Category:    campaign.PlannerBlockNoOffers,
+		FilterStage: campaign.FilterStageSurvival,
+	})
+	if bare.Survival != nil {
+		t.Fatalf("Survival = %+v, want nil: no threshold was recorded", bare.Survival)
+	}
+}

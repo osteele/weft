@@ -74,14 +74,19 @@ const (
 // BlockDiagnosis carries the planner-side diagnosis ingredients for one
 // blocked job. FilterStage uses the FilterStats stage codes (FilterStage*
 // constants); it is "" unless offers existed and a filter stage emptied the
-// set. OffersFound is meaningful only when SearchCompleted.
+// set. OffersFound is meaningful only when SearchCompleted. The Survival*
+// fields are set only when FilterStage is FilterStageSurvival:
+// SurvivalThreshold is the group floor that rejected every offer,
+// and SurvivalBestRejected the best predicted survival among the rejects.
 type BlockDiagnosis struct {
-	Category        PlannerBlockCategory
-	Search          cloud.OfferConstraints
-	SearchProvider  string
-	OffersFound     int
-	SearchCompleted bool
-	FilterStage     string
+	Category             PlannerBlockCategory
+	Search               cloud.OfferConstraints
+	SearchProvider       string
+	OffersFound          int
+	SearchCompleted      bool
+	FilterStage          string
+	SurvivalThreshold    float64
+	SurvivalBestRejected float64
 }
 
 // LaunchGroup captures one launchable candidate group and its projected run-rate cost.
@@ -418,6 +423,10 @@ func blockDiagnosisForGroupOffer(group InstanceGroup, offer GroupOffer, minRelia
 	d.SearchCompleted = true
 	d.OffersFound = offer.FilterStats.RawCount
 	d.FilterStage = filterStageCode(offer.FilterStats)
+	if d.FilterStage == FilterStageSurvival && offer.FilterStats.SurvivalThreshold > 0 {
+		d.SurvivalThreshold = offer.FilterStats.SurvivalThreshold
+		d.SurvivalBestRejected = offer.FilterStats.BestRejectedSurvival
+	}
 	return d
 }
 

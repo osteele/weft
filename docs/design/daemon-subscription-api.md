@@ -473,6 +473,7 @@ prose. Clients must treat an absent field as unknown, not as zero or false.
     "cuda_min": "12.8", "provider": "vastai", "offers_found": 14
   },
   "filter_stage": "vram",
+  "survival": {"threshold": 0.4, "best_rejected": 0.397},
   "rejected_instances": [
     {"instance_id": "wi3022", "label": "RTX 4090 24GB",
      "reason": "gpu_class_mismatch", "detail": "GPU class mismatch: job=A100 instance=RTX 4090"}
@@ -490,6 +491,7 @@ prose. Clients must treat an absent field as unknown, not as zero or false.
 | `summary` | The one-sentence prose summary, mirroring `placement_reasons`' lead line. |
 | `search` | The launch search the planner ran for the job's own group: `gpu_class`, `vram_gb_min`, `disk_gb_min`, `num_gpus`, `reliability_min`, `driver_min`, `cuda_min`, `provider` (only when pinned). Zero-valued members are omitted. `offers_found` is the raw provider count and is present only when the search actually completed — a failed or never-run search omits it (unknown is not zero). |
 | `filter_stage` | When offers existed but filtering removed them all, the stage that emptied the set. Codes, in pipeline order: `platform`, `sku_memory`, `vram`, `gpu_count`, `host_ram`, `interconnect`, `cuda`, `provider_driver`, `forward_compat_driver`, `torch_arch`, `hourly_rate_cap`, `survival`. Named only when that stage removed offers and left none; omitted when the search returned zero raw offers or no stage shows that evidence. |
+| `survival` | Present only when `filter_stage` is `survival`: `threshold` is the survival floor applied to the job's launch group, and `best_rejected` the highest predicted survival among the offers it rejected. Launch groups are keyed on each job's survival override, and an explicit per-job override replaces the default even when lower, so setting this job's floor at or below `best_rejected` admits that offer on the next pass. |
 | `rejected_instances` | Running instances that refused the job: `instance_id` (display id, `wi<n>`), `label` (the instance's GPU description, when the capacity record has one), `reason` (stable code, below), `detail` (the prose from the same verdict). |
 | `incident_fingerprint` | The incident coalescing key, mirroring the structured blocker's fingerprint. |
 | `structural` | Tri-state. Omitted when Weft cannot prove either direction. `true` only where Weft can prove that waiting cannot help under the current job spec and config: the job's per-GPU memory floor exceeds every catalogued GPU its class matches (resolved as placement resolves classes, so families and generations count every part they cover). An unrecognized class is not proof: the catalog is incomplete, and an uncatalogued part can still be offered. `false` only where the blocker is by construction transient: `offer_fetch_unavailable` and `backoff`. Market emptiness is never structural — an offer for a catalogued class can appear. |

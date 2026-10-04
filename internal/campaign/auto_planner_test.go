@@ -430,6 +430,68 @@ func TestApplyGroupOffer_ZeroRawOffersCarriesNoFilterStage(t *testing.T) {
 	}
 }
 
+// The survival numbers ride the diagnosis only when the survival stage is the
+// one that emptied the set. Launch groups share one survival override, so
+// every job in the group carries the same numbers.
+func TestApplyGroupOffer_SurvivalDiagnosisOnlyAtSurvivalStage(t *testing.T) {
+	floor := 0.4
+	plan := AutoPlacementPlan{BlockedReasons: map[int64]string{}}
+	group := InstanceGroup{
+		GPUClass: "RTX-2080-Ti",
+		Jobs: []*db.Job{
+			{ID: 801, CLIResourceOverrides: &db.CLIResourceOverrides{MinSurvival: &floor}},
+			{ID: 802, CLIResourceOverrides: &db.CLIResourceOverrides{MinSurvival: &floor}},
+		},
+	}
+	offer := GroupOffer{FilterStats: OfferFilterStats{
+		RawCount:             5,
+		AfterHourlyRate:      5,
+		SurvivalThreshold:    0.4,
+		SurvivalRejected:     5,
+		BestRejectedSurvival: 0.397,
+		AfterSurvival:        0,
+	}}
+
+	applyGroupOffer(&plan, group, offer, nil, 0.95)
+
+	for _, id := range []int64{801, 802} {
+		diag := plan.BlockedDiagnoses[id]
+		if diag == nil {
+			t.Fatalf("BlockedDiagnoses[%d] missing", id)
+		}
+		if diag.FilterStage != FilterStageSurvival {
+			t.Fatalf("job %d filter stage = %q, want %q", id, diag.FilterStage, FilterStageSurvival)
+		}
+		if diag.SurvivalThreshold != 0.4 || diag.SurvivalBestRejected != 0.397 {
+			t.Fatalf("job %d survival = {threshold:%v best:%v}, want {0.4 0.397}", id, diag.SurvivalThreshold, diag.SurvivalBestRejected)
+		}
+	}
+
+	// A different emptying stage leaves the survival fields unset even when
+	// the stats carry survival counters from an earlier, non-emptying pass.
+	plan2 := AutoPlacementPlan{BlockedReasons: map[int64]string{}}
+	group2 := InstanceGroup{GPUClass: "A100", Jobs: []*db.Job{{ID: 803}}}
+	offer2 := GroupOffer{FilterStats: OfferFilterStats{
+		RawCount:             5,
+		VRAMFiltered:         5,
+		SurvivalThreshold:    0.4,
+		SurvivalRejected:     5,
+		BestRejectedSurvival: 0.397,
+	}}
+	applyGroupOffer(&plan2, group2, offer2, nil, 0.95)
+	diag := plan2.BlockedDiagnoses[803]
+	if diag == nil {
+		t.Fatal("BlockedDiagnoses[803] missing")
+	}
+	if diag.FilterStage != FilterStageVRAM {
+		t.Fatalf("filter stage = %q, want %q", diag.FilterStage, FilterStageVRAM)
+	}
+	if diag.SurvivalThreshold != 0 || diag.SurvivalBestRejected != 0 {
+		t.Fatalf("survival fields = {%v %v}, want unset: the survival stage did not empty the set",
+			diag.SurvivalThreshold, diag.SurvivalBestRejected)
+	}
+}
+
 // The diagnosis names a stage only on evidence that it removed the last
 // offers. Stages after it never ran, so their remaining-counts read zero too.
 func TestFilterStageCodeRequiresEvidenceOfRemoval(t *testing.T) {

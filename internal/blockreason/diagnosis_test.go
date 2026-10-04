@@ -145,6 +145,11 @@ func TestStructuredDiagnosisRoundTrip(t *testing.T) {
 	diagnosis := NewDiagnosis()
 	diagnosis.Category = CategoryNoOffers
 	diagnosis.Search = DiagnosisSearchFromOfferConstraints(cloud.OfferConstraints{GPUClass: "A100", MinGPUMemGB: 80}, "", 0, true)
+	diagnosis.FilterStage = "survival"
+	diagnosis.Survival = &DiagnosisSurvival{
+		Threshold:    0.4,
+		BestRejected: 0.397,
+	}
 	diagnosis.RejectedInstances = []DiagnosisRejectedInstance{{
 		InstanceID: "wi3022",
 		Label:      "RTX 4090 24GB",
@@ -176,6 +181,12 @@ func TestStructuredDiagnosisRoundTrip(t *testing.T) {
 		got.RejectedInstances[0].Label != "RTX 4090 24GB" {
 		t.Fatalf("rejected instances round trip = %+v", got.RejectedInstances)
 	}
+	if got.Survival == nil {
+		t.Fatal("survival round trip lost the field, want it preserved")
+	}
+	if got.Survival.Threshold != 0.4 || got.Survival.BestRejected != 0.397 {
+		t.Fatalf("survival round trip = %+v, want {0.4 0.397}", got.Survival)
+	}
 	if got.Structural != nil {
 		t.Fatalf("structural = %v, want omitted", got.Structural)
 	}
@@ -203,6 +214,8 @@ func TestDiagnosisRoundTripThroughPlacementBlocked(t *testing.T) {
 			d := NewDiagnosis()
 			d.Category = CategoryNoOffers
 			d.Search = DiagnosisSearchFromOfferConstraints(cloud.OfferConstraints{GPUClass: "A100", MinGPUMemGB: 80}, "", 0, true)
+			d.FilterStage = "survival"
+			d.Survival = &DiagnosisSurvival{Threshold: 0.4, BestRejected: 0.397}
 			return d
 		}(),
 	}
@@ -223,6 +236,10 @@ func TestDiagnosisRoundTripThroughPlacementBlocked(t *testing.T) {
 	}
 	if got.Diagnosis.Search == nil || got.Diagnosis.Search.GPUClass != "A100" {
 		t.Fatalf("persisted search = %+v, want gpu_class A100", got.Diagnosis.Search)
+	}
+	if got.Diagnosis.Survival == nil || got.Diagnosis.Survival.Threshold != 0.4 ||
+		got.Diagnosis.Survival.BestRejected != 0.397 {
+		t.Fatalf("persisted survival = %+v, want {0.4 0.397}", got.Diagnosis.Survival)
 	}
 
 	// An old row without a diagnosis decodes with none.
