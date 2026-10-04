@@ -74,6 +74,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Daemon request lifetime**: Trailing JSON whitespace does not cancel a
+  connected mutation or submission. A real client disconnect still cancels
+  the request (wb191, wb192).
+- **Explicit-job watch lifetime**: `weft watch JOB...`, including `--plain`,
+  waits for terminal job states instead of returning a one-shot summary while
+  jobs are queued or running (wb194).
+
 - **Gated or missing HF models no longer burn rentals**: An HF prewarm
   failure whose log shows an authorization, gated-repo, or not-found error
   from the Hugging Face client (401/403/404, `GatedRepoError`,

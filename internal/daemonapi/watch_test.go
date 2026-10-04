@@ -1371,6 +1371,94 @@ func TestDaemonInfoAndShutdown(t *testing.T) {
 	}
 }
 
+func TestMutationRequestTrailingBytesAndDisconnect(t *testing.T) {
+	for _, disconnect := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disconnect=%v", disconnect), func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			serverSide, clientSide := net.Pipe()
+			defer serverSide.Close()
+			defer clientSide.Close()
+			if err := clientSide.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			handlerDone := make(chan error, 1)
+			server := &Server{
+				writer: NewWriteExecutor(ctx, database),
+				mutate: func(ctx context.Context, _ *sql.DB, _ MutationRequest) (json.RawMessage, error) {
+					close(entered)
+					select {
+					case <-ctx.Done():
+						handlerDone <- ctx.Err()
+						return nil, ctx.Err()
+					case <-release:
+						handlerDone <- ctx.Err()
+						return nil, ctx.Err()
+					}
+				},
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				server.handleConn(ctx, database, serverSide)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				clientSide.Close()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("request handler did not stop")
+				}
+			})
+
+			request := `{"type":"mutate","mutation":{"op":"set_job_tag","payload":{"job_id":10075,"tag":"processed","present":true}}}`
+			request = strings.Repeat(" ", 128-len(request)) + request
+			if _, err := clientSide.Write([]byte(request)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("mutation handler did not start")
+			}
+			// Separate writes guarantee the real JSON decoder leaves trailing
+			// bytes in the connection, independently of its buffer size.
+			for _, trailer := range []string{"\n", " \r\n"} {
+				if _, err := clientSide.Write([]byte(trailer)); err != nil {
+					t.Fatalf("request canceled while client remained connected: %v", err)
+				}
+			}
+			if disconnect {
+				clientSide.Close()
+				select {
+				case err := <-handlerDone:
+					if err != context.Canceled {
+						t.Fatalf("disconnect error = %v, want context.Canceled", err)
+					}
+				case <-ctx.Done():
+					t.Fatal("disconnect did not cancel the mutation")
+				}
+				return
+			}
+			close(release)
+			var event Event
+			if err := json.NewDecoder(clientSide).Decode(&event); err != nil {
+				t.Fatal(err)
+			}
+			if event.Type != EventMutationResult {
+				t.Fatalf("mutation response after trailing whitespace = %+v", event)
+			}
+			if err := <-handlerDone; err != nil {
+				t.Fatalf("connected mutation canceled: %v", err)
+			}
+		})
+	}
+}
+
 func TestMutationsRunThroughSingleWriterExecutor(t *testing.T) {
 	database := db.SetupTestDB(t)
 

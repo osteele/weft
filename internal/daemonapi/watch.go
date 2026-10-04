@@ -379,12 +379,15 @@ func (s *Server) handleConn(ctx context.Context, database *sql.DB, conn net.Conn
 }
 
 func cancelOnConnClose(conn net.Conn, cancel context.CancelFunc) {
-	var b [1]byte
-	if _, err := conn.Read(b[:]); err != nil {
-		cancel()
-		return
+	// A JSON decoder can leave trailing whitespace in the connection.
+	// Receiving bytes is not a disconnect; keep watching until EOF/error.
+	var b [256]byte
+	for {
+		if _, err := conn.Read(b[:]); err != nil {
+			cancel()
+			return
+		}
 	}
-	cancel()
 }
 
 func (s *Server) mutateRequest(ctx context.Context, database *sql.DB, encoder *json.Encoder, req Request) {
