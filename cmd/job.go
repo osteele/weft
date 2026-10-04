@@ -1137,11 +1137,12 @@ func printJobLifecycleProof(w io.Writer, database *sql.DB, job *db.Job) {
 			fmt.Fprintf(w, "Lifecycle:   target_kind=%s instance_id=%s\n", targetKind, ids.FormatInstanceID(*launchID))
 			return
 		}
-		lifecycle := fmt.Sprintf("Lifecycle:   target_kind=%s provider=%s instance_id=%s provider_instance_id=%s teardown_policy=%s teardown_started_at=%s teardown_completed_at=%s",
+		lifecycle := fmt.Sprintf("Lifecycle:   target_kind=%s provider=%s instance_id=%s provider_instance_id=%s machine_id=%s teardown_policy=%s teardown_started_at=%s teardown_completed_at=%s",
 			lifecycleTargetKind(job, launch),
 			lifecycleValue(launch.Provider),
 			ids.FormatInstanceID(launch.ID),
 			lifecycleValue(launch.EffectiveProviderID()),
+			lifecycleMachineID(launch),
 			lifecycleTeardownPolicy(launch),
 			lifecycleUnixValue(lifecycleTeardownStartedAt(launch)),
 			lifecycleUnixValue(lifecycleTeardownCompletedAt(launch)),
@@ -1211,6 +1212,17 @@ func jobLaunch(database *sql.DB, job *db.Job) *db.Launch {
 		return nil
 	}
 	return launch
+}
+
+// lifecycleMachineID names the physical machine recorded for a rental at
+// launch, provider-qualified. A launch with none recorded says so rather than
+// printing an empty value: some providers expose no machine identity, and an
+// older launch may predate recording it.
+func lifecycleMachineID(launch *db.Launch) string {
+	if launch == nil || strings.TrimSpace(launch.MachineID) == "" {
+		return "not_recorded"
+	}
+	return db.FormatMachineRef(launch.Provider, launch.MachineID)
 }
 
 func jobLifecycleLaunchID(database *sql.DB, job *db.Job) *int64 {

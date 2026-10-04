@@ -961,6 +961,11 @@ func runInstanceStatus(cmd *cobra.Command, args []string) error {
 		} else {
 			fmt.Printf("  Instance: (provisioning...)\n")
 		}
+		if machine := lifecycleMachineID(ci); machine == "not_recorded" {
+			fmt.Printf("  Machine:  not recorded\n")
+		} else {
+			fmt.Printf("  Machine:  %s\n", machine)
+		}
 
 		if ci.DataCenter != "" {
 			fmt.Printf("  Location: %s\n", ci.DataCenter)

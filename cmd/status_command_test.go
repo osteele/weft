@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1487,4 +1488,104 @@ func restoreInstanceStatusFlags(t *testing.T) {
 
 	instanceStatusSync = false
 	instanceStatusNoSync = false
+}
+
+// wb193: job info names the physical machine recorded at launch, in the
+// Lifecycle line and as structured JSON, so a destroyed rental's machine can
+// still be audited or targeted with --avoid/--affinity.
+func TestJobInfoReportsRecordedMachineIdentity(t *testing.T) {
+	stubEmptyQueueStatus(t)
+	database := db.SetupTestDB(t)
+
+	mkJob := func(machineID string) (int64, int64) {
+		launchID, err := db.CreateLaunch(database, &db.Launch{
+			Status:    db.LaunchStatusCompleted,
+			Provider:  "vastai",
+			MachineID: machineID,
+		})
+		if err != nil {
+			t.Fatalf("CreateLaunch: %v", err)
+		}
+		jobID, err := db.RecordQueuedWithGPU(database, db.LaunchHost(launchID), "/tmp", "echo hi", "machine", "")
+		if err != nil {
+			t.Fatalf("RecordQueuedWithGPU: %v", err)
+		}
+		if err := db.SetJobLaunchID(database, jobID, launchID); err != nil {
+			t.Fatalf("SetJobLaunchID: %v", err)
+		}
+		return jobID, launchID
+	}
+
+	recordedJob, recordedLaunch := mkJob("32831")
+	view, err := buildJobInfoPresentation(database, recordedJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view.Text, "machine_id=vastai/32831") {
+		t.Fatalf("Lifecycle line missing machine_id:\n%s", view.Text)
+	}
+	want := &jobMachineView{InstanceID: ids.FormatInstanceID(recordedLaunch), Provider: "vastai", MachineID: "32831", Ref: "vastai/32831", Recorded: true}
+	if view.Machine == nil || *view.Machine != *want {
+		t.Fatalf("machine = %+v, want %+v", view.Machine, want)
+	}
+
+	// An instance with no recorded machine says so, rather than omitting it.
+	unrecordedJob, _ := mkJob("")
+	view, err = buildJobInfoPresentation(database, unrecordedJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view.Text, "machine_id=not_recorded") {
+		t.Fatalf("Lifecycle line should say not_recorded:\n%s", view.Text)
+	}
+	if view.Machine == nil || view.Machine.Recorded || view.Machine.Ref != "" {
+		t.Fatalf("machine = %+v, want present with recorded=false", view.Machine)
+	}
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"recorded":false`) {
+		t.Fatalf("JSON must state recorded=false explicitly: %s", raw)
+	}
+
+	// A job with no rental instance carries no machine object.
+	plainJob, err := db.RecordQueuedWithGPU(database, "cool30", "/tmp", "echo hi", "on-prem", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err = buildJobInfoPresentation(database, plainJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Machine != nil {
+		t.Fatalf("on-prem job machine = %+v, want nil", view.Machine)
+	}
+}
+
+// wb193: instance info names the recorded physical machine, or says none was
+// recorded.
+func TestInstanceStatusReportsRecordedMachine(t *testing.T) {
+	database := db.SetupTestDB(t)
+	restoreInstanceStatusFlags(t)
+	instanceStatusNoSync = true
+	daemonLiveFunc = func() bool { return false }
+
+	for _, tc := range []struct{ machineID, want string }{
+		{"32831", "  Machine:  vastai/32831\n"},
+		{"", "  Machine:  not recorded\n"},
+	} {
+		launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusCompleted, Provider: "vastai", MachineID: tc.machineID})
+		if err != nil {
+			t.Fatalf("CreateLaunch: %v", err)
+		}
+		out := captureStdout(t, func() {
+			if err := runInstanceStatus(&cobra.Command{}, []string{ids.FormatInstanceID(launchID)}); err != nil {
+				t.Fatalf("runInstanceStatus: %v", err)
+			}
+		})
+		if !strings.Contains(out, tc.want) {
+			t.Fatalf("instance info for machine %q missing %q:\n%s", tc.machineID, tc.want, out)
+		}
+	}
 }

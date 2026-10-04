@@ -879,7 +879,13 @@ weft job info <job-id>...
 `weft info` includes the selected target and a `Lifecycle:` line. For
 rental-backed jobs, that line reports the lifecycle evidence Weft has recorded:
 `target_kind=rental`, provider, `wi...` instance ID, provider instance ID,
-teardown policy, and teardown start/completion timestamps. Use
+physical machine (`machine_id=`, provider-qualified as `vastai/32831`, or
+`not_recorded` when the provider exposed none), teardown policy, and teardown
+start/completion timestamps. The machine is the one recorded at launch, so it
+stays available after the rental is destroyed; pass it to `--avoid` or
+`--affinity`. `weft info --json` carries the same identity as a `machine`
+object (`instance_id`, `provider`, `provider_instance_id`, `machine_id`,
+`ref`, `recorded`), omitted for jobs with no rental instance. Use
 `weft instance audit <job-id>` when you also need a live provider cleanup check.
 
 For a running rental job, `Started` and `Elapsed` are marked provisional because

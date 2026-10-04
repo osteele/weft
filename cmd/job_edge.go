@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/edgeview"
@@ -37,6 +38,22 @@ type jobPresentationView struct {
 	Text        string               `json:"text"`
 	Warnings    string               `json:"warnings,omitempty"`
 	Source      *edgeview.Provenance `json:"source,omitempty"`
+	// Machine is the physical machine recorded for the job's rental at
+	// launch. Omitted for a job with no rental instance; Recorded is false
+	// when the instance exists but no machine identity was recorded.
+	Machine *jobMachineView `json:"machine,omitempty"`
+}
+
+// jobMachineView is recorded rental identity, read from the launch row
+// rather than the provider, so it survives the rental's destruction.
+type jobMachineView struct {
+	InstanceID         string `json:"instance_id"`
+	Provider           string `json:"provider,omitempty"`
+	ProviderInstanceID string `json:"provider_instance_id,omitempty"`
+	MachineID          string `json:"machine_id,omitempty"`
+	// Ref is provider/machine_id, the form --avoid and --affinity accept.
+	Ref      string `json:"ref,omitempty"`
+	Recorded bool   `json:"recorded"`
 }
 
 const jobPresentationVersion = 1
@@ -96,6 +113,36 @@ func buildJobInfoPresentation(database *sql.DB, jobID int64) (jobPresentationVie
 	}
 	view := newJobPresentationView(job, formattedID, infoBuf.String())
 	view.Warnings = infoErr.String()
+	machine, err := jobMachineForInfo(database, job)
+	if err != nil {
+		return jobPresentationView{}, fmt.Errorf("load machine for %s: %w", formattedID, err)
+	}
+	view.Machine = machine
+	return view, nil
+}
+
+func jobMachineForInfo(database *sql.DB, job *db.Job) (*jobMachineView, error) {
+	launchID := jobLifecycleLaunchID(database, job)
+	if launchID == nil {
+		return nil, nil
+	}
+	launch, err := db.GetLaunch(database, *launchID)
+	if err != nil {
+		return nil, err
+	}
+	if launch == nil {
+		return nil, nil
+	}
+	view := &jobMachineView{
+		InstanceID:         ids.FormatInstanceID(launch.ID),
+		Provider:           launch.Provider,
+		ProviderInstanceID: launch.EffectiveProviderID(),
+	}
+	if machineID := strings.TrimSpace(launch.MachineID); machineID != "" {
+		view.MachineID = machineID
+		view.Ref = db.FormatMachineRef(launch.Provider, machineID)
+		view.Recorded = true
+	}
 	return view, nil
 }
 
