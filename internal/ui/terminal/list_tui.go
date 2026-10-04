@@ -5287,11 +5287,16 @@ func selectGroupedRowsForViewport(rows []groupedStatusRow, maxLines, cursorRowId
 		for idx := range sections {
 			section := sections[idx]
 			currAbbreviated := section.abbreviated() || section.leadingEllipsis
-			// Collapsed (header-only) sections pack tightly: no blank above them.
-			if idx > 0 && !(prevAbbreviated && currAbbreviated) && !section.summaryOnly {
+			// Only two abbreviated neighbours pack tightly. A section shown in
+			// full keeps the blank below it even when the next is collapsed.
+			if idx > 0 && !(prevAbbreviated && currAbbreviated) {
 				out = append(out, groupedViewportLine{text: "", rowIdx: -1})
 			}
-			if section.summaryOnly {
+			if section.summaryOnly && section.headerRowIndex == cursorRowIdx {
+				// Even collapsed, a selected header keeps its row so the
+				// highlight and click target land on it; same one line.
+				out = append(out, groupedViewportLine{text: rows[section.headerRowIndex].text, rowIdx: section.headerRowIndex})
+			} else if section.summaryOnly {
 				out = append(out, groupedViewportLine{text: fmt.Sprintf("%s (%d)", section.title, section.itemCount), rowIdx: -1})
 			} else {
 				out = append(out, groupedViewportLine{text: rows[section.headerRowIndex].text, rowIdx: section.headerRowIndex})
@@ -5334,7 +5339,7 @@ func selectGroupedRowsForViewport(rows []groupedStatusRow, maxLines, cursorRowId
 		for idx := range sections {
 			s := sections[idx]
 			currAbbreviated := s.abbreviated() || s.leadingEllipsis
-			if idx > 0 && !(prevAbbreviated && currAbbreviated) && !s.summaryOnly {
+			if idx > 0 && !(prevAbbreviated && currAbbreviated) {
 				count++
 			}
 			if s.summaryOnly {
@@ -5385,6 +5390,13 @@ func selectGroupedRowsForViewport(rows []groupedStatusRow, maxLines, cursorRowId
 	cursorSection, cursorOffset := -1, -1
 	if cursorRowIdx >= 0 {
 		for si := range sections {
+			// A selected section header is a cursor stop too: it belongs to its
+			// section, anchored at the head. Missing it here dropped the fit to
+			// the positional path, which collapsed the selected section away.
+			if sections[si].headerRowIndex == cursorRowIdx {
+				cursorSection, cursorOffset = si, 0
+				break
+			}
 			for oi, ri := range sections[si].rowIdxs {
 				if ri == cursorRowIdx {
 					cursorSection, cursorOffset = si, oi

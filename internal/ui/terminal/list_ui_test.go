@@ -1859,6 +1859,77 @@ func TestSelectGroupedRowsForViewport_CursorRowAlwaysVisible(t *testing.T) {
 	}
 }
 
+// A section header is a cursor stop (enter toggles it). Arrowing from the
+// last row of one section onto the next section's header must keep that
+// header rendered as itself — selectable, highlighted, separated by its blank
+// line where the layout gives one — not abbreviate the section into an unselectable "Title (N)" summary.
+func TestSelectGroupedRowsForViewport_SelectedSectionHeaderStaysRendered(t *testing.T) {
+	rows := buildGroupedStatusRows(reportedGroupedJobs(), 120, nil, nil)
+	headers := []int{}
+	for i, row := range rows {
+		if row.isHeader {
+			headers = append(headers, i)
+		}
+	}
+	if len(headers) < 2 {
+		t.Fatalf("fixture needs 2+ sections, got %d", len(headers))
+	}
+	for _, budget := range []int{len(headers), 12, 20} {
+		for _, h := range headers {
+			lines := selectGroupedRowsForViewport(rows, budget, h)
+			if !viewportContains(lines, h) {
+				t.Fatalf("budget %d: selected header %q not rendered:\n%s", budget, rows[h].text, joinViewportText(lines))
+			}
+			if len(lines) > budget {
+				t.Fatalf("budget %d: viewport has %d lines", budget, len(lines))
+			}
+		}
+	}
+	last := headers[len(headers)-1]
+	lines := selectGroupedRowsForViewport(rows, 12, last)
+	for i, l := range lines {
+		if l.rowIdx != last {
+			continue
+		}
+		// Revealed (not a summary line), so the section's blank-separator rule
+		// applies as for any opened section.
+		if i+1 >= len(lines) || lines[i+1].rowIdx < 0 {
+			t.Fatalf("selected last header should reveal its first rows:\n%s", joinViewportText(lines))
+		}
+		return
+	}
+	t.Fatalf("selected last header missing:\n%s", joinViewportText(lines))
+}
+
+// The reported screen: Failed shown in full with the cursor on its last row,
+// Killed collapsed to a summary line below it. Only two abbreviated
+// neighbours pack tightly, so the blank separator above Killed must stay.
+func TestSelectGroupedRowsForViewport_SummaryAfterFullSectionKeepsBlank(t *testing.T) {
+	jobs := make([]*db.Job, 0, 17)
+	for i := 0; i < 12; i++ {
+		jobs = append(jobs, &db.Job{ID: int64(200 + i), Status: db.StatusFailed, Description: fmt.Sprintf("fail %d", i), Project: "proj"})
+	}
+	for i := 0; i < 5; i++ {
+		jobs = append(jobs, &db.Job{ID: int64(300 + i), Status: db.StatusKilled, Description: fmt.Sprintf("killed %d", i), Project: "proj"})
+	}
+	rows := buildGroupedStatusRows(jobs, 120, nil, nil)
+	cursor := groupedRowIndexForJob(rows, 200) // no end times, so Failed orders by ID descending: wj200 is last
+	lines := selectGroupedRowsForViewport(rows, 15, cursor)
+	text := joinViewportText(lines)
+	if len(lines) != 15 {
+		t.Fatalf("want the full 15-line budget used, got %d:\n%s", len(lines), text)
+	}
+	if got := strings.TrimSpace(lines[13].text); got != "" {
+		t.Fatalf("line above the collapsed Killed summary should be blank, got %q:\n%s", got, text)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(lines[14].text), "Killed (5)") {
+		t.Fatalf("last line should be the Killed summary:\n%s", text)
+	}
+	if !viewportContains(lines, cursor) {
+		t.Fatalf("cursor row not rendered:\n%s", text)
+	}
+}
+
 // TestSelectGroupedRowsForViewport_AnchorsWindowWithinSection verifies the cursor
 // section shows a window centered on the cursor with a leading "..." when the
 // window starts past the section head.
