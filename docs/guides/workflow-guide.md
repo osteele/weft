@@ -438,6 +438,30 @@ Use this only for jobs that are safe to resume/retry (for example, periodic
 checkpoint writes to declared output directories). The key `preemptible` and
 tag `preemptible` are accepted as synonyms.
 
+### Project display short names
+
+Long project names (`llm-performance-models`) can crowd the job list's capped
+project column. Either the project or the viewer can declare a short display
+name. In the project's `.weft.toml`:
+
+```toml
+[project]
+short_name = "augur"
+```
+
+or per viewer in `~/.config/weft/config.toml`:
+
+```toml
+[project_short_names]
+llm-performance-models = "augur"
+```
+
+The user config takes precedence over the project config, and either beats the
+real name. The job list's project column, grouped-status rows, and
+group-by-project headers show the short name, and the `--project` / TUI `/`
+filter matches either form. Display only: JSON/TSV output, the database, and
+job submission always use the real project name.
+
 #### `[tool.uv]` index settings
 
 Weft also reads `[tool.uv]` settings from the PEP 723 metadata block. Since

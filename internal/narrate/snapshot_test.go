@@ -2,12 +2,15 @@ package narrate
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/osteele/weft/internal/blockreason"
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/jobview"
 )
@@ -48,7 +51,7 @@ func TestJobViewActivityContract(t *testing.T) {
 	view := jobToView(nil, job, nil, jobview.PlacementStatus{
 		Bucket:    jobview.BucketQueued,
 		DisplayAt: 950,
-	})
+	}, nil)
 	if view.Status != db.StatusRunning || view.EffectiveStatus != db.StatusQueued {
 		t.Fatalf("stored/effective status = %q/%q", view.Status, view.EffectiveStatus)
 	}
@@ -106,7 +109,7 @@ func TestJobViewCarriesPlacementDiagnosis(t *testing.T) {
 		GPUClass:             "A100",
 		PlacementBlockedJSON: blocked.Marshal(),
 	}
-	view := jobToView(nil, withDiagnosis, nil, jobview.PlacementStatus{Bucket: jobview.BucketUnplaced})
+	view := jobToView(nil, withDiagnosis, nil, jobview.PlacementStatus{Bucket: jobview.BucketUnplaced}, nil)
 	if view.PlacementDiagnosis == nil {
 		t.Fatal("placement_diagnosis missing, want the structured diagnosis on the snapshot job")
 	}
@@ -141,7 +144,7 @@ func TestJobViewCarriesPlacementDiagnosis(t *testing.T) {
 	// A job whose blocker predates the diagnosis carries none; the field is
 	// omitted, not zeroed.
 	plain := &db.Job{ID: 43, Status: db.StatusQueued, PlacementBlockedJSON: (&blockreason.Structured{Summary: "old block"}).Marshal()}
-	view = jobToView(nil, plain, nil, jobview.PlacementStatus{Bucket: jobview.BucketUnplaced})
+	view = jobToView(nil, plain, nil, jobview.PlacementStatus{Bucket: jobview.BucketUnplaced}, nil)
 	if view.PlacementDiagnosis != nil {
 		t.Fatalf("placement_diagnosis = %+v, want nil for a prose-only blocker", view.PlacementDiagnosis)
 	}
@@ -317,5 +320,79 @@ func TestJobStateSinceUsesOnlyMatchingSemanticTimestamp(t *testing.T) {
 				t.Fatalf("jobStateSince = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+// The activity snapshot carries the project's short display name from the
+// user config, so a display client never reads weft's config files. A
+// project with no short name, or one equal to its real name, omits the key.
+func TestSnapshotJobProjectDisplayName(t *testing.T) {
+	database := db.SetupTestDB(t)
+	path := config.ConfigPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("[project_short_names]\nllm-performance-models = \"augur\"\nsame = \"same\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(path) })
+
+	mk := func(project string) int64 {
+		id, err := db.RecordQueued(database, "cool30", "/tmp/"+project, "echo hi", project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.Exec(`UPDATE jobs SET project = ? WHERE id = ?`, project, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	long, same, plain := mk("llm-performance-models"), mk("same"), mk("plain")
+
+	snapshot, err := BuildSnapshot(database, SnapshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		id   int64
+		want string
+	}{{long, "augur"}, {same, ""}, {plain, ""}} {
+		view := snapshot.Jobs[tt.id]
+		if view.ProjectDisplayName != tt.want {
+			t.Fatalf("job %d project_display_name = %q, want %q", tt.id, view.ProjectDisplayName, tt.want)
+		}
+		raw, err := json.Marshal(view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if present := strings.Contains(string(raw), `"project_display_name"`); present != (tt.want != "") {
+			t.Fatalf("job %d JSON = %s, want project_display_name present = %t", tt.id, raw, tt.want != "")
+		}
+	}
+
+	// The unprocessed inbox views carry it too.
+	const session = "display-name-session"
+	if err := db.SetJobSubmitterSession(database, long, session); err != nil {
+		t.Fatal(err)
+	}
+	exitZero := 0
+	if err := db.CloseAttempt(database, long, db.StatusCompleted, &exitZero, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	views, err := LoadUnprocessedJobViews(database, "", session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, view := range views.Jobs {
+		if view.ID == long {
+			found = true
+			if view.ProjectDisplayName != "augur" {
+				t.Fatalf("unprocessed view project_display_name = %q, want augur", view.ProjectDisplayName)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("completed job %d missing from unprocessed views: %+v", long, views.Jobs)
 	}
 }

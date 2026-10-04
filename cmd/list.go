@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/term"
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/degraded"
@@ -285,6 +286,10 @@ type jobListView struct {
 // overrides, queue-blocked reasons, submitter sessions), and capture the
 // selection bounds. The render step needs no database after this returns.
 func buildJobListModel(database *sql.DB, args []string) (*jobListView, error) {
+	// Install the display short-name resolver before collection so the
+	// --project filter can match short names; prewarm after ProjectRoots are
+	// populated so project-config short names resolve too.
+	cfg, _ := config.Load()
 	jobs, err := collectJobsForList(database, args)
 	if err != nil {
 		return nil, err
@@ -300,6 +305,7 @@ func buildJobListModel(database *sql.DB, args []string) (*jobListView, error) {
 	if err := db.PopulateProjectRoots(database, jobs); err != nil {
 		return nil, err
 	}
+	terminal.InstallProjectShortNames(cfg, jobs)
 	if err := db.PopulateKillAttributions(database, jobs); err != nil {
 		return nil, err
 	}
@@ -526,6 +532,11 @@ func applyListLimit(jobs []*db.Job) []*db.Job {
 }
 
 func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
+	// Every caller (the table, the TUI, project commands) filters --project
+	// during collection, so the short-name resolver is installed here, before
+	// any filter runs. The project-root-backed names resolve lazily.
+	cfg, _ := config.Load()
+	terminal.InstallProjectShortNames(cfg, nil)
 	listOlderHiddenCount = 0
 	listOlderHiddenCountKnown = false
 	listLimitHiddenCount = 0
@@ -557,6 +568,12 @@ func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
 		}
 		if len(missingIDs) > 0 {
 			fmt.Fprintf(os.Stderr, "Warning: job(s) not found: %s\n", ids.FormatJobIDListCompact(missingIDs))
+		}
+		if listProject != "" {
+			// Roots back project-config short names for the --project match.
+			if err := db.PopulateProjectRoots(database, jobs); err != nil {
+				return nil, err
+			}
 		}
 		jobs = filterJobsForListArgs(jobs, statusFilter, processedFilter, failedOnly, wantRental, wantInventory)
 		jobs, err = applyPostListFilters(jobs)
@@ -602,7 +619,10 @@ func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
 		jobs = db.FilterJobsByTags(jobs, listTags, processedFilter)
 		jobs = filterJobsByHostFlag(jobs)
 		jobs = db.FilterJobsByExcludedTags(jobs, listExcludeTags)
-		jobs = db.FilterJobsByProject(jobs, listProject)
+		jobs, err = filterJobsByListProject(database, jobs)
+		if err != nil {
+			return nil, err
+		}
 		jobs = filterJobsByMine(jobs)
 		jobs = filterJobsByPlacementScope(jobs, wantRental, wantInventory)
 		jobs, err = applyPostListFilters(jobs)
@@ -632,7 +652,10 @@ func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
 		js = jobsWithEffectiveStatus(js, statusFilter)
 		js = filterJobsByFailureState(js, failedOnly)
 		js = db.FilterJobsByExcludedTags(js, listExcludeTags)
-		js = db.FilterJobsByProject(js, listProject)
+		js, err := filterJobsByListProject(database, js)
+		if err != nil {
+			return nil, err
+		}
 		js = filterJobsByMine(js)
 		js = filterJobsByPlacementScope(js, wantRental, wantInventory)
 		return applyPostListFilters(js)
@@ -715,6 +738,19 @@ func collectJobsForListWithFilters(database *sql.DB, args []string, statusFilter
 	}
 	listProject = projectFilter
 	return collectJobsForList(database, args)
+}
+
+// filterJobsByListProject applies the --project filter, matching a job when
+// the filter equals its real project name or its short display name.
+// ProjectRoots are populated first so project-config short names resolve.
+func filterJobsByListProject(database *sql.DB, jobs []*db.Job) ([]*db.Job, error) {
+	if listProject == "" {
+		return jobs, nil
+	}
+	if err := db.PopulateProjectRoots(database, jobs); err != nil {
+		return nil, err
+	}
+	return terminal.FilterJobsByProjectDisplay(jobs, listProject), nil
 }
 
 func applyPostListFilters(jobs []*db.Job) ([]*db.Job, error) {
@@ -846,7 +882,7 @@ func filterJobsForListArgs(jobs []*db.Job, statusFilter, processedFilter string,
 
 	jobs = db.FilterJobsByTags(jobs, listTags, processedFilter)
 	jobs = db.FilterJobsByExcludedTags(jobs, listExcludeTags)
-	jobs = db.FilterJobsByProject(jobs, listProject)
+	jobs = terminal.FilterJobsByProjectDisplay(jobs, listProject)
 	jobs = filterJobsByMine(jobs)
 	jobs = filterJobsByPlacementScope(jobs, wantRental, wantInventory)
 	jobs = filterJobsByHostFlag(jobs)

@@ -162,7 +162,7 @@ func (m watchModel) renderInstanceView() ([]watchFrameLine, int) {
 		projectWidth := len("PROJECT")
 		for _, host := range m.onPremHosts {
 			for _, job := range host.Jobs {
-				if w := len(campaign.JobProjectLabel(job)); w > projectWidth {
+				if w := len(displayProjectName(job)); w > projectWidth {
 					projectWidth = w
 				}
 			}
@@ -316,7 +316,7 @@ func (m watchModel) renderSystemView() []watchFrameLine {
 		projectWidth := len("PROJECT")
 		for _, host := range m.onPremHosts {
 			for _, job := range host.Jobs {
-				if w := len(campaign.JobProjectLabel(job)); w > projectWidth {
+				if w := len(displayProjectName(job)); w > projectWidth {
 					projectWidth = w
 				}
 			}
@@ -596,7 +596,7 @@ func (m watchModel) formatOnPremJobRow(job *db.Job, projectWidth int) string {
 		job.ID,
 		renderWatchJobStatusText(status, status, watchInstanceBlockOptions{}),
 		duration,
-		projectWidth, campaign.JobProjectLabel(job),
+		projectWidth, displayProjectName(job),
 		desc,
 	)
 	if display.Kind != "" {
@@ -644,7 +644,7 @@ func (m watchModel) formatUnplacedJobRows(jobs []*db.Job, availWidth int) []stri
 		if w := len(fmt.Sprintf("%d", job.ID)); w > idWidth {
 			idWidth = w
 		}
-		if w := len(campaign.JobProjectLabel(job)); w > projWidth {
+		if w := len(displayProjectName(job)); w > projWidth {
 			projWidth = w
 		}
 		if w := len(formatWatchGPUConstraint(job)); w > gpuWidth {
@@ -668,7 +668,7 @@ func (m watchModel) formatUnplacedJobRows(jobs []*db.Job, availWidth int) []stri
 	for i, job := range jobs {
 		row := fmt.Sprintf("#%-*d %-*s %-*s %-*s",
 			idWidth, job.ID,
-			projWidth, campaign.JobProjectLabel(job),
+			projWidth, displayProjectName(job),
 			descWidth, truncate(job.EffectiveDescription(), descWidth),
 			gpuWidth, formatWatchGPUConstraint(job),
 		)

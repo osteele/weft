@@ -428,7 +428,7 @@ func formatUnplacedJobsSection(jobs []*db.Job) string {
 		for _, job := range jobs {
 			b.WriteString(fmt.Sprintf("  #%d  %s  %s  %s\n",
 				job.ID,
-				campaign.JobProjectLabel(job),
+				displayProjectName(job),
 				truncate(job.EffectiveDescription(), 32),
 				formatWatchGPUConstraint(job),
 			))

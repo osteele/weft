@@ -745,7 +745,7 @@ func renderSectionSummary(title string, jobs []*db.Job, width int) []string {
 		"Section: " + title,
 		pluralize(len(jobs), "job", "jobs"),
 	}
-	if projects := sectionTally(jobs, campaign.JobProjectLabel); projects != "" {
+	if projects := sectionTally(jobs, displayProjectName); projects != "" {
 		parts = append(parts, projects)
 	}
 	if targets := sectionTally(jobs, sectionTargetLabel); targets != "" {

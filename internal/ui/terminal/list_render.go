@@ -206,8 +206,14 @@ func newJobListLayoutSurfaceWithCordon(width int, jobs []*db.Job, columnKeys []s
 		if !ok {
 			continue
 		}
-		if key == "project" && cd.width == 0 {
-			cd.width = projectWidth
+		if key == "project" {
+			if cd.width == 0 {
+				cd.width = projectWidth
+			}
+			// The shared column def also feeds JSON/TSV output; the table
+			// shows the short display name while machine output keeps the
+			// real project name.
+			cd.value = func(job *db.Job) string { return displayProjectName(job) }
 		}
 		if key == "project_root" {
 			cd.width = columnContentWidth(cd, jobs)
@@ -278,7 +284,7 @@ func decorateHostColumnForCordon(cd columnDef, cordoned cordonedTargets) columnD
 func computeProjectWidth(jobs []*db.Job) int {
 	w := len("PROJECT")
 	for _, job := range jobs {
-		if pw := len(campaign.JobProjectLabel(job)); pw > w {
+		if pw := len(displayProjectName(job)); pw > w {
 			w = pw
 		}
 	}

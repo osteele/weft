@@ -160,6 +160,11 @@ func runInstanceLaunch(cmd *cobra.Command, args []string) error {
 	jobs = filterLaunchJobsByDependencies(database, jobs, printDeferredJob)
 	jobs = db.FilterJobsByIDSet(jobs, jobIDFilter)
 
+	if instanceLaunchProject != "" {
+		if err := installProjectShortNamesForFilter(database, jobs); err != nil {
+			return err
+		}
+	}
 	jobs = filterLaunchJobsByProject(jobs)
 	if instanceLaunchDistinctMachines && len(jobIDFilter) > 0 && !launchInteractive && !instanceLaunchDryRun {
 		var relocated int
@@ -404,9 +409,21 @@ func parseLaunchJobIDFilter(spec string) (map[int64]bool, error) {
 
 func filterLaunchJobsForScope(jobs []*db.Job, projectFilter string) []*db.Job {
 	if projectFilter != "" {
-		return db.FilterJobsByProject(jobs, projectFilter)
+		return terminal.FilterJobsByProjectDisplay(jobs, projectFilter)
 	}
 	return filterLaunchJobsByProject(jobs)
+}
+
+// installProjectShortNamesForFilter readies the short-name resolver so a
+// --project filter matches a job by real or short name. Roots back
+// project-config short names.
+func installProjectShortNamesForFilter(database *sql.DB, jobs []*db.Job) error {
+	if err := db.PopulateProjectRoots(database, jobs); err != nil {
+		return err
+	}
+	cfg, _ := config.Load()
+	terminal.InstallProjectShortNames(cfg, jobs)
+	return nil
 }
 
 func refreshLaunchGroupsWithOnPrem(database *sql.DB, cfg *config.Config, gpuFilter string, projectFilter string, jobIDFilter map[int64]bool, onProgress func(int, int), onPhase func(string)) ([]campaign.InstanceGroup, error) {
@@ -416,6 +433,11 @@ func refreshLaunchGroupsWithOnPrem(database *sql.DB, cfg *config.Config, gpuFilt
 	}
 	jobs = filterRentalLaunchJobs(jobs)
 	jobs = filterLaunchJobsByDependencies(database, jobs, nil)
+	if projectFilter != "" || instanceLaunchProject != "" {
+		if err := installProjectShortNamesForFilter(database, jobs); err != nil {
+			return nil, err
+		}
+	}
 	jobs = filterLaunchJobsForScope(jobs, projectFilter)
 	jobs = db.FilterJobsByIDSet(jobs, jobIDFilter)
 	jobs = prefilterOnPremWithProgress(database, jobs, cfg, onProgress, onPhase)

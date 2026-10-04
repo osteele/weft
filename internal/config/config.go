@@ -33,6 +33,12 @@ type Config struct {
 	// Example: aliases.uj = "job list --unprocessed --watch"
 	Aliases map[string]string `yaml:"aliases" toml:"aliases"`
 
+	// ProjectShortNames maps a project name to a short display name used in
+	// job list views, e.g. "llm-performance-models" → "augur". Display only:
+	// JSON/TSV output, the database, and job submission keep the real name.
+	// Takes precedence over a project's own [project] short_name.
+	ProjectShortNames map[string]string `yaml:"project_short_names" toml:"project_short_names"`
+
 	// CLITimezone selects human-readable CLI time: UTC (default), local, or an
 	// IANA timezone name. Interactive TUI displays always use local time.
 	CLITimezone string `yaml:"cli_timezone" toml:"cli_timezone"`

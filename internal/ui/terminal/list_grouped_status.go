@@ -8,7 +8,6 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/osteele/weft/internal/blockreason"
-	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/jobview"
@@ -1381,7 +1380,7 @@ func computeProjectColumnWidth(jobs []*db.Job, termWidth int) int {
 		if job == nil {
 			continue
 		}
-		name := strings.TrimSpace(campaign.JobProjectLabel(job))
+		name := strings.TrimSpace(displayProjectName(job))
 		if len(name) > maxLen {
 			maxLen = len(name)
 		}
@@ -1731,7 +1730,7 @@ func countGroupedStatusSectionJobs(jobs []*db.Job, opts groupedStatusRenderOptio
 
 // groupedStatusJobParts returns the project name and description separately.
 func groupedStatusJobParts(job *db.Job) (project, desc string) {
-	project = strings.TrimSpace(campaign.JobProjectLabel(job))
+	project = strings.TrimSpace(displayProjectName(job))
 	desc = strings.TrimSpace(job.EffectiveDescription())
 	if desc == "" && project == "" {
 		desc = job.EffectiveCommand()

@@ -1161,6 +1161,30 @@ One-shot list output reads cached database state by default. Use `--sync` when
 you want the command itself to probe remote hosts and cloud state before
 returning; the interactive TUI refreshes live state in the background.
 
+#### Project display short names
+
+Long project names can be given a short display name used in the job list's
+project column, grouped-status rows, and group-by-project headers — for
+example `llm-performance-models` rendering as `augur`. Set it per project in
+`.weft.toml`:
+
+```toml
+[project]
+short_name = "augur"
+```
+
+or personally for any project name in `~/.config/weft/config.toml`:
+
+```toml
+[project_short_names]
+llm-performance-models = "augur"
+```
+
+The user config wins over the project config, and either beats the real name.
+The `--project` filter (and the TUI `/` filter) matches either form. Display
+only: JSON/TSV output, the database, and job submission always use the real
+name.
+
 Machine consumers can request `--format json --columns
 id,status_code,submitter_session,project_root`. The version-1 `job_list`
 envelope includes `selection.complete` and selection constraints; consumers

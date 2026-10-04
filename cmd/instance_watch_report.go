@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/campaign"
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
 	dashboard "github.com/osteele/weft/internal/ui/dashboard"
@@ -38,6 +39,8 @@ func printWatchExitReport(database *sql.DB, instanceIDs []int64) {
 	if len(instanceIDs) == 0 {
 		return
 	}
+	cfg, _ := config.Load()
+	terminal.InstallProjectShortNames(cfg, nil)
 
 	now := time.Now()
 	var totalCost float64
@@ -94,7 +97,7 @@ func printWatchExitReport(database *sql.DB, instanceIDs []int64) {
 				id:              j.ID,
 				status:          campaign.AttemptDisplayStatus(j, outcomes),
 				instanceID:      id,
-				project:         campaign.JobProjectLabel(j),
+				project:         terminal.DisplayProjectName(j),
 				fullDescription: j.EffectiveDescription(),
 			})
 		}

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/logcache"
@@ -1349,5 +1350,118 @@ func TestCollectJobsForListLeavesSharedCallersOrdered(t *testing.T) {
 		if j.ID == newestID {
 			t.Fatalf("shared callers should keep active-first ordering; newest job %d surfaced", newestID)
 		}
+	}
+}
+
+func TestFilterJobsByListProjectMatchesShortAndRealName(t *testing.T) {
+	restoreListFlags(t)
+	database := db.SetupTestDB(t)
+
+	jobID, err := db.RecordQueued(database, "studio", "/tmp/augur", "echo hi", "")
+	if err != nil {
+		t.Fatalf("record job: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET project = 'llm-performance-models' WHERE id = ?`, jobID); err != nil {
+		t.Fatalf("set project: %v", err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+	jobs := []*db.Job{job}
+
+	terminal.InstallProjectShortNames(&config.Config{
+		ProjectShortNames: map[string]string{"llm-performance-models": "augur"},
+	}, nil)
+	t.Cleanup(func() { terminal.InstallProjectShortNames(nil, nil) })
+
+	listProject = "augur"
+	got, err := filterJobsByListProject(database, jobs)
+	if err != nil {
+		t.Fatalf("filterJobsByListProject: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("--project augur matched %d jobs, want 1", len(got))
+	}
+
+	listProject = "llm-performance-models"
+	got, err = filterJobsByListProject(database, jobs)
+	if err != nil {
+		t.Fatalf("filterJobsByListProject: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("--project llm-performance-models matched %d jobs, want 1", len(got))
+	}
+
+	listProject = "other-project"
+	got, err = filterJobsByListProject(database, jobs)
+	if err != nil {
+		t.Fatalf("filterJobsByListProject: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("--project other-project matched %d jobs, want 0", len(got))
+	}
+}
+
+// Every --project consumer agrees with the list: a short name matches in the
+// job-ID list path and in instance-launch scoping, not only in the default list.
+func TestProjectFilterShortNameAcrossEntryPoints(t *testing.T) {
+	jobs := []*db.Job{
+		{ID: 1, Project: "llm-performance-models", Status: db.StatusQueued},
+		{ID: 2, Project: "other", Status: db.StatusQueued},
+	}
+	terminal.InstallProjectShortNames(&config.Config{
+		ProjectShortNames: map[string]string{"llm-performance-models": "augur"},
+	}, nil)
+	t.Cleanup(func() { terminal.InstallProjectShortNames(nil, nil) })
+
+	prevList, prevLaunch := listProject, instanceLaunchProject
+	t.Cleanup(func() { listProject, instanceLaunchProject = prevList, prevLaunch })
+
+	listProject = "augur"
+	if got := filterJobsForListArgs(jobs, "", "", false, false, false); len(got) != 1 || got[0].ID != 1 {
+		t.Fatalf("job-ID list --project augur = %v, want job 1", got)
+	}
+	if got := filterLaunchJobsForScope(jobs, "augur"); len(got) != 1 || got[0].ID != 1 {
+		t.Fatalf("launch scope augur = %v, want job 1", got)
+	}
+	instanceLaunchProject = "augur"
+	if got := filterLaunchJobsByProject(jobs); len(got) != 1 || got[0].ID != 1 {
+		t.Fatalf("instance launch --project augur = %v, want job 1", got)
+	}
+}
+
+// collectJobsForList is the entry for the table, the TUI, and project
+// commands, and it applies --project during collection. A fresh process must
+// match a configured short name there without any earlier install.
+func TestCollectJobsForListInstallsShortNamesBeforeFiltering(t *testing.T) {
+	database := db.SetupTestDB(t)
+	path := config.ConfigPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("[project_short_names]\nllm-performance-models = \"augur\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(path) })
+	id, err := db.RecordQueued(database, "studio", "/tmp/augur", "echo hi", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobProject(database, id, "llm-performance-models"); err != nil {
+		t.Fatal(err)
+	}
+	terminal.InstallProjectShortNames(nil, nil) // a fresh process: no resolver yet
+	t.Cleanup(func() { terminal.InstallProjectShortNames(nil, nil) })
+	prev := listProject
+	t.Cleanup(func() { listProject = prev })
+
+	listProject = "augur"
+	jobs, err := collectJobsForList(database, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].ID != id {
+		t.Fatalf("collectJobsForList --project augur = %d jobs, want job %d", len(jobs), id)
 	}
 }

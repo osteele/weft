@@ -137,7 +137,14 @@ func collectJobsForListWithFilters(database *sql.DB, args []string, statusFilter
 		jobs = filtered
 	}
 	jobs = db.FilterJobsByTags(jobs, nil, processedFilter)
-	return db.FilterJobsByProject(jobs, projectFilter), nil
+	if projectFilter == "" {
+		return jobs, nil
+	}
+	// Roots back short-name resolution for project-config short names.
+	if err := db.PopulateProjectRoots(database, jobs); err != nil {
+		return nil, err
+	}
+	return FilterJobsByProjectDisplay(jobs, projectFilter), nil
 }
 
 func createOptsForProvider(cfg *config.Config, provider cloud.Provider) (cloud.CreateOpts, error) {
@@ -163,7 +170,9 @@ func filterLaunchJobsByProject(jobs []*db.Job) []*db.Job {
 
 func filterLaunchJobsForScope(jobs []*db.Job, projectFilter string) []*db.Job {
 	if projectFilter != "" {
-		return db.FilterJobsByProject(jobs, projectFilter)
+		// The list accepted this filter by real or short name; launch scoping
+		// must agree with it.
+		return FilterJobsByProjectDisplay(jobs, projectFilter)
 	}
 	return filterLaunchJobsByProject(jobs)
 }

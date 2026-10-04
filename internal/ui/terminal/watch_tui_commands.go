@@ -656,7 +656,7 @@ func refreshWatchOnPrem(database *sql.DB) tea.Cmd {
 			return watchOnPremRefreshedMsg{err: err}
 		}
 		queueblock.Apply(onPremJobs, queueblock.Fetch(onPremJobs, 5*time.Second))
-		unplacedJobs, err := db.ListUnplacedJobs(database)
+		unplacedJobs, err := listUnplacedJobsWithRoots(database)
 		if err != nil {
 			return watchOnPremRefreshedMsg{err: err}
 		}
@@ -673,7 +673,7 @@ func refreshWatchOnPrem(database *sql.DB) tea.Cmd {
 
 func refreshWatchUnplacedJobs(database *sql.DB) tea.Cmd {
 	return func() tea.Msg {
-		unplacedJobs, err := db.ListUnplacedJobs(database)
+		unplacedJobs, err := listUnplacedJobsWithRoots(database)
 		if err != nil {
 			return watchOnPremRefreshedMsg{err: err}
 		}

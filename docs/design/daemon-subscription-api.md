@@ -435,6 +435,7 @@ object. Snapshot jobs are keyed by numeric ID; each object also contains `id`.
 | `effective_status` | Status clients should render; applies the documented pending-intent/unplaced refinement from `Job.EffectiveStatus()`. |
 | `project` | Stored project label. |
 | `submitter_session` | Opaque agent-session ID of the process that submitted the job, as recorded by Weft; omitted when none was recorded. Consumers must not treat it as a resolved agent-mail name. |
+| `project_display_name` | The project's short display name, from the user config's `[project_short_names]` or the project's `.weft.toml` `[project] short_name`; omitted when the project has none. Display only: show it in place of `project` and fall back to `project` when absent. Filters, copy payloads, and actions use `project`. Present on snapshot jobs, delta jobs, and `unprocessed_jobs`. |
 | `host` | Current host target, when assigned. |
 | `instance_id` | Numeric rental-instance ID, when assigned. |
 | `description` | Effective description: user text, generated text, then command fallback. |

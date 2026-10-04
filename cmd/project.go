@@ -128,7 +128,7 @@ func filterLaunchJobsByProject(jobs []*db.Job) []*db.Job {
 	if instanceLaunchProject == "" {
 		return jobs
 	}
-	return db.FilterJobsByProject(jobs, instanceLaunchProject)
+	return terminal.FilterJobsByProjectDisplay(jobs, instanceLaunchProject)
 }
 
 // defaultProjectFilter sets listProject from args or cwd if not already set via --project.

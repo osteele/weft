@@ -142,11 +142,12 @@ func unprocessedCountsFromJobs(scope UnprocessedScope, jobs []*db.Job) Unprocess
 
 func unprocessedJobViews(database *sql.DB, jobs []*db.Job) []JobView {
 	views := make([]JobView, 0, len(jobs))
+	namer := newDisplayNamer(database, jobs)
 	for _, job := range jobs {
 		if !sessioninbox.IsInboxJob(job) {
 			continue
 		}
-		views = append(views, jobToView(database, job, nil, jobview.PlacementStatus{}))
+		views = append(views, jobToView(database, job, nil, jobview.PlacementStatus{}, namer))
 	}
 	sort.Slice(views, func(i, j int) bool { return views[i].ID < views[j].ID })
 	return views

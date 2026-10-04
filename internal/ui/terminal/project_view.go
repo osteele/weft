@@ -115,11 +115,10 @@ func projectGroupLabel(job *db.Job) string {
 	if job == nil {
 		return "(no project)"
 	}
-	if project := strings.TrimSpace(job.Project); project != "" {
+	// JobProjectLabel falls back to the directory tail, which is "—" for a
+	// job with no working directory; that is no project, not a project.
+	if project := strings.TrimSpace(displayProjectName(job)); project != "" && project != "—" {
 		return project
-	}
-	if dir := strings.TrimSpace(job.DirectoryTailDisplay()); dir != "" && dir != "—" {
-		return dir
 	}
 	return "(no project)"
 }

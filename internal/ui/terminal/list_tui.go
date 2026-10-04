@@ -551,6 +551,7 @@ func newListTUIModel(database *sql.DB, args []string, jobs []*db.Job, title stri
 		launchSpinner:          s,
 		planCache:              new(screenPlan),
 	}
+	InstallProjectShortNames(cfg, jobs)
 	model.rebuildGroupedRows()
 	if foregroundSyncEnabled {
 		if sw != nil {
@@ -889,6 +890,9 @@ func (m listTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.autopilotActive = msg.autopilotActive
 		m.autopilotPassStartedAt = msg.autopilotPassStartedAt
 		m.pruneAutoBlockReasons()
+		// Cache display short names for the fresh job set so rendering never
+		// reads project config files.
+		InstallProjectShortNames(m.appConfig, msg.jobs)
 		if m.countAutoPilotActionableQueuedJobs() == 0 {
 			m.autoPersistentBlocked = ""
 			m.autoPersistentBlockedN = 0
@@ -3997,6 +4001,11 @@ func (m listTUIModel) reloadJobs() tea.Cmd {
 		jobs, err := collectJobsForListWithFilters(database, args, statusFilter, processedFilter, projectFilter)
 		if err != nil {
 			return listJobsLoadedMsg{jobs: jobs, err: err}
+		}
+		// Roots back the display short-name resolver; a failure degrades to
+		// real project names rather than aborting the reload.
+		if err := db.PopulateProjectRoots(database, jobs); err != nil {
+			slog.Warn("load project roots for short names", "component", "ui.list", "error", err)
 		}
 		orchestration.HydrateUnplacedBlockedReasons(database, jobs)
 		placementStatusByJob, placementErr := jobview.PlacementStatusForJobs(database, jobs, time.Now())

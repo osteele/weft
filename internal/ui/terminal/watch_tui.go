@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -220,7 +221,7 @@ func newWatchModelWithMode(mode watchMode, database *sql.DB, instanceIDs []int64
 		go func() { <-ctx.Done(); sw.Stop() }()
 	}
 
-	unplaced, _ := db.ListUnplacedJobs(database)
+	unplaced, _ := listUnplacedJobsWithRoots(database)
 	orchestration.HydrateUnplacedBlockedReasons(database, unplaced)
 	onPremJobs, _ := db.ListActiveOnPremJobs(database)
 	queueblock.Apply(onPremJobs, queueblock.Fetch(onPremJobs, 5*time.Second))
@@ -362,10 +363,11 @@ func newProjectWatchModel(database *sql.DB, cfg *config.Config, recentWindow tim
 	}
 
 	// Load unplaced jobs so Init autopilot can act on them immediately.
-	if unplaced, err := db.ListUnplacedJobs(database); err == nil {
+	if unplaced, err := listUnplacedJobsWithRoots(database); err == nil {
 		orchestration.HydrateUnplacedBlockedReasons(database, unplaced)
 		model.unplacedJobs = filterInstanceModeUnplacedJobs(unplaced, projectFilter)
 	}
+	InstallProjectShortNames(cfg, model.unplacedJobs)
 
 	return model
 }
@@ -766,6 +768,7 @@ func (m watchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // Returns the final list of instance IDs (which may include auto-relaunched instances).
 func watchInstances(database *sql.DB, mode watchMode, instanceIDs []int64, estimateSummary *campaign.CostEstimateSummary, projectFilter string) ([]int64, error) {
 	cfg, _ := config.Load()
+	InstallProjectShortNames(cfg, nil)
 	r2Client, _ := buildR2Client(cfg)
 	router := newInstanceWatchRouterModel(database, cfg, mode, instanceIDs, r2Client, projectFilter)
 	if estimateSummary != nil {
@@ -813,9 +816,25 @@ func renderWatchExitSnapshot(model tea.Model) string {
 	return view
 }
 
+// listUnplacedJobsWithRoots loads unplaced jobs with their project roots, so
+// a project filter can match a project-config short name. A failed root
+// lookup degrades to real-name and user-config matching and is logged.
+func listUnplacedJobsWithRoots(database *sql.DB) ([]*db.Job, error) {
+	jobs, err := db.ListUnplacedJobs(database)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.PopulateProjectRoots(database, jobs); err != nil {
+		slog.Warn("load project roots for short names", "component", "ui.watch", "error", err)
+	}
+	return jobs, nil
+}
+
 func filterInstanceModeUnplacedJobs(jobs []*db.Job, projectFilter string) []*db.Job {
 	if projectFilter == "" {
 		return jobs
 	}
-	return db.FilterJobsByProject(jobs, projectFilter)
+	// Same matching as the list that handed over this filter: real or short
+	// name.
+	return FilterJobsByProjectDisplay(jobs, projectFilter)
 }

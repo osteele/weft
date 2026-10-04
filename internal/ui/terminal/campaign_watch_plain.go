@@ -38,6 +38,7 @@ func watchInstancesPlain(database *sql.DB, mode watchMode, instanceIDs []int64, 
 	defer cancel()
 
 	cfg, _ := config.Load()
+	InstallProjectShortNames(cfg, nil)
 	r2Client, _ := buildR2Client(cfg)
 	cloudClients, _ := buildCloudClients(cfg)
 

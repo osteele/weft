@@ -3,15 +3,18 @@ package narrate
 import (
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/osteele/weft/internal/blockreason"
 	"github.com/osteele/weft/internal/campaign"
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/explain"
 	"github.com/osteele/weft/internal/jobview"
+	"github.com/osteele/weft/internal/projectname"
 	"github.com/osteele/weft/internal/status"
 )
 
@@ -27,11 +30,15 @@ type Snapshot struct {
 // the operations narrator. Large blob manifests and storage keys stay out of
 // this view so subscription snapshots and prompts remain bounded.
 type JobView struct {
-	ID                 int64                  `json:"id"`
-	Status             string                 `json:"status"` // stored database status
-	EffectiveStatus    string                 `json:"effective_status"`
-	Host               string                 `json:"host,omitempty"`
-	Project            string                 `json:"project,omitempty"`
+	ID              int64  `json:"id"`
+	Status          string `json:"status"` // stored database status
+	EffectiveStatus string `json:"effective_status"`
+	Host            string `json:"host,omitempty"`
+	Project         string `json:"project,omitempty"`
+	// ProjectDisplayName is the project's short display name from the user
+	// config or the project's .weft.toml; omitted when it has none. Display
+	// only: consumers fall back to Project and filter and act on Project.
+	ProjectDisplayName string                 `json:"project_display_name,omitempty"`
 	SubmitterSession   string                 `json:"submitter_session,omitempty"`
 	Description        string                 `json:"description,omitempty"`
 	Command            string                 `json:"command,omitempty"`      // compatibility summary, capped at 200 bytes
@@ -179,8 +186,9 @@ func BuildSnapshot(database *sql.DB, opts SnapshotOptions) (*Snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load placement status: %w", err)
 	}
+	namer := newDisplayNamer(database, jobs)
 	for _, j := range jobs {
-		snap.Jobs[j.ID] = jobToView(database, j, liveByLaunch, placementStatusByJob[j.ID])
+		snap.Jobs[j.ID] = jobToView(database, j, liveByLaunch, placementStatusByJob[j.ID], namer)
 	}
 
 	for _, inst := range instances {
@@ -196,7 +204,7 @@ func BuildSnapshot(database *sql.DB, opts SnapshotOptions) (*Snapshot, error) {
 	return snap, nil
 }
 
-func jobToView(database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiveState, placementStatus jobview.PlacementStatus) JobView {
+func jobToView(database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiveState, placementStatus jobview.PlacementStatus, namer *projectname.Namer) JobView {
 	bucket := placementStatus.Bucket
 	if bucket == "" {
 		bucket = jobview.ClassifyBucket(j, jobview.ClassifyInput{})
@@ -241,7 +249,30 @@ func jobToView(database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiv
 			view.ProgressPhase = live.JobProgressPhase
 		}
 	}
+	if namer != nil {
+		if name := namer.Name(j); name != "" && name != projectname.RealLabel(j) {
+			view.ProjectDisplayName = name
+		}
+	}
 	return view
+}
+
+// newDisplayNamer resolves project display names for one snapshot or listing.
+// The daemon is long-running and the user may edit the config while it runs,
+// so the config is read here, per call, and each project root once per call.
+// A failed read degrades to no display names; it never fails the snapshot.
+func newDisplayNamer(database *sql.DB, jobs []*db.Job) *projectname.Namer {
+	if err := db.PopulateProjectRoots(database, jobs); err != nil {
+		slog.Warn("load project roots for display names", "component", "narrate", "error", err)
+	}
+	var userNames map[string]string
+	cfg, err := config.Load()
+	if err != nil {
+		slog.Warn("load user config for project display names", "component", "narrate", "error", err)
+	} else if cfg != nil {
+		userNames = cfg.ProjectShortNames
+	}
+	return projectname.NewNamer(userNames, config.ProjectShortName)
 }
 
 func jobGPUDisplay(j *db.Job) string {
@@ -467,9 +498,10 @@ func (d *Delta) ResolveRemovedJobs(database *sql.DB) error {
 	if err := db.PopulateSubmitterSessions(database, jobRows); err != nil {
 		return fmt.Errorf("load submitter sessions: %w", err)
 	}
+	namer := newDisplayNamer(database, jobRows)
 	for _, id := range d.JobRemoved {
 		if j, ok := jobs[id]; ok {
-			d.JobFinished = append(d.JobFinished, jobToView(database, j, nil, jobview.PlacementStatus{}))
+			d.JobFinished = append(d.JobFinished, jobToView(database, j, nil, jobview.PlacementStatus{}, namer))
 		}
 	}
 	d.JobRemoved = nil
@@ -494,6 +526,7 @@ func (d *Delta) AddRecentTerminalJobs(database *sql.DB, prev *Snapshot, project 
 	if err := db.PopulateSubmitterSessions(database, jobs); err != nil {
 		return fmt.Errorf("load submitter sessions: %w", err)
 	}
+	namer := newDisplayNamer(database, jobs)
 	seen := make(map[int64]struct{}, len(d.JobFinished)+len(d.JobChanged))
 	for _, job := range d.JobFinished {
 		seen[job.ID] = struct{}{}
@@ -511,7 +544,7 @@ func (d *Delta) AddRecentTerminalJobs(database *sql.DB, prev *Snapshot, project 
 		if _, ok := seen[job.ID]; ok {
 			continue
 		}
-		d.JobFinished = append(d.JobFinished, jobToView(database, job, nil, jobview.PlacementStatus{}))
+		d.JobFinished = append(d.JobFinished, jobToView(database, job, nil, jobview.PlacementStatus{}, namer))
 		seen[job.ID] = struct{}{}
 	}
 	sortDelta(d)

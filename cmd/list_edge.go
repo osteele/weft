@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/edgeview"
 	"github.com/osteele/weft/internal/ui/terminal"
@@ -48,6 +49,10 @@ func runListEdge(cmd *cobra.Command, args []string, em *edgeMirrorRuntime) error
 		return fmt.Errorf("decode hub view section %s: %w", edgeview.SectionJobsIndex, err)
 	}
 
+	// The edge has no hub database, so only this machine's user-config short
+	// names apply, for both the --project filter and the rendered rows.
+	edgeCfg, _ := config.Load()
+	terminal.InstallProjectShortNames(edgeCfg, model.Jobs)
 	jobs, selection, err := filterJobListEdge(model.Jobs, model.Selection)
 	if err != nil {
 		return err
@@ -134,7 +139,7 @@ func filterJobListEdge(jobs []*db.Job, published jobListJSONSelection) ([]*db.Jo
 	filtered = db.FilterJobsByTags(filtered, listTags, processedFilter)
 	filtered = filterJobsByHostFlag(filtered)
 	filtered = db.FilterJobsByExcludedTags(filtered, listExcludeTags)
-	filtered = db.FilterJobsByProject(filtered, listProject)
+	filtered = terminal.FilterJobsByProjectDisplay(filtered, listProject)
 	filtered = filterJobsByMine(filtered)
 	filtered = filterJobsByPlacementScope(filtered, wantRental, wantInventory)
 	if listActive {
