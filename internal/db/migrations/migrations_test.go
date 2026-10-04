@@ -479,3 +479,81 @@ func TestAttemptlessTerminalMigrationPreservesAttemptForeignKey(t *testing.T) {
 		t.Fatalf("attempt_id foreign key = %s ON DELETE %s, want job_attempts ON DELETE CASCADE", refTable, onDelete)
 	}
 }
+
+func TestDraftIntentRepairPreservesOtherLifecycleEvidence(t *testing.T) {
+	database, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	ctx := context.Background()
+	if err := Up(ctx, database); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`DELETE FROM goose_db_version WHERE version_id > 73`); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate string
+		repair bool
+	}{
+		{name: "unstarted host draft", repair: true},
+		{name: "explicit cancellation", mutate: `UPDATE jobs SET requested_status = 'canceled' WHERE id = ?`},
+		{name: "explicit activation", mutate: `UPDATE jobs SET requested_status = 'queued' WHERE id = ?`},
+		{name: "tombstoned", mutate: `UPDATE jobs SET tombstoned = 1 WHERE id = ?`},
+		{name: "cancel requested", mutate: `UPDATE jobs SET cancel_requested_at = 150 WHERE id = ?`},
+		{name: "started", mutate: `UPDATE job_attempts SET start_time = 110 WHERE job_id = ?`},
+		{name: "exit recorded", mutate: `UPDATE job_attempts SET exit_code = 0 WHERE job_id = ?`},
+		{name: "superseded", mutate: `UPDATE job_attempts SET cloud_outcome = 'superseded' WHERE job_id = ?`},
+		{name: "pending activation", mutate: `UPDATE job_attempts SET pending_status = 'queued' WHERE job_id = ?`},
+		{name: "abandoned", mutate: `UPDATE job_attempts SET abandoned_at = 150 WHERE job_id = ?`},
+		{name: "hostless", mutate: `UPDATE job_attempts SET host = '' WHERE job_id = ?`},
+		{name: "newer attempt", mutate: `INSERT INTO job_attempts(job_id, attempt_number, host, status, queued_at) VALUES (?, 2, 'host-alpha', 'queued', 160)`},
+	}
+	type snapshot struct {
+		intent sql.NullString
+		status string
+	}
+	before := make([]snapshot, len(cases))
+	for i, tc := range cases {
+		id := i + 1
+		if _, err := database.Exec(`INSERT INTO jobs(id, working_dir, command, created_at, placement_host)
+			VALUES (?, '/tmp', 'true', 100, 'host-alpha')`, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.Exec(`INSERT INTO job_attempts(job_id, attempt_number, host, status, queued_at, end_time)
+			VALUES (?, 1, 'host-alpha', 'draft', 100, 100)`, id); err != nil {
+			t.Fatal(err)
+		}
+		if tc.mutate != "" {
+			if _, err := database.Exec(tc.mutate, id); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+		}
+		if err := database.QueryRow(`SELECT j.requested_status, s.status FROM jobs j JOIN job_status s ON s.id = j.id WHERE j.id = ?`, id).
+			Scan(&before[i].intent, &before[i].status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Up(ctx, database); err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := before[i]
+			if tc.repair {
+				want = snapshot{intent: sql.NullString{String: "draft", Valid: true}, status: "draft"}
+			}
+			var got snapshot
+			if err := database.QueryRow(`SELECT j.requested_status, s.status FROM jobs j JOIN job_status s ON s.id = j.id WHERE j.id = ?`, i+1).
+				Scan(&got.intent, &got.status); err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Fatalf("lifecycle = %+v, want %+v", got, want)
+			}
+		})
+	}
+}

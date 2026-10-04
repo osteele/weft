@@ -1134,7 +1134,7 @@ func UpdateAttemptStatusAndLastSynced(execer dbExecer, jobID int64, status strin
 // latest attempt carries a recorded outcome (ErrAttemptAlreadyTerminal). A
 // requeue closes the finished attempt and opens a fresh one instead; see
 // RequeueByIDTx.
-func ClearAttemptPendingAndUpdateStatus(db *sql.DB, jobID int64, status string) error {
+func ClearAttemptPendingAndUpdateStatus(db dbExecer, jobID int64, status string) error {
 	// latestAttemptSubquery rather than the open-attempt form: the reset
 	// reaches a draft or pending attempt that is closed but carries no
 	// outcome. An attempt with an outcome never arrives here.

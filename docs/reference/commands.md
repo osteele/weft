@@ -2364,6 +2364,9 @@ Draft queue entries behave like sticky notes: they keep the command, env vars,
 and metadata in your local database while guaranteeing they never reach the
 remote queue runner. Convert them later with `weft job draft <id>` (or
 the `d` key in the TUI) once you decide they should be eligible to run.
+Host-bound drafts remain editable in `draft` status. For example,
+`weft edit <id> --min-survival 0.4` updates the saved rental policy without
+activating the job.
 
 **Examples:**
 ```bash

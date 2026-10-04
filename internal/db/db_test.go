@@ -443,6 +443,35 @@ func TestRecordDraftAutoPopulatesGPU(t *testing.T) {
 	}
 }
 
+func TestRecordDraftPreservesIntentUntilActivation(t *testing.T) {
+	for _, host := range []string{"", "host-alpha"} {
+		t.Run("host="+host, func(t *testing.T) {
+			database := SetupTestDB(t)
+			jobID, err := RecordDraftJob(database, host, t.TempDir(), "true", "draft", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err := GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := job.EffectiveStatus(); got != StatusDraft {
+				t.Fatalf("new draft status = %q, want %q", got, StatusDraft)
+			}
+			if err := RequeueByID(database, jobID); err != nil {
+				t.Fatal(err)
+			}
+			job, err = GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := job.EffectiveStatus(); got != StatusQueued {
+				t.Fatalf("activated draft status = %q, want %q", got, StatusQueued)
+			}
+		})
+	}
+}
+
 func TestRecordQueuedExplicitGPUNotOverridden(t *testing.T) {
 	database := SetupTestDB(t)
 

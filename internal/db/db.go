@@ -2106,7 +2106,55 @@ func ClearPendingAndUpdateStatus(db *sql.DB, jobID int64, newStatus string) erro
 	if err := checkTransition(db, jobID, newStatus, false, status.SourceReconcile); err != nil {
 		return err
 	}
-	return ClearAttemptPendingAndUpdateStatus(db, jobID, newStatus)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := ClearAttemptPendingAndUpdateStatus(tx, jobID, newStatus); err != nil {
+		return err
+	}
+	if newStatus != StatusDraft {
+		// A resolved transition out of draft must release the job-level
+		// intent in the same transaction as the attempt's pending state.
+		if _, err := tx.Exec(`UPDATE jobs SET requested_status = NULL
+			WHERE id = ? AND requested_status = ?`, jobID, StatusDraft); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// QueueDraftForStart opens an unstarted draft attempt while preserving its
+// pending running request so a failed immediate start can be retried.
+func QueueDraftForStart(database *sql.DB, jobID int64) error {
+	tx, err := database.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`
+		UPDATE job_attempts
+		SET status = ?, last_synced_status = ?, end_time = NULL
+		WHERE id = `+latestAttemptSubquery+`
+		  AND status = ? AND pending_status = ?
+		  AND start_time IS NULL AND exit_code IS NULL`,
+		StatusQueued, StatusQueued, jobID, StatusDraft, StatusRunning)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return fmt.Errorf("job %d has no unstarted draft with a pending start request", jobID)
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET requested_status = NULL
+		WHERE id = ? AND requested_status = ?`, jobID, StatusDraft); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RequeueByID resets a job back to queued status for user-initiated requeue.
@@ -2711,9 +2759,9 @@ func recordDraftJobWithIdentity(db dbExecer, host, workingDir, command, descript
 		session = strings.TrimSpace(ident.SubmitterSession)
 	}
 	result, err := db.Exec(
-		`INSERT INTO jobs (working_dir, command, description, created_at, gpu, dep_spec, placement_host, project, project_root, submitter_session)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		workingDir, command, description, createdAt, gpu, depSpec, host, project, projectRoot, session,
+		`INSERT INTO jobs (working_dir, command, description, created_at, gpu, dep_spec, placement_host, project, project_root, submitter_session, requested_status)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		workingDir, command, description, createdAt, gpu, depSpec, host, project, projectRoot, session, StatusDraft,
 	)
 	if err != nil {
 		return 0, err
@@ -2726,11 +2774,6 @@ func recordDraftJobWithIdentity(db dbExecer, host, workingDir, command, descript
 	// attempt so the reconcile path can track pending_status on them.
 	if host != "" {
 		if _, err := createAttemptTx(db, jobID, host, nil, StatusDraft); err != nil {
-			return 0, err
-		}
-	} else {
-		// For hostless draft jobs, set requested_status so the view derives 'draft'.
-		if _, err := db.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, StatusDraft, jobID); err != nil {
 			return 0, err
 		}
 	}
@@ -4762,10 +4805,11 @@ func ListSyncedQueuedJobs(db *sql.DB, host string) ([]*Job, error) {
 }
 
 // ListDraftJobsPendingSync returns draft jobs that still need remote cleanup.
+// Drafts with another pending transition belong to pending reconciliation.
 func ListDraftJobsPendingSync(db *sql.DB, host string) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status
 		WHERE host = ? AND effective_target_kind = ? AND status = ? AND tombstoned = 0
-		  AND (pending_status = ? OR IFNULL(last_synced_status, '') <> ?)
+		  AND (pending_status = ? OR (pending_status IS NULL AND IFNULL(last_synced_status, '') <> ?))
 		ORDER BY id ASC`, jobSelectColumns)
 	return queryJobs(db, query, host, string(JobTargetInventoryHost), StatusDraft, StatusDraft, StatusDraft)
 }

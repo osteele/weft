@@ -12,6 +12,136 @@ import (
 	"github.com/osteele/weft/internal/session"
 )
 
+func TestRequestStatusActivatesHostBoundDraft(t *testing.T) {
+	database := db.SetupTestDB(t)
+	mockSSHForReconcile(t)
+
+	jobID, err := db.RecordDraftJob(database, "host-alpha", t.TempDir(), "true", "draft activation", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := RequestStatus(database, job, db.StatusQueued, TimeoutFast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Success || result.Deferred {
+		t.Fatalf("activation did not resolve: %+v", result)
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != db.StatusQueued || updated.PendingStatus != nil {
+		t.Fatalf("activated job: status=%s pending=%v", updated.Status, updated.PendingStatus)
+	}
+	drafts, err := db.ListDraftJobsPendingSync(database, "host-alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, draft := range drafts {
+		if draft.ID == jobID {
+			t.Fatal("activated job is eligible for remote draft cleanup")
+		}
+	}
+	if _, err := SyncAndReconcile(database, updated, ReconcileOptions{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != db.StatusQueued {
+		t.Fatalf("status after another sync = %s, want queued", updated.Status)
+	}
+}
+
+func TestRequestStatusStartsHostBoundDraft(t *testing.T) {
+	database := db.SetupTestDB(t)
+	mockSSHForReconcile(t)
+	jobID, err := db.RecordDraftJob(database, "host-alpha", t.TempDir(), "true", "draft start", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := RequestStatus(database, job, db.StatusRunning, TimeoutFast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Success || result.Deferred {
+		t.Fatalf("start did not resolve: %+v", result)
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != db.StatusRunning || updated.PendingStatus != nil {
+		t.Fatalf("started draft: status=%s pending=%v", updated.Status, updated.PendingStatus)
+	}
+}
+
+func TestDeferredDraftActivationSurvivesDraftCleanup(t *testing.T) {
+	database := db.SetupTestDB(t)
+	mockSSHForReconcile(t)
+	queueSourceSync = func(job *db.Job, timeout time.Duration) (string, error) {
+		return "", errors.New("connection error: Connection closed by remote host")
+	}
+	jobID, err := db.RecordDraftJob(database, "host-alpha", t.TempDir(), "true", "deferred activation", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := RequestStatus(database, job, db.StatusQueued, TimeoutFast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Success || !result.Deferred {
+		t.Fatalf("expected deferred activation: %+v", result)
+	}
+
+	// A later monitor pass can reach the host.
+	mockSSHForReconcile(t)
+	restore := setQueueRemoteClientForTesting(mockQueueRemote{
+		quickStatus: quickStatus{State: queueStateQueued},
+	})
+	t.Cleanup(restore)
+	drafts, err := db.ListDraftJobsPendingSync(database, "host-alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, draft := range drafts {
+		if _, err := SyncDraftJob(database, draft, SyncOptions{Timeout: time.Second}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.PendingStatus == nil || *updated.PendingStatus != db.StatusQueued {
+		t.Fatalf("draft cleanup lost queued intent: pending=%v", updated.PendingStatus)
+	}
+	if _, err := SyncAndReconcile(database, updated, ReconcileOptions{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != db.StatusQueued || updated.PendingStatus != nil {
+		t.Fatalf("deferred activation did not resolve: status=%s pending=%v", updated.Status, updated.PendingStatus)
+	}
+}
+
 func TestApplyPauseToRemote_CreatesMarkerFile(t *testing.T) {
 	database := db.SetupTestDB(t)
 
