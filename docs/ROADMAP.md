@@ -2,6 +2,34 @@
 
 Planned and in-progress work. Completed work lives in the commit log, not here.
 
+## Consultation: inventory-runner warm-up admission
+
+`Runner.tryStartNextJob` refuses every start while any running job is inside
+its CPU warm-up interval (`internal/runner/runner.go`). The default interval
+is 120 seconds (`internal/runner/cpu.go`). This serializes starts even when
+the next job fits the current CPU reservations.
+
+Consult before changing this scheduling policy: should reservation-fitting
+jobs start during warm-up while admission based on measured load waits for
+samples? The tradeoff is higher startup throughput versus overlapping
+unmeasured startup bursts. Preserve benchmark isolation, memory admission,
+and explicit CPU reservations; verify those boundaries with a bounded
+multi-job run before deploying a change.
+
+## Consultation: Studio verification environment
+
+The 2026-10-05 bug-fix verification reached `go vet` but `just check` stopped
+at the Allium version gate: the repository requires 3.5.3 and Studio provides
+3.6.1. Choose an isolated pinned toolchain or review a repository version
+upgrade; changing the shared installation can affect other projects.
+
+A separate full Go run also failed in unchanged packages. Investigate the
+runner's SIGTERM, setup, PEP 723, and torch-preflight fixtures, SkyPilot's
+writer-error termination deadline, and Vast.ai's self-destruct shell tests.
+The Vast.ai fixtures reached the real API and received HTTP 404 authorization
+errors. Establish shell/PATH isolation before treating these as product
+regressions or weakening their assertions.
+
 ## Edge submission
 
 The protocol core, key management, diagnostics, hub view, job submission, and
