@@ -274,6 +274,9 @@ func runArtifactSync(cmd *cobra.Command, args []string) error {
 		}
 		if job.IsLaunchJob() {
 			result, syncErr := syncCloudJobArtifactsFunc(database, r2Client, job)
+			if syncErr != nil && result.Added > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: partially synced %d artifacts from R2%s (skipped %d)\n", ids.FormatJobID(jobID), result.Added, syncDestinationNote(jobID, result.Added), result.Skipped)
+			}
 			if syncErr != nil {
 				if errors.Is(syncErr, artifacts.ErrManifestMissing) {
 					// No manifest in R2; try convention-based output sync
@@ -297,6 +300,11 @@ func runArtifactSync(cmd *cobra.Command, args []string) error {
 			result, syncErr := syncCloudJobArtifactsFunc(database, r2Client, job)
 			if syncErr == nil {
 				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: synced %d artifacts from R2%s (skipped %d)\n", ids.FormatJobID(jobID), result.Added, syncDestinationNote(jobID, result.Added), result.Skipped)
+				continue
+			}
+			if errors.Is(syncErr, errCloudArtifactSyncIncomplete) {
+				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: partially synced %d artifacts from R2%s (skipped %d)\n", ids.FormatJobID(jobID), result.Added, syncDestinationNote(jobID, result.Added), result.Skipped)
+				errorsList = append(errorsList, fmt.Sprintf("job %s: %v", ids.FormatJobID(jobID), syncErr))
 				continue
 			}
 			if !errors.Is(syncErr, artifacts.ErrManifestMissing) {
@@ -391,7 +399,10 @@ func runArtifactSyncOutstanding(cmd *cobra.Command, database *sql.DB) error {
 		}
 		if jobUsesAttemptScopedSource(job) && r2Client != nil {
 			cloudResult, syncErr := syncCloudJobArtifacts(database, r2Client, job)
-			if syncErr == nil {
+			if syncErr == nil || errors.Is(syncErr, errCloudArtifactSyncIncomplete) {
+				if syncErr != nil {
+					fmt.Fprintf(os.Stderr, "Warning: failed to sync R2 artifacts for job %s: %v\n", ids.FormatJobID(job.ID), syncErr)
+				}
 				if cloudResult.Added > 0 {
 					syncedJobs++
 					totalAdded += cloudResult.Added
@@ -3418,6 +3429,8 @@ func syncArtifactsForJob(database *sql.DB, job *db.Job, r2Client *r2.Client, tim
 	if jobUsesAttemptScopedSource(job) && r2Client != nil {
 		if _, r2Err := syncCloudJobArtifactsFunc(database, r2Client, job); r2Err == nil {
 			return nil
+		} else if errors.Is(r2Err, errCloudArtifactSyncIncomplete) {
+			return r2Err
 		} else if !errors.Is(r2Err, artifacts.ErrManifestMissing) {
 			syncOutputWarnf("warning: job %s: R2 artifact sync failed (%v); trying the host runtime directory\n",
 				ids.FormatJobID(job.ID), r2Err)
@@ -3471,6 +3484,11 @@ func hasFilesystemOutputDeclarations(job *db.Job) bool {
 func syncCloudJobArtifacts(database *sql.DB, r2Client *r2.Client, job *db.Job) (artifacts.SyncResult, error) {
 	return syncCloudJobArtifactsWithStore(database, r2Client, job)
 }
+
+// A declared payload whose availability or transfer failed is not confirmed
+// absent. Keep partial progress, but do not turn that failure into success or
+// fall back to a different source after selecting an attempt's manifest.
+var errCloudArtifactSyncIncomplete = errors.New("cloud artifact sync incomplete")
 
 type cloudArtifactObjectStore interface {
 	GetObject(context.Context, string) ([]byte, error)
@@ -3536,6 +3554,7 @@ func syncCloudJobArtifactsWithStore(database *sql.DB, store cloudArtifactObjectS
 	outputsPrefix := r2keys.JobAttemptOutputsPrefix(job.ID, runID)
 	result := artifacts.SyncResult{}
 	var failures []string
+	var transferFailures []error
 	for _, spec := range manifest.Artifacts {
 		if strings.TrimSpace(spec.Path) == "" {
 			result.Skipped++
@@ -3582,6 +3601,9 @@ func syncCloudJobArtifactsWithStore(database *sql.DB, store cloudArtifactObjectS
 			// either, and `artifact get` can still fetch them one by one —
 			// so the sync was refusing to do what the user could do by hand.
 			failures = append(failures, fmt.Sprintf("%s: %v", spec.Path, err))
+			if !errors.Is(err, r2resolve.ErrArtifactMissing) {
+				transferFailures = append(transferFailures, fmt.Errorf("%s: %w", spec.Path, err))
+			}
 			result.Skipped++
 			continue
 		}
@@ -3602,8 +3624,17 @@ func syncCloudJobArtifactsWithStore(database *sql.DB, store cloudArtifactObjectS
 		result.Added++
 	}
 	if len(failures) > 0 {
-		// Only a total failure is an error. Anything else is a partial sync,
-		// which is more useful than none and is reported rather than hidden.
+		// Confirmed-missing declarations retain best-effort partial sync.
+		// Unknown availability and failed transfers must remain errors.
+		if len(transferFailures) > 0 {
+			syncOutputWarnf("warning: job %s: %d of %d declared artifacts could not be downloaded "+
+				"and were skipped; the rest were synced: %s\n",
+				ids.FormatJobID(job.ID), len(failures), len(manifest.Artifacts),
+				strings.Join(failures, "; "))
+			return result, fmt.Errorf("%w for job %s: synced %d, skipped %d: %w",
+				errCloudArtifactSyncIncomplete, ids.FormatJobID(job.ID), result.Added, result.Skipped,
+				errors.Join(transferFailures...))
+		}
 		if result.Added == 0 {
 			return result, fmt.Errorf("no artifacts could be downloaded for job %s: %s",
 				ids.FormatJobID(job.ID), strings.Join(failures, "; "))

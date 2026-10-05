@@ -168,6 +168,25 @@ and scp's each entry into the cache; if the manifest is missing it falls
 back to convention-output rsync; for launch jobs it downloads the R2
 manifest and files instead.
 
+Cloud manifest sync attempts every declaration, even after one fails. It has
+no download size cap or timestamp filter: the manifest selects the run and
+the declaration selects its payload. Confirmed-missing declarations are
+reported in the skipped count and a per-path warning; other available
+declarations are still downloaded. If every declaration is missing, sync
+fails.
+
+A failed lookup or transfer leaves availability unknown. Explicit
+`weft artifact sync <job>` returns an error for these failures, names the
+affected paths and causes, and reports any partial progress. Successfully
+downloaded siblings remain in the cache. Once an attempt's manifest has
+selected its payloads, these failures do not trigger a host or older-attempt
+fallback. The outstanding-artifact sweep remains best-effort: it warns,
+accounts for downloaded siblings, and continues to other jobs.
+
+Keep stderr when diagnosing skipped artifacts. A summary such as
+`synced 1 artifacts (skipped 9)` does not explain which declarations were
+absent or which transfers failed.
+
 ### Run-ID resolution
 
 Artifacts in R2 are keyed by run (attempt). The authoritative resolution

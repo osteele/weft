@@ -143,6 +143,8 @@ type fakeCloudArtifactStore struct {
 	objectExistsOverride map[string]bool
 	objectSizeErr        map[string]error // ObjectSize (HEAD) fails for these keys
 	listErr              error            // when set, ListObjects returns this for every prefix
+	listErrByPrefix      map[string]error
+	readerErr            map[string]error
 	// listDelay stalls ListObjects for the given prefix, so a test can fix
 	// the order in which concurrent listings return.
 	listDelay map[string]time.Duration
@@ -178,6 +180,9 @@ func (s *fakeCloudArtifactStore) ObjectSize(ctx context.Context, key string) (in
 }
 
 func (s *fakeCloudArtifactStore) GetObjectReader(_ context.Context, key string) (io.ReadCloser, error) {
+	if err := s.readerErr[key]; err != nil {
+		return nil, err
+	}
 	data, ok := s.objects[key]
 	if !ok {
 		return nil, &types.NoSuchKey{}
@@ -191,6 +196,9 @@ func (s *fakeCloudArtifactStore) ListObjects(_ context.Context, prefix string) (
 	}
 	if s.listErr != nil {
 		return nil, s.listErr
+	}
+	if err := s.listErrByPrefix[prefix]; err != nil {
+		return nil, err
 	}
 	var objects []r2.ObjectInfo
 	for key, data := range s.objects {
@@ -1035,6 +1043,163 @@ func TestSyncCloudJobArtifactsWithStore_DirectoryArtifact(t *testing.T) {
 	}
 	if entries[0].SHA256 != "" {
 		t.Fatalf("directory artifact sha = %q, want empty", entries[0].SHA256)
+	}
+}
+
+func TestSyncCloudJobArtifacts_PartialFailureFidelity(t *testing.T) {
+	for _, failure := range []string{"none", "absent", "list", "download"} {
+		t.Run(failure, func(t *testing.T) {
+			database, job := setupLaunchArtifactJobWithDB(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_DATA_HOME", t.TempDir())
+			staleRun := *job.LatestRunID
+			runID, err := db.CreateAttempt(database, job.ID, "", nil, db.StatusRunning)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err = db.GetJobByID(database, job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const rel = "output/exp520-rerun/rep10.json"
+			prefix := r2keys.JobAttemptOutputsPrefix(job.ID, runID)
+			// Larger than ordinary auto-sync thresholds, with the same name
+			// prefix as an incremental output. Explicit sync must fetch it.
+			payload := bytes.Repeat([]byte("x"), 28668318)
+			store := &fakeCloudArtifactStore{
+				objects: map[string][]byte{
+					r2keys.JobAttemptArtifactManifest(job.ID, runID): []byte(`{"artifacts":[{"path":"output/missing/"},{"path":"output/exp520-rerun/rep10.json"},{"path":"output/exp520-rerun/rep10.json.partial"},{"path":"output/exp520-rerun/rep10.vllm_server.log"}]}`),
+					prefix + rel:              payload,
+					prefix + rel + ".partial": []byte("partial"),
+					prefix + "output/exp520-rerun/rep10.vllm_server.log":      []byte("log"),
+					r2keys.JobAttemptOutputsPrefix(job.ID, staleRun) + rel:    []byte("stale attempt"),
+					r2keys.JobAttemptArtifactFilesPrefix(job.ID, runID) + rel: []byte("legacy fallback"),
+				},
+			}
+			probeErr := errors.New("R2 unavailable")
+			switch failure {
+			case "absent":
+				delete(store.objects, prefix+rel)
+				delete(store.objects, r2keys.JobAttemptArtifactFilesPrefix(job.ID, runID)+rel)
+			case "list":
+				store.listErrByPrefix = map[string]error{prefix + rel: probeErr}
+			case "download":
+				store.readerErr = map[string]error{prefix + rel: probeErr}
+			}
+			prevWarn := syncOutputWarnf
+			var warnings strings.Builder
+			syncOutputWarnf = func(format string, args ...any) { fmt.Fprintf(&warnings, format, args...) }
+			t.Cleanup(func() { syncOutputWarnf = prevWarn })
+
+			result, syncErr := syncCloudJobArtifactsWithStore(database, store, job)
+			unknown := failure == "list" || failure == "download"
+			if unknown {
+				if !errors.Is(syncErr, errCloudArtifactSyncIncomplete) || !errors.Is(syncErr, probeErr) {
+					t.Fatalf("error = %v, want incomplete sync retaining transfer cause", syncErr)
+				}
+				if !strings.Contains(syncErr.Error(), rel) || !strings.Contains(warnings.String(), rel) {
+					t.Fatalf("failed path missing from error/warning: %v; %s", syncErr, warnings.String())
+				}
+			} else if syncErr != nil {
+				t.Fatalf("confirmed absence must retain partial success: %v", syncErr)
+			}
+			wantAdded := 2
+			if failure == "none" {
+				wantAdded = 3
+			}
+			if result.Added != wantAdded || result.Skipped != 4-wantAdded {
+				t.Fatalf("result = %+v, want %d added, %d skipped", result, wantAdded, 4-wantAdded)
+			}
+			root, err := artifacts.LocalArtifactsDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(root, artifacts.LocalStoredPath(job.ID, rel))
+			got, readErr := os.ReadFile(target)
+			if failure == "none" {
+				if readErr != nil || !bytes.Equal(got, payload) {
+					t.Fatalf("final output = %d bytes, %v; want current attempt's full payload", len(got), readErr)
+				}
+			} else if !os.IsNotExist(readErr) {
+				t.Fatalf("failed current output must not use stale/legacy fallback: got %d bytes, %v", len(got), readErr)
+			}
+			rows, err := db.ListArtifactsByRun(database, runID)
+			if err != nil || len(rows) != wantAdded {
+				t.Fatalf("current run rows = %+v, %v", rows, err)
+			}
+			// Successful siblings after the failed entry are downloaded and
+			// registered, not lost when the caller receives the partial error.
+			for _, suffix := range []string{".partial", ".vllm_server.log"} {
+				sibling := strings.TrimSuffix(rel, ".json") + suffix
+				if suffix == ".partial" {
+					sibling = rel + suffix
+				}
+				if _, err := os.Stat(filepath.Join(root, artifacts.LocalStoredPath(job.ID, sibling))); err != nil {
+					t.Fatalf("missing successfully synced sibling %s: %v", sibling, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRunArtifactSync_ReportsPartialTransferFailure(t *testing.T) {
+	_, job := setupLaunchArtifactJobWithDB(t)
+	t.Setenv("HOME", t.TempDir())
+	prevCloud := syncCloudJobArtifactsFunc
+	prevOutputs := syncJobOutputsFunc
+	t.Cleanup(func() {
+		syncCloudJobArtifactsFunc = prevCloud
+		syncJobOutputsFunc = prevOutputs
+	})
+	syncCloudJobArtifactsFunc = func(*sql.DB, *r2.Client, *db.Job) (artifacts.SyncResult, error) {
+		return artifacts.SyncResult{Added: 1, Skipped: 9}, fmt.Errorf("%w: output/result.json: R2 unavailable", errCloudArtifactSyncIncomplete)
+	}
+	syncJobOutputsFunc = func(*sql.DB, *db.Job) (artifacts.SyncResult, error) {
+		t.Fatal("failed transfer must not trigger a fallback")
+		return artifacts.SyncResult{}, nil
+	}
+	var out bytes.Buffer
+	c := &cobra.Command{}
+	c.SetOut(&out)
+	err := runArtifactSync(c, []string{ids.FormatJobID(job.ID)})
+	if err == nil || !strings.Contains(err.Error(), "output/result.json: R2 unavailable") {
+		t.Fatalf("error = %v, want failed path and transfer cause", err)
+	}
+	if !strings.Contains(out.String(), "partially synced 1 artifacts") || !strings.Contains(out.String(), "(skipped 9)") {
+		t.Fatalf("stdout = %q, want partial progress, not unconditional success", out.String())
+	}
+}
+
+func TestSyncArtifactsForPinnedJob_DoesNotReplaceFailedCloudPayload(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", "~/code/project", "echo hi", "pinned inventory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobMetadata(database, jobID, &db.JobMetadata{
+		Source: &db.JobSourceMetadata{Pin: &db.JobSourcePinMetadata{Hash: "manifest-a"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevCloud := syncCloudJobArtifactsFunc
+	prevLocal := syncLocalJobArtifacts
+	t.Cleanup(func() {
+		syncCloudJobArtifactsFunc = prevCloud
+		syncLocalJobArtifacts = prevLocal
+	})
+	syncCloudJobArtifactsFunc = func(*sql.DB, *r2.Client, *db.Job) (artifacts.SyncResult, error) {
+		return artifacts.SyncResult{Added: 1, Skipped: 1}, errCloudArtifactSyncIncomplete
+	}
+	syncLocalJobArtifacts = func(*sql.DB, *db.Job, time.Duration) (artifacts.SyncResult, error) {
+		t.Fatal("host fallback must not replace a failed attempt-scoped cloud payload")
+		return artifacts.SyncResult{}, nil
+	}
+	if err := syncArtifactsForJob(database, job, &r2.Client{}, time.Second); !errors.Is(err, errCloudArtifactSyncIncomplete) {
+		t.Fatalf("error = %v, want incomplete cloud sync", err)
 	}
 }
 
