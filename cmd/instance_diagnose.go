@@ -189,7 +189,7 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 	}
 
 	onStartVerification := cloud.OnStartVerificationUnknown
-	if shouldVerifyOnStartScript(inst, bootstrapStage, probeConfirmedAbsent, time.Now()) {
+	if shouldVerifyOnStartScript(inst, bootstrapStage, onStartStage, probeConfirmedAbsent, time.Now()) {
 		onStartVerification = verifyOnStartScriptInContainer(inst)
 	}
 
@@ -226,11 +226,11 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 // be alive to answer, the provider's bootstrap must arrive as an OnStart
 // script at all, and the grace period must have passed so a provider that
 // writes the script after starting sshd is not read as one that never wrote
-// it. The bootstrap-stage gate is this path's own: formatBootstrapSection
-// consults the verdict only when no stage marker landed, so an SSH round trip
-// taken with a stage in hand is discarded.
-func shouldVerifyOnStartScript(inst *db.Launch, bootstrapStage string, probeConfirmedAbsent bool, now time.Time) bool {
-	if !probeConfirmedAbsent || bootstrapStage != "" || inst.IsTerminal() {
+// it. The stage gates are this path's own: formatBootstrapSection consults
+// the verdict only when neither startup stage was observed, so an SSH round
+// trip taken with either stage in hand would be discarded.
+func shouldVerifyOnStartScript(inst *db.Launch, bootstrapStage, onStartStage string, probeConfirmedAbsent bool, now time.Time) bool {
+	if !probeConfirmedAbsent || bootstrapStage != "" || onStartStage != "" || inst.IsTerminal() {
 		return false
 	}
 	if !cloud.ProviderSupportsOnStartVerification(cloud.Provider(inst.Provider)) {
@@ -379,17 +379,9 @@ func formatGPUMetrics(t *db.JobPhaseTimings) string {
 	return strings.Join(parts, ", ")
 }
 
-// formatBootstrapSection renders the bootstrap-stage block. The OnStart
-// probe, OnStart stage, and bootstrap stage together disambiguate failure
-// modes:
-//   - bootstrap stage set         → bootstrap.sh ran and reached `stage`
-//   - probe, onstart-stage, none  → OnStart's chain died at `onstart-stage`
-//     (e.g. apt-installing, rclone-installing) — surfaces which install step failed
-//   - probe, no stages            → OnStart ran but never wrote a stage marker
-//   - no probe, no stages         → ambiguous on R2 evidence alone, so the
-//     in-container verification resolves it where it could be taken: script
-//     absent means the provider never installed it, script present means the
-//     container ran it and could not reach R2. Unknown keeps the hedge.
+// formatBootstrapSection renders observed startup progress. Missing markers
+// do not establish whether a step ran or failed: publishing progress can fail
+// independently. Container inspection establishes script presence, not execution.
 //
 // See docs/guides/cloud-instance-debugging.md.
 func formatBootstrapSection(report *instanceDiagnoseReport) string {
@@ -407,24 +399,26 @@ func formatBootstrapSection(report *instanceDiagnoseReport) string {
 	if report.Instance.LaunchedAt == nil {
 		return ""
 	}
-	if probe != "" {
+	if probe != "" || onstartStage != "" {
 		out := "\nBootstrap:\n" +
-			"  Last stage:    (none — bootstrap.sh did not write a marker)\n" +
-			fmt.Sprintf("  OnStart probe: %s (OnStart ran; rclone setup or bootstrap.sh download failed)\n", probe)
+			"  Last stage:    (bootstrap progress not observed; failing step unknown)\n"
+		if probe != "" {
+			out += fmt.Sprintf("  OnStart probe: %s (OnStart ran)\n", probe)
+		}
 		if onstartStage != "" {
-			out += fmt.Sprintf("  OnStart stage: %s (last successful step before chain died)\n", onstartStage)
+			out += fmt.Sprintf("  OnStart stage: %s (last observed step; OnStart ran)\n", onstartStage)
 		}
 		return out
 	}
 	out := "\nBootstrap:\n" +
-		"  Last stage:    (no marker on R2 — bootstrap.sh likely never ran)\n"
+		"  Last stage:    (bootstrap progress not observed; failing step unknown)\n"
 	switch report.OnStartScriptVerification {
 	case cloud.OnStartConfirmedMissing:
-		out += "  OnStart probe: (none — the provider never installed the OnStart script; verified in container)\n"
+		out += "  OnStart probe: (not observed; script absent when the container was inspected)\n"
 	case cloud.OnStartConfirmedInstalled:
-		out += "  OnStart probe: (none — script IS installed in the container, so it ran and could not reach R2)\n"
+		out += "  OnStart probe: (not observed; script installed in the container, execution unconfirmed)\n"
 	default:
-		out += "  OnStart probe: (none — container probably never executed OnStart, or had no outbound network)\n"
+		out += "  OnStart probe: (not observed; execution and marker publication unconfirmed)\n"
 	}
 	return out
 }

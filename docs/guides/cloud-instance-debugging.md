@@ -85,6 +85,13 @@ job later ran elsewhere. A job-wide legacy marker is shown only when its embedde
 job and attempt IDs establish that attribution. No upload-failure line means no
 matching marker was retrieved; it does not establish upload success.
 
+Startup markers report observed progress. An OnStart probe or stage establishes
+that OnStart ran, but a missing bootstrap marker leaves the failing step unknown:
+the script may have run without publishing progress. The last observed stage
+does not establish where execution stopped. Container inspection establishes
+whether the script is present, not whether it executed. Historical termination
+reasons remain the reasons recorded when the instance was stopped.
+
 A completion belongs to one attempt, not every execution of its job. Backfilling
 an older completion preserves newer attempts' status, exit code, and timestamps.
 A completed attempt with an unknown start time remains completed and eligible
@@ -419,36 +426,31 @@ rclone configuration problems.
 **Action:** Check if the agent binary was stale (`just build` rebuilds
 agents). Check R2 for bootstrap script artifacts.
 
-### OnStart died before bootstrap.sh ran (`infra_failure`, no R2 markers)
+### Startup progress not observed (`infra_failure`, no bootstrap marker)
 
-Symptom: launch hits `empty_status_timeout` after 25 minutes; R2 has only
-`instance/<id>/agent-version` (written when the instance is created)
-and **no** `bootstrap/<id>/stage` marker. The agent never wrote anything.
+An instance can reach a startup deadline without a `bootstrap/<id>/stage`
+marker. The OnStart chain may have failed during prerequisite installation,
+configuration, or bootstrap retrieval. The bootstrap may also have executed
+without successfully publishing its progress. Missing markers alone do not
+distinguish these cases.
 
-This means Vast's `--onstart-cmd` chain failed before reaching
-`bash /tmp/bootstrap.sh`. The chain installs apt packages and downloads
-uv + rclone via `curl`. Any one of those failing — DNS hiccup on
-`archive.ubuntu.com`, `astral.sh`, or `rclone.org`, or a transient apt
-mirror outage — used to abort the chain via `set -e`. Vast then destroyed
-the rental and weft only noticed at the watchdog.
-
-Mitigation in `internal/cloud/types.go:DefaultOnStartCmd`: each install
-step is now skipped when the binary is already on `PATH`, and otherwise
-retried up to three times with backoff. Pre-baked images
-(`deploy/cloud-base.Dockerfile`) make every step a no-op once published.
-Hard requirement: `rclone` must end up installed; if all retries fail
-the command exits non-zero and the rental is reaped immediately rather
-than wedging.
+OnStart skips installed prerequisites and retries installation failures.
+Bootstrap retrieval and progress uploads have bounded attempts. These bounds
+limit individual waits; they do not guarantee that progress reaches R2.
+Inspect `weft diagnose instance <id>` for the last observed OnStart and
+bootstrap markers, then collect container output while the instance still
+exists.
 
 To diagnose a future occurrence:
 
 ```bash
-# Was bootstrap.sh reached at all?
+# Read the last published bootstrap progress.
 rclone cat <r2-remote>:weft-results/bootstrap/<id>/stage
 
-# Empty/missing → OnStart failed before downloading bootstrap.sh.
-# Anything else → bootstrap.sh started; the value names the last stage
-# completed (e.g. agent_installed, sources_extracted, deps_installing).
+# Missing marker: bootstrap execution and the failing step remain unknown.
+# Fetch error: marker availability is unknown.
+# A stage value establishes observed progress (e.g. agent_installed,
+# sources_extracted, deps_installing), not where execution stopped.
 ```
 
 ### First worker registration stalled
