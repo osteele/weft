@@ -114,6 +114,12 @@ self-destruct (upload-stall breaker writes the failure marker first, then
 destroys). `weft instance diagnose` reconstructs the timeline; `weft cost
 instances` attributes spend.
 
+The reconciler and instance watcher share `executeReconcileAction`. Before a
+terminal action closes or resets job attempts, it ingests per-job R2 completion
+records and, for completed instances, credits the completion manifest. This
+preserves successful jobs when instance teardown arrives before routine status
+sync. Result verification runs after the terminal transition.
+
 ## File map
 
 | Package | Role |

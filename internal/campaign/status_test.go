@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1255,5 +1257,83 @@ func TestWatchInstance_TransitionsQueuedJobToRunningFromR2Phase(t *testing.T) {
 	}
 	if job.Status != db.StatusRunning {
 		t.Fatalf("status after R2 phase = %q, want %q", job.Status, db.StatusRunning)
+	}
+}
+
+func TestWatchInstanceCreditsDurableCompletionBeforeTeardown(t *testing.T) {
+	database := db.SetupTestDB(t)
+	instanceID, err := db.CreateLaunch(database, &db.Launch{
+		Status: db.LaunchStatusRunning, Provider: string(cloud.ProviderVastai),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetLaunchProviderID(database, instanceID, "completed-watch"); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := db.RecordQueuedWithGPU(database, "", t.TempDir(), "echo done", "watch completion", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateStatusAndLastSynced(database, jobID, db.StatusRunning); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job == nil || job.LatestRunID == nil {
+		t.Fatalf("running job: %+v, %v", job, err)
+	}
+	runID := *job.LatestRunID
+	now := time.Now()
+	if err := db.UpdateLaunchTerminationIntent(database, instanceID, &instanceintent.Marker{
+		TerminalStatus: db.LaunchStatusCompleted, TerminationReason: db.TerminationReasonCompleted,
+		RequestedAtUnix: now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("list-type") == "2" {
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated></ListBucketResult>`)
+			return
+		}
+		if strings.TrimPrefix(r.URL.Path, "/test/") == r2keys.JobAttemptComplete(jobID, runID) {
+			w.Header().Set("Last-Modified", now.UTC().Format(http.TimeFormat))
+			fmt.Fprint(w, "0")
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	r2c, err := r2.New(r2.Config{Endpoint: server.URL, Bucket: "test", AccessKeyID: "test", SecretAccessKey: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		ShowInstanceFunc: func(id string) (*cloud.Instance, error) {
+			return &cloud.Instance{ProviderID: id, Status: cloud.ProviderStatusRunning}, nil
+		},
+		DestroyInstanceFunc: func(string) error { return nil },
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for range WatchInstance(ctx, client, database, instanceID, time.Millisecond, time.Millisecond, r2c) {
+	}
+	job, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != db.StatusCompleted || job.ExitCode == nil || *job.ExitCode != 0 {
+		t.Fatalf("durably completed job was lost during watch teardown: status=%s exit=%v", job.Status, job.ExitCode)
+	}
+	launch, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if launch.Status != db.LaunchStatusCompleted {
+		t.Fatalf("launch status=%s, want completed", launch.Status)
 	}
 }

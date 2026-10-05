@@ -637,7 +637,7 @@ func WatchInstance(ctx context.Context, client cloud.Client, database *sql.DB, c
 			var stallMessage string
 			if action.Kind != ActionNone && action.Kind != ActionDisplayOnly {
 				slog.Info("watch action triggered", "component", "watch", "instance", cloudInstanceID, "action", action.Kind, "message", action.StallMessage)
-				ExecuteAction(database, client, ci, action)
+				executeReconcileAction(database, client, r2c, ci, action)
 				// Refresh state after action
 				ci, _ = db.GetLaunch(database, cloudInstanceID)
 				if ci == nil {

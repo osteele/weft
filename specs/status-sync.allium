@@ -1552,6 +1552,12 @@ rule ReconcilePass {
         ensures: CloudSyncRequested(instance)
         ensures: InstanceReconciled(instance)
 
+    -- WatchInstance uses the same executeReconcileAction lifecycle as this
+    -- pass. Before any terminal action closes or resets attempts, ingest
+    -- durable per-job completions; for completed instances also credit the
+    -- completion manifest. Watching must not requeue successfully published
+    -- work merely because the routine status sync has not reached it yet.
+
     -- Reset jobs stranded on dead cloud instances
     ensures: OrphanedCloudJobsReset()
 
