@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -56,6 +57,68 @@ type instanceDiagnoseReport struct {
 	// missing entries either had a successful upload or no marker (e.g.
 	// agent never reached the upload step).
 	UploadFailures map[int64]r2upload.FailureMarker
+	// StartupTrace is the read of the winning create attempt's
+	// weft-startup-trace/v1 object. Status "" means no lookup was attempted
+	// (R2 unconfigured).
+	StartupTrace startupTraceDiagnosis
+}
+
+// startupTraceDiagnosis is the diagnose command's read of the per-attempt
+// startup trace: what was found, or an explicit reason it cannot be shown.
+type startupTraceDiagnosis struct {
+	Status string // "ok" | "absent" | "unavailable" | "invalid" | "mismatch"
+	Detail string
+	Key    string
+	Trace  *cloud.StartupTrace
+}
+
+// fetchInstanceStartupTrace retrieves the winning create attempt's startup
+// trace through its pointer object and validates it against the launch.
+// Lookup failures and missing pointers leave trace presence unknown. Only a
+// confirmed 404 for the selected trace object establishes its absence.
+func fetchInstanceStartupTrace(r2Client *r2.Client, inst *db.Launch) startupTraceDiagnosis {
+	get := func(key string, limit int64) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		body, err := r2Client.GetObjectReader(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		defer body.Close()
+		return io.ReadAll(io.LimitReader(body, limit+1))
+	}
+	pointerKey := r2keys.InstanceStartupTracePointer(inst.ID)
+	pointer, err := get(pointerKey, 1024)
+	switch {
+	case r2.IsNotFound(err):
+		return startupTraceDiagnosis{Status: "unavailable", Detail: "trace pointer confirmed absent; retained attempt trace presence unknown", Key: pointerKey}
+	case err != nil:
+		return startupTraceDiagnosis{Status: "unavailable", Detail: fmt.Sprintf("trace pointer lookup failed (%v); trace presence unknown", err), Key: pointerKey}
+	}
+	traceKey := strings.TrimSpace(string(pointer))
+	prefix := fmt.Sprintf("instance/%d/startup-trace-", inst.ID)
+	traceID := strings.TrimSuffix(strings.TrimPrefix(traceKey, prefix), ".jsonl")
+	if len(traceID) == 0 || len(traceID) > 128 || traceKey != r2keys.InstanceStartupTrace(inst.ID, traceID) || strings.ContainsAny(traceID, "/?\\") {
+		return startupTraceDiagnosis{Status: "invalid", Detail: "trace pointer does not name an attempt on this launch", Key: pointerKey}
+	}
+	data, err := get(traceKey, cloud.StartupTraceMaxBytes)
+	switch {
+	case r2.IsNotFound(err):
+		return startupTraceDiagnosis{Status: "absent", Detail: "no retained trace (pointer target confirmed absent)", Key: traceKey}
+	case err != nil:
+		return startupTraceDiagnosis{Status: "unavailable", Detail: fmt.Sprintf("trace fetch failed (%v); trace presence unknown", err), Key: traceKey}
+	}
+	trace, err := cloud.ParseStartupTrace(data)
+	if err != nil {
+		return startupTraceDiagnosis{Status: "invalid", Detail: err.Error(), Key: traceKey}
+	}
+	if err := cloud.ValidateStartupTraceIdentity(trace, inst.ID, inst.Provider, inst.EffectiveProviderID()); err != nil {
+		return startupTraceDiagnosis{Status: "mismatch", Detail: err.Error(), Key: traceKey, Trace: trace}
+	}
+	if trace.Header.TraceID != traceID {
+		return startupTraceDiagnosis{Status: "mismatch", Detail: "trace ID does not match its pointer destination", Key: traceKey}
+	}
+	return startupTraceDiagnosis{Status: "ok", Key: traceKey, Trace: trace}
 }
 
 // timelineEntry is a single event in the chronological timeline.
@@ -162,6 +225,7 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 	// the container for the observer's own failure.
 	probeConfirmedAbsent := false
 	uploadFailures := map[int64]r2upload.FailureMarker{}
+	startupTrace := startupTraceDiagnosis{Status: "unavailable", Detail: "R2 configuration unavailable; startup trace presence unknown"}
 	if r2Client, err := newR2ClientFromConfig(); err == nil && r2Client != nil {
 		fetch := func(key string) (string, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -186,6 +250,8 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 		if err != nil {
 			return fmt.Errorf("get instance upload failures: %w", err)
 		}
+
+		startupTrace = fetchInstanceStartupTrace(r2Client, inst)
 	}
 
 	onStartVerification := cloud.OnStartVerificationUnknown
@@ -212,6 +278,7 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 		Diagnosis:                 diagnosis,
 		Timeline:                  timeline,
 		UploadFailures:            uploadFailures,
+		StartupTrace:              startupTrace,
 	}
 
 	fmt.Print(formatInstanceDiagnoseReport(report))
@@ -423,6 +490,50 @@ func formatBootstrapSection(report *instanceDiagnoseReport) string {
 	return out
 }
 
+// formatStartupTraceSection renders the winning create attempt's startup
+// trace with its provenance. Every non-ok status is an explicit diagnostic;
+// absence is stated only when the selected trace object is confirmed missing.
+func formatStartupTraceSection(report *instanceDiagnoseReport) string {
+	st := report.StartupTrace
+	if st.Status == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\nStartup Trace:\n")
+	if st.Key != "" {
+		fmt.Fprintf(&b, "  Source:   r2:%s\n", st.Key)
+	}
+	if st.Status != "ok" {
+		fmt.Fprintf(&b, "  %s\n", st.Detail)
+		return b.String()
+	}
+	header := st.Trace.Header
+	fmt.Fprintf(&b, "  Trace ID: %s\n", header.TraceID)
+	fmt.Fprintf(&b, "  Identity: launch %d, %s instance %s\n", header.LaunchID, header.Provider, header.InstanceID)
+	for _, e := range st.Trace.Events {
+		parts := []string{e.Step, e.State}
+		if e.Retry != nil {
+			parts = append(parts, fmt.Sprintf("retry=%d", *e.Retry))
+		}
+		if e.ElapsedS != nil {
+			parts = append(parts, fmt.Sprintf("elapsed=%ds", *e.ElapsedS))
+		}
+		if e.ExitCode != nil {
+			parts = append(parts, fmt.Sprintf("exit=%d", *e.ExitCode))
+		}
+		if e.Failure != "" {
+			parts = append(parts, "failure="+e.Failure)
+		}
+		if e.StderrOmitted {
+			parts = append(parts, "stderr_omitted")
+		}
+		fmt.Fprintf(&b, "  %s %s\n", e.Timestamp.UTC().Format(time.RFC3339), strings.Join(parts, " "))
+	}
+	b.WriteString("  Limits:   header plus the 128 most recent events; a start with no end means\n")
+	b.WriteString("            completion unobserved, not proof of a hang; raw stderr is never retained.\n")
+	return b.String()
+}
+
 func formatInstanceDiagnoseReport(report *instanceDiagnoseReport) string {
 	var b strings.Builder
 	inst := report.Instance
@@ -465,6 +576,7 @@ func formatInstanceDiagnoseReport(report *instanceDiagnoseReport) string {
 	}
 
 	b.WriteString(formatBootstrapSection(report))
+	b.WriteString(formatStartupTraceSection(report))
 
 	// Section 2: Root cause
 	b.WriteString("\n")

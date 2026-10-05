@@ -1506,6 +1506,11 @@ func launchCampaignWithStager(
 					}
 					if donorCfg != nil {
 						donorCreateOpts.Label = launchProviderLabel(donorInstanceID)
+						// Donor launches skip prepareStartup, so the trace
+						// target is allocated here; the generated OnStart and
+						// bootstrap already carry the checkpoints.
+						donorTrace := allocateStartupTrace(context.Background(), donorAssets.Client, donorInstanceID, donorCfg.Offer.Provider)
+						donorTrace.injectEnv(&donorCreateOpts)
 						if onEvent != nil {
 							onEvent(LaunchEvent{
 								Kind:  LaunchEventCampaignStatus,
@@ -1521,6 +1526,7 @@ func launchCampaignWithStager(
 						} else {
 							donorProviderID = inst.ProviderID
 							_ = db.SetLaunchProviderID(database, donorInstanceID, donorProviderID)
+							publishStartupTracePointer(context.Background(), donorAssets.Client, donorInstanceID, donorTrace)
 							_ = db.UpdateLaunchStatus(database, donorInstanceID, db.LaunchStatusRunning)
 							if donorCfg.Offer.DataCenter != "" {
 								_ = db.SetLaunchDataCenter(database, donorInstanceID, donorCfg.Offer.DataCenter)
@@ -2778,6 +2784,11 @@ func LaunchInstance(
 	if opts.GracePeriodSeconds > 0 {
 		_ = db.SetLaunchGracePeriod(database, instanceID, opts.GracePeriodSeconds)
 	}
+	// attemptTrace holds the startup trace target of the most recent create
+	// attempt; the attempt that successfully creates the instance is the
+	// last one to run, so after createInstanceWithReplacement returns it
+	// holds the winning attempt's destination.
+	var attemptTrace *startupTraceTarget
 	prepareStartup := func(attemptClient cloud.Client, attemptOffer cloud.Offer, attemptOpts *cloud.CreateOpts) error {
 		if err := validateGPUAdmissionMachine(database, group.Jobs, string(attemptClient.Provider()), attemptOffer.MachineID); err != nil {
 			return err
@@ -2785,6 +2796,12 @@ func LaunchInstance(
 		if err := configureBootstrapCreateOpts(attemptClient, attemptOpts, bootstrapKey); err != nil {
 			return fmt.Errorf("configure bootstrap: %w", err)
 		}
+		// Allocate this attempt's startup trace destination. Each attempt
+		// gets a fresh trace ID and presigned URL so failed/retried create
+		// attempts never overwrite the winning attempt's trace. Presign
+		// failure degrades to "no remote trace", never a launch failure.
+		attemptTrace = allocateStartupTrace(ctx, r2Assets.Client, instanceID, attemptClient.Provider())
+		attemptTrace.injectEnv(attemptOpts)
 		// Provider-injected IDs are available inside the container. Resolve them
 		// at execution time rather than requiring a billed rental before upload.
 		providerID := "${CONTAINER_ID:?missing CONTAINER_ID}"
@@ -3003,6 +3020,11 @@ func LaunchInstance(
 		}
 		return instanceID, fmt.Errorf("record provider instance ID: %w", err)
 	}
+	// Attribute the winning create attempt's startup trace to this launch.
+	// Written only after a create succeeds, so failed/retried attempts never
+	// overwrite it. Best-effort: never a launch failure.
+	publishStartupTracePointer(ctx, r2Assets.Client, instanceID, attemptTrace)
+
 	if stopped, err := finishLaunchTerminationRequestedDuringCreate(database, client, instanceID, providerInstID); stopped {
 		return instanceID, err
 	}
@@ -3163,6 +3185,13 @@ func LaunchInstance(
 		type runpodProgressBootstrapper interface {
 			BootstrapFromR2WithProgress(context.Context, string, string, string, cloud.ProgressFunc) error
 		}
+		// The SSH bootstrap path runs no provider OnStart script, so the
+		// OnStart-stage checkpoints do not exist here; the trace env is
+		// supplied directly to the remote bootstrap command instead.
+		describeStartupTraceAbsence(instanceID, client.Provider(), "runpod ssh bootstrap runs no provider OnStart script; OnStart-stage checkpoints absent, bootstrap-stage checkpoints supplied via ssh env")
+		type runpodEnvBootstrapper interface {
+			BootstrapFromR2WithEnv(context.Context, string, string, string, map[string]string, cloud.ProgressFunc) error
+		}
 		bootstrapper, ok := client.(runpodBootstrapper)
 		if !ok {
 			err := fmt.Errorf("runpod client does not support SSH bootstrap")
@@ -3175,10 +3204,18 @@ func LaunchInstance(
 		sshCtx, cancel := context.WithTimeout(ctx, runpodSSHBootstrapTimeout)
 		defer cancel()
 		var err error
-		if progressBootstrapper, ok := client.(runpodProgressBootstrapper); ok {
-			err = progressBootstrapper.BootstrapFromR2WithProgress(sshCtx, providerInstID, r2Cfg.Bucket, bootstrapKey, emitProgress)
+		if envBootstrapper, ok := client.(runpodEnvBootstrapper); ok {
+			err = envBootstrapper.BootstrapFromR2WithEnv(sshCtx, providerInstID, r2Cfg.Bucket, bootstrapKey, attemptTrace.sshEnv(), emitProgress)
 		} else {
-			err = bootstrapper.BootstrapFromR2(sshCtx, providerInstID, r2Cfg.Bucket, bootstrapKey)
+			if attemptTrace != nil {
+				slog.Warn("startup trace unavailable on this runpod bootstrap path: client cannot pass trace env over SSH",
+					"launch_id", instanceID)
+			}
+			if progressBootstrapper, ok := client.(runpodProgressBootstrapper); ok {
+				err = progressBootstrapper.BootstrapFromR2WithProgress(sshCtx, providerInstID, r2Cfg.Bucket, bootstrapKey, emitProgress)
+			} else {
+				err = bootstrapper.BootstrapFromR2(sshCtx, providerInstID, r2Cfg.Bucket, bootstrapKey)
+			}
 		}
 		if err != nil {
 			if cleanupErr := failLaunchInfra("runpod ssh bootstrap failed", err); cleanupErr != nil {

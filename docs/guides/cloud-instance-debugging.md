@@ -92,6 +92,62 @@ does not establish where execution stopped. Container inspection establishes
 whether the script is present, not whether it executed. Historical termination
 reasons remain the reasons recorded when the instance was stopped.
 
+#### Startup trace (`weft-startup-trace/v1`)
+
+Instrumented launches write a bounded startup trace: one JSONL header
+(launch ID, provider, provider-instance ID, per-attempt trace ID) followed by
+the most recent 128 step checkpoints, capped at 32 KiB. Each create attempt
+gets its own trace object and presigned PUT destination, so failed or retried
+create attempts cannot overwrite the winning attempt's trace; a pointer object
+written after a successful create names the winning attempt's trace:
+
+```
+instance/<id>/startup-trace                  # pointer: body is the trace key below
+instance/<id>/startup-trace-<trace-id>.jsonl # the trace for one create attempt
+```
+
+Instrumented steps: prerequisite installation (apt/uv/rclone), bootstrap
+configuration, each bootstrap fetch retry, bootstrap execution, the startup
+acceptance wait, bootstrap marker-publication attempts, agent install,
+ready-marker publication (donor), and agent start. A `start` checkpoint is
+emitted before its command runs and an `end` after; an event carries optional
+retry, elapsed seconds, exit code, and a failure category (`timeout`,
+`not-found`, `auth`, `transport`, `local-filesystem`, `other`). Categories
+derived from stderr are hints, not verified causes. A start with no end means
+completion was not observed.
+Elapsed seconds are omitted when the wall clock moves backwards; the duration
+is unknown, not zero.
+
+Deliberate limits:
+
+- **No raw output.** The trace never contains environment dumps, script or
+  command text, signed URLs, tokens, or raw stderr. When a failing step's
+  stderr is captured for category derivation, the end event records
+  `stderr_omitted: true`. Only a bounded prefix (4 KiB) is captured for
+  classification; command stderr continues to the provider's own logs.
+- **Bounded delay.** Each upload is a dedicated presigned HTTP PUT (not
+  rclone) with a hard 2 s bound and no fallback chaining. Regular uploads
+  share a 20 s cumulative budget across the OnStart shell and the child
+  bootstrap (tracked in a file next to the trace, so a child shell cannot
+  reset it); one terminal flush of at most 3 s is allowed on top, used on
+  startup failure before self-destruction and at agent start. When the
+  budget or the `timeout` tool is unavailable, the trace stays local
+  (`/tmp/weft-startup-trace.jsonl`, mode 0600) and events are still mirrored
+  to the script's stderr as `weft-trace:` lines.
+- **Best-effort.** Tracing cannot change startup results or exit codes. If
+  diagnostic presigning is unavailable the launch proceeds without a remote
+  trace (logged as unavailable, not a launch failure). RunPod's SSH
+  bootstrap path runs no provider OnStart script, so OnStart-stage
+  checkpoints do not exist there; the bootstrap-stage checkpoints are
+  supplied through the SSH environment instead.
+
+`weft diagnose instance <id>` renders the trace with its provenance (trace
+ID, identity) when the pointer and object validate against the launch.
+Lookup failures and missing pointers leave retained trace presence unknown.
+Only a confirmed 404 for the selected trace object establishes its absence.
+Malformed, oversized, unsupported-schema traces and identity mismatches
+are explicit diagnostics.
+
 A completion belongs to one attempt, not every execution of its job. Backfilling
 an older completion preserves newer attempts' status, exit code, and timestamps.
 A completed attempt with an unknown start time remains completed and eligible

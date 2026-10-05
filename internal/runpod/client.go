@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
@@ -400,6 +401,16 @@ func (c *CloudClient) ProbeDriverVersion(ctx context.Context, podID string) (str
 // BootstrapFromR2WithProgress is BootstrapFromR2 with phase callbacks for UIs
 // that need to distinguish SSH readiness from the remote bootstrap command.
 func (c *CloudClient) BootstrapFromR2WithProgress(ctx context.Context, podID, bucket, bootstrapKey string, progress cloud.ProgressFunc) error {
+	return c.BootstrapFromR2WithEnv(ctx, podID, bucket, bootstrapKey, nil, progress)
+}
+
+// BootstrapFromR2WithEnv is BootstrapFromR2WithProgress with extra
+// environment variables exported for the remote bootstrap command. The SSH
+// session does not reliably inherit the pod's provider-injected environment,
+// so launch-time configuration the bootstrap needs (e.g. the startup trace
+// destination) is supplied explicitly. Values are single-quote escaped; keys
+// must be valid shell variable names.
+func (c *CloudClient) BootstrapFromR2WithEnv(ctx context.Context, podID, bucket, bootstrapKey string, env map[string]string, progress cloud.ProgressFunc) error {
 	if progress == nil {
 		progress = func(string) {}
 	}
@@ -412,6 +423,16 @@ func (c *CloudClient) BootstrapFromR2WithProgress(ctx context.Context, podID, bu
 	if strings.TrimSpace(bootstrapKey) == "" {
 		return fmt.Errorf("bootstrap key is required")
 	}
+	var envPrefix strings.Builder
+	if env != nil {
+		fmt.Fprintf(&envPrefix, "export RUNPOD_POD_ID='%s'; ", shellEscapeSingle(podID))
+	}
+	for _, k := range sortedEnvKeys(env) {
+		if !validShellEnvName(k) {
+			return fmt.Errorf("invalid bootstrap env name %q", k)
+		}
+		fmt.Fprintf(&envPrefix, "export %s='%s'; ", k, shellEscapeSingle(env[k]))
+	}
 	progress("waiting for SSH")
 	sshCmd, err := c.waitForSSHCommand(ctx, podID)
 	if err != nil {
@@ -419,7 +440,18 @@ func (c *CloudClient) BootstrapFromR2WithProgress(ctx context.Context, podID, bu
 	}
 	progress("SSH ready")
 	sshCmd = injectNonInteractiveSSHOptions(sshCmd)
-	remoteCmd := fmt.Sprintf(`set -euo pipefail; rclone cat 'r2:%s/%s' > /tmp/bootstrap.sh && bash /tmp/bootstrap.sh`, shellEscapeSingle(bucket), shellEscapeSingle(bootstrapKey))
+	remoteCmd := fmt.Sprintf(`set -euo pipefail; %srclone cat 'r2:%s/%s' > /tmp/bootstrap.sh && bash /tmp/bootstrap.sh`, envPrefix.String(), shellEscapeSingle(bucket), shellEscapeSingle(bootstrapKey))
+	if env != nil {
+		remoteCmd = fmt.Sprintf(`set -euo pipefail; %s%s
+_weft_trace_init
+if _weft_trace_run bootstrap-fetch - rclone cat 'r2:%s/%s' > /tmp/bootstrap.sh; then
+  bash /tmp/bootstrap.sh
+else
+  rc=$?
+  _weft_trace_flush terminal
+  exit "$rc"
+fi`, envPrefix.String(), cloud.StartupTraceShellHelpers(), shellEscapeSingle(bucket), shellEscapeSingle(bootstrapKey))
+	}
 	wrapped := fmt.Sprintf("%s %s", sshCmd, shellQuoteSingle(remoteCmd))
 	progress("running bootstrap script")
 	out, runErr := c.runLocalCommand(ctx, wrapped)
@@ -428,6 +460,33 @@ func (c *CloudClient) BootstrapFromR2WithProgress(ctx context.Context, podID, bu
 	}
 	progress("bootstrap script finished")
 	return nil
+}
+
+// sortedEnvKeys returns the env keys in sorted order so the generated
+// remote command is deterministic.
+func sortedEnvKeys(env map[string]string) []string {
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// validShellEnvName reports whether k is a valid shell variable name.
+func validShellEnvName(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i, r := range k {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r == '_':
+		case r >= '0' && r <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (c *CloudClient) waitForSSHCommand(ctx context.Context, podID string) (string, error) {

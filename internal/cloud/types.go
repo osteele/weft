@@ -247,7 +247,13 @@ const DefaultRunpodImage = "runpod/base:1.0.2-ubuntu2204"
 // The package list must stay in sync with deploy/cloud-base.Dockerfile,
 // which pre-bakes the same dependencies so the `command -v` checks
 // short-circuit.
-const DefaultOnStartCmd = `set +e
+//
+// Every prerequisite install is also wrapped in the weft-startup-trace/v1
+// checkpoint helpers: start before the command, end after, with bounded
+// stderr classification on failure. The trace is best-effort and can never
+// change the script's control flow or exit statuses.
+const DefaultOnStartCmd = startupTraceShellHelpers + `set +e
+_weft_trace_init
 _weft_stage() {
   [ -z "${WEFT_STAGE_URL:-}" ] && return 0
   body="$1 $(date -u +%FT%TZ)"
@@ -273,28 +279,31 @@ if [ -n "${WEFT_PROBE_URL:-}" ]; then
     (command -v wget >/dev/null && wget -q --timeout=10 --tries=1 --method=PUT --body-data="$probe_body" -O /dev/null "${WEFT_PROBE_URL}") || true
 fi
 _weft_stage onstart-started
+_weft_apt_install() { apt-get update -qq && apt-get install -y -qq unzip gcc g++ python3-dev curl; }
+_weft_uv_install() { curl -fsSL https://astral.sh/uv/install.sh | sh; }
+_weft_rclone_install() { curl -fsSL https://rclone.org/install.sh | bash; }
 if ! (command -v unzip >/dev/null && command -v gcc >/dev/null && command -v curl >/dev/null); then
   _weft_stage apt-installing
-  for i in 1 2 3; do apt-get update -qq && apt-get install -y -qq unzip gcc g++ python3-dev curl && break; sleep 10; done
+  for i in 1 2 3; do _weft_trace_run apt-install "$i" _weft_apt_install && break; sleep 10; done
   command -v curl >/dev/null && _weft_stage apt-ok || _weft_stage apt-failed
 else
   _weft_stage apt-skipped
 fi
 if ! command -v uv >/dev/null; then
   _weft_stage uv-installing
-  for i in 1 2 3; do curl -fsSL https://astral.sh/uv/install.sh | sh && break; sleep 10; done
+  for i in 1 2 3; do _weft_trace_run uv-install "$i" _weft_uv_install && break; sleep 10; done
   command -v uv >/dev/null && _weft_stage uv-ok || _weft_stage uv-failed
 else
   _weft_stage uv-skipped
 fi
 if ! command -v rclone >/dev/null; then
   _weft_stage rclone-installing
-  for i in 1 2 3; do curl -fsSL https://rclone.org/install.sh | bash && break; sleep 10; done
+  for i in 1 2 3; do _weft_trace_run rclone-install "$i" _weft_rclone_install && break; sleep 10; done
   command -v rclone >/dev/null && _weft_stage rclone-ok || _weft_stage rclone-failed
 else
   _weft_stage rclone-skipped
 fi
-command -v rclone >/dev/null || { _weft_stage rclone-missing-exit; _weft_self_destroy; echo 'rclone install failed after retries' >&2; exit 1; }
+command -v rclone >/dev/null || { _weft_stage rclone-missing-exit; _weft_trace_flush terminal; _weft_self_destroy; echo 'rclone install failed after retries' >&2; exit 1; }
 _weft_stage onstart-deps-ready`
 
 // R2BootstrapKeyEnvVar is the env var a template-managed startup command reads
@@ -339,17 +348,23 @@ const DefaultWaitReadyTimeout = 5 * time.Minute
 // R2BootstrapOnStartCmd installs prerequisites, writes the R2 config, then
 // fetches the already-published bootstrap script. Each fetch is bounded so
 // a stuck transfer cannot strand the rental at onstart-deps-ready.
+//
+// Bootstrap configuration, every fetch attempt, and the bootstrap execution
+// are traced (weft-startup-trace/v1). Failure paths flush the trace before
+// self-destruction so the terminal record has the best chance of arriving.
 func R2BootstrapOnStartCmd(bootstrapKey string) string {
 	return fmt.Sprintf(
 		`%s
 _weft_bootstrap_fail() {
   _weft_stage "$1"
   echo "$2" >&2
+  _weft_trace_flush terminal
   _weft_self_destroy
   exit 1
 }
-_weft_stage bootstrap-configuring
-if ! (umask 077; mkdir -p ~/.config/rclone && cat > ~/.config/rclone/rclone.conf << RCLONE_EOF
+_weft_bootstrap_config() (
+  umask 077
+  mkdir -p ~/.config/rclone && cat > ~/.config/rclone/rclone.conf << RCLONE_EOF
 [r2]
 type = s3
 provider = Cloudflare
@@ -357,7 +372,9 @@ access_key_id = ${R2_ACCESS_KEY_ID}
 secret_access_key = ${R2_SECRET_ACCESS_KEY}
 endpoint = ${R2_ENDPOINT}
 RCLONE_EOF
-); then
+)
+_weft_stage bootstrap-configuring
+if ! _weft_trace_run bootstrap-config - _weft_bootstrap_config; then
   _weft_bootstrap_fail bootstrap-config-failed 'could not write rclone configuration'
 fi
 command -v timeout >/dev/null || _weft_bootstrap_fail bootstrap-fetch-failed 'timeout command unavailable'
@@ -365,14 +382,16 @@ bootstrap_file=$(mktemp) || _weft_bootstrap_fail bootstrap-fetch-failed 'could n
 _weft_stage bootstrap-fetching
 rclone_ready=0
 for i in $(seq 1 10); do
-  if timeout --kill-after=5s 25s rclone cat --contimeout 10s --timeout 10s --retries 1 --low-level-retries 1 "r2:${R2_BUCKET}/%s" > "$bootstrap_file"; then
-    if [ -s "$bootstrap_file" ]; then
-      rclone_ready=1
-      break
-    fi
+  _weft_trace_run bootstrap-fetch "$i" timeout --kill-after=5s 25s rclone cat --contimeout 10s --timeout 10s --retries 1 --low-level-retries 1 "r2:${R2_BUCKET}/%s" > "$bootstrap_file"
+  fetch_rc=$?
+  if [ "$fetch_rc" -eq 0 ] && [ -s "$bootstrap_file" ]; then
+    rclone_ready=1
+    break
+  fi
+  if [ "$fetch_rc" -eq 0 ]; then
     echo 'bootstrap script was empty' >&2
   else
-    echo "bootstrap fetch attempt $i failed (exit $?)" >&2
+    echo "bootstrap fetch attempt $i failed (exit $fetch_rc)" >&2
   fi
   [ "$i" = 10 ] || sleep 5
 done
@@ -381,9 +400,21 @@ if [ "$rclone_ready" != 1 ]; then
   _weft_bootstrap_fail bootstrap-missing-exit 'bootstrap script not available after bounded retries'
 fi
 _weft_stage bootstrap-executing
+_weft_trace_event bootstrap-exec start - - - - -
+_weft_trace_flush step
+bootstrap_start=$(date +%%s 2>/dev/null) || bootstrap_start=0
 bash "$bootstrap_file"
 bootstrap_status=$?
+bootstrap_end=$(date +%%s 2>/dev/null) || bootstrap_end=$bootstrap_start
+bootstrap_elapsed=$((bootstrap_end - bootstrap_start))
+# A backward wall clock makes elapsed unknown: omit elapsed_s rather than
+# record a negative duration.
+[ "$bootstrap_elapsed" -ge 0 ] || bootstrap_elapsed=-
+_weft_trace_event bootstrap-exec end - "$bootstrap_elapsed" "$bootstrap_status" - -
 rm -f "$bootstrap_file"
+if [ "$bootstrap_status" -ne 0 ]; then
+  _weft_trace_flush terminal
+fi
 exit "$bootstrap_status"`,
 		DefaultOnStartCmd, bootstrapKey,
 	)

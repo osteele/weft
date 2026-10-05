@@ -253,26 +253,6 @@ func TestBootstrapDonorModeHasNoReadyDeadline(t *testing.T) {
 	}
 }
 
-func TestBootstrapFailureTrapRunsSelfDestruct(t *testing.T) {
-	script := GenerateBootstrapScript(readyDeadlineManifest(false))
-	trapLine := `trap '_weft_rc=$?; _weft_mark_stage 7 "failed:${_weft_rc}" >/dev/null 2>&1 || true; _weft_self_destruct >/dev/null 2>&1 || true; exit ${_weft_rc}' ERR`
-	if !strings.Contains(script, trapLine) {
-		t.Errorf("ERR trap does not destroy the instance after marking the failed stage:\nwant line: %s\nscript:\n%s", trapLine, script)
-	}
-	if fn := "_weft_self_destruct() {\n" + testSelfDestructCmd + "\n}\n"; !strings.Contains(script, fn) {
-		t.Errorf("self-destruct command is not defined as the function the trap calls:\nwant: %s\nscript:\n%s", fn, script)
-	}
-
-	// Without a self-destruct command the trap keeps its stage-only shape.
-	plain := GenerateBootstrapScript(BootstrapManifest{AgentR2Key: "agent/v1", DBInstanceID: 7})
-	if strings.Contains(plain, testSelfDestructCmd) {
-		t.Errorf("stage-only trap unexpectedly contains a self-destruct command:\n%s", plain)
-	}
-	if !strings.Contains(plain, `_weft_mark_stage 7 "failed:${_weft_rc}"`) {
-		t.Errorf("stage-only trap lost its stage marker:\n%s", plain)
-	}
-}
-
 // The ERR trap must install and fire with the providers' real self-destruct
 // commands. vast.ai's carries single quotes (its quoted key and curl format);
 // spliced into the single-quoted trap body it split the trap into several

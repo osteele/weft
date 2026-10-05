@@ -149,6 +149,14 @@ func InstanceStartupAccepted(instanceID int64) string {
 	return controlplane.InstanceStartupAccepted(instanceID)
 }
 
+func InstanceStartupTracePointer(instanceID int64) string {
+	return controlplane.InstanceStartupTracePointer(instanceID)
+}
+
+func InstanceStartupTrace(instanceID int64, traceID string) string {
+	return controlplane.InstanceStartupTrace(instanceID, traceID)
+}
+
 func InstanceTerminationIntent(instanceID int64) string {
 	return controlplane.InstanceTerminationIntent(instanceID)
 }

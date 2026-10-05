@@ -68,7 +68,7 @@ func writeStageHelper(b *strings.Builder) {
   # Markers are advisory; bootstrap must continue even if R2 is flaking.
   local _id="$1" _stage="$2" _i
   for _i in 1 2 3 4 5; do
-    if echo "${_stage}" | timeout --kill-after=5s 10s rclone rcat --retries 1 --low-level-retries 1 "r2:${R2_BUCKET}/bootstrap/${_id}/stage" 2>/dev/null; then
+    if echo "${_stage}" | _weft_trace_run bootstrap-marker-publish "$_i" timeout --kill-after=5s 10s rclone rcat --retries 1 --low-level-retries 1 "r2:${R2_BUCKET}/bootstrap/${_id}/stage"; then
       return 0
     fi
     sleep 2
@@ -96,6 +96,8 @@ func GenerateBootstrapScript(manifest BootstrapManifest) string {
 	b.WriteString("export HUGGINGFACE_HUB_CACHE=/workspace/.cache/huggingface/hub\n")
 	b.WriteString("export UV_CACHE_DIR=/workspace/.cache/uv\n\n")
 	writeStageHelper(&b)
+	b.WriteString(cloud.StartupTraceShellHelpers())
+	b.WriteString("\n_weft_trace_init\n\n")
 	writeFailureTrap(&b, manifest.DBInstanceID, manifest.SelfDestructCmd)
 	writeStartupAdmissionGate(&b, manifest)
 	writeHFDownloadHelpers(&b)
@@ -104,7 +106,8 @@ func GenerateBootstrapScript(manifest BootstrapManifest) string {
 	b.WriteString("# Install agent binary\n")
 	writeStageMarker(&b, manifest.DBInstanceID, "agent_installing")
 	b.WriteString(fmt.Sprintf(
-		"rclone copyto \"r2:$R2_BUCKET/%s\" /usr/local/bin/weft-agent\n",
+		"_weft_trace_run %s - rclone copyto \"r2:$R2_BUCKET/%s\" /usr/local/bin/weft-agent\n",
+		cloud.StartupTraceStepAgentInstall,
 		manifest.AgentR2Key,
 	))
 	b.WriteString("chmod +x /usr/local/bin/weft-agent\n")
@@ -151,11 +154,27 @@ func writeStartupAdmissionGate(b *strings.Builder, manifest BootstrapManifest) {
 		providerID = "${RUNPOD_POD_ID:-}"
 	}
 	b.WriteString(fmt.Sprintf(`_weft_admission_fail() {
+  _weft_adm_now=$(date +%%s 2>/dev/null) || _weft_adm_now="${_weft_adm_start:-0}"
+  _weft_adm_elapsed=$((_weft_adm_now - ${_weft_adm_start:-_weft_adm_now}))
+  # A backward wall clock makes elapsed unknown: omit elapsed_s rather than
+  # record a negative duration.
+  [ "$_weft_adm_elapsed" -ge 0 ] || _weft_adm_elapsed=-
+  case $1 in
+    *tool-missing) _weft_adm_cat=not-found ;;
+    *identity-mismatch) _weft_adm_cat=auth ;;
+    *timeout) _weft_adm_cat=timeout ;;
+    *) _weft_adm_cat=other ;;
+  esac
+  _weft_trace_event admission-wait end - "$_weft_adm_elapsed" 1 "$_weft_adm_cat" -
+  _weft_trace_flush terminal
   _weft_mark_stage %d "failed:$1"
   echo "weft: startup admission failed: $1" >&2
   _weft_self_destruct >/dev/null 2>&1 || true
   exit 1
 }
+_weft_trace_event admission-wait start - - - - -
+_weft_trace_flush step
+_weft_adm_start=$(date +%%s 2>/dev/null) || _weft_adm_start=0
 command -v timeout >/dev/null || _weft_admission_fail launch-admission-timeout-tool-missing
 _weft_runtime_id="%s"
 [ -n "$_weft_runtime_id" ] || _weft_admission_fail launch-admission-identity-missing
@@ -180,6 +199,12 @@ while [ "$SECONDS" -lt "$_weft_admission_deadline" ]; do
   sleep "$_weft_remaining"
 done
 [ "$_weft_admitted" = 1 ] || _weft_admission_fail launch-admission-timeout
+_weft_adm_now=$(date +%%s 2>/dev/null) || _weft_adm_now=$_weft_adm_start
+_weft_adm_elapsed=$((_weft_adm_now - _weft_adm_start))
+# A backward wall clock makes elapsed unknown: omit elapsed_s rather than
+# record a negative duration.
+[ "$_weft_adm_elapsed" -ge 0 ] || _weft_adm_elapsed=-
+_weft_trace_event admission-wait end - "$_weft_adm_elapsed" 0 - -
 _weft_mark_stage %d launch_admitted
 
 `, manifest.DBInstanceID, providerID, manifest.AdmissionProvider, manifest.DBInstanceID,
@@ -311,6 +336,9 @@ func writeFailureTrap(b *strings.Builder, instanceID int64, selfDestructCmd stri
 	if instanceID != 0 {
 		b.WriteString(fmt.Sprintf("_weft_mark_stage %d \"failed:${_weft_rc}\" >/dev/null 2>&1 || true; ", instanceID))
 	}
+	// Flush the trace before any self-destruction so the terminal record
+	// has the best chance of arriving (bounded; single per launch chain).
+	b.WriteString("_weft_trace_flush terminal >/dev/null 2>&1 || true; ")
 	if selfDestructCmd != "" {
 		b.WriteString("_weft_self_destruct >/dev/null 2>&1 || true; ")
 	}
@@ -390,10 +418,14 @@ func generateDonorBootstrapTail(b *strings.Builder, manifest BootstrapManifest) 
 	// Write ready marker to R2
 	b.WriteString("# Signal readiness to Weft\n")
 	b.WriteString(fmt.Sprintf(
-		"echo 'ready' | rclone rcat \"r2:$R2_BUCKET/donor/%s/.ready\"\n",
+		"_weft_publish_ready() {\n  echo 'ready' | rclone rcat \"r2:$R2_BUCKET/donor/%s/.ready\"\n}\n",
 		manifest.DonorID,
 	))
+	b.WriteString(fmt.Sprintf("_weft_trace_run %s - _weft_publish_ready\n", cloud.StartupTraceStepReadyMarkerPublish))
 	b.WriteString("echo 'Donor ready'\n")
+	// Successful completion: the single terminal flush uploads the final
+	// trace (bounded; no-op when a terminal flush already happened).
+	b.WriteString("_weft_trace_flush terminal || true\n")
 }
 
 // generateWorkerBootstrapTail generates the worker-specific portion:
@@ -401,6 +433,12 @@ func generateDonorBootstrapTail(b *strings.Builder, manifest BootstrapManifest) 
 func generateWorkerBootstrapTail(b *strings.Builder, manifest BootstrapManifest) {
 	b.WriteString("# Launch instance agent\n")
 	writeStageMarker(b, manifest.DBInstanceID, "agent_starting")
+	// The agent-start checkpoint must reach the sink before the launch
+	// itself; in foreground mode the exec below replaces this shell, so the
+	// (bounded) terminal flush happens before it and the step's end stays
+	// unobserved by design.
+	b.WriteString(fmt.Sprintf("_weft_trace_event %s start - - - - -\n", cloud.StartupTraceStepAgentStart))
+	b.WriteString("_weft_trace_flush step || true\n")
 	if manifest.SelfDestructCmd != "" && manifest.ReadyDeadlineSeconds > 0 {
 		// Ready deadline (ADR 0029): if the agent has not written its ready
 		// file within the bootstrap terminate threshold, no agent will ever
@@ -420,6 +458,10 @@ func generateWorkerBootstrapTail(b *strings.Builder, manifest BootstrapManifest)
 		b.WriteString("  fi\n) </dev/null >>/tmp/weft-ready-deadline.log 2>&1 &\n")
 	}
 	if manifest.AgentForeground {
+		// exec replaces this shell: flush the terminal record now (bounded),
+		// then hand off. The end checkpoint is intentionally absent — a
+		// missing end means completion unobserved, not proof of a hang.
+		b.WriteString("_weft_trace_flush terminal || true\n")
 		b.WriteString("exec ")
 	} else {
 		b.WriteString("nohup ")
@@ -438,7 +480,12 @@ func generateWorkerBootstrapTail(b *strings.Builder, manifest BootstrapManifest)
 
 	b.WriteString(" </dev/null >>/tmp/wrapper.log 2>&1")
 	if !manifest.AgentForeground {
-		b.WriteString(" &")
+		b.WriteString(" &\n")
+		// The launch call returned; record the end checkpoint and perform
+		// the single bounded terminal flush for this launch chain.
+		b.WriteString(fmt.Sprintf("_weft_trace_event %s end - - 0 - -\n", cloud.StartupTraceStepAgentStart))
+		b.WriteString("_weft_trace_flush terminal || true\n")
+	} else {
+		b.WriteString("\n")
 	}
-	b.WriteString("\n")
 }

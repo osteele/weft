@@ -55,10 +55,13 @@ esac
 				}
 				// Execute the exact generated admission fragment. The virtual
 				// sleep advances Bash's clock, making deadline tests deterministic.
+				// The real trace helpers are included because the fragment calls
+				// them; with no WEFT_TRACE_* env they are inert no-ops.
 				harness := `set -euo pipefail
 _weft_mark_stage() { echo "$2" >> "$MARKERS"; }
 _weft_self_destruct() { echo destroyed >> "$MARKERS"; }
 sleep() { SECONDS=$((SECONDS + $1)); }
+` + cloud.StartupTraceShellHelpers() + `
 ` + script[start:end] + "echo WORK_STARTED\n"
 				// The generated deadline is exercised with the virtual clock;
 				// this wall-clock bound only contains a stuck test subprocess.

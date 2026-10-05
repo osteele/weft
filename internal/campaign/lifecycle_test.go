@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -571,10 +573,34 @@ func TestLaunchInstanceRunpodDistinctMachineConflictHoldsBlocker(t *testing.T) {
 		t.Fatalf("insert job: %v", err)
 	}
 
+	store := newBootstrapTestStore(t, "")
+	var traceKey string
 	var destroyed []string
 	mockClient := &cloud.MockClient{
 		ProviderVal: cloud.ProviderRunpod,
 		CreateInstanceFunc: func(offerID string, opts cloud.CreateOpts) (*cloud.Instance, error) {
+			// Model an instance retaining its trace before a later admission
+			// check rejects it. This exercises the launch entry point, not the
+			// pointer publication helper in isolation.
+			target, err := url.Parse(opts.EnvVars[cloud.StartupTraceURLEnvVar])
+			if err != nil {
+				return nil, err
+			}
+			traceKey = strings.TrimPrefix(target.Path, "/test/")
+			body := fmt.Sprintf(`{"schema":"weft-startup-trace/v1","kind":"header","launch_id":%s,"provider":"runpod","instance_id":"pod-duplicate","trace_id":"%s"}`,
+				opts.EnvVars[cloud.StartupTraceLaunchIDEnvVar], opts.EnvVars[cloud.StartupTraceIDEnvVar])
+			request, err := http.NewRequest(http.MethodPut, target.String(), strings.NewReader(body))
+			if err != nil {
+				return nil, err
+			}
+			response, err := (&http.Client{Timeout: 2 * time.Second}).Do(request)
+			if err != nil {
+				return nil, err
+			}
+			response.Body.Close()
+			if response.StatusCode != http.StatusOK {
+				return nil, fmt.Errorf("trace upload status %d", response.StatusCode)
+			}
 			return &cloud.Instance{
 				ProviderID: "pod-duplicate",
 				Provider:   cloud.ProviderRunpod,
@@ -602,7 +628,7 @@ func TestLaunchInstanceRunpodDistinctMachineConflictHoldsBlocker(t *testing.T) {
 		LaunchOpts{DistinctMachines: true},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: newBootstrapTestStore(t, "").client},
+		R2Assets{Client: store.client},
 		nil,
 		func(string) {},
 		nil,
@@ -632,6 +658,17 @@ func TestLaunchInstanceRunpodDistinctMachineConflictHoldsBlocker(t *testing.T) {
 	}
 	if ci.EffectiveProviderID() != "pod-duplicate" || ci.MachineID != "machine-1" {
 		t.Fatalf("provider/machine = %q/%q, want pod-duplicate/machine-1", ci.EffectiveProviderID(), ci.MachineID)
+	}
+	pointer := string(store.object(controlplane.InstanceStartupTracePointer(instanceID)))
+	if pointer != traceKey {
+		t.Fatalf("post-create rejection lost its trace: pointer %q, uploaded object %q", pointer, traceKey)
+	}
+	trace, err := cloud.ParseStartupTrace(store.object(pointer))
+	if err != nil {
+		t.Fatalf("retained post-create trace unreadable: %v", err)
+	}
+	if err := cloud.ValidateStartupTraceIdentity(trace, instanceID, ci.Provider, ci.EffectiveProviderID()); err != nil {
+		t.Fatalf("retained trace belongs to another attempt: %v", err)
 	}
 	resetJob, err := db.GetJobByID(database, job.ID)
 	if err != nil {

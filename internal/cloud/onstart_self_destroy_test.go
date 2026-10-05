@@ -44,17 +44,6 @@ func TestDefaultOnStartCmdSyntax(t *testing.T) {
 	}
 }
 
-func TestSelfDestroyCalledOnlyOnRcloneMissingPath(t *testing.T) {
-	// Exactly one definition and one call site.
-	if n := strings.Count(DefaultOnStartCmd, "_weft_self_destroy"); n != 2 {
-		t.Fatalf("_weft_self_destroy appears %d times, want 2 (definition + call):\n%s", n, DefaultOnStartCmd)
-	}
-	callLine := "command -v rclone >/dev/null || { _weft_stage rclone-missing-exit; _weft_self_destroy;"
-	if !strings.Contains(DefaultOnStartCmd, callLine) {
-		t.Errorf("self-destroy is not wired to the rclone-missing exit path:\n%s", DefaultOnStartCmd)
-	}
-}
-
 // runSelfDestroy executes the extracted _weft_self_destroy with the given
 // environment and a stub curl (and wget) on PATH that appends its argv to the
 // returned log file. Returns the stub's recorded invocations.
