@@ -18,6 +18,7 @@ import (
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/opsqueue"
 	"github.com/osteele/weft/internal/remediation"
+	"github.com/osteele/weft/internal/vastai"
 )
 
 // SingleJobConfig configures a single-shot job execution.
@@ -252,25 +253,43 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 		phases.CachePre = &cachePre
 	}
 
-	// Resolve GPU devices
-	var gpuDevices []string
-	if explicit := GetJobGPUDevices(job); len(explicit) > 0 {
-		gpuDevices = explicit
-	} else if job.GPUClass != "" {
-		canStart, devices, reason := gpuInv.CanStartGPUJobWithReason(NewState(), &RunnerJob{Data: job, ID: cfg.JobID})
-		if !canStart {
-			if requestedGPUCount(job) > 1 {
-				appendSetupLog(paths.Log, []byte("weft: GPU preflight failed: "+reason+"\n"))
-				return ExitInfo{ExitCode: 1}, fmt.Errorf("GPU preflight failed: %s", reason)
-			}
-		} else {
-			gpuDevices = devices
+	// Take a real occupancy snapshot before selecting constrained devices.
+	// A rejected one-GPU request must not fall through to auto-assignment.
+	gpuInv.RefreshDeviceMemSnapshot()
+	checkBenchmarkGPU := func() (ExitInfo, error) {
+		reason, occupied := DefaultBenchmarkConfig().GPUIdleCheck(gpuInv)
+		if reason == "" {
+			return ExitInfo{}, nil
 		}
+		failureReason := db.FailureReasonBenchmarkNotIdle
+		if occupied {
+			failureReason = db.FailureReasonInfraGPUOccupied
+		}
+		appendSetupLog(paths.Log, []byte("weft: benchmark gate: "+reason+"\n"))
+		return finishSetupFailure(ExitInfo{ExitCode: 1}, fmt.Errorf("benchmark gate: %s", reason), failureReason)
+	}
+	if HasTag(job, db.TagBenchmark) {
+		if ei, err := checkBenchmarkGPU(); err != nil {
+			return ei, err
+		}
+	}
+	var gpuDevices []string
+	if len(GetJobGPUDevices(job)) > 0 || job.GPUClass != "" {
+		// Rental placement already chose the capacity floor. Preserve its
+		// historical hardware-ceiling normalization; an assigned device without
+		// a memory floor must not acquire the inventory queue's 20GB default.
+		memPerDevice := vastai.StoredMemFloorGB(job.GPUClass, GetJobGPUMem(job, 0))
+		canStart, devices, reason := gpuInv.canStartGPUJobWithMemory(NewState(), &RunnerJob{Data: job, ID: cfg.JobID}, memPerDevice)
+		if !canStart {
+			appendSetupLog(paths.Log, []byte("weft: GPU preflight failed: "+reason+"\n"))
+			return finishSetupFailure(ExitInfo{ExitCode: 1}, fmt.Errorf("GPU preflight failed: %s", reason), "")
+		}
+		gpuDevices = devices
 	}
 	if requested := requestedGPUCount(job); requested > 1 && len(gpuDevices) < requested {
 		msg := fmt.Sprintf("requested=%d visible=%d", requested, len(gpuDevices))
 		appendSetupLog(paths.Log, []byte("weft: GPU count preflight failed: "+msg+"\n"))
-		return ExitInfo{ExitCode: 1}, fmt.Errorf("GPU count preflight failed: %s", msg)
+		return finishSetupFailure(ExitInfo{ExitCode: 1}, fmt.Errorf("GPU count preflight failed: %s", msg), db.FailureReasonGPUCountPreflightFailed)
 	}
 	// Auto-assign GPU on GPU hosts when no explicit constraint was given.
 	if len(gpuDevices) == 0 && len(gpuInv.Devices) > 0 {
@@ -343,6 +362,17 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 				reason = FailureReasonWallTimeout
 			}
 			return finishSetupFailure(ei, preflightErr, reason)
+		}
+	}
+
+	// Setup and CUDA preflight can take minutes. Re-observe immediately before
+	// the user command; unknown telemetry blocks admission but is not evidence
+	// to retire or blacklist a rental. Single-shot execution fails promptly
+	// rather than keeping a paid rental waiting indefinitely.
+	if HasTag(job, db.TagBenchmark) {
+		gpuInv.RefreshDeviceMemSnapshot()
+		if ei, err := checkBenchmarkGPU(); err != nil {
+			return ei, err
 		}
 	}
 

@@ -233,14 +233,16 @@ func graceWaitLoop(cfg graceWaitConfig) {
 		// the sidecar's Lifetime bound tracks the agent's own commitment.
 		writeSupervisorAuthorizedEnd(deadline)
 
-		if len(failedJobs) == 0 {
-			// All jobs succeeded — self-destruct
-			fmt.Println("All resubmitted jobs succeeded. Self-destructing.")
+		if len(failedJobs) == 0 || seqResult.AnyInfraFailed {
+			// A confirmed infrastructure failure must not return to warm
+			// grace. Use the same terminal policy as the initial sequence.
+			fmt.Println("Resubmitted sequence finished. Self-destructing.")
+			status, reason := terminalOutcomeForSequence(seqResult)
 			uploadOpslog(r2Bucket, instanceIDInt, logDir)
 			selfDestruct(selfDestructOpts{
 				OnPhase: setPhase,
 				Bucket:  r2Bucket, InstanceID: instanceID, SelfDestructCmd: selfDestructCmd,
-				TerminalStatus: db.LaunchStatusCompleted, TerminationReason: db.TerminationReasonCompleted,
+				TerminalStatus: status, TerminationReason: reason,
 				Phase: "destroying", CompletionManifest: seqResult.CompletionManifest,
 			})
 			return

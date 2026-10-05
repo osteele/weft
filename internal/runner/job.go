@@ -965,8 +965,9 @@ func GetJobGPUMem(job *opsqueue.CommandJob, defaultGB int) int {
 
 // HasTag checks if a job has a specific tag.
 func HasTag(job *opsqueue.CommandJob, tag string) bool {
+	tag = db.CanonicalizeTag(tag)
 	for _, t := range job.Tags {
-		if t == tag {
+		if db.CanonicalizeTag(t) == tag {
 			return true
 		}
 	}

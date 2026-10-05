@@ -20,10 +20,24 @@ var ErrDistinctMachinesExhausted = errors.New("all distinct machines covered or 
 // otherwise eligible offer.
 var ErrMachineAffinityUnsatisfied = errors.New("no offers on requested machine")
 
-// ErrTorchPreflightMachinesExhausted is returned when every otherwise
-// eligible offer is on a machine that already failed this job's torch preflight.
-var ErrTorchPreflightMachinesExhausted = errors.New("all offers are on machines that already failed torch preflight")
+// ErrGPUAdmissionMachinesExhausted means all eligible machines already failed
+// this job's torch CUDA preflight or positive GPU-occupancy admission.
+var ErrGPUAdmissionMachinesExhausted = errors.New("all offers are on machines that already failed GPU admission")
 
 // ErrOfferSnapshotUnavailable is returned when planning is restricted to a
 // cached offer snapshot and no cached result exists for a requested group.
 var ErrOfferSnapshotUnavailable = errors.New("offer fetch unavailable")
+
+// A stopped launch keeps its termination outcome instead of being reclassified
+// as a provider-create failure.
+type launchStoppedBeforeCreateError struct {
+	cause error
+}
+
+func (e *launchStoppedBeforeCreateError) Error() string {
+	return "launch stopped before provider create"
+}
+
+func (e *launchStoppedBeforeCreateError) Unwrap() error {
+	return e.cause
+}

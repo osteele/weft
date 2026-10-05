@@ -4103,6 +4103,8 @@ func CanonicalizeTag(tag string) string {
 		return TagProviderPrefix + provider
 	}
 	switch tag {
+	case "benchmark":
+		return TagBenchmark
 	case TagCloudLegacy:
 		return TagRental
 	case TagOnPremLegacy:

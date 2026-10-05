@@ -291,6 +291,10 @@ func humanizeFailureReason(reason string) string {
 		return "setup phase exceeded its time budget (slow rental network/download or heavy uv sync); will retry on a different rental"
 	case db.FailureReasonInfraTorchPreflightFailed:
 		return "CUDA probe failed before user code started"
+	case db.FailureReasonInfraGPUOccupied:
+		return "GPU was occupied before the benchmark command started"
+	case db.FailureReasonBenchmarkNotIdle:
+		return "benchmark admission could not confirm an idle host (see log for observation)"
 	case db.FailureReasonTorchPreflightEnvironmentFailed:
 		return "torch preflight could not start its Python environment"
 	case db.FailureReasonTorchPreflightImportFailed:

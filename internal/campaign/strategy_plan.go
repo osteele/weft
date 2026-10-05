@@ -505,10 +505,10 @@ func BuildProfilePlansFromSplitRawWithPlanSpecsAndOptions(
 
 func applyPlanningOfferBlocks(database *sql.DB, raw []GroupRawOffers) []GroupRawOffers {
 	raw = applyImagePrestartFailureBlocks(database, raw)
-	return applyTorchPreflightMachineBlocks(database, raw)
+	return applyGPUAdmissionMachineBlocks(database, raw)
 }
 
-func applyTorchPreflightMachineBlocks(database *sql.DB, raw []GroupRawOffers) []GroupRawOffers {
+func applyGPUAdmissionMachineBlocks(database *sql.DB, raw []GroupRawOffers) []GroupRawOffers {
 	if database == nil || len(raw) == 0 {
 		return raw
 	}
@@ -523,9 +523,11 @@ func applyTorchPreflightMachineBlocks(database *sql.DB, raw []GroupRawOffers) []
 			if job == nil || job.ID <= 0 {
 				continue
 			}
-			machines, err := db.FailedTorchPreflightMachineIDs(database, job.ID)
+			machines, err := db.FailedGPUAdmissionMachineIDs(database, job.ID)
 			if err != nil {
-				continue
+				out[i].Err = fmt.Errorf("read GPU admission history: %w", err)
+				out[i].Offers = nil
+				break
 			}
 			for key := range machines {
 				blocked[key] = struct{}{}
@@ -534,7 +536,7 @@ func applyTorchPreflightMachineBlocks(database *sql.DB, raw []GroupRawOffers) []
 		if len(blocked) == 0 {
 			continue
 		}
-		filtered := out[i].Offers[:0]
+		filtered := make([]cloud.Offer, 0, len(out[i].Offers))
 		for _, offer := range out[i].Offers {
 			if key := offerMachineClaimKey(offer); key != "" {
 				if _, skip := blocked[key]; skip {
@@ -545,7 +547,7 @@ func applyTorchPreflightMachineBlocks(database *sql.DB, raw []GroupRawOffers) []
 		}
 		if len(out[i].Offers) > 0 && len(filtered) == 0 {
 			out[i].Offers = nil
-			out[i].Err = ErrTorchPreflightMachinesExhausted
+			out[i].Err = ErrGPUAdmissionMachinesExhausted
 			continue
 		}
 		out[i].Offers = filtered

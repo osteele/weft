@@ -252,7 +252,7 @@ _weft_stage() {
   [ -z "${WEFT_STAGE_URL:-}" ] && return 0
   body="$1 $(date -u +%FT%TZ)"
   (command -v curl >/dev/null && curl -fsS -m 10 -X PUT --data "$body" "${WEFT_STAGE_URL}" >/dev/null 2>&1) || \
-    (command -v wget >/dev/null && wget -q --method=PUT --body-data="$body" -O /dev/null "${WEFT_STAGE_URL}") || true
+    (command -v wget >/dev/null && wget -q --timeout=10 --tries=1 --method=PUT --body-data="$body" -O /dev/null "${WEFT_STAGE_URL}") || true
 }
 _weft_self_destroy() {
   # Destroy this instance using only the provider-injected instance-scoped
@@ -260,17 +260,17 @@ _weft_self_destroy() {
   # without it the rental bills until the laptop-side reconciler notices.
   if [ -n "${CONTAINER_API_KEY:-}" ] && [ -n "${CONTAINER_ID:-}" ]; then
     (command -v curl >/dev/null && curl -fsS -m 20 -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" >/dev/null 2>&1) || \
-      (command -v wget >/dev/null && wget -q --method=DELETE --header="Authorization: Bearer $CONTAINER_API_KEY" -O /dev/null "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/") || true
+      (command -v wget >/dev/null && wget -q --timeout=20 --tries=1 --method=DELETE --header="Authorization: Bearer $CONTAINER_API_KEY" -O /dev/null "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/") || true
   elif [ -n "${RUNPOD_POD_ID:-}" ] && [ -n "${RUNPOD_API_KEY:-}" ]; then
     # REST v2 "Terminate a pod": DELETE /v2/pods/{id} on api.runpod.io (v1 retires 2026-11-15)
     (command -v curl >/dev/null && curl -fsS -m 20 -X DELETE -H "Authorization: Bearer $RUNPOD_API_KEY" "https://api.runpod.io/v2/pods/$RUNPOD_POD_ID" >/dev/null 2>&1) || \
-      (command -v wget >/dev/null && wget -q --method=DELETE --header="Authorization: Bearer $RUNPOD_API_KEY" -O /dev/null "https://api.runpod.io/v2/pods/$RUNPOD_POD_ID") || true
+      (command -v wget >/dev/null && wget -q --timeout=20 --tries=1 --method=DELETE --header="Authorization: Bearer $RUNPOD_API_KEY" -O /dev/null "https://api.runpod.io/v2/pods/$RUNPOD_POD_ID") || true
   fi
 }
 if [ -n "${WEFT_PROBE_URL:-}" ]; then
   probe_body="onstart-started $(date -u +%FT%TZ)"
   (command -v curl >/dev/null && curl -fsS -m 10 -X PUT --data "$probe_body" "${WEFT_PROBE_URL}" >/dev/null 2>&1) || \
-    (command -v wget >/dev/null && wget -q --method=PUT --body-data="$probe_body" -O /dev/null "${WEFT_PROBE_URL}") || true
+    (command -v wget >/dev/null && wget -q --timeout=10 --tries=1 --method=PUT --body-data="$probe_body" -O /dev/null "${WEFT_PROBE_URL}") || true
 fi
 _weft_stage onstart-started
 if ! (command -v unzip >/dev/null && command -v gcc >/dev/null && command -v curl >/dev/null); then
@@ -336,13 +336,20 @@ func MbpsToBytesPerSec(mbps float64) float64 {
 // DefaultWaitReadyTimeout is the default timeout for waiting for an instance.
 const DefaultWaitReadyTimeout = 5 * time.Minute
 
-// R2BootstrapOnStartCmd returns a shell command for --onstart-cmd that:
-// 1. Installs system deps, uv, and rclone (same as DefaultOnStartCmd)
-// 2. Writes rclone config from R2_* env vars
-// 3. Downloads and executes a bootstrap script from R2
+// R2BootstrapOnStartCmd installs prerequisites, writes the R2 config, then
+// fetches the already-published bootstrap script. Each fetch is bounded so
+// a stuck transfer cannot strand the rental at onstart-deps-ready.
 func R2BootstrapOnStartCmd(bootstrapKey string) string {
 	return fmt.Sprintf(
-		`%s && mkdir -p ~/.config/rclone && cat > ~/.config/rclone/rclone.conf << RCLONE_EOF
+		`%s
+_weft_bootstrap_fail() {
+  _weft_stage "$1"
+  echo "$2" >&2
+  _weft_self_destroy
+  exit 1
+}
+_weft_stage bootstrap-configuring
+if ! (umask 077; mkdir -p ~/.config/rclone && cat > ~/.config/rclone/rclone.conf << RCLONE_EOF
 [r2]
 type = s3
 provider = Cloudflare
@@ -350,16 +357,34 @@ access_key_id = ${R2_ACCESS_KEY_ID}
 secret_access_key = ${R2_SECRET_ACCESS_KEY}
 endpoint = ${R2_ENDPOINT}
 RCLONE_EOF
+); then
+  _weft_bootstrap_fail bootstrap-config-failed 'could not write rclone configuration'
+fi
+command -v timeout >/dev/null || _weft_bootstrap_fail bootstrap-fetch-failed 'timeout command unavailable'
+bootstrap_file=$(mktemp) || _weft_bootstrap_fail bootstrap-fetch-failed 'could not create bootstrap file'
+_weft_stage bootstrap-fetching
 rclone_ready=0
-for i in $(seq 1 60); do
-  if rclone cat "r2:${R2_BUCKET}/%s" > /tmp/bootstrap.sh; then
-    rclone_ready=1
-    break
+for i in $(seq 1 10); do
+  if timeout --kill-after=5s 25s rclone cat --contimeout 10s --timeout 10s --retries 1 --low-level-retries 1 "r2:${R2_BUCKET}/%s" > "$bootstrap_file"; then
+    if [ -s "$bootstrap_file" ]; then
+      rclone_ready=1
+      break
+    fi
+    echo 'bootstrap script was empty' >&2
+  else
+    echo "bootstrap fetch attempt $i failed (exit $?)" >&2
   fi
-  sleep 5
+  [ "$i" = 10 ] || sleep 5
 done
-[ "$rclone_ready" = 1 ] || { _weft_stage bootstrap-missing-exit; echo 'bootstrap script not available after retries' >&2; exit 1; }
-bash /tmp/bootstrap.sh`,
+if [ "$rclone_ready" != 1 ]; then
+  rm -f "$bootstrap_file"
+  _weft_bootstrap_fail bootstrap-missing-exit 'bootstrap script not available after bounded retries'
+fi
+_weft_stage bootstrap-executing
+bash "$bootstrap_file"
+bootstrap_status=$?
+rm -f "$bootstrap_file"
+exit "$bootstrap_status"`,
 		DefaultOnStartCmd, bootstrapKey,
 	)
 }

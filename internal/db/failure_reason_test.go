@@ -36,6 +36,8 @@ func TestSanitizeFailureReasonClosedVocabulary(t *testing.T) {
 		FailureReasonInfraCloudArtifactStageFailed,
 		FailureReasonInfraCUDAHardwareFault,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonInfraGPUOccupied,
+		FailureReasonBenchmarkNotIdle,
 		FailureReasonTorchPreflightEnvironmentFailed,
 		FailureReasonTorchPreflightImportFailed,
 	}
@@ -88,6 +90,7 @@ func TestIsRentalTargetIncompatibleFailureReason(t *testing.T) {
 		FailureReasonGPUCountPreflightFailed,
 		FailureReasonInfraCUDAHardwareFault,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonInfraGPUOccupied,
 	} {
 		if !IsRentalTargetIncompatibleFailureReason(reason) {
 			t.Errorf("IsRentalTargetIncompatibleFailureReason(%q) = false", reason)
@@ -95,6 +98,7 @@ func TestIsRentalTargetIncompatibleFailureReason(t *testing.T) {
 	}
 	for _, reason := range []string{
 		FailureReasonGPUOOM,
+		FailureReasonBenchmarkNotIdle,
 		FailureReasonDiskFull,
 		FailureReasonSetupTimeout,
 		FailureReasonInfraPrewarmDownloadFailed,

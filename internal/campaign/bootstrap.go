@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/dataplane"
 )
@@ -23,6 +24,9 @@ type BootstrapManifest struct {
 	MaxTimeSeconds     int             // instance time budget (0 = unlimited)
 	GracePeriodSeconds int             // grace period after job failure (0 = disabled)
 	AgentForeground    bool            // run agent as the container command instead of backgrounding it
+	// AdmissionProvider requires launcher acceptance of this exact runtime
+	// provider ID before downloading assets or starting the agent.
+	AdmissionProvider cloud.Provider
 	// SelfDestructCmd destroys the instance via provider-injected
 	// credentials; it carries a provider API key and must never be echoed.
 	// Empty disables the bootstrap's on-instance self-destruction.
@@ -64,7 +68,7 @@ func writeStageHelper(b *strings.Builder) {
   # Markers are advisory; bootstrap must continue even if R2 is flaking.
   local _id="$1" _stage="$2" _i
   for _i in 1 2 3 4 5; do
-    if echo "${_stage}" | rclone rcat "r2:${R2_BUCKET}/bootstrap/${_id}/stage" 2>/dev/null; then
+    if echo "${_stage}" | timeout --kill-after=5s 10s rclone rcat --retries 1 --low-level-retries 1 "r2:${R2_BUCKET}/bootstrap/${_id}/stage" 2>/dev/null; then
       return 0
     fi
     sleep 2
@@ -93,6 +97,7 @@ func GenerateBootstrapScript(manifest BootstrapManifest) string {
 	b.WriteString("export UV_CACHE_DIR=/workspace/.cache/uv\n\n")
 	writeStageHelper(&b)
 	writeFailureTrap(&b, manifest.DBInstanceID, manifest.SelfDestructCmd)
+	writeStartupAdmissionGate(&b, manifest)
 	writeHFDownloadHelpers(&b)
 
 	// Download and install agent binary
@@ -132,6 +137,53 @@ func GenerateBootstrapScript(manifest BootstrapManifest) string {
 	}
 
 	return b.String()
+}
+
+// writeStartupAdmissionGate separates early prerequisite publication from
+// permission to execute. Provider identity prevents a leaked create attempt
+// from consuming the acceptance intended for its replacement.
+func writeStartupAdmissionGate(b *strings.Builder, manifest BootstrapManifest) {
+	if manifest.AdmissionProvider == "" {
+		return
+	}
+	providerID := "${CONTAINER_ID:-}"
+	if manifest.AdmissionProvider == cloud.ProviderRunpod {
+		providerID = "${RUNPOD_POD_ID:-}"
+	}
+	b.WriteString(fmt.Sprintf(`_weft_admission_fail() {
+  _weft_mark_stage %d "failed:$1"
+  echo "weft: startup admission failed: $1" >&2
+  _weft_self_destruct >/dev/null 2>&1 || true
+  exit 1
+}
+command -v timeout >/dev/null || _weft_admission_fail launch-admission-timeout-tool-missing
+_weft_runtime_id="%s"
+[ -n "$_weft_runtime_id" ] || _weft_admission_fail launch-admission-identity-missing
+_weft_expected_admission="%s:$_weft_runtime_id"
+_weft_mark_stage %d launch_admission_waiting
+_weft_admission_deadline=$((SECONDS + %d))
+_weft_admitted=0
+while [ "$SECONDS" -lt "$_weft_admission_deadline" ]; do
+  _weft_remaining=$((_weft_admission_deadline - SECONDS))
+  [ "$_weft_remaining" -gt 0 ] || break
+  [ "$_weft_remaining" -le 25 ] || _weft_remaining=25
+  if _weft_acceptance=$(timeout --kill-after=5s "${_weft_remaining}s" rclone cat --contimeout 10s --timeout 10s --retries 1 --low-level-retries 1 "r2:$R2_BUCKET/%s"); then
+    if [ "$_weft_acceptance" = "$_weft_expected_admission" ]; then
+      _weft_admitted=1
+      break
+    fi
+    [ -z "$_weft_acceptance" ] || _weft_admission_fail launch-admission-identity-mismatch
+  fi
+  _weft_remaining=$((_weft_admission_deadline - SECONDS))
+  [ "$_weft_remaining" -gt 0 ] || break
+  [ "$_weft_remaining" -le 5 ] || _weft_remaining=5
+  sleep "$_weft_remaining"
+done
+[ "$_weft_admitted" = 1 ] || _weft_admission_fail launch-admission-timeout
+_weft_mark_stage %d launch_admitted
+
+`, manifest.DBInstanceID, providerID, manifest.AdmissionProvider, manifest.DBInstanceID,
+		max(1, manifest.ReadyDeadlineSeconds), controlplane.InstanceStartupAccepted(manifest.DBInstanceID), manifest.DBInstanceID))
 }
 
 // writeSourceBlobs emits bash commands to batch download, place, and verify

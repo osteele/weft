@@ -68,11 +68,12 @@ const MinGraceRemaining = 5 * time.Minute
 
 // InstanceCapacity describes a reusable cloud instance and its available resources.
 type InstanceCapacity struct {
-	Instance          *db.Launch
-	DiskFreeGB        int
-	ProvisionedInputs []string
-	RunningJobCount   int
-	GraceRemaining    time.Duration // 0 if status=running
+	Instance                *db.Launch
+	DiskFreeGB              int
+	ProvisionedInputs       []string
+	RunningJobCount         int
+	GraceRemaining          time.Duration  // 0 if status=running
+	GPUAdmissionBlockedJobs map[int64]bool // job-scoped positive machine evidence
 }
 
 // ReuseAssignment pairs a job with the instance it should be submitted to.
@@ -158,6 +159,17 @@ func newInstanceCapacityFromDB(database *sql.DB, inst *db.Launch, runningJobCoun
 	cap, ok := NewInstanceCapacity(inst, runningJobCount)
 	if !ok {
 		return InstanceCapacity{}, false, nil
+	}
+	occupied, err := db.LaunchHasGPUOccupancyFailure(database, inst.ID)
+	if err != nil {
+		return InstanceCapacity{}, false, err
+	}
+	if occupied {
+		return InstanceCapacity{}, false, nil
+	}
+	cap.GPUAdmissionBlockedJobs, err = db.GPUAdmissionBlockedJobs(database, inst.Provider, inst.MachineID)
+	if err != nil {
+		return InstanceCapacity{}, false, err
 	}
 	free, err := estimateReusableDiskFree(database, inst)
 	if err != nil {
@@ -361,6 +373,7 @@ type MismatchCode string
 // reuse matcher. Returns on the same axis share a code and are told apart by
 // their prose detail.
 const (
+	MismatchGPUAdmission            MismatchCode = "gpu_admission_failed"
 	MismatchMachineAffinityUnknown  MismatchCode = "machine_affinity_unknown"
 	MismatchMachineAffinity         MismatchCode = "machine_affinity_mismatch"
 	MismatchProvider                MismatchCode = "provider_mismatch"
@@ -457,6 +470,9 @@ func matchRentalPolicy(job *db.Job, inst *db.Launch) (bool, string, MismatchCode
 
 func matchJobToInstance(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) (bool, string, MismatchCode) {
 	inst := cap.Instance
+	if job != nil && cap.GPUAdmissionBlockedJobs[job.ID] {
+		return false, "machine previously failed this job's GPU admission", MismatchGPUAdmission
+	}
 
 	// Ahead of ConstraintsFromJob: a pin rejects on a map lookup, while
 	// resolving constraints scans uv.lock and pyproject.toml uncached, and this
@@ -1534,11 +1550,40 @@ func validateJobsFitReusableInstance(database *sql.DB, inst *db.Launch, jobs []*
 }
 
 func instanceAcceptsReuseWithCachedLiveState(database *sql.DB, inst *db.Launch, now time.Time) (bool, string) {
+	occupied, err := db.LaunchHasGPUOccupancyFailure(database, inst.ID)
+	if err != nil {
+		return false, fmt.Sprintf("read GPU occupancy evidence: %v", err)
+	}
+	if occupied {
+		return false, "instance failed pre-command GPU occupancy admission"
+	}
 	live, err := db.GetLaunchLiveState(database, inst.ID)
 	if err != nil {
 		return false, fmt.Sprintf("read cached live state: %v", err)
 	}
 	return instanceAcceptsReuseWithLiveState(inst, live, now)
+}
+
+// validateGPUAdmissionMachine is also used before creation and after provider
+// readback (providers such as RunPod reveal physical identity only then).
+func validateGPUAdmissionMachine(database *sql.DB, jobs []*db.Job, provider, machineID string) error {
+	key := db.ProviderMachineKey(provider, machineID)
+	if key == "" {
+		return nil
+	}
+	for _, job := range jobs {
+		if job == nil {
+			continue
+		}
+		blocked, err := db.FailedGPUAdmissionMachineIDs(database, job.ID)
+		if err != nil {
+			return fmt.Errorf("read GPU admission history: %w", err)
+		}
+		if _, found := blocked[key]; found {
+			return fmt.Errorf("machine %s previously failed job %s GPU admission: %w", key, ids.FormatJobID(job.ID), ErrGPUAdmissionMachinesExhausted)
+		}
+	}
+	return nil
 }
 
 func resetClaimedJobsToUnplaced(database *sql.DB, jobIDs []int64) error {

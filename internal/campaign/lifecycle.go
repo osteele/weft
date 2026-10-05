@@ -1053,6 +1053,7 @@ func createInstanceWithReplacement(
 	createOpts cloud.CreateOpts,
 	progress cloud.ProgressFunc,
 	updateOfferMetadata func(cloud.Offer) error,
+	prepareCreate func(cloud.Client, cloud.Offer, *cloud.CreateOpts) error,
 	replacementOffer replacementOfferFunc,
 ) (*cloud.Instance, cloud.Offer, cloud.Client, error) {
 	client := initialClient
@@ -1065,11 +1066,6 @@ func createInstanceWithReplacement(
 		if err := validateOfferHourlyRateCap(group, currentOffer); err != nil {
 			return nil, currentOffer, client, err
 		}
-		if attempt == 1 {
-			progress("creating instance")
-		} else {
-			progress(fmt.Sprintf("retrying with replacement offer (attempt %d/%d)", attempt, maxAttempts))
-		}
 
 		var (
 			inst *cloud.Instance
@@ -1081,6 +1077,16 @@ func createInstanceWithReplacement(
 		}
 		if createAttemptOpts.InstanceType == cloud.InstanceTypeInterruptible && createAttemptOpts.MaxBidPrice <= 0 {
 			createAttemptOpts.MaxBidPrice = currentOffer.CostPerHour
+		}
+		if prepareCreate != nil {
+			if err := prepareCreate(client, currentOffer, &createAttemptOpts); err != nil {
+				return nil, currentOffer, client, fmt.Errorf("prepare instance startup: %w", err)
+			}
+		}
+		if attempt == 1 {
+			progress("creating instance")
+		} else {
+			progress(fmt.Sprintf("retrying with replacement offer (attempt %d/%d)", attempt, maxAttempts))
 		}
 		if progressClient, ok := client.(cloud.ProgressClient); ok {
 			inst, err = progressClient.CreateInstanceWithProgress(currentOffer.ProviderID, createAttemptOpts, progress)
@@ -2700,9 +2706,7 @@ func LaunchInstance(
 		envVars[cloud.OnStartStageURLEnvVar] = stageURL
 	}
 	// Dates the launch for the external reaper before anything exists at the
-	// provider; the manifest is uploaded only after the create. Best effort:
-	// a failed write leaves the reaper unable to date a manifest-less launch,
-	// which it treats as unknown.
+	// provider. Best effort: failed writes leave the launch age unknown.
 	if r2Assets.Client.IsConfigured() {
 		if err := r2Assets.Client.PutObject(probeCtx, r2keys.InstanceLaunchRequested(instanceID), strings.NewReader(time.Now().UTC().Format(time.RFC3339)), "text/plain"); err != nil {
 			slog.Warn("failed to write launch-requested marker", "launch_id", instanceID, "error", err)
@@ -2731,14 +2735,8 @@ func LaunchInstance(
 		}
 	}
 
-	// Configure provider-specific bootstrap wiring.
-	if err := configureBootstrapCreateOpts(client, &createOpts, bootstrapKey); err != nil {
-		_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusFailed, db.TerminationReasonInfraFailure, "bootstrap config failed: "+err.Error())
-		resetLaunchJobsForFailure(db.AttemptOutcomeOrphaned, "new instance bootstrap config failed before destination acceptance")
-		oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
-			"launch_id=%d reason=infra_failure detail=bootstrap config failed: %s", instanceID, err))
-		return instanceID, fmt.Errorf("configure bootstrap: %w", err)
-	}
+	// Publish startup prerequisites inside the create-attempt hook below, so
+	// replacement offers receive the final provider's bootstrap wiring too.
 
 	// Set instance label for provider dashboard visibility and orphan sweep.
 	// Always the per-launch weft/i<id> form, campaign or not: the sweep
@@ -2772,8 +2770,75 @@ func LaunchInstance(
 		group.GPUSpec(),
 		createOpts.Label,
 	))
-	if stopped, err := finishLaunchTerminationBeforeCreate(database, instanceID); stopped {
+	if stopped, err := finishLaunchTerminationBeforeCreate(database, instanceID); stopped || err != nil {
 		return instanceID, err
+	}
+
+	sources := sourceMappingsForLaunch(group, localToRemote, r2Assets.JobSourceManifests, r2Assets.SourceManifests, r2Assets.SourceR2Keys)
+	if opts.GracePeriodSeconds > 0 {
+		_ = db.SetLaunchGracePeriod(database, instanceID, opts.GracePeriodSeconds)
+	}
+	prepareStartup := func(attemptClient cloud.Client, attemptOffer cloud.Offer, attemptOpts *cloud.CreateOpts) error {
+		if err := validateGPUAdmissionMachine(database, group.Jobs, string(attemptClient.Provider()), attemptOffer.MachineID); err != nil {
+			return err
+		}
+		if err := configureBootstrapCreateOpts(attemptClient, attemptOpts, bootstrapKey); err != nil {
+			return fmt.Errorf("configure bootstrap: %w", err)
+		}
+		// Provider-injected IDs are available inside the container. Resolve them
+		// at execution time rather than requiring a billed rental before upload.
+		providerID := "${CONTAINER_ID:?missing CONTAINER_ID}"
+		if attemptClient.Provider() == cloud.ProviderRunpod {
+			providerID = "${RUNPOD_POD_ID:?missing RUNPOD_POD_ID}"
+		}
+		selfDestructCmd := attemptClient.SelfDestructCmd(providerID)
+		emitProgress("uploading bootstrap")
+		manifest := cloud.CampaignManifest{
+			Jobs:                agentJobs,
+			SelfDestructCmd:     selfDestructCmd,
+			SkipWorkdirDeletion: opts.SkipWorkdirDeletion,
+			GPUWarmup:           opts.GPUWarmup,
+			CostPerHourCents:    int(attemptOffer.CostPerHour * 100),
+			Provider:            string(attemptClient.Provider()),
+			InstanceType:        instance.InstanceType,
+			RequestedDiskGB:     requestedDiskGB,
+			RequiredDriverMajor: group.MinDriverVersion,
+			Drain:               drainSettingsFromConfig(),
+			Publication:         publicationSettingsFromConfig(),
+			Supervisor:          supervisorSettingsForLaunch(database, group, opts),
+		}
+		manifestJSON, err := json.Marshal(manifest)
+		if err != nil {
+			return fmt.Errorf("generate campaign manifest: %w", err)
+		}
+		if err := r2Assets.Client.PutObject(ctx, r2keys.CampaignManifest(instanceID), bytes.NewReader(manifestJSON), "application/json"); err != nil {
+			return fmt.Errorf("upload campaign manifest: %w", err)
+		}
+		if r2Assets.AgentVersion != "" {
+			_ = r2Assets.Client.PutObject(ctx, r2keys.InstanceAgentVersion(instanceID), strings.NewReader(r2Assets.AgentVersion), "text/plain")
+		}
+		bootstrapScript := GenerateBootstrapScript(BootstrapManifest{
+			AgentR2Key:           r2Assets.AgentR2Key,
+			Sources:              sources,
+			Image:                attemptOpts.Image,
+			HFModels:             collectHFModels([]InstanceGroup{group}),
+			HFDatasets:           collectHFDatasets([]InstanceGroup{group}),
+			DBInstanceID:         instanceID,
+			MaxTimeSeconds:       opts.MaxTimeSeconds,
+			GracePeriodSeconds:   opts.GracePeriodSeconds,
+			AgentForeground:      attemptClient.Provider() == cloud.ProviderRunpod && attemptOpts.TemplateID != "",
+			AdmissionProvider:    attemptClient.Provider(),
+			SelfDestructCmd:      selfDestructCmd,
+			ReadyDeadlineSeconds: int(bootstrapTimeout.Seconds()),
+		})
+		if err := r2Assets.Client.PutObject(ctx, bootstrapKey, strings.NewReader(bootstrapScript), "text/x-shellscript"); err != nil {
+			return fmt.Errorf("upload bootstrap script: %w", err)
+		}
+		stopped, err := finishLaunchTerminationBeforeCreate(database, instanceID)
+		if stopped {
+			return &launchStoppedBeforeCreateError{cause: err}
+		}
+		return err
 	}
 
 	// Create cloud instance. createInstanceWithReplacement may swap client
@@ -2790,12 +2855,17 @@ func LaunchInstance(
 		func(replacement cloud.Offer) error {
 			return db.UpdateLaunchOfferMetadata(database, instanceID, replacement)
 		},
+		prepareStartup,
 		replacementOffer,
 	)
 	if finalClient != nil {
 		client = finalClient
 	}
 	if err != nil {
+		var stoppedErr *launchStoppedBeforeCreateError
+		if errors.As(err, &stoppedErr) {
+			return instanceID, stoppedErr.cause
+		}
 		// A price-authorization failure is categorically different from an
 		// infra failure. The system correctly refused to spend more than the
 		// user authorized for this GPU bucket; no instance was actually
@@ -2982,6 +3052,12 @@ func LaunchInstance(
 			))
 		}
 	}
+	if err := validateGPUAdmissionMachine(database, group.Jobs, string(client.Provider()), observedMachineID); err != nil {
+		if cleanupErr := failLaunchInfra("GPU admission machine rejected", err); cleanupErr != nil {
+			return instanceID, errors.Join(err, cleanupErr)
+		}
+		return instanceID, err
+	}
 
 	if opts.DistinctMachines && client.Provider() == cloud.ProviderRunpod {
 		if opts.distinctAcceptMu != nil {
@@ -3067,77 +3143,17 @@ func LaunchInstance(
 		_ = db.SetLaunchDataCenter(database, instanceID, finalOffer.DataCenter)
 	}
 
-	// Generate and upload bootstrap script (must happen after CreateInstance
-	// so we have providerInstID for self-destruct, but before instance finishes
-	// booting and runs onstart-cmd — boot typically takes several minutes).
-	emitProgress("uploading bootstrap")
-
-	// Build source mappings for the bootstrap script
-	var sources []SourceMapping
-	sources = sourceMappingsForLaunch(group, localToRemote, r2Assets.JobSourceManifests, r2Assets.SourceManifests, r2Assets.SourceR2Keys)
-
-	// Store grace period in DB if configured
-	if opts.GracePeriodSeconds > 0 {
-		_ = db.SetLaunchGracePeriod(database, instanceID, opts.GracePeriodSeconds)
+	// Early publication permits bootstrap to start, but user work remains
+	// gated on this exact provider identity until all post-create checks pass.
+	if stopped, err := finishLaunchTerminationRequestedDuringCreate(database, client, instanceID, providerInstID); stopped {
+		return instanceID, err
 	}
-
-	// Generate and upload campaign manifest (needs providerInstID for self-destruct)
-	selfDestructCmd := client.SelfDestructCmd(providerInstID)
-	manifest := cloud.CampaignManifest{
-		Jobs:                agentJobs,
-		SelfDestructCmd:     selfDestructCmd,
-		SkipWorkdirDeletion: opts.SkipWorkdirDeletion,
-		GPUWarmup:           opts.GPUWarmup,
-		CostPerHourCents:    int(offer.CostPerHour * 100),
-		Provider:            string(client.Provider()),
-		InstanceType:        instance.InstanceType,
-		RequestedDiskGB:     requestedDiskGB,
-		RequiredDriverMajor: group.MinDriverVersion,
-		Drain:               drainSettingsFromConfig(),
-		Publication:         publicationSettingsFromConfig(),
-		Supervisor:          supervisorSettingsForLaunch(database, group, opts),
-	}
-	manifestJSON, err := json.Marshal(manifest)
-	if err != nil {
-		if cleanupErr := failLaunchInfra("manifest generation failed", err); cleanupErr != nil {
-			return instanceID, errors.Join(fmt.Errorf("generate campaign manifest: %w", err), cleanupErr)
+	acceptance := string(client.Provider()) + ":" + providerInstID
+	if err := r2Assets.Client.PutObject(ctx, r2keys.InstanceStartupAccepted(instanceID), strings.NewReader(acceptance), "text/plain"); err != nil {
+		if cleanupErr := failLaunchInfra("startup admission publication failed", err); cleanupErr != nil {
+			return instanceID, errors.Join(fmt.Errorf("publish startup admission: %w", err), cleanupErr)
 		}
-		return instanceID, fmt.Errorf("generate campaign manifest: %w", err)
-	}
-
-	manifestKey := r2keys.CampaignManifest(instanceID)
-	if err := r2Assets.Client.PutObject(ctx, manifestKey, bytes.NewReader(manifestJSON), "application/json"); err != nil {
-		if cleanupErr := failLaunchInfra("manifest upload failed", err); cleanupErr != nil {
-			return instanceID, errors.Join(fmt.Errorf("upload campaign manifest: %w", err), cleanupErr)
-		}
-		return instanceID, fmt.Errorf("upload campaign manifest: %w", err)
-	}
-
-	// Store agent version for diagnostics
-	if r2Assets.AgentVersion != "" {
-		versionKey := r2keys.InstanceAgentVersion(instanceID)
-		_ = r2Assets.Client.PutObject(ctx, versionKey, strings.NewReader(r2Assets.AgentVersion), "text/plain")
-	}
-
-	bootstrapScript := GenerateBootstrapScript(BootstrapManifest{
-		AgentR2Key:           r2Assets.AgentR2Key,
-		Sources:              sources,
-		Image:                createOpts.Image,
-		HFModels:             collectHFModels([]InstanceGroup{group}),
-		HFDatasets:           collectHFDatasets([]InstanceGroup{group}),
-		DBInstanceID:         instanceID,
-		MaxTimeSeconds:       opts.MaxTimeSeconds,
-		GracePeriodSeconds:   opts.GracePeriodSeconds,
-		AgentForeground:      client.Provider() == cloud.ProviderRunpod && createOpts.TemplateID != "",
-		SelfDestructCmd:      selfDestructCmd,
-		ReadyDeadlineSeconds: int(bootstrapTimeout.Seconds()),
-	})
-
-	if err := r2Assets.Client.PutObject(ctx, bootstrapKey, strings.NewReader(bootstrapScript), "text/x-shellscript"); err != nil {
-		if cleanupErr := failLaunchInfra("bootstrap upload failed", err); cleanupErr != nil {
-			return instanceID, errors.Join(fmt.Errorf("upload bootstrap script: %w", err), cleanupErr)
-		}
-		return instanceID, fmt.Errorf("upload bootstrap script: %w", err)
+		return instanceID, fmt.Errorf("publish startup admission: %w", err)
 	}
 
 	if client.Provider() == cloud.ProviderRunpod && createOpts.TemplateID == "" {

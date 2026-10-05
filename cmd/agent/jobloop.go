@@ -1190,6 +1190,7 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 		if jobFailureReasonIsInfra(cfg.LogDir, job.ID) {
 			result.AnyInfraFailed = true
 		}
+		retireOccupiedGPU := runner.ReadFailureReasonFile(paths.FailureReason) == db.FailureReasonInfraGPUOccupied
 
 		// Write .complete marker synchronously so local sync sees
 		// this job as finished before the next job's .started marker.
@@ -1224,7 +1225,7 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			fmt.Fprintf(os.Stderr, "snapshot log dir for job %d: %v\n", job.ID, snapErr)
 		}
 
-		if i < len(jobs)-1 {
+		if i < len(jobs)-1 && !retireOccupiedGPU {
 			cleanLogDir(cfg.LogDir)
 			oplog.Init(filepath.Join(cfg.LogDir, agentOpslogFile), 0)
 		}
@@ -1250,6 +1251,11 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 
 		setSequencePhase(cfg, uploadingPhase, job.ID)
 		lastPostJobID = job.ID
+		if retireOccupiedGPU {
+			// Publish the positive evidence, then leave the sequence. The
+			// infra outcome skips warm grace/reuse; later jobs remain unrun.
+			break
+		}
 
 		// Merge jobs accepted since the last merge (mid-job drains plus one
 		// final synchronous drain) into the sequence.

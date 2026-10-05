@@ -1238,6 +1238,29 @@ rule EvaluateEligibility {
     if benchmark_isolation in c.tags:
         requires: metrics.is_idle
 
+    -- Execution rechecks this constraint on rentals, including explicit device
+    -- pins and single-GPU jobs. The input spelling "benchmark" canonicalizes
+    -- to "benchmark-isolation" for persisted jobs and raw agent manifests.
+    -- Runner.RunSingleJob checks all visible GPUs before assignment and after
+    -- setup, immediately before the command. Active compute processes or
+    -- utilization/VRAM above BenchmarkConfig thresholds are positive occupancy
+    -- evidence. Missing/malformed telemetry blocks admission as unknown.
+    -- Rental admission checks GPU evidence, not host-wide /proc CPU/RAM
+    -- counters that can include unrelated tenants. Inventory queues retain
+    -- their host idle gate. Cloud execution fails promptly instead of an
+    -- unbounded idle wait on a paid instance.
+    --
+    -- Positive GPU occupancy writes infra_gpu_occupied, stops the sequence,
+    -- and retires the rental without grace (including grace resubmission).
+    -- Cached occupancy evidence excludes that instance from warm reuse.
+    -- Job-scoped provider/machine exclusion extends the existing torch CUDA
+    -- preflight exclusion to this reason, across fresh offers, provider
+    -- readback, and warm reuse. Ordinary OOM, unknown telemetry, and other
+    -- failure reasons do not add occupancy exclusions. Coverage anti-affinity
+    -- remains separate: failure alone never constitutes successful coverage.
+    -- benchmark_not_idle records unknown GPU telemetry without retirement
+    -- or physical-machine attribution.
+
     ensures: EligibilityResult(host, eligible: true)
 
     -- legacy annotation: @guidance

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,12 +35,13 @@ type DeviceMemInfo struct {
 
 // GPUInventory holds discovered GPU information.
 type GPUInventory struct {
-	Devices           []GPUInfo
-	DeviceMemSnapshot map[string]DeviceMemInfo // actual per-device memory, refreshed each tick
-	DeviceUtilPct     map[string]int           // per-device GPU utilization %
-	DeviceHasCompute  map[string]bool          // true when a compute process is active on device
-	isInventoryHost   bool                     // true for on-prem inventory hosts only
-	hasNvidiaSmi      bool                     // cached LookPath result from DiscoverGPUs
+	Devices              []GPUInfo
+	DeviceMemSnapshot    map[string]DeviceMemInfo // actual per-device memory, refreshed each tick
+	DeviceUtilPct        map[string]int           // per-device GPU utilization %
+	DeviceHasCompute     map[string]bool          // true when a compute process is active on device
+	ComputeSnapshotKnown bool                     // successful process observation, including an empty list
+	isInventoryHost      bool                     // true for on-prem inventory hosts only
+	hasNvidiaSmi         bool                     // cached LookPath result from DiscoverGPUs
 }
 
 // parseNvidiaSmiOutput parses nvidia-smi CSV output into rows of trimmed fields.
@@ -82,6 +84,11 @@ func (inv *GPUInventory) queryNvidiaSmiCached(queryFlag string, fieldCount int) 
 
 // execNvidiaSmi runs nvidia-smi and parses the output (no LookPath check).
 func execNvidiaSmi(queryFlag string, fieldCount int) [][]string {
+	rows, _ := execNvidiaSmiResult(queryFlag, fieldCount)
+	return rows
+}
+
+func execNvidiaSmiResult(queryFlag string, fieldCount int) ([][]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), nvidiaSmiTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "nvidia-smi",
@@ -91,9 +98,13 @@ func execNvidiaSmi(queryFlag string, fieldCount int) [][]string {
 		if ctx.Err() == context.DeadlineExceeded {
 			slog.Warn("nvidia-smi query timed out", "component", "gpu", "timeout", nvidiaSmiTimeout)
 		}
-		return nil
+		return nil, err
 	}
-	return parseNvidiaSmiOutput(string(out), fieldCount)
+	rows := parseNvidiaSmiOutput(string(out), fieldCount)
+	if strings.TrimSpace(string(out)) != "" && len(rows) == 0 {
+		return nil, fmt.Errorf("unrecognized nvidia-smi query output")
+	}
+	return rows, nil
 }
 
 // nvidiaSmiTableGPULine matches lines like:
@@ -283,6 +294,13 @@ func (inv *GPUInventory) detectInventoryHost() {
 // and stores the result in DeviceMemSnapshot. Safe to call on non-GPU hosts
 // (sets an empty map). Falls back to table format parsing on old drivers.
 func (inv *GPUInventory) RefreshDeviceMemSnapshot() {
+	if !inv.hasNvidiaSmi {
+		inv.DeviceMemSnapshot = nil
+		inv.DeviceUtilPct = nil
+		inv.DeviceHasCompute = nil
+		inv.ComputeSnapshotKnown = false
+		return
+	}
 	result := make(map[string]DeviceMemInfo)
 	utilByDevice := make(map[string]int)
 	hasCompute := make(map[string]bool)
@@ -290,20 +308,25 @@ func (inv *GPUInventory) RefreshDeviceMemSnapshot() {
 	if len(rows) > 0 {
 		for _, parts := range rows {
 			idx := parts[0]
-			used, _ := strconv.Atoi(parts[1])
-			total, _ := strconv.Atoi(parts[2])
-			result[idx] = DeviceMemInfo{UsedMiB: used, TotalMiB: total}
+			used, usedErr := strconv.Atoi(parts[1])
+			total, totalErr := strconv.Atoi(parts[2])
+			if usedErr == nil && totalErr == nil && used >= 0 && total > 0 {
+				result[idx] = DeviceMemInfo{UsedMiB: used, TotalMiB: total}
+			}
 		}
 	}
 	utilRows := inv.queryNvidiaSmiCached("--query-gpu=index,utilization.gpu", 2)
 	for _, parts := range utilRows {
 		idx := parts[0]
-		util, _ := strconv.Atoi(parts[1])
-		utilByDevice[idx] = util
+		util, err := strconv.Atoi(parts[1])
+		if err == nil && util >= 0 && util <= 100 {
+			utilByDevice[idx] = util
+		}
 	}
 
 	// Compute process detection on modern drivers: gpu_uuid -> index.
-	computeRows := inv.queryNvidiaSmiCached("--query-compute-apps=gpu_uuid,pid,used_memory", 3)
+	computeRows, computeErr := execNvidiaSmiResult("--query-compute-apps=gpu_uuid,pid,used_memory", 3)
+	inv.ComputeSnapshotKnown = computeErr == nil
 	if len(computeRows) > 0 {
 		uuidRows := inv.queryNvidiaSmiCached("--query-gpu=index,uuid", 2)
 		uuidToIndex := make(map[string]string, len(uuidRows))
@@ -311,9 +334,16 @@ func (inv *GPUInventory) RefreshDeviceMemSnapshot() {
 			uuidToIndex[parts[1]] = parts[0]
 		}
 		for _, parts := range computeRows {
+			pid, err := strconv.Atoi(parts[1])
+			if err != nil || pid <= 0 {
+				inv.ComputeSnapshotKnown = false
+				continue
+			}
 			uuid := parts[0]
 			if idx, ok := uuidToIndex[uuid]; ok {
 				hasCompute[idx] = true
+			} else {
+				inv.ComputeSnapshotKnown = false
 			}
 		}
 	}
@@ -328,6 +358,9 @@ func (inv *GPUInventory) RefreshDeviceMemSnapshot() {
 		}
 		if len(hasCompute) == 0 {
 			hasCompute = parseNvidiaSmiTableComputeProcessFlags(tableOut)
+			if strings.Contains(tableOut, "No running processes found") || len(hasCompute) > 0 {
+				inv.ComputeSnapshotKnown = true
+			}
 		}
 	}
 	inv.DeviceMemSnapshot = result
@@ -445,21 +478,24 @@ func TotalGPUMemReserved(state *State, device string) int {
 // Returns the effective free memory in MiB (for best-device selection) and whether
 // the device passes both checks.
 func (inv *GPUInventory) deviceMemCheck(state *State, device string, memRequiredGB int) (freeMiB int, ok bool) {
-	totalMem := inv.TotalMemGB(device)
-	reserved := TotalGPUMemReserved(state, device)
-	if memRequiredGB > 0 && memRequiredGB > totalMem-reserved {
+	const driverOverheadMiB = 512
+	totalMiB := inv.TotalMemGB(device) * 1024
+	info, observed := inv.DeviceMemSnapshot[device]
+	if observed {
+		totalMiB = info.TotalMiB
+	}
+	requiredMiB := memRequiredGB * 1024
+	reservedMiB := TotalGPUMemReserved(state, device) * 1024
+	if requiredMiB > 0 && requiredMiB+reservedMiB > totalMiB+driverOverheadMiB {
 		return 0, false
 	}
 
-	// Check actual VRAM usage if snapshot is available.
-	// Allow up to 512 MiB of driver/display overhead when the job requests
-	// the full physical capacity (e.g., gpu_mem=24 on a 24GB GPU).
-	const driverOverheadMiB = 512
-	freeMiB = totalMem * 1024 // fallback: use static total in MiB
-	if info, found := inv.DeviceMemSnapshot[device]; found {
-		freeMiB = info.TotalMiB - info.UsedMiB
-		memRequiredMiB := memRequiredGB * 1024
-		if memRequiredMiB > freeMiB+driverOverheadMiB {
+	// Compare the observed MiB without rounding down to whole GB. The same
+	// driver/display allowance applies to capacity and actual free memory.
+	freeMiB = totalMiB
+	if observed {
+		freeMiB -= info.UsedMiB
+		if requiredMiB > freeMiB+driverOverheadMiB {
 			return 0, false
 		}
 	} else if inv.hasNvidiaSmi && memRequiredGB > 0 {
@@ -550,11 +586,15 @@ func (inv *GPUInventory) CanStartGPUJob(state *State, job *RunnerJob) (bool, []s
 // CanStartGPUJobWithReason checks if a job can start based on GPU constraints.
 // Returns a user-facing reason when the GPU gate blocks the job.
 func (inv *GPUInventory) CanStartGPUJobWithReason(state *State, job *RunnerJob) (bool, []string, string) {
+	return inv.canStartGPUJobWithMemory(state, job, GetJobGPUMem(job.Data, DefaultGPUMemGB))
+}
+
+func (inv *GPUInventory) canStartGPUJobWithMemory(state *State, job *RunnerJob, memPerDevice int) (bool, []string, string) {
 	strictIsolation := HasTag(job.Data, db.TagBenchmark)
+	devices := GetJobGPUDevices(job.Data)
 
 	// GPU class-based job
-	if job.Data.GPUClass != "" {
-		memPerDevice := GetJobGPUMem(job.Data, DefaultGPUMemGB)
+	if job.Data.GPUClass != "" && len(devices) == 0 {
 		count := requestedGPUCount(job.Data)
 		temp := cloneStateForGPUSelection(state)
 		devices := make([]string, 0, count)
@@ -573,14 +613,18 @@ func (inv *GPUInventory) CanStartGPUJobWithReason(state *State, job *RunnerJob) 
 		return true, devices, ""
 	}
 
-	devices := GetJobGPUDevices(job.Data)
 	if len(devices) == 0 {
 		// CPU-only job — always allowed
 		return true, nil, ""
 	}
 
-	memPerDevice := GetJobGPUMem(job.Data, DefaultGPUMemGB)
 	for _, device := range devices {
+		if inv.TotalMemGB(device) <= 0 {
+			return false, nil, fmt.Sprintf("GPU %s is not visible", device)
+		}
+		if job.Data.GPUClass != "" && !slices.Contains(inv.DevicesByClass(job.Data.GPUClass), device) {
+			return false, nil, fmt.Sprintf("GPU %s does not match class %s", device, job.Data.GPUClass)
+		}
 		if inv.deviceBusy(state, device, strictIsolation) {
 			return false, nil, fmt.Sprintf("GPU %s is already in use", device)
 		}
@@ -617,8 +661,8 @@ func (inv *GPUInventory) deviceBusy(state *State, device string, strictIsolation
 	if DeviceHasRunningJob(state, device) {
 		return true
 	}
-	// Apply compute-process occupancy gating only on inventory (on-prem) hosts.
-	if !inv.isInventoryHost {
+	// Benchmarks require isolation on rentals as well as inventory hosts.
+	if !strictIsolation && !inv.isInventoryHost {
 		return false
 	}
 	if !inv.DeviceHasCompute[device] {

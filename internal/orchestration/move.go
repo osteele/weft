@@ -482,18 +482,18 @@ func mergeJobMachineExclusions(database *sql.DB, job *db.Job, excludedMachineIDs
 	if database == nil || job == nil || job.ID <= 0 {
 		return excludedMachineIDs, nil
 	}
-	torchPreflightMachines, err := db.FailedTorchPreflightMachineIDs(database, job.ID)
+	gpuAdmissionMachines, err := db.FailedGPUAdmissionMachineIDs(database, job.ID)
 	if err != nil {
 		return nil, err
 	}
-	if len(torchPreflightMachines) == 0 {
+	if len(gpuAdmissionMachines) == 0 {
 		return excludedMachineIDs, nil
 	}
-	merged := make(map[string]struct{}, len(excludedMachineIDs)+len(torchPreflightMachines))
+	merged := make(map[string]struct{}, len(excludedMachineIDs)+len(gpuAdmissionMachines))
 	for machineID := range excludedMachineIDs {
 		merged[machineID] = struct{}{}
 	}
-	for machineID := range torchPreflightMachines {
+	for machineID := range gpuAdmissionMachines {
 		merged[machineID] = struct{}{}
 	}
 	return merged, nil

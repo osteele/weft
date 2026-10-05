@@ -835,7 +835,7 @@ contract CUDACompatibilityChain {
 -- internal/runner/single.go (call site before user command);
 -- internal/db/failure_modes.go ClassifyInfraFailure(PhaseTorchPreflightCUDA);
 -- internal/db/cloud_instances.go ResetLaunchJobs cap logic;
--- internal/db/placement_transitions.go FailedTorchPreflightMachineIDs.
+-- internal/db/placement_transitions.go FailedGPUAdmissionMachineIDs.
 
 -- Auto-relaunch must classify per-group offer outcomes by error first,
 -- not by Offer == nil first. A failed provider search returns Offer = nil
@@ -1692,7 +1692,7 @@ rule RunPodPostCreateMachineAcceptance {
     -- bound RunPod sampling.
 }
 
--- The defining property: failures never exclude their machine.
+-- Failed attempts do not establish coverage anti-affinity.
 invariant FailedMachinesRemainEligible {
     -- legacy: for campaign where campaign.distinct_machines:
         -- legacy: for instance in campaign.instances
@@ -1705,11 +1705,13 @@ invariant FailedMachinesRemainEligible {
 
     -- legacy annotation: @guidance
         -- A failed or boot-failed machine produced no datapoint, so coverage
-        -- anti-affinity must NOT exclude it. The only ways a once-failed
-        -- machine becomes excluded are (a) a later attempt SUCCEEDS on it
-        -- (now covered) or (b) the operator names it via `--avoid`. This is
-        -- the inverse of the move-repair path (FailedMoveTargetMachineIDs),
-        -- which excludes failed machines; the coverage query selects success.
+        -- anti-affinity must NOT exclude it. Coverage exclusions come from
+        -- successful attempts and the operator's `--avoid` set.
+        -- Independent job-scoped GPU admission exclusions still apply to
+        -- positive torch-preflight or infra_gpu_occupied failures; ordinary
+        -- OOM and unknown occupancy do not establish those exclusions.
+        -- The move-repair path (FailedMoveTargetMachineIDs) also has its own
+        -- failure exclusions; the coverage query itself selects success.
 }
 
 -- For a coverage campaign, an infra-failure replacement must RE-SEARCH offers
@@ -2074,14 +2076,12 @@ rule LaunchInstance {
 rule BeginLaunching {
     when: instance: Instance.status becomes planned
 
-    -- Create provider instance, upload bootstrap script and job manifest
+    -- Publish startup prerequisites, then create the provider instance.
     ensures: instance.status = launching
 
     -- legacy annotation: @guidance
         -- The launch sequence:
-        -- 1. Create provider instance via API
-        -- 2. Record provider instance ID
-        -- 3. Ensure agent binary exists in R2 for the computed agent version:
+        -- 1. Ensure agent binary exists in R2 for the computed agent version:
         --    a) use local cache if present
         --    b) otherwise try builders in configured order
         --    c) ssh builders must fail fast on basic connectivity failures
@@ -2095,9 +2095,34 @@ rule BeginLaunching {
         --       The staging error preserves the requested version and the
         --       builder failure so the operator can repair agent deployment.
         --       Implementation: internal/agentdeploy/r2.go.
-        -- 4. Upload bootstrap shell script to R2
-        -- 5. Write agent startup manifest to R2 with job list and environment
+        -- 2. Allocate the local instance ID and claim jobs.
+        -- 3. Write the agent startup manifest, then bootstrap shell script,
+        --    to R2 before invoking the provider create API. Publication
+        --    failure releases claims without creating a billed rental.
+        -- 4. Create provider instance and record its provider ID.
+        -- 5. Complete post-create admission and publish startup-accepted
+        --    with the exact "<provider>:<provider-instance-id>" identity.
+        --    Only then may bootstrap download assets or start the agent.
+        --    Publication failure destroys the new rental and releases jobs.
+        -- Bootstrap waits for a matching acceptance with the existing
+        -- bootstrap timeout. Each R2 read is individually bounded. Absent
+        -- or unreadable acceptance never authorizes work; mismatched identity
+        -- fails immediately, preventing leaked attempts from using a
+        -- replacement rental's acceptance. Timeout/mismatch writes a failed
+        -- bootstrap stage and attempts self-destruction.
+        -- This bounded post-create launcher dependency preserves admission
+        -- checks even when the provider starts bootstrap immediately.
+        -- Each replacement create republishes the final provider's manifest,
+        -- price and bootstrap wiring. Self-destruct commands resolve IDs from
+        -- provider-injected environment variables inside the container.
         -- The provider's onstart handler fetches and executes the bootstrap script.
+        -- onstart-deps-ready means system tools are installed. Configuration,
+        -- fetch and execution have separate subsequent stage markers.
+        -- The fetch has ten attempts, each bounded to 25 seconds with a
+        -- five-second kill grace; failed attempts wait five seconds, except
+        -- after the last. Only a successful nonempty download is executed.
+        -- Configuration/fetch failure writes a terminal stage, retains stderr,
+        -- and attempts self-destruction with provider-injected credentials.
 
         -- Container image defaults are provider-specific. Each Provider
         -- declares its own default image; when LaunchInstance.options
@@ -2175,8 +2200,8 @@ rule InstanceStartsRunning {
 --
 -- Before the agent picks up any job from the manifest, it runs two
 -- pre-flight probes against the container's local environment. Both
--- probes operate on data shipped in the agent startup manifest written
--- at LaunchInstance step 5 (see BeginLaunching guidance).
+-- probes operate on data shipped in the agent startup manifest published
+-- before provider creation (see BeginLaunching guidance).
 --
 -- The manifest carries:
 --   * requested_disk_gb: the container disk weft asked the provider for
@@ -2733,9 +2758,10 @@ rule RentalSelfSupervision {
         --     ready file within the bootstrap terminate threshold, the shell
         --     writes stage "failed:agent-not-ready" and destroys the
         --     instance. A bootstrap ERR also destroys it after marking the
-        --     stage, since no agent will ever run. OnStart, which runs before
-        --     the instance knows its provider id, destroys it on
-        --     rclone-missing-exit using the provider's injected credentials.
+        --     stage, since no agent will ever run. OnStart also destroys it on
+        --     rclone-missing-exit, bootstrap-config-failed,
+        --     bootstrap-fetch-failed or bootstrap-missing-exit using the
+        --     provider's injected credentials.
         --   AgentDead — the sidecar observes the agent process gone for
         --     supervisor.agent_dead_grace_seconds.
         --   PhaseStall — the agent's phase file holds "starting" longer than
@@ -2836,10 +2862,9 @@ rule ExternalReaper {
         -- database. The launch id comes from the provider label/name
         -- ("weft/i<id>", "weft-i<id>"); an unlabeled instance is never
         -- touched. The launch time is the earliest R2 write time of the
-        -- launch-requested marker, which the launcher writes immediately
-        -- before the provider create, and the campaign manifest, uploaded
-        -- after it; a launcher that died between the two still leaves the
-        -- launch dateable.
+        -- launch-requested marker and the campaign manifest, both written
+        -- before provider creation. Older launches may have a manifest
+        -- published after creation; the earliest marker still dates them.
         --
         -- Every marker read is three-valued: present (with its R2
         -- last-modified time), confirmed absent (not-found), or unknown (any
@@ -3187,8 +3212,10 @@ rule OnStartChainWatchdog {
         -- Two sub-cases:
         --   - IsOnStartFailureStage: the marker is a definitive failure
         --     token (apt-failed, uv-failed, rclone-failed,
-        --     rclone-missing-exit) — terminate immediately. This set MUST
-        --     stay in sync with DefaultOnStartCmd in internal/cloud/types.go.
+        --     rclone-missing-exit, bootstrap-config-failed,
+        --     bootstrap-fetch-failed, bootstrap-missing-exit). Terminate
+        --     immediately. This set MUST stay in sync with the generated
+        --     OnStart shells in internal/cloud/types.go.
         --   - Stall: an in-progress token (apt-installing, etc.) unchanged
         --     for EffectiveOnStartStallTimeout — the chain hung (e.g. an
         --     unresponsive apt mirror) and will not recover.

@@ -32,6 +32,8 @@ func TestHumanizeFailureReason_KnownReasons(t *testing.T) {
 		"timeout":             "timed out",
 		"cuda_driver_too_old": "cuda driver too old",
 		db.FailureReasonInfraTorchPreflightFailed:       "CUDA probe failed before user code started",
+		db.FailureReasonInfraGPUOccupied:                "GPU was occupied before the benchmark command started",
+		db.FailureReasonBenchmarkNotIdle:                "benchmark admission could not confirm an idle host (see log for observation)",
 		db.FailureReasonTorchPreflightEnvironmentFailed: "torch preflight could not start its Python environment",
 		db.FailureReasonTorchPreflightImportFailed:      "torch preflight could not import torch",
 	}

@@ -135,11 +135,16 @@ type Config struct {
 	AccessKeyID     string
 	SecretAccessKey string
 	Bucket          string
+	// Endpoint overrides the account-derived URL for compatible S3 endpoints.
+	Endpoint string
 }
 
 // New creates a new R2 client.
 func New(cfg Config) (*Client, error) {
-	endpoint := fmt.Sprintf("https://%s.r2.cloudflarestorage.com", cfg.AccountID)
+	endpoint := cfg.Endpoint
+	if endpoint == "" {
+		endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", cfg.AccountID)
+	}
 
 	awsCfg, err := config.LoadDefaultConfig(context.Background(),
 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
@@ -153,6 +158,7 @@ func New(cfg Config) (*Client, error) {
 
 	s3Client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(endpoint)
+		o.UsePathStyle = cfg.Endpoint != ""
 	})
 
 	return &Client{s3: s3Client, bucket: cfg.Bucket, endpoint: endpoint}, nil

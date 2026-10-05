@@ -113,6 +113,7 @@ func TestCreateInstanceWithReplacement_PreservesExplicitGPUCount(t *testing.T) {
 		func(string) {},
 		nil,
 		nil,
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("createInstanceWithReplacement: %v", err)
@@ -418,7 +419,7 @@ func TestLaunchInstanceCreateFails(t *testing.T) {
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{},
 		r2Cfg, createOpts,
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(phase string) {},
 		nil,
@@ -504,7 +505,7 @@ func TestLaunchInstanceCreateTimesOutMarksProviderTimeout(t *testing.T) {
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{},
 		r2Cfg, createOpts,
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(phase string) {},
 		nil,
@@ -601,7 +602,7 @@ func TestLaunchInstanceRunpodDistinctMachineConflictHoldsBlocker(t *testing.T) {
 		LaunchOpts{DistinctMachines: true},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(string) {},
 		nil,
@@ -698,7 +699,7 @@ func TestLaunchInstanceRunpodDriverCompatibilityRejectsOldDriver(t *testing.T) {
 		LaunchOpts{},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(string) {},
 		nil,
@@ -815,7 +816,7 @@ func TestLaunchInstanceRunpodDriverCompatibilityHoldsBlockerForReplan(t *testing
 		LaunchOpts{holdRunpodDriverBlockers: true},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(string) {},
 		nil,
@@ -892,7 +893,7 @@ func TestLaunchInstanceRegistersInstanceBeforeProviderCreateCompletes(t *testing
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{},
 		r2Cfg, createOpts,
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(string) {},
 		func(registeredID int64) {
@@ -970,7 +971,7 @@ func TestLaunchInstanceRecordsOfferGPUMemory(t *testing.T) {
 	instanceID, err := LaunchInstance(
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{}, r2Cfg, createOpts,
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil, func(string) {}, nil,
 	)
 	if err == nil || !errors.Is(err, errStop) {
@@ -1036,7 +1037,7 @@ func TestLaunchInstanceRecomputesDiskFloor(t *testing.T) {
 		LaunchOpts{},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04", DiskGB: 50},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil, func(string) {}, nil,
 	)
 	if err == nil || !errors.Is(err, errStop) {
@@ -1203,6 +1204,7 @@ func TestCreateInstanceWithReplacementRetriesUnavailableOffer(t *testing.T) {
 			updatedOffer = offer
 			return nil
 		},
+		nil,
 		func(excludeKeys map[string]struct{}) (*cloud.Offer, error) {
 			if _, ok := excludeKeys[initialOffer.Key()]; !ok {
 				t.Fatalf("exclude set should contain initial offer key %s", initialOffer.Key())
@@ -1258,6 +1260,7 @@ func TestCreateInstanceWithReplacementRejectsReplacementAboveJobRateCap(t *testi
 		cloud.CreateOpts{},
 		func(string) {},
 		func(cloud.Offer) error { metadataUpdates++; return nil },
+		nil,
 		func(map[string]struct{}) (*cloud.Offer, error) { return &replacement, nil },
 	)
 	if err == nil || !strings.Contains(err.Error(), "exceeds job max-hourly-rate") {
@@ -1295,6 +1298,7 @@ func TestCreateInstanceWithReplacementRetriesUnavailableRunpodOffer(t *testing.T
 		initialOffer,
 		cloud.CreateOpts{},
 		func(string) {},
+		nil,
 		nil,
 		func(map[string]struct{}) (*cloud.Offer, error) { return &replacement, nil },
 	)
@@ -1335,6 +1339,7 @@ func TestCreateInstanceWithReplacementNoReplacementOffer(t *testing.T) {
 			t.Fatal("metadata update should not be called")
 			return nil
 		},
+		nil,
 		func(map[string]struct{}) (*cloud.Offer, error) {
 			replacementCalled = true
 			return nil, nil
@@ -1371,6 +1376,7 @@ func TestCreateInstanceWithReplacementDoesNotRetryGenericError(t *testing.T) {
 		initialOffer,
 		cloud.CreateOpts{},
 		func(string) {},
+		nil,
 		nil,
 		func(map[string]struct{}) (*cloud.Offer, error) {
 			replacementCalled = true
@@ -1417,6 +1423,7 @@ func TestCreateInstanceWithReplacementRetriesProviderRejected(t *testing.T) {
 		cloud.CreateOpts{},
 		func(string) {},
 		nil,
+		nil,
 		func(excludeKeys map[string]struct{}) (*cloud.Offer, error) {
 			replacementIdx++
 			if replacementIdx >= len(offers) {
@@ -1460,6 +1467,7 @@ func TestCreateInstanceWithReplacementExhaustsAttempts(t *testing.T) {
 		initialOffer,
 		cloud.CreateOpts{},
 		func(string) {},
+		nil,
 		nil,
 		func(map[string]struct{}) (*cloud.Offer, error) {
 			offerIdx++
@@ -1522,6 +1530,7 @@ func TestCreateInstanceWithReplacementSwapsClientOnCrossProviderOffer(t *testing
 		cloud.CreateOpts{},
 		func(string) {},
 		nil,
+		nil,
 		func(map[string]struct{}) (*cloud.Offer, error) { return &crossProvider, nil },
 	)
 	if err != nil {
@@ -1569,6 +1578,7 @@ func TestCreateInstanceWithReplacementRejectsCrossProviderWhenLookupMissing(t *t
 		initialOffer,
 		cloud.CreateOpts{},
 		func(string) {},
+		nil,
 		nil,
 		func(map[string]struct{}) (*cloud.Offer, error) { return &crossProvider, nil },
 	)
@@ -1825,8 +1835,7 @@ func TestLaunchInstanceMoveTargetClaimKeepsSourceAuthoritative(t *testing.T) {
 	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24, Jobs: []*db.Job{job}}
 	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai}
 
-	// Stub the cancel-attempts sender so the test doesn't try to PutObject
-	// against an empty stub r2.Client. The new protocol must not send this
+	// Record cancel-attempt requests. The move protocol must not send this
 	// marker before the target has accepted the job.
 	prevSendCancel := sendGraceCancelAttempts
 	t.Cleanup(func() { sendGraceCancelAttempts = prevSendCancel })
@@ -1852,7 +1861,7 @@ func TestLaunchInstanceMoveTargetClaimKeepsSourceAuthoritative(t *testing.T) {
 		LaunchOpts{MoveTargetClaim: true},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(string) {},
 		nil,
@@ -2113,7 +2122,7 @@ func TestLaunchInstanceProviderIDRecordFailureResetsJobs(t *testing.T) {
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{},
 		r2Cfg, createOpts,
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(phase string) {},
 		nil,
@@ -2195,7 +2204,7 @@ func TestLaunchInstance_LabelsInstancePerLaunchEvenInCampaign(t *testing.T) {
 		LaunchOpts{},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(string) {},
 		nil,
@@ -2272,7 +2281,7 @@ func TestLaunchInstanceOfferSoldOutIsNotInfrastructure(t *testing.T) {
 		LaunchOpts{},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(string) {},
 		nil,

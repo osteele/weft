@@ -224,6 +224,7 @@ func TestAddDispositionKnownForensicReasonsAreInfraSuspected(t *testing.T) {
 		db.FailureReasonInfraPrewarmDownloadFailed,
 		db.FailureReasonInfraCloudArtifactStageFailed,
 		db.FailureReasonInfraTorchPreflightFailed,
+		db.FailureReasonInfraGPUOccupied,
 		db.FailureReasonInfraCUDAHardwareFault,
 		db.FailureReasonR2ResultsNotSynced,
 		db.FailureReasonPrewarmFailed,

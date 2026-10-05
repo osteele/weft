@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/osteele/weft/internal/db"
 )
@@ -45,29 +46,56 @@ func intFromEnv(key string, defaultVal int) int {
 // SystemIdleCheck checks if the system is idle enough for benchmark jobs.
 // Returns "" if idle, or a reason string if not.
 func (cfg BenchmarkConfig) SystemIdleCheck() string {
-	var reasons []string
+	inv := DiscoverGPUs()
+	inv.RefreshDeviceMemSnapshot()
+	if reason, _ := cfg.GPUIdleCheck(inv); reason != "" {
+		return reason
+	}
+	return cfg.hostIdleCheck()
+}
 
+// GPUIdleCheck distinguishes observed occupation from unavailable telemetry.
+// Check every visible device: a benchmark requires an idle host, not just a slot.
+func (cfg BenchmarkConfig) GPUIdleCheck(inv *GPUInventory) (string, bool) {
+	unknown := !inv.ComputeSnapshotKnown
+	for _, device := range inv.Devices {
+		id := device.Index
+		if inv.DeviceHasCompute[id] {
+			return fmt.Sprintf("GPU %s has an active compute process", id), true
+		}
+		util, utilKnown := inv.DeviceUtilPct[id]
+		mem, memKnown := inv.DeviceMemSnapshot[id]
+		if utilKnown && util > cfg.GPUThreshold {
+			return fmt.Sprintf("GPU %s utilization=%d%%>%d%%", id, util, cfg.GPUThreshold), true
+		}
+		if memKnown && mem.TotalMiB > 0 && mem.UsedMiB*100 > cfg.VRAMThreshold*mem.TotalMiB {
+			return fmt.Sprintf("GPU %s VRAM=%d/%d MiB exceeds %d%%", id, mem.UsedMiB, mem.TotalMiB, cfg.VRAMThreshold), true
+		}
+		unknown = unknown || !utilKnown || !memKnown || mem.TotalMiB <= 0
+	}
+	if len(inv.Devices) == 0 && !inv.hasNvidiaSmi {
+		return "", false
+	}
+	if unknown || len(inv.Devices) == 0 {
+		return "GPU idle status unknown (incomplete telemetry)", false
+	}
+	return "", false
+}
+
+func (cfg BenchmarkConfig) hostIdleCheck() string {
+	var reasons []string
 	cpu := hostCPUInstantPct()
-	if cpu > cfg.CPUThreshold {
+	if cpu < 0 {
+		reasons = append(reasons, "CPU idle status unknown")
+	} else if cpu > cfg.CPUThreshold {
 		reasons = append(reasons, fmt.Sprintf("cpu=%d%%>%d%%", cpu, cfg.CPUThreshold))
 	}
-
 	ram := hostRAMUsagePct()
-	if ram > cfg.RAMThreshold {
+	if ram < 0 {
+		reasons = append(reasons, "RAM idle status unknown")
+	} else if ram > cfg.RAMThreshold {
 		reasons = append(reasons, fmt.Sprintf("ram=%d%%>%d%%", ram, cfg.RAMThreshold))
 	}
-
-	if hasNvidiaSMI() {
-		gpu := hostGPUUtilizationPct()
-		if gpu > cfg.GPUThreshold {
-			reasons = append(reasons, fmt.Sprintf("gpu=%d%%>%d%%", gpu, cfg.GPUThreshold))
-		}
-		vram := hostGPUVRAMPct()
-		if vram > cfg.VRAMThreshold {
-			reasons = append(reasons, fmt.Sprintf("vram=%d%%>%d%%", vram, cfg.VRAMThreshold))
-		}
-	}
-
 	return strings.Join(reasons, ", ")
 }
 
@@ -102,42 +130,35 @@ func mustParseInt64(s string) int64 {
 	return n
 }
 
-func hasNvidiaSMI() bool {
-	_, err := exec.LookPath("nvidia-smi")
-	return err == nil
-}
-
 // hostCPUInstantPct returns instantaneous CPU usage as a percentage.
 // On Linux, reads /proc/stat delta. On macOS, uses load average.
 func hostCPUInstantPct() int {
-	// Try /proc/stat (Linux)
-	data1, err := os.ReadFile("/proc/stat")
-	if err == nil {
-		// Read, sleep 1s, read again for delta
-		// For simplicity in Go, use a single sample with the vmstat approach
-		out, err := exec.Command("bash", "-c",
-			`awk '/^cpu / {u1=$2;n1=$3;s1=$4;i1=$5;w1=$6;q1=$7;sq1=$8;st1=$9}END{}' /proc/stat; `+
-				`sleep 1; `+
-				`awk '/^cpu / {u2=$2;n2=$3;s2=$4;i2=$5;w2=$6;q2=$7;sq2=$8;st2=$9; `+
-				`t1=u1+n1+s1+i1+w1+q1+sq1+st1; t2=u2+n2+s2+i2+w2+q2+sq2+st2; `+
-				`printf "%.0f", ((t2-t1)-(i2+w2-i1-w1))*100/(t2-t1)}' /proc/stat`).Output()
-		if err == nil {
-			n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
-			return n
+	// Sample both counters in this process; separate awk invocations do not
+	// share variables and would incorrectly report lifetime-average CPU use.
+	if data, err := os.ReadFile("/proc/stat"); err == nil {
+		total1, idle1, ok := cpuCounters(string(data))
+		time.Sleep(100 * time.Millisecond)
+		data, err = os.ReadFile("/proc/stat")
+		total2, idle2, ok2 := cpuCounters(string(data))
+		if err != nil || !ok || !ok2 || total2 <= total1 || idle2 < idle1 {
+			return -1
 		}
-		_ = data1 // suppress unused
+		return int(100 * ((total2 - total1) - (idle2 - idle1)) / (total2 - total1))
 	}
 
 	// macOS fallback: load average / CPU count
 	out, err := exec.Command("sysctl", "-n", "vm.loadavg").Output()
 	if err != nil {
-		return 0
+		return -1
 	}
 	fields := strings.Fields(string(out))
 	if len(fields) < 2 {
-		return 0
+		return -1
 	}
-	load, _ := strconv.ParseFloat(fields[1], 64)
+	load, err := strconv.ParseFloat(fields[1], 64)
+	if err != nil {
+		return -1
+	}
 	cpuCount := DetectCPUCount()
 	pct := int(load * 100.0 / float64(cpuCount))
 	if pct > 100 {
@@ -146,47 +167,30 @@ func hostCPUInstantPct() int {
 	return pct
 }
 
+func cpuCounters(data string) (total, idle uint64, ok bool) {
+	line, _, _ := strings.Cut(data, "\n")
+	fields := strings.Fields(line)
+	if len(fields) < 9 || fields[0] != "cpu" {
+		return 0, 0, false
+	}
+	for i, field := range fields[1:9] {
+		n, err := strconv.ParseUint(field, 10, 64)
+		if err != nil {
+			return 0, 0, false
+		}
+		total += n
+		if i == 3 || i == 4 {
+			idle += n
+		}
+	}
+	return total, idle, true
+}
+
 // hostRAMUsagePct returns RAM usage as a percentage.
 func hostRAMUsagePct() int {
 	totalKB, usedKB, _ := HostMemoryStatsKB()
 	if totalKB <= 0 {
-		return 0
+		return -1
 	}
 	return int(usedKB * 100 / totalKB)
-}
-
-// hostGPUUtilizationPct returns max GPU utilization across all GPUs.
-func hostGPUUtilizationPct() int {
-	rows := queryNvidiaSmi("--query-gpu=utilization.gpu", 1)
-	if rows == nil {
-		return 0
-	}
-	maxUtil := 0
-	for _, parts := range rows {
-		n, _ := strconv.Atoi(parts[0])
-		if n > maxUtil {
-			maxUtil = n
-		}
-	}
-	return maxUtil
-}
-
-// hostGPUVRAMPct returns max VRAM usage percentage across all GPUs.
-func hostGPUVRAMPct() int {
-	rows := queryNvidiaSmi("--query-gpu=memory.used,memory.total", 2)
-	if rows == nil {
-		return 0
-	}
-	maxPct := 0
-	for _, parts := range rows {
-		used, _ := strconv.ParseFloat(parts[0], 64)
-		total, _ := strconv.ParseFloat(parts[1], 64)
-		if total > 0 {
-			pct := int(used * 100 / total)
-			if pct > maxPct {
-				maxPct = pct
-			}
-		}
-	}
-	return maxPct
 }

@@ -535,6 +535,7 @@ rule QueryGroupedSessionUnprocessedInbox {
 	-- killed_stdout_silence, setup_timeout, run_timeout, wall_timeout,
 	-- cuda_driver_too_old, infra_prewarm_download_failed,
 	-- infra_cloud_artifact_stage_failed, infra_torch_preflight_failed,
+	-- infra_gpu_occupied,
 	-- infra_cuda_hardware_fault, infra_r2_results_not_synced,
 	-- prewarm_failed, or artifact_stage_failed; completed_error otherwise.
 	-- In particular,
@@ -635,6 +636,8 @@ enum FailureReason {
                     | infra_cloud_artifact_stage_failed
                     | infra_cuda_hardware_fault
                     | infra_torch_preflight_failed
+                    | infra_gpu_occupied
+                    | benchmark_not_idle
                     | torch_preflight_environment_failed
                     | torch_preflight_import_failed
 }

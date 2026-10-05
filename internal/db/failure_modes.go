@@ -94,6 +94,11 @@ const (
 	// preflight failure before the user command started.
 	FailureReasonInfraTorchPreflightFailed = "infra_torch_preflight_failed"
 
+	// Positive pre-command GPU occupancy, not an inference from user OOM.
+	FailureReasonInfraGPUOccupied = "infra_gpu_occupied"
+	// Admission could not confirm host idleness; this does not condemn hardware.
+	FailureReasonBenchmarkNotIdle = "benchmark_not_idle"
+
 	// FailureReasonTorchPreflightEnvironmentFailed marks failure to start the
 	// Python environment used by the torch preflight. Dependency resolution and
 	// interpreter selection happen here, so this is not a CUDA infrastructure
@@ -182,6 +187,8 @@ func IsKnownFailureReason(reason string) bool {
 		FailureReasonInfraCloudArtifactStageFailed,
 		FailureReasonInfraCUDAHardwareFault,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonInfraGPUOccupied,
+		FailureReasonBenchmarkNotIdle,
 		FailureReasonTorchPreflightEnvironmentFailed,
 		FailureReasonTorchPreflightImportFailed:
 		return true
@@ -203,6 +210,7 @@ var infraFailureReasons = []string{
 	FailureReasonInfraCloudArtifactStageFailed,
 	FailureReasonInfraCUDAHardwareFault,
 	FailureReasonInfraTorchPreflightFailed,
+	FailureReasonInfraGPUOccupied,
 }
 
 // FailurePhase identifies where in an attempt's lifecycle a failure was
@@ -307,7 +315,8 @@ func IsRentalTargetIncompatibleFailureReason(reason string) bool {
 	case FailureReasonCUDADriverTooOld,
 		FailureReasonGPUCountPreflightFailed,
 		FailureReasonInfraCUDAHardwareFault,
-		FailureReasonInfraTorchPreflightFailed:
+		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonInfraGPUOccupied:
 		return true
 	default:
 		return false

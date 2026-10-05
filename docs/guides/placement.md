@@ -180,6 +180,13 @@ RTX 4090 24GB, RTX 3090 24GB, etc. (see `internal/vastai/hardware_memory.go`
 for the full table). For non-ceiling values like `--gpu-mem 60`, the +2GB
 headroom is still applied (effective floor 62GB), as before.
 
+Rental execution checks this effective floor against observed MiB, with a
+512 MiB driver/display allowance, rather than rounding usable memory down to
+whole GB. Historical reservations that included headroom above a known hardware
+ceiling use the same ceiling normalization as rental placement. An
+agent-assigned device with no memory floor does not acquire an extra 20 GB
+reservation.
+
 Use `--gpus N` when the job needs multiple GPUs visible on the same host or
 rental instance. The count is an exact single-host shape: `--gpus 4` searches
 for one target with four GPUs, not four separate one-GPU targets. On rentals,
@@ -281,7 +288,7 @@ runner behavior:
 | --- | --- |
 | `processed` | Marks a job as processed; filtered by `--processed` / `--unprocessed` on `weft jobs list`. Set with `weft mark-processed`. |
 | `exclusive` | Requires the host to be idle while the job runs. |
-| `benchmark-isolation` | Requires an idle host and enables benchmark protections. Auto-placement skips hosts marked `shared = true`, but an explicit host still runs there. |
+| `benchmark-isolation` | Requires an idle host and enables benchmark protections. Alias: `benchmark`. Auto-placement skips hosts marked `shared = true`, but an explicit host still runs there. |
 | `cpu-intensive` | Declares that the job is CPU-heavy. Skips the queue-contention penalty in run-time estimation, adds a placement bonus proportional to free CPU capacity, requires rental instances to expose at least `WEFT_COMPUTE_CPU_CORES` effective CPU cores (default `16`), and prefers on-prem placement unless a rental is estimated at least 30 minutes faster. Alias: `compute-intensive` (deprecated). |
 | `rental` | Bind the job to cloud rental placement. Alias: `cloud`. |
 | `inventory` | Bind the job to on-prem inventory placement. Alias: `on-prem`. |

@@ -62,6 +62,7 @@ func TestStdoutSilenceKillsHangingJob(t *testing.T) {
 // idle. A silent GPU-intent job should be killed with reason gpu-idle.
 func TestGPUIdleKillsHangingGPUJob(t *testing.T) {
 	skipSlowInShort(t)
+	installBenchmarkGPUFixture(t, "idle")
 	logDir := t.TempDir()
 
 	start := time.Now()
@@ -69,7 +70,7 @@ func TestGPUIdleKillsHangingGPUJob(t *testing.T) {
 		JobID: 702,
 		Job: opsqueue.CommandJob{
 			Cmd:      "sleep 300",
-			GPUClass: "test-gpu", // arms the GPU watchdog
+			GPUClass: "a100", // arms the GPU watchdog against the fixture
 		},
 		LogDir:               logDir,
 		SampleInterval:       50 * time.Millisecond,
@@ -108,13 +109,14 @@ func TestGPUIdleKillsHangingGPUJob(t *testing.T) {
 // continues.
 func TestLogActivityResetsGPUIdleTimer(t *testing.T) {
 	skipSlowInShort(t)
+	installBenchmarkGPUFixture(t, "idle")
 	logDir := t.TempDir()
 
 	cfg := SingleJobConfig{
 		JobID: 708,
 		Job: opsqueue.CommandJob{
 			Cmd:      "for i in 1 2 3 4 5 6 7 8; do echo downloading-$i; sleep 0.2; done",
-			GPUClass: "test-gpu",
+			GPUClass: "a100",
 		},
 		LogDir:               logDir,
 		SampleInterval:       50 * time.Millisecond,
@@ -242,6 +244,7 @@ func TestSilentJobWithNoOutputFilesIsKilled(t *testing.T) {
 // should keep the GPU watchdog armed without killing.
 func TestGPUActivityResetsIdleTimer(t *testing.T) {
 	skipSlowInShort(t)
+	installBenchmarkGPUFixture(t, "idle")
 	logDir := t.TempDir()
 
 	var calls atomic.Int32
@@ -249,7 +252,7 @@ func TestGPUActivityResetsIdleTimer(t *testing.T) {
 		JobID: 704,
 		Job: opsqueue.CommandJob{
 			Cmd:      "sleep 2",
-			GPUClass: "test-gpu",
+			GPUClass: "a100",
 		},
 		LogDir:               logDir,
 		SampleInterval:       50 * time.Millisecond,

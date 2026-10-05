@@ -321,3 +321,39 @@ func TestGraceWaitLoopDefaultSetterWritesLocalPhaseFile(t *testing.T) {
 		t.Fatalf("local phase file = %q, want destroying after grace expiry", data)
 	}
 }
+
+func TestGraceResubmissionInfraFailureRetiresWithoutAnotherGracePoll(t *testing.T) {
+	stubGraceLoopR2(t)
+	installFakeRcloneForSourceTarballs(t, t.TempDir())
+	prevGet, prevDelete, prevRunner := graceR2Get, graceR2Delete, runJobSequenceForGrace
+	t.Cleanup(func() { graceR2Get, graceR2Delete, runJobSequenceForGrace = prevGet, prevDelete, prevRunner })
+	graceR2Delete = func(_, _ string) error { return nil }
+	ran, polledAfterFailure := false, false
+	graceR2List = func(_, prefix string) ([]string, error) {
+		if prefix == controlplane.GraceReleasePrefix(42) && ran {
+			polledAfterFailure = true
+			return []string{"release.json"}, nil // bounds the regression path
+		}
+		if prefix == controlplane.GraceJobsPrefix(42) && !ran {
+			return []string{"jobs.json"}, nil
+		}
+		return nil, nil
+	}
+	graceR2Get = func(_, _ string) (string, error) {
+		return `{"jobs":[{"id":96,"run_id":960}]}`, nil
+	}
+	runJobSequenceForGrace = func(_ []cloud.AgentJob, _ jobSequenceConfig) jobSequenceResult {
+		ran = true
+		return jobSequenceResult{AnyFailed: true, AnyInfraFailed: true, FailedJobs: []int64{96}}
+	}
+	graceWaitLoop(graceWaitConfig{
+		InstanceID: "42", R2Bucket: "bucket", Timeout: time.Minute,
+		SelfDestructCmd: "true", LogDir: t.TempDir(),
+	})
+	if !ran || polledAfterFailure {
+		t.Fatalf("ran=%t, resumed grace after infra failure=%t", ran, polledAfterFailure)
+	}
+	if _, err := os.Stat(selfDestructMarkerPath()); err != nil {
+		t.Fatalf("rental did not retire: %v", err)
+	}
+}

@@ -181,10 +181,10 @@ func FailedMoveTargetMachineIDs(database *sql.DB, intent *MoveIntent) (map[strin
 	return out, rows.Err()
 }
 
-// FailedTorchPreflightMachineIDs returns provider machine IDs where this job
-// already failed the weft-owned torch CUDA preflight. Replacement placement
-// should avoid those machines when the provider exposes machine identity.
-func FailedTorchPreflightMachineIDs(database *sql.DB, jobID int64) (map[string]struct{}, error) {
+// FailedGPUAdmissionMachineIDs returns provider machine IDs where this job
+// failed torch CUDA preflight or observed pre-command GPU occupancy. Ordinary
+// OOM and unknown telemetry do not establish a machine fault.
+func FailedGPUAdmissionMachineIDs(database *sql.DB, jobID int64) (map[string]struct{}, error) {
 	out := map[string]struct{}{}
 	if database == nil || jobID <= 0 {
 		return out, nil
@@ -196,9 +196,10 @@ func FailedTorchPreflightMachineIDs(database *sql.DB, jobID int64) (map[string]s
 		 WHERE ja.job_id = ?
 		   AND ja.launch_id IS NOT NULL
 		   AND COALESCE(l.machine_id, '') != ''
-		   AND COALESCE(ja.failure_reason, '') = ?`,
+		   AND COALESCE(ja.failure_reason, '') IN (?, ?)`,
 		jobID,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonInfraGPUOccupied,
 	)
 	if err != nil {
 		return nil, err
@@ -215,6 +216,41 @@ func FailedTorchPreflightMachineIDs(database *sql.DB, jobID int64) (map[string]s
 		}
 	}
 	return out, rows.Err()
+}
+
+// LaunchHasGPUOccupancyFailure prevents reuse while retirement is propagating.
+func LaunchHasGPUOccupancyFailure(database *sql.DB, launchID int64) (bool, error) {
+	var occupied bool
+	err := database.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM job_attempts WHERE launch_id = ? AND failure_reason = ?
+	)`, launchID, FailureReasonInfraGPUOccupied).Scan(&occupied)
+	return occupied, err
+}
+
+// GPUAdmissionBlockedJobs supplies the same job-scoped exclusion to warm reuse
+// that fresh offer selection applies. Missing machine identity cannot match.
+func GPUAdmissionBlockedJobs(database *sql.DB, provider, machineID string) (map[int64]bool, error) {
+	if machineID == "" {
+		return nil, nil
+	}
+	rows, err := database.Query(`SELECT DISTINCT ja.job_id
+		FROM job_attempts ja JOIN launches l ON l.id = ja.launch_id
+		WHERE l.provider = ? AND l.machine_id = ?
+		  AND ja.failure_reason IN (?, ?)`,
+		provider, machineID, FailureReasonInfraTorchPreflightFailed, FailureReasonInfraGPUOccupied)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	blocked := make(map[int64]bool)
+	for rows.Next() {
+		var jobID int64
+		if err := rows.Scan(&jobID); err != nil {
+			return nil, err
+		}
+		blocked[jobID] = true
+	}
+	return blocked, rows.Err()
 }
 
 func handleMoveTargetFailedBeforeStartTx(tx *sql.Tx, jobID, targetLaunchID, now int64, outcome string) (MoveTargetFailureResult, error) {

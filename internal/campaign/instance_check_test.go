@@ -1551,7 +1551,7 @@ func TestCheckInstance_DudProvider_QuietWhenBootstrapActivitySeen(t *testing.T) 
 func TestCheckInstance_OnStartFailureMarker_Terminates(t *testing.T) {
 	now := time.Now()
 	launchedAt := now.Add(-30 * time.Minute).Unix()
-	for _, stage := range []string{"apt-failed", "uv-failed", "rclone-failed", "rclone-missing-exit"} {
+	for _, stage := range []string{"apt-failed", "uv-failed", "rclone-failed", "rclone-missing-exit", "bootstrap-config-failed", "bootstrap-fetch-failed", "bootstrap-missing-exit"} {
 		t.Run(stage, func(t *testing.T) {
 			r := NewReconciler()
 			action := r.CheckInstance(CheckInstanceParams{

@@ -993,16 +993,17 @@ func truncateText(s string, maxLen int) string {
 	return util.Truncate(s, maxLen)
 }
 
-// onStartFailureStages are the OnStart shell's terminal install-failure
-// markers. They MUST stay in sync with the `*-failed` / `*-missing-exit`
-// stages written by DefaultOnStartCmd in internal/cloud/types.go. Observing
-// any of these as the current OnStart stage means a dependency install
-// definitively failed, so the instance can never reach bootstrap.
+// onStartFailureStages are terminal prerequisite-install or bootstrap-fetch
+// failures. Keep this set in sync with the generated OnStart shells in
+// internal/cloud/types.go; these markers prove the chain cannot reach bootstrap.
 var onStartFailureStages = map[string]bool{
-	"apt-failed":          true,
-	"uv-failed":           true,
-	"rclone-failed":       true,
-	"rclone-missing-exit": true,
+	"apt-failed":              true,
+	"uv-failed":               true,
+	"rclone-failed":           true,
+	"rclone-missing-exit":     true,
+	"bootstrap-config-failed": true,
+	"bootstrap-fetch-failed":  true,
+	"bootstrap-missing-exit":  true,
 }
 
 // isOnStartFailureStage reports whether stage is a terminal OnStart failure

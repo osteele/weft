@@ -1631,3 +1631,62 @@ func TestRunJobSequenceReportsSetupPhaseBeforePrewarm(t *testing.T) {
 		t.Fatalf("events = %v, want staging:84 → .started → setup:84", events)
 	}
 }
+
+func TestBenchmarkCloudSequenceRejectsOccupiedGPUAndStopsReuse(t *testing.T) {
+	for _, tag := range []string{"benchmark", db.TagBenchmark} {
+		t.Run(tag, func(t *testing.T) {
+			installFakeRcloneForSourceTarballs(t, t.TempDir())
+			resetSourceUpdateState(t)
+			bin := t.TempDir()
+			script := `#!/bin/sh
+case "$1" in
+  --query-gpu=index) echo 0 ;;
+  --query-gpu=index,name,memory.used,memory.total) echo '0, NVIDIA A100-SXM4-80GB, 100, 81920' ;;
+  --query-gpu=index,memory.used,memory.total) echo '0, 100, 81920' ;;
+  --query-gpu=index,utilization.gpu) echo '0, 0' ;;
+  --query-gpu=index,uuid) echo '0, GPU-test' ;;
+  --query-compute-apps=gpu_uuid,pid,used_memory) echo 'GPU-test, 1234, 100' ;;
+  *) exit 1 ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(bin, "nvidia-smi"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			prevList, prevPut := graceR2List, r2PutForAgent
+			t.Cleanup(func() { graceR2List, r2PutForAgent = prevList, prevPut })
+			graceR2List = func(_, _ string) ([]string, error) { return nil, nil }
+			r2PutForAgent = func(_, _, _ string) error { return nil }
+			workDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(workDir, "main.py"), []byte("print('ok')\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			sources.recordWithBlobs(workDir, "sources/benchmark-gate.tar.gz", nil)
+			marker := filepath.Join(workDir, "command-ran")
+			nextMarker := filepath.Join(workDir, "next-command-ran")
+			jobs := []cloud.AgentJob{
+				{ID: 96, RunID: 960, Dir: workDir, Command: fmt.Sprintf("touch %q", marker), Tags: []string{tag}, GPUClass: "a100", GPU: "0", GPUCount: 1, UsesGPU: true},
+				{ID: 97, RunID: 970, Dir: workDir, Command: fmt.Sprintf("touch %q", nextMarker)},
+			}
+			logDir := t.TempDir()
+			result := runJobSequence(jobs, jobSequenceConfig{
+				LogDir: logDir, StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+			})
+			if !result.AnyInfraFailed || !result.AnyFailed || result.StartedJobCount != 1 {
+				t.Fatalf("sequence result=%+v", result)
+			}
+			for _, path := range []string{marker, nextMarker} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("command started despite occupied GPU: %s, %v", path, err)
+				}
+			}
+			if got := runner.ReadFailureReasonFile(runner.NewJobPaths(logDir, 96).FailureReason); got != db.FailureReasonInfraGPUOccupied {
+				t.Fatalf("failure reason=%q", got)
+			}
+			status, reason := terminalOutcomeForSequence(result)
+			if status != db.LaunchStatusFailed || reason != db.TerminationReasonInfraFailure {
+				t.Fatalf("rental outcome=(%s,%s)", status, reason)
+			}
+		})
+	}
+}

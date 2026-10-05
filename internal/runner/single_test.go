@@ -69,6 +69,7 @@ func TestRunSingleJob_EchoHello(t *testing.T) {
 }
 
 func TestRunSingleJob_TorchPreflightTimeoutWritesTerminalStatus(t *testing.T) {
+	installBenchmarkGPUFixture(t, "idle")
 	logDir := t.TempDir()
 	workingDir := t.TempDir()
 	if err := os.WriteFile(

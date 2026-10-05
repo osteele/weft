@@ -715,10 +715,26 @@ reconciliation owns success or rollback.
      [campaign]
      gpu_warmup = true
      ```
-   - **Benchmark barrier**: Benchmark jobs (tagged `benchmark-isolation`) wait for all
+   - **Benchmark barrier**: Benchmark jobs (tagged `benchmark-isolation` or `benchmark`) wait for all
      background uploads from prior jobs to complete before starting,
      preventing I/O interference with measurements. Benchmark jobs are not
      included in packed concurrent GPU-slot groups.
+   - **Benchmark admission**: Before GPU assignment and again immediately before
+     the user command, the agent checks every visible GPU for compute processes,
+     utilization, and VRAM use. Explicit device pins and single-GPU requests
+     receive the same checks. Cloud admission fails promptly instead of waiting
+     indefinitely on a paid rental. Host-wide CPU/RAM idle thresholds apply to
+     inventory queues, not rental containers whose `/proc` counters can include
+     unrelated tenants.
+     Confirmed GPU occupancy records `infra_gpu_occupied`, stops the sequence,
+     and retires the instance without warm grace. Reuse rejects that instance
+     while termination propagates. Subsequent placement of the affected job
+     excludes the observed provider/machine identity, as it does for a failed
+     torch CUDA preflight; unrelated jobs are not permanently excluded.
+     Missing or malformed telemetry records `benchmark_not_idle`, blocks the
+     command, and leaves the normal failed-job grace policy intact. It does not
+     establish contamination. An ordinary user-code GPU OOM likewise does not
+     identify another tenant or exclude a physical machine.
 4. **Result upload**: After each job, the wrapper uploads results (logs,
    completion record, timeseries, phases) to R2 under `jobs/<job-id>/`. Command
    completion, required-artifact readiness, and final upload drain are tracked

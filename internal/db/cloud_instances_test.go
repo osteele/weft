@@ -796,8 +796,8 @@ func TestValidateReservedPlacementTags_BenchmarkPreemptibleRejected(t *testing.T
 	if err := validateReservedPlacementTags([]string{TagPreemptible}); err != nil {
 		t.Errorf("preemptible alone should be valid: %v", err)
 	}
-	if err := validateReservedPlacementTags([]string{"benchmark", TagPreemptible}); err != nil {
-		t.Errorf("legacy benchmark label should not be treated as benchmark isolation: %v", err)
+	if err := validateReservedPlacementTags([]string{"benchmark", TagPreemptible}); err == nil {
+		t.Error("benchmark alias must reject preemptible placement")
 	}
 }
 
@@ -2098,9 +2098,9 @@ func TestFailedTorchPreflightMachineIDs(t *testing.T) {
 		t.Fatalf("mark good non-preflight failure: %v", err)
 	}
 
-	got, err := FailedTorchPreflightMachineIDs(database, jobID)
+	got, err := FailedGPUAdmissionMachineIDs(database, jobID)
 	if err != nil {
-		t.Fatalf("FailedTorchPreflightMachineIDs: %v", err)
+		t.Fatalf("FailedGPUAdmissionMachineIDs: %v", err)
 	}
 	if _, ok := got["vastai/bad-machine"]; !ok {
 		t.Fatalf("missing bad-machine exclusion: %#v", got)

@@ -1,11 +1,13 @@
 package cloud
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // selfDestroyFunc extracts the _weft_self_destroy function from
@@ -144,5 +146,128 @@ func TestSelfDestroyWgetFallback(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "https://console.vast.ai/api/v0/instances/4242/") {
 		t.Errorf("wget fallback call = %q, want the vastai destroy URL", data)
+	}
+}
+
+// Execute the generated shell, not a copied retry implementation. All external
+// calls are deterministic fakes; no provider credentials or network are used.
+func TestR2BootstrapOnStartBehavior(t *testing.T) {
+	for _, mode := range []string{"success", "retry", "failure", "timeout", "empty", "config-failure"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			if err := os.Mkdir(bin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for _, tool := range []string{"bash", "date", "mkdir", "cat", "mktemp", "seq", "rm"} {
+				path, err := exec.LookPath(tool)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(path, filepath.Join(bin, tool)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stubs := map[string]string{
+				"gcc":   "#!/bin/bash\nexit 0\n",
+				"unzip": "#!/bin/bash\nexit 0\n",
+				"uv":    "#!/bin/bash\nexit 0\n",
+				"sleep": "#!/bin/bash\nexit 0\n",
+				"curl":  "#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"$CALLS\"\n",
+				"timeout": `#!/bin/bash
+printf 'timeout %s\n' "$*" >> "$CALLS"
+[[ "$1" = --kill-after=5s && "$2" = 25s ]] || exit 99
+shift 2
+if [ "$MODE" = timeout ]; then exit 124; fi
+exec "$@"
+`,
+				"rclone": `#!/bin/bash
+printf 'rclone %s\n' "$*" >> "$CALLS"
+if [ "$MODE" = failure ]; then
+  echo 'echo PARTIAL_MUST_NOT_EXECUTE'
+  echo 'injected R2 denied' >&2
+  exit 9
+fi
+if [ "$MODE" = empty ]; then exit 0; fi
+if [ "$MODE" = retry ] && [ ! -e "$RETRIED" ]; then
+  echo 'echo PARTIAL_MUST_NOT_EXECUTE'
+  echo first > "$RETRIED"
+  exit 9
+fi
+printf '%s\n' 'echo BOOTSTRAP_EXECUTED' 'exit 7'
+`,
+			}
+			if mode == "config-failure" {
+				if err := os.Remove(filepath.Join(bin, "mkdir")); err != nil {
+					t.Fatal(err)
+				}
+				stubs["mkdir"] = "#!/bin/bash\nexit 1\n"
+			}
+			for tool, contents := range stubs {
+				if err := os.WriteFile(filepath.Join(bin, tool), []byte(contents), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", "-c", R2BootstrapOnStartCmd("bootstrap/42.sh"))
+			cmd.Env = []string{
+				"PATH=" + bin, "HOME=" + dir, "TMPDIR=" + dir,
+				"MODE=" + mode, "CALLS=" + filepath.Join(dir, "calls"),
+				"RETRIED=" + filepath.Join(dir, "retried"),
+				"WEFT_STAGE_URL=https://invalid.test/stage", "WEFT_PROBE_URL=https://invalid.test/probe",
+				"CONTAINER_API_KEY=instance-key", "CONTAINER_ID=42", "R2_BUCKET=test",
+			}
+			out, err := cmd.CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatalf("generated script did not finish: %v\n%s", ctx.Err(), out)
+			}
+			data, readErr := os.ReadFile(filepath.Join(dir, "calls"))
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			calls := string(data)
+			if strings.Contains(string(out), "PARTIAL_MUST_NOT_EXECUTE") {
+				t.Fatalf("executed a failed partial download: %s", out)
+			}
+			if mode == "success" || mode == "retry" {
+				exitErr, ok := err.(*exec.ExitError)
+				if !ok || exitErr.ExitCode() != 7 || !strings.Contains(string(out), "BOOTSTRAP_EXECUTED") {
+					t.Fatalf("bootstrap result not propagated: %v\n%s", err, out)
+				}
+				wantAttempts := 1
+				if mode == "retry" {
+					wantAttempts = 2
+				}
+				if n := strings.Count(calls, "timeout --kill-after=5s 25s rclone"); n != wantAttempts {
+					t.Fatalf("fetch attempts = %d, want %d: %s", n, wantAttempts, calls)
+				}
+				if strings.Contains(calls, "-X DELETE") || !strings.Contains(calls, "bootstrap-executing") {
+					t.Fatalf("wrong successful handoff: %s", calls)
+				}
+				return
+			}
+			if err == nil || strings.Contains(string(out), "BOOTSTRAP_EXECUTED") {
+				t.Fatalf("failed bootstrap unexpectedly ran: %v\n%s", err, out)
+			}
+			wantStage := "bootstrap-missing-exit"
+			wantAttempts := 10
+			if mode == "config-failure" {
+				wantStage = "bootstrap-config-failed"
+				wantAttempts = 0
+			}
+			if !strings.Contains(calls, wantStage) || !strings.Contains(calls, "-X DELETE") {
+				t.Fatalf("missing terminal evidence or self-destruct: %s", calls)
+			}
+			if n := strings.Count(calls, "timeout --kill-after=5s 25s rclone"); n != wantAttempts {
+				t.Fatalf("fetch attempts = %d, want %d", n, wantAttempts)
+			}
+			if mode == "failure" && !strings.Contains(string(out), "injected R2 denied") {
+				t.Fatalf("lost fetch stderr: %s", out)
+			}
+			if mode == "timeout" && !strings.Contains(string(out), "exit 124") {
+				t.Fatalf("lost timeout evidence: %s", out)
+			}
+		})
 	}
 }

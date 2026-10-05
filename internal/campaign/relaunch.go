@@ -454,6 +454,7 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 		}
 	}
 	rawOffers := FetchGroupRawOffers(cfg.Clients, groups, minReliability)
+	rawOffers = applyGPUAdmissionMachineBlocks(cfg.Database, rawOffers)
 	if err := applyCoverageExclusions(cfg, rawOffers); err != nil {
 		result.Errors = append(result.Errors, err)
 		for _, group := range groups {
