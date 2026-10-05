@@ -736,9 +736,8 @@ Use `weft artifact list <job-id>` to see discovered outputs and
 #### Reclaiming local disk with `prune --local`
 
 `weft artifact prune --local` (synonym: `weft artifact prune-local`) deletes
-local files that can be restored later from R2 or the local artifact store,
-freeing disk without losing anything recoverable. Defaults to dry-run; pass
-`--apply` to delete.
+local files only when a matching, independent copy is verified in R2 or the
+local artifact store. Defaults to dry-run; pass `--apply` to delete.
 
 **Flags:**
 - `--local` — target local restorable files (required; the only supported mode today)
@@ -746,8 +745,9 @@ freeing disk without losing anything recoverable. Defaults to dry-run; pass
 - `--dir PATH` — directory scope (default: current directory)
 - `--older-than DURATION` — restrict to files older than e.g. `7d`, `48h`, `7`
 - `--since WHEN` — restrict to files modified since `YYYY-MM-DD`, RFC3339, or `"24h ago"`
-- `--include-outputs` / `--include-artifacts` — toggle categories (both on by default)
-- `--remove-empty-dirs` — clean up empty dirs after deletion
+- `--include-outputs` / `--include-artifacts` — inspect configured output
+  directories and indexed artifact paths, respectively (both on by default)
+- `--remove-empty-dirs` — clean up empty configured output directories after deletion
 - `--recursive auto|on|off` — recurse into project subdirectories. Default
   `auto`: when `--dir` is itself a project (its path appears as a job's
   working_dir), prune that project; otherwise prune each child directory that
@@ -772,9 +772,13 @@ context, the command previews the deletions and then asks:
 Apply these deletions? [y/N]
 ```
 
-Answering `y` or `yes` applies the deletions immediately; any other answer (or
-running in a non-TTY / agent context) prints the `weft artifact prune --local
---apply …` command needed to apply them later.
+Answering `y` or `yes` applies only the previewed files, without repeating
+discovery. The command rechecks each file's identity, size, modification time,
+and content, and verifies its backing copy before deletion. Changed or
+unverifiable files are retained with a diagnostic; an apply-time failure
+returns a nonzero exit status. Any other answer (or running in a non-TTY /
+agent context) prints the `weft artifact prune --local --apply …` command
+needed to apply a fresh plan later.
 
 When the command spans more than one project (auto-recursion or `--recursive
 on`), each project prints its own `== <project> ==` section and per-project
@@ -787,9 +791,30 @@ Deleted: 42 file(s), reclaimed 4.2 GiB (4,512,233,984 bytes) across 3 projects
 
 In dry-run mode the rollup reads `Would free: …` instead.
 
-While scanning, a single-line progress indicator on stderr reports the current
-phase (loading jobs, scanning R2 outputs, walking output directories). It is
-cleared when the scan completes and is suppressed on non-TTY output.
+Local scanning and recovery discovery run concurrently, with up to two future
+projects prepared ahead of the current project's output. All projects share
+a limit of four concurrent R2 operations, including content verification.
+Project sections and deletions remain ordered.
+
+A complete recovery catalog narrows the disk scan to known paths. A complete
+disk scan filters later catalog entries to eligible local files; an empty
+output-only scan cancels unnecessary cloud discovery. With
+`--include-artifacts`, discovery still checks paths outside the configured
+output directories. R2 discovery enumerates each relevant job prefix once,
+including historical attempts; pagination can require multiple requests.
+Failed or partial discovery produces warnings and never proves absence.
+
+Pathnames, sizes, and cached database rows alone do not establish
+recoverability. Local cache copies are checked against actual file content.
+Single-part R2 ETags can verify content without a download; multipart objects
+require a streamed content check, after which an unchanged multipart ETag
+can revalidate the copy at apply time. Opaque or missing ETags require fresh
+streaming verification. These checks can read large files or download object
+bodies. Keep producers and backup-cleanup tools idle while pruning: validation
+is not an atomic lock across the filesystem and R2.
+
+A single-line progress indicator on stderr reports job loading and scanning.
+It is cleared before project output and suppressed on non-TTY output.
 
 The command:
 - Creates a job ID and adds it to the remote queue (or starts immediately with `-i`)

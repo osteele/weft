@@ -2025,6 +2025,8 @@ type localPruneCandidate struct {
 	RelPath string
 	Size    int64
 	ModTime time.Time
+	Info    fs.FileInfo
+	Proof   *pruneRecoveryProof
 }
 
 type localPrunePlan struct {
@@ -2081,28 +2083,61 @@ func runArtifactPrune(cmd *cobra.Command, _ []string) error {
 	effectiveDryRun := !pruneLocalApply || pruneLocalDryRun
 	multiProject := len(scopes) > 1
 
-	runScopes := func(dryRun bool) (int, int64, int, error) {
+	store, storeErr := configuredPruneStore()
+	if storeErr != nil {
+		progress.Clear()
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: R2 recovery discovery unavailable: %v\n", storeErr)
+	}
+	planner := localPrunePlanner{
+		database: database, jobs: jobs, store: store, scopes: scopes,
+		includeOutputs: pruneOutputs, includeArtifacts: pruneArtifacts,
+		filter: filter, now: time.Now(),
+	}
+	var prepared []localPrunePlan
+	runPlans := func(dryRun, reuse bool) (int, int64, int, error) {
 		totalDeleteFailures := 0
 		var rollupFiles int
 		var rollupBytes int64
-		for i, scope := range scopes {
+		projectIndex := 0
+		consume := func(plan localPrunePlan) error {
+			progress.Clear()
 			if multiProject {
-				if i > 0 {
+				if projectIndex > 0 {
 					fmt.Fprintln(cmd.OutOrStdout())
 				}
-				rel, _ := filepath.Rel(scopeRoot, scope)
+				rel, _ := filepath.Rel(scopeRoot, plan.ScopeRoot)
 				if rel == "" || rel == "." {
-					rel = scope
+					rel = plan.ScopeRoot
 				}
 				fmt.Fprintf(cmd.OutOrStdout(), "== %s ==\n", rel)
 			}
-			result, err := pruneOneScope(cmd, database, scope, filter, dryRun, progress, jobs)
+			projectIndex++
+			if dryRun {
+				prepared = append(prepared, plan)
+			}
+			result, err := pruneOneScope(cmd, plan, dryRun, store, scopes)
 			if err != nil {
-				return 0, 0, 0, err
+				return err
 			}
 			totalDeleteFailures += result.DeleteFailures
 			rollupFiles += result.Files
 			rollupBytes += result.Bytes
+			if !reuse && projectIndex < len(scopes) {
+				progress.Update("Scanning local files and recovery copies...")
+			}
+			return nil
+		}
+		if reuse {
+			for _, plan := range prepared {
+				if err := consume(plan); err != nil {
+					return 0, 0, 0, err
+				}
+			}
+		} else {
+			progress.Update("Scanning local files and recovery copies...")
+			if err := preparePrunePlans(cmd.Context(), scopes, planner.plan, consume); err != nil {
+				return 0, 0, 0, err
+			}
 		}
 		if multiProject {
 			printPruneRollup(cmd, len(scopes), rollupFiles, rollupBytes, dryRun)
@@ -2110,7 +2145,7 @@ func runArtifactPrune(cmd *cobra.Command, _ []string) error {
 		return rollupFiles, rollupBytes, totalDeleteFailures, nil
 	}
 
-	_, _, totalDeleteFailures, err := runScopes(effectiveDryRun)
+	_, _, totalDeleteFailures, err := runPlans(effectiveDryRun, false)
 	if err != nil {
 		return err
 	}
@@ -2122,7 +2157,7 @@ func runArtifactPrune(cmd *cobra.Command, _ []string) error {
 		}
 		if confirmed {
 			fmt.Fprintln(cmd.OutOrStdout())
-			_, _, totalDeleteFailures, err = runScopes(false)
+			_, _, totalDeleteFailures, err = runPlans(false, true)
 			if err != nil {
 				return err
 			}
@@ -2185,12 +2220,7 @@ func printPruneRollup(cmd *cobra.Command, projects, files int, bytes int64, dryR
 	}
 }
 
-func pruneOneScope(cmd *cobra.Command, database *sql.DB, scopeRoot string, filter pruneTimeFilter, effectiveDryRun bool, progress *statusLine, jobs []*db.Job) (pruneScopeResult, error) {
-	plan, err := buildLocalPrunePlan(database, scopeRoot, pruneOutputs, pruneArtifacts, filter, progress, jobs)
-	if err != nil {
-		return pruneScopeResult{}, err
-	}
-	progress.Clear()
+func pruneOneScope(cmd *cobra.Command, plan localPrunePlan, effectiveDryRun bool, store pruneObjectStore, scopes []string) (pruneScopeResult, error) {
 
 	for _, warning := range plan.Warnings {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", warning)
@@ -2200,6 +2230,15 @@ func pruneOneScope(cmd *cobra.Command, database *sql.DB, scopeRoot string, filte
 		fmt.Fprintf(cmd.OutOrStdout(), "No restorable local files matched in %s\n", plan.ScopeRoot)
 		printLocalPruneSummary(cmd, plan, effectiveDryRun, 0, 0)
 		return pruneScopeResult{}, nil
+	}
+	var verifier *pruneVerifier
+	if !effectiveDryRun {
+		var err error
+		verifier, err = newPruneVerifier(store, plan.ScopeRoot, scopes)
+		if err != nil {
+			return pruneScopeResult{}, err
+		}
+		defer verifier.Close()
 	}
 
 	sort.Slice(plan.Files, func(i, j int) bool {
@@ -2218,16 +2257,16 @@ func pruneOneScope(cmd *cobra.Command, database *sql.DB, scopeRoot string, filte
 	var deletedBytes int64
 	if !effectiveDryRun {
 		for _, f := range plan.Files {
-			if err := os.Remove(f.AbsPath); err != nil {
+			if err := verifier.remove(cmd.Context(), f); err != nil {
 				deleteFailures++
-				fmt.Fprintf(cmd.ErrOrStderr(), "Failed to delete %s: %v\n", f.RelPath, err)
+				fmt.Fprintf(cmd.ErrOrStderr(), "Retained %s: %v\n", f.RelPath, err)
 				continue
 			}
 			deletedFiles++
 			deletedBytes += f.Size
 		}
 		if pruneRemoveEmpty {
-			removed, err := removeEmptyOutputDirs(scopeRoot)
+			removed, err := removeEmptyOutputDirs(plan.ScopeRoot, verifier.root)
 			if err != nil {
 				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: remove empty dirs: %v\n", err)
 			} else if removed > 0 {
@@ -2488,92 +2527,6 @@ func parseOlderThanDuration(raw string) (time.Duration, error) {
 	return d, nil
 }
 
-func buildLocalPrunePlan(database *sql.DB, scopeRoot string, includeOutputs bool, includeArtifacts bool, filter pruneTimeFilter, progress *statusLine, jobs []*db.Job) (localPrunePlan, error) {
-	plan := localPrunePlan{ScopeRoot: scopeRoot}
-
-	project, _ := workdir.ResolveProjectName("", scopeRoot)
-	if jobs == nil {
-		var err error
-		jobs, err = db.ListJobsByStatuses(database, nil, "", "", 0, nil, "")
-		if err != nil {
-			return plan, fmt.Errorf("list jobs: %w", err)
-		}
-	}
-	scopeJobs := filterJobsForScope(jobs, scopeRoot, project)
-
-	restorable := make(map[string]struct{})
-	if includeOutputs {
-		cfg, cfgErr := config.Load()
-		var r2Client *r2.Client
-		if cfgErr == nil {
-			r2Client, _ = buildR2Client(cfg)
-		}
-		if r2Client == nil {
-			plan.Warnings = append(plan.Warnings, "R2 not configured; cloud output discovery is limited to locally indexed entries")
-		}
-		for i, job := range scopeJobs {
-			progress.Update(fmt.Sprintf("Scanning R2 outputs for %s (%d/%d)...", filepath.Base(scopeRoot), i+1, len(scopeJobs)))
-			entries, err := listJobOutputAssets(database, job.ID)
-			if err == nil {
-				for _, entry := range entries {
-					if rel, ok := normalizeLocalRelPath(entry.Path); ok {
-						restorable[rel] = struct{}{}
-					}
-				}
-			}
-			if r2Client != nil && job.IsLaunchJob() {
-				// A list error is intentionally ignored here: this builds the
-				// set of files considered restorable from R2 before a local
-				// prune. On error the set only shrinks, so fewer local files are
-				// treated as safe to delete — the conservative, non-destructive
-				// direction. Never expand `restorable` on unknown R2 status.
-				files, _ := listCloudJobOutputFiles(r2Client, job)
-				for _, f := range files {
-					if rel, ok := normalizeLocalRelPath(f.RelPath); ok {
-						restorable[rel] = struct{}{}
-					}
-				}
-			}
-		}
-	}
-	if includeArtifacts {
-		for i, job := range scopeJobs {
-			progress.Update(fmt.Sprintf("Scanning artifacts for %s (%d/%d)...", filepath.Base(scopeRoot), i+1, len(scopeJobs)))
-			arts, err := db.ListArtifactsByJob(database, job.ID)
-			if err != nil {
-				continue
-			}
-			for _, art := range arts {
-				if rel, ok := normalizeLocalRelPath(art.Path); ok {
-					restorable[rel] = struct{}{}
-				}
-			}
-		}
-	}
-
-	progress.Update(fmt.Sprintf("Walking %s...", filepath.Base(scopeRoot)))
-	candidates, err := collectLocalPruneCandidates(scopeRoot, includeArtifacts, restorable)
-	if err != nil {
-		return plan, err
-	}
-	plan.ScannedCandidateFiles = len(candidates)
-
-	now := time.Now()
-	for _, candidate := range candidates {
-		if _, ok := restorable[candidate.RelPath]; !ok {
-			continue
-		}
-		plan.RestorableMatchedFiles++
-		if !passesPruneTimeFilter(candidate.ModTime, filter, now) {
-			plan.TimeFilteredFiles++
-			continue
-		}
-		plan.Files = append(plan.Files, candidate)
-		plan.Bytes += candidate.Size
-	}
-	return plan, nil
-}
-
 func filterJobsForScope(jobs []*db.Job, scopeRoot string, project string) []*db.Job {
 	filtered := make([]*db.Job, 0, len(jobs))
 	for _, job := range jobs {
@@ -2587,82 +2540,6 @@ func filterJobsForScope(jobs []*db.Job, scopeRoot string, project string) []*db.
 		}
 	}
 	return filtered
-}
-
-func collectLocalPruneCandidates(scopeRoot string, includeArtifacts bool, restorable map[string]struct{}) ([]localPruneCandidate, error) {
-	outputDirs := config.ProjectOutputDirs(scopeRoot)
-	seen := make(map[string]struct{})
-	result := make([]localPruneCandidate, 0)
-
-	addCandidate := func(absPath string, info fs.FileInfo) {
-		rel, err := filepath.Rel(scopeRoot, absPath)
-		if err != nil {
-			return
-		}
-		rel, ok := normalizeLocalRelPath(rel)
-		if !ok {
-			return
-		}
-		if !isWithinScope(scopeRoot, absPath) {
-			return
-		}
-		if _, exists := seen[rel]; exists {
-			return
-		}
-		seen[rel] = struct{}{}
-		result = append(result, localPruneCandidate{
-			AbsPath: absPath,
-			RelPath: rel,
-			Size:    info.Size(),
-			ModTime: info.ModTime(),
-		})
-	}
-
-	for _, dir := range outputDirs {
-		dir = strings.TrimSuffix(strings.TrimSpace(dir), "/")
-		if dir == "" {
-			continue
-		}
-		absDir := filepath.Join(scopeRoot, filepath.FromSlash(dir))
-		walkErr := filepath.WalkDir(absDir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.Type()&os.ModeSymlink != 0 {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if d.IsDir() {
-				return nil
-			}
-			info, infoErr := d.Info()
-			if infoErr != nil || !info.Mode().IsRegular() {
-				return nil
-			}
-			addCandidate(path, info)
-			return nil
-		})
-		if walkErr != nil && !os.IsNotExist(walkErr) {
-			return nil, walkErr
-		}
-	}
-
-	if includeArtifacts {
-		for relPath := range restorable {
-			absPath := filepath.Join(scopeRoot, filepath.FromSlash(relPath))
-			if !isWithinScope(scopeRoot, absPath) {
-				continue
-			}
-			info, err := os.Stat(absPath)
-			if err != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			addCandidate(absPath, info)
-		}
-	}
-	return result, nil
 }
 
 func normalizeLocalRelPath(p string) (string, bool) {
@@ -2700,7 +2577,7 @@ func passesPruneTimeFilter(modTime time.Time, filter pruneTimeFilter, now time.T
 	return true
 }
 
-func removeEmptyOutputDirs(scopeRoot string) (int, error) {
+func removeEmptyOutputDirs(scopeRoot string, root *os.Root) (int, error) {
 	outputDirs := config.ProjectOutputDirs(scopeRoot)
 	removed := 0
 	for _, dir := range outputDirs {
@@ -2708,24 +2585,45 @@ func removeEmptyOutputDirs(scopeRoot string) (int, error) {
 		if dir == "" {
 			continue
 		}
-		root := filepath.Join(scopeRoot, filepath.FromSlash(dir))
-		dirs := make([]string, 0)
-		if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
+		if dir != "." {
+			normalized, valid := normalizeLocalRelPath(dir)
+			if !valid {
+				return removed, fmt.Errorf("invalid output directory %q", dir)
+			}
+			dir = normalized
+		}
+		type emptyDir struct {
+			path string
+			info fs.FileInfo
+		}
+		var dirs []emptyDir
+		if err := fs.WalkDir(root.FS(), dir, func(path string, d fs.DirEntry, err error) error {
+			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
-			if d.IsDir() {
-				dirs = append(dirs, path)
+			if err != nil {
+				return err
+			}
+			if d.IsDir() && path != "." {
+				info, err := d.Info()
+				if err != nil {
+					return err
+				}
+				dirs = append(dirs, emptyDir{path, info})
 			}
 			return nil
-		}); err != nil && !os.IsNotExist(err) {
+		}); err != nil {
 			return removed, err
 		}
 		sort.Slice(dirs, func(i, j int) bool {
-			return len(dirs[i]) > len(dirs[j])
+			return len(dirs[i].path) > len(dirs[j].path)
 		})
 		for _, d := range dirs {
-			if err := os.Remove(d); err == nil {
+			current, err := root.Lstat(d.path)
+			if err != nil || !current.IsDir() || !os.SameFile(d.info, current) {
+				continue
+			}
+			if err := root.Remove(d.path); err == nil {
 				removed++
 			}
 		}
