@@ -241,58 +241,6 @@ func recordCloudJobCompletion(database *sql.DB, jobID int64, exitCode int, start
 		}
 	}
 
-	if runID > 0 && cloudInstanceID.Valid {
-		// From-status guard is the WHERE clause: end_time IS NULL plus
-		// status IN (queued, starting, running) — a bulk terminal close of
-		// later open attempts on the same launch, never a rewrite of an
-		// already-terminal row.
-		if _, err := database.Exec(
-			`UPDATE job_attempts
-			 SET status = ?, exit_code = ?, start_time = COALESCE(start_time, ?),
-			     end_time = ?, last_synced_status = ?,
-			     failure_reason = COALESCE(NULLIF(?, ''), failure_reason),
-			     cloud_outcome = ?
-			 WHERE job_id = ?
-			   AND launch_id = ?
-			   AND attempt_number > (
-			       SELECT attempt_number FROM job_attempts WHERE id = ? AND job_id = ?
-			   )
-			   AND end_time IS NULL
-			   AND abandoned_at IS NULL
-			   AND status IN (?, ?, ?)`,
-			targetStatus, exitCode, startTimeArg, endTimeArg, lastSyncedStatusArg, failureReason, outcome,
-			jobID, cloudInstanceID.Int64, runID, jobID,
-			StatusQueued, StatusStarting, StatusRunning,
-		); err != nil {
-			return CloudJobCompletionResult{}, fmt.Errorf("finalize later same-launch attempts for job %d: %w", jobID, err)
-		}
-	}
-	if runID > 0 && exitCode == 0 {
-		// Same from-status guard shape as the finalize write above: only
-		// later open attempts in an execution status are superseded.
-		if _, err := database.Exec(
-			`UPDATE job_attempts
-			 SET status = ?, exit_code = ?, start_time = COALESCE(start_time, ?),
-			     end_time = ?, last_synced_status = ?,
-			     failure_reason = COALESCE(NULLIF(?, ''), failure_reason),
-			     cloud_outcome = ?
-			 WHERE job_id = ?
-			   AND launch_id IS NOT NULL
-			   AND id != ?
-			   AND attempt_number > (
-			       SELECT attempt_number FROM job_attempts WHERE id = ? AND job_id = ?
-			   )
-			   AND end_time IS NULL
-			   AND abandoned_at IS NULL
-			   AND status IN (?, ?, ?)`,
-			targetStatus, exitCode, startTimeArg, endTimeArg, lastSyncedStatusArg, failureReason, AttemptOutcomeSuperseded,
-			jobID, runID, runID, jobID,
-			StatusQueued, StatusStarting, StatusRunning,
-		); err != nil {
-			return CloudJobCompletionResult{}, fmt.Errorf("supersede later attempts after completed run for job %d: %w", jobID, err)
-		}
-	}
-
 	// If the latest attempt has no launch_id (e.g., a blank replacement from
 	// cleanupStaleAttempts), infer it by finding a sibling launch that ran
 	// other jobs from the same original launch.

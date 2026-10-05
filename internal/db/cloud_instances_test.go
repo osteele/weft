@@ -1537,55 +1537,6 @@ func TestCloseLaunchAttempts_CompletedEndTimeZeroRequeues(t *testing.T) {
 	}
 }
 
-func TestRepairCompletedCloudAttemptsWithoutEvidence(t *testing.T) {
-	database := setupTestDB(t)
-
-	instanceID, err := CreateLaunch(database, &Launch{
-		Status:   LaunchStatusCompleted,
-		Provider: "vastai",
-		GPUSpec:  "RTX 4090",
-	})
-	if err != nil {
-		t.Fatalf("CreateLaunch: %v", err)
-	}
-	insertTestJob(t, database, 1, "echo done", "/tmp", StatusCompleted, withLaunch(instanceID))
-	if _, err := database.Exec(
-		`UPDATE job_attempts
-		    SET status = ?, cloud_outcome = ?, exit_code = 0,
-		        start_time = NULL, end_time = ?, last_synced_status = ?
-		  WHERE job_id = ?`,
-		StatusCompleted, AttemptOutcomeCompleted, time.Now().Unix(), StatusCompleted, 1,
-	); err != nil {
-		t.Fatalf("poison attempt: %v", err)
-	}
-
-	if err := repairCompletedCloudAttemptsWithoutEvidence(database); err != nil {
-		t.Fatalf("repairCompletedCloudAttemptsWithoutEvidence: %v", err)
-	}
-
-	job, err := GetJobByID(database, 1)
-	if err != nil {
-		t.Fatalf("GetJobByID: %v", err)
-	}
-	if job.Status != StatusQueued {
-		t.Fatalf("job status = %q, want %q", job.Status, StatusQueued)
-	}
-	if job.ExitCode != nil {
-		t.Fatalf("job exit_code = %v, want nil", job.ExitCode)
-	}
-
-	var outcome string
-	if err := database.QueryRow(
-		`SELECT COALESCE(cloud_outcome, '') FROM job_attempts WHERE job_id = ? ORDER BY attempt_number ASC LIMIT 1`,
-		1,
-	).Scan(&outcome); err != nil {
-		t.Fatalf("query cloud_outcome: %v", err)
-	}
-	if outcome != AttemptOutcomeOrphaned {
-		t.Fatalf("cloud_outcome = %q, want %q", outcome, AttemptOutcomeOrphaned)
-	}
-}
-
 func TestResetLaunchJobs_PreservesCanceledJobs(t *testing.T) {
 	database := setupTestDB(t)
 

@@ -85,6 +85,11 @@ job later ran elsewhere. A job-wide legacy marker is shown only when its embedde
 job and attempt IDs establish that attribution. No upload-failure line means no
 matching marker was retrieved; it does not establish upload success.
 
+A completion belongs to one attempt, not every execution of its job. Backfilling
+an older completion preserves newer attempts' status, exit code, and timestamps.
+A completed attempt with an unknown start time remains completed and eligible
+for metadata backfill; missing timing information does not authorize a rerun.
+
 ### 2. Check the local operations log
 
 ```bash

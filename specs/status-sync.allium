@@ -1648,19 +1648,20 @@ rule NormalizePendingPlacementAfterLaunchProgress {
         -- launch status has already advanced and sync updates lag.
 }
 
--- R2 completion can authoritatively override terminal job states.
--- This corrects race conditions where SSH sync marked a job dead/failed
--- but the agent actually completed it successfully.
+-- R2 completion is authoritative only for the attempt identified by its record.
+-- Other attempts retain their own execution state and timestamps.
 rule AuthoritativeR2Completion {
-    when: R2CompletionFound(job, exit_code)
-    requires: job.status in {failed, dead, killed, canceled, queued}
+    when: R2CompletionFound(job, attempt, exit_code)
+    requires: attempt.status in {failed, dead, killed, canceled, queued}
 
     if exit_code = 0:
-        ensures: job.status = completed
-        ensures: job.exit_code = 0
-        ensures: job.latest_attempt.last_synced_status = completed
+        ensures: attempt.status = completed
+        ensures: attempt.exit_code = 0
 
     -- legacy annotation: @guidance
+        -- A historical completion must not complete or supersede newer attempts,
+        -- even on the same instance. Missing start metadata on a completed
+        -- attempt requires backfill, not cancellation or automatic re-execution.
         -- R2 completion is the only non-user source that can override
         -- terminal states. The agent on the remote host has direct
         -- knowledge of actual job outcome, making it authoritative.

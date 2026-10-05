@@ -248,8 +248,15 @@ func TestSyncJobCompletionsFromR2_BackfillsTerminalLaunchAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJobByID: %v", err)
 	}
-	if job.Status != db.StatusCompleted {
-		t.Fatalf("job status = %q, want %q", job.Status, db.StatusCompleted)
+	if job.Status != db.StatusQueued || job.ExitCode != nil || job.EndTime != nil {
+		t.Fatalf("historical backfill changed the current retry: %+v", job)
+	}
+	attempts, err := db.ListAttempts(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts) != 2 || attempts[1].ID != completedRunID || attempts[1].Status != db.StatusCompleted || attempts[1].ExitCode == nil || *attempts[1].ExitCode != 0 {
+		t.Fatalf("historical attempt was not backfilled independently: %+v", attempts)
 	}
 }
 

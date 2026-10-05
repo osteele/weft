@@ -3,11 +3,133 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/osteele/weft/internal/status"
 )
+
+func TestStartupRepairPreservesCompletionWithoutStartTime(t *testing.T) {
+	for _, hasCompletionTime := range []bool{false, true} {
+		name := "marker-only"
+		if hasCompletionTime {
+			name = "completion-record"
+		}
+		t.Run(name, func(t *testing.T) {
+			database := SetupTestDB(t)
+			jobID, err := RecordQueuedWithGPU(database, "", t.TempDir(), "echo done", "completion repair", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			launchID, err := CreateLaunch(database, &Launch{Status: LaunchStatusCompleted, Provider: "vastai"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := SetJobLaunchID(database, jobID, launchID); err != nil {
+				t.Fatal(err)
+			}
+			runID, err := GetLatestAttemptID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			markerTime := time.Now().Add(-time.Minute).Truncate(time.Second)
+			endTime := int64(0)
+			if hasCompletionTime {
+				endTime = markerTime.Unix()
+			}
+			if _, err := RecordCloudJobCompletion(database, jobID, 0, 0, endTime, "", "", markerTime, runID); err != nil {
+				t.Fatal(err)
+			}
+			before, err := ListAttempts(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := startupRepair(database); err != nil {
+				t.Fatal(err)
+			}
+			after, err := ListAttempts(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(before, after) {
+				t.Fatalf("startup repair rewrote completed history or scheduled another attempt:\nbefore: %+v\nafter: %+v", before, after)
+			}
+			job, err := GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.Status != StatusCompleted || job.ExitCode == nil || *job.ExitCode != 0 {
+				t.Fatalf("recorded completion became eligible for execution: %+v", job)
+			}
+			if needed, err := NeedsCloudCompletionBackfill(database, jobID); err != nil || !needed {
+				t.Fatalf("missing start time should remain backfill-eligible: needed=%v err=%v", needed, err)
+			}
+		})
+	}
+}
+
+func TestCloudCompletionLeavesNewerAttemptsUntouched(t *testing.T) {
+	for _, sameLaunch := range []bool{false, true} {
+		for _, laterStatus := range []string{StatusQueued, StatusRunning} {
+			name := "different-launch/" + laterStatus
+			if sameLaunch {
+				name = "same-launch/" + laterStatus
+			}
+			t.Run(name, func(t *testing.T) {
+				database := SetupTestDB(t)
+				jobID, err := RecordQueuedWithGPU(database, "", t.TempDir(), "echo done", "attempt attribution", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				firstLaunch, err := CreateLaunch(database, &Launch{Status: LaunchStatusRunning, Provider: "vastai"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := SetJobLaunchID(database, jobID, firstLaunch); err != nil {
+					t.Fatal(err)
+				}
+				firstRun, err := GetLatestAttemptID(database, jobID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				laterLaunch := firstLaunch
+				if !sameLaunch {
+					laterLaunch, err = CreateLaunch(database, &Launch{Status: LaunchStatusRunning, Provider: "vastai"})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				laterRun, err := CreateAttempt(database, jobID, "", &laterLaunch, laterStatus)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if laterStatus == StatusRunning {
+					if _, err := database.Exec("UPDATE job_attempts SET start_time = 300 WHERE id = ?", laterRun); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before, err := ListAttempts(database, jobID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := RecordCloudJobCompletion(database, jobID, 0, 100, 200, "", "", time.Time{}, firstRun); err != nil {
+					t.Fatal(err)
+				}
+				after, err := ListAttempts(database, jobID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(after) != 2 || after[0].ID != laterRun || !reflect.DeepEqual(before[0], after[0]) {
+					t.Fatalf("historical completion overwrote the newer attempt:\nbefore: %+v\nafter: %+v", before, after)
+				}
+				if after[1].ID != firstRun || after[1].Status != StatusCompleted || after[1].ExitCode == nil || *after[1].ExitCode != 0 || after[1].EndTime == nil || *after[1].EndTime != 200 {
+					t.Fatalf("completion was not recorded against its own attempt: %+v", after[1])
+				}
+			})
+		}
+	}
+}
 
 // TestRecordCloudJobCompletion_RetriesTransientLock proves the completion write
 // is retried on SQLITE_BUSY rather than dropped. Before the retry wrapper was
@@ -548,146 +670,6 @@ func TestRepairOrphanedCompletedAttemptsSkipsAbandonedAttempts(t *testing.T) {
 	}
 	if launchID.Valid {
 		t.Fatalf("abandoned orphan launch_id = %d, want NULL", launchID.Int64)
-	}
-}
-
-func TestRecordCloudJobCompletion_FinalizesLaterSameLaunchOpenAttempt(t *testing.T) {
-	database := SetupTestDB(t)
-
-	jobID, err := RecordQueuedWithGPU(database, "", "/tmp", "echo hi", "test", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
-	launchID, err := CreateLaunch(database, &Launch{
-		Status:   LaunchStatusRunning,
-		Provider: "vastai",
-		GPUSpec:  "RTX_4090",
-	})
-	if err != nil {
-		t.Fatalf("CreateLaunch: %v", err)
-	}
-	if err := SetJobLaunchID(database, jobID, launchID); err != nil {
-		t.Fatalf("SetJobLaunchID: %v", err)
-	}
-	firstRunID, err := GetLatestAttemptID(database, jobID)
-	if err != nil {
-		t.Fatalf("GetLatestAttemptID first: %v", err)
-	}
-	if _, err := CreateAttempt(database, jobID, "", &launchID, StatusQueued); err != nil {
-		t.Fatalf("CreateAttempt later: %v", err)
-	}
-	laterRunID, err := GetLatestAttemptID(database, jobID)
-	if err != nil {
-		t.Fatalf("GetLatestAttemptID later: %v", err)
-	}
-	if err := MarkQueuedJobRunning(database, jobID); err != nil {
-		t.Fatalf("MarkQueuedJobRunning later: %v", err)
-	}
-
-	if _, err := RecordCloudJobCompletion(database, jobID, 0, 100, 200, "", "", time.Time{}, firstRunID); err != nil {
-		t.Fatalf("RecordCloudJobCompletion: %v", err)
-	}
-
-	var laterStatus string
-	var laterExit sql.NullInt64
-	var laterEnd sql.NullInt64
-	if err := database.QueryRow(
-		`SELECT status, exit_code, end_time FROM job_attempts WHERE id = ?`,
-		laterRunID,
-	).Scan(&laterStatus, &laterExit, &laterEnd); err != nil {
-		t.Fatalf("query later attempt: %v", err)
-	}
-	if laterStatus != StatusCompleted || !laterExit.Valid || laterExit.Int64 != 0 || !laterEnd.Valid || laterEnd.Int64 != 200 {
-		t.Fatalf("later attempt = status %q exit %v end %v, want completed/0/200", laterStatus, laterExit, laterEnd)
-	}
-
-	job, err := GetJobByID(database, jobID)
-	if err != nil {
-		t.Fatalf("GetJobByID: %v", err)
-	}
-	if job.Status != StatusCompleted {
-		t.Fatalf("job status = %q, want %q", job.Status, StatusCompleted)
-	}
-}
-
-func TestRecordCloudJobCompletion_SupersedesLaterOpenRetryAfterSuccess(t *testing.T) {
-	database := SetupTestDB(t)
-
-	jobID, err := RecordQueuedWithGPU(database, "", "/tmp", "echo hi", "test", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
-	firstLaunchID, err := CreateLaunch(database, &Launch{
-		Status:   LaunchStatusCompleted,
-		Provider: "vastai",
-		GPUSpec:  "RTX_4090",
-	})
-	if err != nil {
-		t.Fatalf("CreateLaunch first: %v", err)
-	}
-	if err := SetJobLaunchID(database, jobID, firstLaunchID); err != nil {
-		t.Fatalf("SetJobLaunchID first: %v", err)
-	}
-	firstRunID, err := GetLatestAttemptID(database, jobID)
-	if err != nil {
-		t.Fatalf("GetLatestAttemptID first: %v", err)
-	}
-	if _, err := database.Exec(
-		`UPDATE job_attempts SET status = ?, start_time = ?, end_time = ?, cloud_outcome = ? WHERE id = ?`,
-		StatusCanceled, int64(100), int64(180), AttemptOutcomeOrphaned, firstRunID,
-	); err != nil {
-		t.Fatalf("seed orphaned first attempt: %v", err)
-	}
-	secondLaunchID, err := CreateLaunch(database, &Launch{
-		Status:   LaunchStatusRunning,
-		Provider: "vastai",
-		GPUSpec:  "RTX_4090",
-	})
-	if err != nil {
-		t.Fatalf("CreateLaunch second: %v", err)
-	}
-	if _, err := CreateAttempt(database, jobID, "", &secondLaunchID, StatusQueued); err != nil {
-		t.Fatalf("CreateAttempt second: %v", err)
-	}
-	secondRunID, err := GetLatestAttemptID(database, jobID)
-	if err != nil {
-		t.Fatalf("GetLatestAttemptID second: %v", err)
-	}
-
-	if _, err := RecordCloudJobCompletion(database, jobID, 0, 100, 200, "", "", time.Time{}, firstRunID); err != nil {
-		t.Fatalf("RecordCloudJobCompletion: %v", err)
-	}
-
-	var firstStatus string
-	var firstExit sql.NullInt64
-	if err := database.QueryRow(
-		`SELECT status, exit_code FROM job_attempts WHERE id = ?`,
-		firstRunID,
-	).Scan(&firstStatus, &firstExit); err != nil {
-		t.Fatalf("query first attempt: %v", err)
-	}
-	if firstStatus != StatusCompleted || !firstExit.Valid || firstExit.Int64 != 0 {
-		t.Fatalf("first attempt = status %q exit %v, want completed/0", firstStatus, firstExit)
-	}
-
-	var secondStatus, secondOutcome string
-	var secondExit sql.NullInt64
-	if err := database.QueryRow(
-		`SELECT status, cloud_outcome, exit_code FROM job_attempts WHERE id = ?`,
-		secondRunID,
-	).Scan(&secondStatus, &secondOutcome, &secondExit); err != nil {
-		t.Fatalf("query second attempt: %v", err)
-	}
-	if secondStatus != StatusCompleted || secondOutcome != AttemptOutcomeSuperseded || !secondExit.Valid || secondExit.Int64 != 0 {
-		t.Fatalf("second attempt = status %q outcome %q exit %v, want completed/superseded/0", secondStatus, secondOutcome, secondExit)
-	}
-
-	job, err := GetJobByID(database, jobID)
-	if err != nil {
-		t.Fatalf("GetJobByID: %v", err)
-	}
-	if job.Status != StatusCompleted {
-		t.Fatalf("job status = %q, want %q", job.Status, StatusCompleted)
 	}
 }
 
