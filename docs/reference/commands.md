@@ -617,6 +617,22 @@ weft sky import --project calibration --command "python train.py" 42
 weft sky import --job wj123 42
 ```
 
+### weft r2 ls
+
+List all objects under an R2 key prefix:
+
+```bash
+weft r2 ls job/2073/
+weft r2 ls job/2073/ --json
+```
+
+`--json` returns a single document with `schema_version: "weft.r2-ls/v1"`,
+the requested `prefix`, and an `objects` array. Each object has `key` and
+`size_bytes`; `last_modified` (RFC 3339) and `etag` are included when known.
+An empty listing has `objects: []`. Keys are exact storage keys, including
+whitespace. Listing failures return a nonzero exit status without a partial
+document. Without `--json`, output is a human-readable size/key table.
+
 ### weft artifact
 
 Track and retrieve job outputs through a durable local artifact store.
