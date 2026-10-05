@@ -79,6 +79,12 @@ weft instance status <id>
 Shows instance metadata, timing, cost, and per-job outcomes including upload
 times and failure messages.
 
+`weft diagnose instance <id>` adds the startup timeline and per-job diagnostics.
+Its upload failures belong to the latest attempt **on that instance**, even if a
+job later ran elsewhere. A job-wide legacy marker is shown only when its embedded
+job and attempt IDs establish that attribution. No upload-failure line means no
+matching marker was retrieved; it does not establish upload success.
+
 ### 2. Check the local operations log
 
 ```bash

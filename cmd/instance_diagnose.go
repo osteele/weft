@@ -182,14 +182,9 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 		// Upload-failure markers per job (best-effort; missing is normal).
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		for _, j := range jobs {
-			runID := int64(0)
-			if attempts, err := db.ListAttempts(database, j.ID); err == nil && len(attempts) > 0 {
-				runID = attempts[0].ID
-			}
-			if m, ok := fetchJobUploadFailureMarker(ctx, r2Client, j.ID, runID); ok {
-				uploadFailures[j.ID] = m
-			}
+		uploadFailures, err = fetchInstanceUploadFailures(ctx, database, r2Client, inst.ID, jobs)
+		if err != nil {
+			return fmt.Errorf("get instance upload failures: %w", err)
 		}
 	}
 

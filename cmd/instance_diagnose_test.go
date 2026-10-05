@@ -1,6 +1,10 @@
 package cmd
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -8,8 +12,82 @@ import (
 	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/r2"
+	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/r2upload"
 )
+
+func TestInstanceUploadFailuresStayWithTheirAttempt(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", t.TempDir(), "echo done", "upload diagnosis")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var instances, attempts [2]int64
+	for i := range instances {
+		instances[i], err = db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts[i], err = db.CreateAttempt(database, jobID, "", &instances[i], db.StatusRunning)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := r2upload.FailureMarker{JobID: jobID, RunID: attempts[0], Reason: "first instance"}
+	later := r2upload.FailureMarker{JobID: jobID, RunID: attempts[1], Reason: "later instance"}
+	for _, tc := range []struct {
+		name    string
+		markers map[string]r2upload.FailureMarker
+		want    bool
+	}{
+		{"both attempts", map[string]r2upload.FailureMarker{
+			r2keys.JobAttemptUploadFailure(jobID, attempts[0]): first,
+			r2keys.JobAttemptUploadFailure(jobID, attempts[1]): later,
+		}, true},
+		{"only later attempt", map[string]r2upload.FailureMarker{
+			r2keys.JobAttemptUploadFailure(jobID, attempts[1]): later,
+		}, false},
+		{"legacy marker from later attempt", map[string]r2upload.FailureMarker{
+			r2keys.JobAttemptUploadFailure(jobID, 0): later,
+		}, false},
+		{"attributed legacy marker", map[string]r2upload.FailureMarker{
+			r2keys.JobAttemptUploadFailure(jobID, 0): first,
+		}, true},
+		{"unattributed legacy marker", map[string]r2upload.FailureMarker{
+			r2keys.JobAttemptUploadFailure(jobID, 0): {Reason: "unknown attempt"},
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				marker, exists := tc.markers[strings.TrimPrefix(r.URL.Path, "/test/")]
+				if !exists {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method != http.MethodHead {
+					if err := json.NewEncoder(w).Encode(marker); err != nil {
+						t.Error(err)
+					}
+				}
+			}))
+			defer server.Close()
+			client, err := r2.New(r2.Config{Endpoint: server.URL, Bucket: "test", AccessKeyID: "test", SecretAccessKey: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			failures, err := fetchInstanceUploadFailures(context.Background(), database, client, instances[0], []*db.Job{{ID: jobID}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker, exists := failures[jobID]
+			if exists != tc.want || exists && (marker.RunID != first.RunID || marker.Reason != first.Reason) {
+				t.Fatalf("wrong instance's upload failure: %+v; expected first instance marker: %v", failures, tc.want)
+			}
+		})
+	}
+}
 
 func TestFormatTimelineOffset(t *testing.T) {
 	tests := []struct {
