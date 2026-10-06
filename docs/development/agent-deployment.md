@@ -12,7 +12,7 @@ state.
 weft's CLI deploys to edge hosts directly:
 
 ```bash
-just deploy-agent <host>     # or: weft queue update <host>
+just deploy <host>           # or: weft queue update <host>
 ```
 
 `weft queue update <host>`:

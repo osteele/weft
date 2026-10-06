@@ -385,7 +385,7 @@ remote-build:
 # Deploy agent binary to a remote host (default: WEFT_DEPLOY_HOST from .env)
 # Delegates to the CLI so host ssh_user/identity config and queue-runner
 # lifecycle handling stay in one place.
-deploy-agent host="":
+deploy host="":
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -f .env ]; then
@@ -396,7 +396,7 @@ deploy-agent host="":
         HOST="${WEFT_DEPLOY_HOST:-}"
     fi
     if [ -z "$HOST" ]; then
-        echo "Usage: just deploy-agent <host>"
+        echo "Usage: just deploy <host>"
         echo "Or set WEFT_DEPLOY_HOST in .env"
         exit 1
     fi
