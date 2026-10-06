@@ -1712,6 +1712,15 @@ rule HFAssetsPrestagedOnCloud {
         -- the agent logs a warning and starts the job. If the command truly
         -- needs that ref, user code fails at runtime; a spurious argparse
         -- default must not block a job with a different explicit model.
+        --
+        -- An infrastructure prewarm failure stops the sequence with an
+        -- infrastructure outcome. Its job log includes every prewarm
+        -- attempt's stdout/stderr and enters the diagnostic publication
+        -- queue before the sequence's upload barrier. Teardown belongs to
+        -- the caller after that barrier, using the bounded upload-drain
+        -- policy; the failure branch must not destroy the instance before
+        -- scheduling publication. Later jobs remain unstarted and this
+        -- outcome skips warm grace, including concurrent-slot sequences.
         -- Implementation:
         -- cmd/agent/jobloop.go runHFDownloadPrewarm, hfPrewarmBackoff,
         -- hfPrewarmTextHasXetWriterError.

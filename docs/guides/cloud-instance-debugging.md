@@ -182,6 +182,15 @@ cloud job, missing local/R2 logs can mean the live log has not uploaded yet. For
 a terminal job, absence of a log is evidence that the instance may have died
 before the job started or before log upload completed.
 
+HF prewarm failures are recorded in the job log, including stdout/stderr from
+each download attempt. Use `weft log <job-id> --full` or `--attempt N` to read
+them. An infrastructure prewarm failure stops the job sequence and passes its
+diagnostic snapshot through the bounded upload-drain gate before rental
+teardown. Later jobs remain unstarted, and the failed rental skips warm grace.
+If the instance dies or uploads fail before the snapshot reaches R2, the
+original download error may be unavailable; a generic exit code alone does
+not identify its cause.
+
 ### 4. Check the Vast.ai provider
 
 ```bash

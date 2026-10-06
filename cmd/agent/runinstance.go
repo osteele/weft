@@ -260,6 +260,7 @@ func runInstance(args []string) {
 		defer signal.Stop(probeSig)
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
+	probeWait:
 		for {
 			select {
 			case <-probeSig:
@@ -269,26 +270,10 @@ func runInstance(args []string) {
 				if len(newJobs) == 0 {
 					continue
 				}
-				_ = runJobSequence(newJobs, jobSequenceConfig{
-					R2Bucket:   r2Bucket,
-					InstanceID: instanceIDInt,
-					PhaseKey:   phaseKey,
-					LogDir:     logDir,
-					DiskPath:   diskPath,
-					// Budget anchored at firstStart, not this restart: see
-					// the sequenceCfg comment below.
-					MaxTime:                  maxTime,
-					StartTime:                firstStart,
-					OnPhase:                  onPhase,
-					SkipWorkdirDeletion:      manifest.SkipWorkdirDeletion || skipWorkdirDeletion,
-					GPUWarmup:                manifest.GPUWarmup,
-					SelfDestructCmd:          manifest.SelfDestructCmd,
-					PublicationState:         publication,
-					PublicationWorkers:       manifest.Publication.Workers,
-					PublicationQueueCapacity: manifest.Publication.QueueCapacity,
-					PublicationMaxRetained:   manifest.Publication.MaxRetainedBytes,
-				})
-				return
+				// Admitted probe jobs use the same publication, grace and
+				// teardown policy as jobs present in the initial manifest.
+				manifest.Jobs = newJobs
+				break probeWait
 			}
 		}
 	}

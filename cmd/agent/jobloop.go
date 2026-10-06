@@ -1089,26 +1089,6 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			prewarmExitCode := recordPrewarmFailure(cfg, job, prewarm)
 			doneUsingSource()
 
-			// Setup/HF prewarm failures at this boundary happen before the
-			// user command starts. Timeouts and declared-HF input staging
-			// failures are infrastructure-side: terminate the rental so the
-			// reconciler resets affected jobs to queued and autopilot places
-			// them on a fresh instance. See specs/job-lifecycle.allium.
-			if prewarmShouldTerminateAsInfra(prewarm) && cfg.SelfDestructCmd != "" && !cfg.ConcurrentSlot {
-				slog.Warn("prewarm infrastructure failure: terminating instance as infra_failure",
-					"component", "agent",
-					"job_id", job.ID,
-					"instance_id", cfg.InstanceID,
-					"error", prewarm.err)
-				terminateInstanceWithReason(
-					cfg.R2Bucket, cfg.InstanceID, cfg.SelfDestructCmd,
-					fmt.Sprintf("prewarm_infra_failure:%d", job.ID),
-					job.ID,
-					db.TerminationReasonInfraFailure,
-					prewarm.err.Error(),
-				)
-			}
-
 			// Schedule the same post-job background work the normal path
 			// uses so the prewarm log (now under LogDir for this job)
 			// reaches R2. Without this the prewarm traceback dies with
@@ -1136,6 +1116,12 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			})
 			setSequencePhase(cfg, uploadingPhase, job.ID)
 			lastPostJobID = job.ID
+			if prewarmShouldTerminateAsInfra(prewarm) {
+				// Leave teardown to the caller after the publication barrier.
+				// Destroying here would discard this attempt's prewarm log.
+				result.AnyInfraFailed = true
+				break
+			}
 			if i < len(jobs)-1 {
 				cleanLogDir(cfg.LogDir)
 				oplog.Init(filepath.Join(cfg.LogDir, agentOpslogFile), 0)

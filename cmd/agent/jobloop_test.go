@@ -1095,6 +1095,91 @@ func TestRunJobSequenceGatedHFPrewarmDoesNotTerminateRental(t *testing.T) {
 	}
 }
 
+// Infrastructure prewarm failures must reach the sequence's publication
+// barrier before the caller tears down the rental. Later jobs stay unrun.
+func TestRunJobSequenceHFPrewarmPublishesBeforeRetirement(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HF_TOKEN", "")
+	resetSourceUpdateState(t)
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "main.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sources.recordWithBlobs(workDir, "sources/prewarm-publication.tar.gz", nil)
+	objects := t.TempDir()
+	binDir := t.TempDir()
+	// External commands are local fixtures; the generated prewarm shell,
+	// process runner, failure recorder and publication queue all run.
+	for name, script := range map[string]string{
+		"hf": "#!/bin/sh\necho 'fixture: Hub connection refused' >&2\nexit 1\n",
+		"rclone": `#!/bin/sh
+set -eu
+if [ "$1" = copy ]; then
+  while [ "$#" -gt 2 ]; do shift; done
+  dest="$TEST_OBJECTS/${2#r2:}"
+  mkdir -p "$dest"
+  cp -R "$1/." "$dest/"
+fi
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TEST_OBJECTS", objects)
+	prevList, prevPut, prevBackoff := graceR2List, r2PutForAgent, hfPrewarmBackoffFunc
+	prevMarkerDir := supervisorMarkerDir
+	t.Cleanup(func() {
+		graceR2List, r2PutForAgent, hfPrewarmBackoffFunc = prevList, prevPut, prevBackoff
+		supervisorMarkerDir = prevMarkerDir
+	})
+	graceR2List = func(string, string) ([]string, error) { return nil, nil }
+	r2PutForAgent = func(string, string, string) error { return nil }
+	hfPrewarmBackoffFunc = func(int) time.Duration { return 0 }
+	supervisorMarkerDir = t.TempDir()
+	commandMarker := filepath.Join(t.TempDir(), "command-ran")
+	destructMarker := filepath.Join(t.TempDir(), "destroyed")
+	job := cloud.AgentJob{
+		ID: 85, RunID: 850, Dir: workDir, Priority: 1,
+		Command: fmt.Sprintf("touch %q", commandMarker), Inputs: []string{"hf:org/model"},
+	}
+	next := cloud.AgentJob{ID: 86, RunID: 860, Dir: workDir, Command: job.Command}
+	result := runJobSequence([]cloud.AgentJob{job, next}, jobSequenceConfig{
+		LogDir: t.TempDir(), StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+		SelfDestructCmd: fmt.Sprintf("touch %q", destructMarker),
+	})
+	if !result.AnyInfraFailed || !result.AnyFailed || result.StartedJobCount != 1 {
+		t.Errorf("result = %+v, want one infrastructure-failed job", result)
+	}
+	if _, err := os.Stat(commandMarker); !os.IsNotExist(err) {
+		t.Errorf("user command ran after failed staging: %v", err)
+	}
+	if _, err := os.Stat(destructMarker); !os.IsNotExist(err) {
+		t.Errorf("sequence destroyed rental before caller-owned teardown: %v", err)
+	}
+	logPath := filepath.Join(objects, r2keys.JobAttemptResultsPrefix(job.ID, job.RunID), filepath.Base(runner.NewJobPaths("", job.ID).Log))
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("published prewarm log: %v", err)
+	}
+	if strings.Count(string(data), "fixture: Hub connection refused") != hfPrewarmMaxAttempts {
+		t.Fatalf("published log must preserve every attempt's stderr:\n%s", data)
+	}
+	completionPath := filepath.Join(filepath.Dir(logPath), filepath.Base(runner.NewJobPaths("", job.ID).Completion))
+	data, err = os.ReadFile(completionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var completion runner.CompletionRecord
+	if err := json.Unmarshal(data, &completion); err != nil {
+		t.Fatal(err)
+	}
+	if completion.ExitCode != 1 || completion.FailureReason != db.FailureReasonInfraPrewarmDownloadFailed {
+		t.Fatalf("published completion = %+v", completion)
+	}
+}
+
 func TestRunSetupPrewarmBestEffortKeepsXetFallback(t *testing.T) {
 	var envs [][]string
 	restore := stubPrewarmRunner(t, func(script string, jobID int64, workDir string, env []string, paths runner.JobPaths, timeout time.Duration) (runner.ExitInfo, error) {
