@@ -41,7 +41,10 @@ type jobPresentationView struct {
 	// Machine is the physical machine recorded for the job's rental at
 	// launch. Omitted for a job with no rental instance; Recorded is false
 	// when the instance exists but no machine identity was recorded.
-	Machine *jobMachineView `json:"machine,omitempty"`
+	Machine    *jobMachineView  `json:"machine,omitempty"`
+	TargetKind db.JobTargetKind `json:"target_kind,omitempty"`
+	Timing     *jobTimingView   `json:"timing,omitempty"`
+	Cost       *jobCostView     `json:"cost,omitempty"`
 }
 
 // jobMachineView is recorded rental identity, read from the launch row
@@ -118,6 +121,9 @@ func buildJobInfoPresentation(database *sql.DB, jobID int64) (jobPresentationVie
 		return jobPresentationView{}, fmt.Errorf("load machine for %s: %w", formattedID, err)
 	}
 	view.Machine = machine
+	if err := populateJobInfoMetrics(database, job, &view); err != nil {
+		return jobPresentationView{}, fmt.Errorf("load metrics for %s: %w", formattedID, err)
+	}
 	return view, nil
 }
 

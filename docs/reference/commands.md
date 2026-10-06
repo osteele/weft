@@ -934,6 +934,31 @@ the completion record can reconcile the command start time. Cost is marked
 provisional until rental teardown; a live instance-total or shared-job estimate
 is not the final job cost to record in an experiment.
 
+`weft info <id> --json` and `weft job info <id> --json` return a version-1
+object (an array for multiple IDs). Structured accounting fields include:
+
+- `target_kind`: current placement, one of `inventory_host` (on-prem),
+  `rental_instance`, `unplaced`, or `external_executor`.
+- `timing.duration_seconds`: recorded end minus start, or `null` when either
+  timestamp is unavailable. `timing.elapsed_seconds` includes elapsed time for
+  an active job and is `null` without a start time. `timing.provisional` marks
+  active rental timing that may be reconciled.
+- `cost.rental_instance_count`: distinct rental instances in the recorded
+  attempts or current placement. `cost.latest_instance_id` identifies the
+  currently associated rental, including a completed job's rental.
+- `cost.latest` and `cost.total`: objects with `usd`, `basis`, `provisional`,
+  and `estimated`. They use the text display's rental accounting calculations.
+  Estimates are marked `estimated: true`; `provisional` remains true until
+  rental teardown. A single-instance total uses that instance's job estimate.
+  Multi-instance totals require exclusive attribution of every instance.
+  Unavailable costs, including multi-instance histories with shared rentals,
+  are `null`, not zero. Jobs without rental history have a count of zero and
+  null costs.
+
+These fields also travel in hub-published job info views. Edge clients retain
+the view's source provenance; elapsed time and cost reflect its publication
+time. Consumers should tolerate absent fields from older publishers.
+
 ### weft bug
 
 Record and inspect Weft issues. Weft's issue history lives in the shared
