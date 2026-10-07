@@ -89,6 +89,15 @@ Delivery is tracked independently for each `(event_id, hook ID)`. A hook failure
 does not block another hook or change job state. Pending delivery is durable and
 at least once: a crashed or retrying hook can receive the same `event_id` again,
 so consumers must commit idempotently before returning `handled`.
+
+An invocation that exits nonzero, is killed at the 10-second command timeout,
+or prints no valid acknowledgement counts as a failure. Failures back off
+exponentially to about 17 minutes between attempts. Weft abandons a delivery
+once its hook has failed 32 consecutive times and the event is more than 24
+hours old: the delivery becomes `rejected`, and its recorded error begins
+`weft abandoned delivery after`. Any acknowledgement, including `retry`,
+resets the failure count, so a hook that keeps answering `retry` is never
+abandoned.
 The resident Weft daemon retries due deliveries on each reconciliation pass.
 CLI completion does not drain the hook backlog or wait for hook acknowledgements.
 Keep the daemon running to deliver pending retries.

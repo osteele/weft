@@ -74,6 +74,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Lifecycle hook deliveries that never succeed are abandoned**: A delivery
+  whose hook keeps failing (nonzero exit, timeout, or no valid
+  acknowledgement) is marked `rejected` once it has failed 32 consecutive
+  times and its event is more than 24 hours old, with the hook's last error in
+  the reason. Failures back off to
+  about 17 minutes between attempts instead of 2 minutes. Deliveries for
+  long-dead jobs had been retried more than 100,000 times, each holding the
+  daemon for up to the 10-second command timeout, which delayed every other
+  hook event. A hook that answers `retry` is still retried indefinitely.
+
 - **Daemon request lifetime**: Trailing JSON whitespace does not cancel a
   connected mutation or submission. A real client disconnect still cancels
   the request (wb191, wb192).

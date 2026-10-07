@@ -25,6 +25,12 @@ const (
 	deliveryLease            = 30 * time.Second
 	maxDeliveryBatch         = 64
 	maxHookOutputBytes       = 64 << 10
+	// A delivery whose hook keeps failing without acknowledging is abandoned
+	// only once both bounds pass, so a hook that is down for an afternoon
+	// still receives its backlog when it recovers. The attempt bound counts
+	// consecutive failures; an acknowledged retry resets it.
+	abandonAfterAttempts = 32
+	abandonAfterAge      = 24 * time.Hour
 )
 
 type eventHook struct {
@@ -65,11 +71,25 @@ func dispatchLifecycleEvents(database *sql.DB, cfg *config.Config, legacyJobID i
 				break
 			}
 			delivery := deliveries[0]
-			disposition, detail, retryAfter := deliverLifecycleEvent(database, hook, delivery)
+			outcome := deliverLifecycleEvent(database, hook, delivery)
 			finishedAt := time.Now()
+			disposition, detail, retryAfter := outcome.disposition, outcome.detail, outcome.retryAfter
+			if outcome.failed && shouldAbandonDelivery(delivery, finishedAt) {
+				disposition = "rejected"
+				detail = fmt.Sprintf("weft abandoned delivery after %d consecutive failed attempts over %dh: %s",
+					delivery.FailedAttempts+1, int(finishedAt.Sub(time.Unix(delivery.Event.OccurredAt, 0)).Hours()), detail)
+				slog.Warn("notify: abandoned lifecycle hook delivery", "component", "notify", "hook_id", hook.id, "event_id", delivery.Event.EventID, "job_id", delivery.Event.JobID, "failed_attempts", delivery.FailedAttempts+1)
+			}
+			if disposition == "retry" && outcome.failed {
+				retryAfter = deliveryBackoff(delivery.FailedAttempts+1, true)
+				if _, err := db.RecordLifecycleHookFailure(database, delivery, detail, finishedAt, retryAfter); err != nil {
+					slog.Warn("notify: record lifecycle hook failure", "component", "notify", "hook_id", hook.id, "event_id", delivery.Event.EventID, "error", err)
+				}
+				continue
+			}
 			if disposition == "retry" {
 				if retryAfter <= 0 {
-					retryAfter = deliveryBackoff(delivery.Attempts)
+					retryAfter = deliveryBackoff(delivery.Attempts, false)
 				}
 				if _, err := db.RecordLifecycleHookRetry(database, delivery, detail, finishedAt, retryAfter); err != nil {
 					slog.Warn("notify: record lifecycle hook retry", "component", "notify", "hook_id", hook.id, "event_id", delivery.Event.EventID, "error", err)
@@ -119,33 +139,51 @@ func configuredHooks(cfg *config.Config) []eventHook {
 	return hooks
 }
 
-func deliverLifecycleEvent(database *sql.DB, hook eventHook, delivery db.LifecycleHookDelivery) (string, string, time.Duration) {
+// hookOutcome is one invocation's result. failed marks an invocation that
+// produced no valid acknowledgement, as distinct from a hook that answered
+// "retry".
+type hookOutcome struct {
+	disposition string
+	detail      string
+	retryAfter  time.Duration
+	failed      bool
+}
+
+func acknowledged(disposition, detail string, retryAfter time.Duration) hookOutcome {
+	return hookOutcome{disposition: disposition, detail: detail, retryAfter: retryAfter}
+}
+
+func failedInvocation(detail string) hookOutcome {
+	return hookOutcome{disposition: "retry", detail: detail, failed: true}
+}
+
+func deliverLifecycleEvent(database *sql.DB, hook eventHook, delivery db.LifecycleHookDelivery) hookOutcome {
 	if hook.legacy != "" {
 		if strings.HasPrefix(delivery.Event.SubmitterSession, agentReviewSessionPrefix) {
-			return "ignored", "reserved agent-review submitter session", 0
+			return acknowledged("ignored", "reserved agent-review submitter session", 0)
 		}
 		job, err := db.GetJobByID(database, delivery.Event.JobNumericID)
 		if err != nil || job == nil {
-			return "retry", fmt.Sprintf("load job: %v", err), 0
+			return failedInvocation(fmt.Sprintf("load job: %v", err))
 		}
 		// The compatibility hook remains a job-completion hook even though the
 		// durable event substrate can carry other lifecycle event kinds.
 		if delivery.Event.EventKind != "job.terminal" || job.LatestRunID == nil || *job.LatestRunID != delivery.Event.AttemptID {
-			return "ignored", "not the authoritative terminal attempt", 0
+			return acknowledged("ignored", "not the authoritative terminal attempt", 0)
 		}
 		query, err := sessioninbox.Load(database, job.Project, delivery.Event.SubmitterSession, time.Now())
 		if err != nil {
 			slog.Warn("notify: unprocessed session inbox lookup failed", "component", "notify", "job_id", job.ID, "error", err)
 		}
 		if err := run(hook.legacy, job, delivery.Event.Status, job.ExitCode, delivery.Event.SubmitterSession, sessioninbox.FormatReminder(query)); err != nil {
-			return "retry", err.Error(), 0
+			return failedInvocation(err.Error())
 		}
-		return "handled", "", 0
+		return acknowledged("handled", "", 0)
 	}
 
 	payload, err := json.Marshal(delivery.Event)
 	if err != nil {
-		return "rejected", fmt.Sprintf("encode event: %v", err), 0
+		return acknowledged("rejected", fmt.Sprintf("encode event: %v", err), 0)
 	}
 	payload = append(payload, '\n')
 	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
@@ -166,17 +204,17 @@ func deliverLifecycleEvent(database *sql.DB, hook eventHook, delivery db.Lifecyc
 		if detail == "" {
 			detail = strings.TrimSpace(stdout.String())
 		}
-		return "retry", fmt.Sprintf("hook command: %v: %s", err, detail), 0
+		return failedInvocation(fmt.Sprintf("hook command: %v: %s", err, detail))
 	}
 	ack, err := decodeHookAcknowledgement(stdout.Bytes())
 	if err != nil {
-		return "retry", err.Error(), 0
+		return failedInvocation(err.Error())
 	}
 	retryAfter := time.Duration(ack.RetryAfterSeconds) * time.Second
 	if retryAfter > 5*time.Minute {
 		retryAfter = 5 * time.Minute
 	}
-	return ack.Disposition, ack.Detail, retryAfter
+	return acknowledged(ack.Disposition, ack.Detail, retryAfter)
 }
 
 func decodeHookAcknowledgement(data []byte) (hookAcknowledgement, error) {
@@ -223,12 +261,26 @@ func (w *limitedWriter) Write(data []byte) (int, error) {
 	return original, nil
 }
 
-func deliveryBackoff(attempt int) time.Duration {
+// deliveryBackoff spaces retries exponentially. A failing invocation can hold
+// the dispatcher for the full command timeout, so failures back off to a
+// longer ceiling than a hook's own retry acknowledgement.
+func deliveryBackoff(attempt int, failed bool) time.Duration {
+	ceiling := 8
+	if failed {
+		ceiling = 11
+	}
 	if attempt < 1 {
 		attempt = 1
 	}
-	if attempt > 8 {
-		attempt = 8
+	if attempt > ceiling {
+		attempt = ceiling
 	}
 	return time.Duration(1<<(attempt-1)) * time.Second
+}
+
+// shouldAbandonDelivery is asked after a failed invocation, which counts toward
+// the consecutive-failure bound along with the ones already recorded.
+func shouldAbandonDelivery(delivery db.LifecycleHookDelivery, now time.Time) bool {
+	return delivery.FailedAttempts+1 >= abandonAfterAttempts &&
+		now.Sub(time.Unix(delivery.Event.OccurredAt, 0)) >= abandonAfterAge
 }

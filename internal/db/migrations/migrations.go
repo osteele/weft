@@ -229,11 +229,16 @@ func newProvider(db *sql.DB) (*goose.Provider, error) {
 		&goose.GoFunc{RunDB: applyAddAutopilotLastPassErrorKind},
 		&goose.GoFunc{RunDB: dropAddAutopilotLastPassErrorKind},
 	)
+	addLifecycleHookFailedAttempts := goose.NewGoMigration(
+		75,
+		&goose.GoFunc{RunDB: applyAddLifecycleHookFailedAttempts},
+		&goose.GoFunc{RunDB: dropAddLifecycleHookFailedAttempts},
+	)
 	return goose.NewProvider(
 		goose.DialectSQLite3,
 		db,
 		sub,
-		goose.WithGoMigrations(baseline, addProbeSeen, addAbandonedAttempts, addMoveIntentTargetHost, addMoveTargetAttempts, addMoveIntentTargetRequest, repairMoveIntentLaunchConfirmTrigger, addResultsVerifyDetail, addCampaignMachineAntiAffinity, repairCampaignAffinityMachines, addLaunchRunpodCloudType, addCheckpointAssetMetadata, addJobSubmitToken, repairCloudStartingJobStatus, optimizeJobStatusLatestAttempt, addExternalSyncWarning, dropSpeculativeHostRegistry, addLaunchDriverVersion, addAgentProtocol, addLaunchNVLinkBandwidth, addJobProgressChangedAt, addExternalCancelIntent, addCancelRequestedAt, addJobSubmitterSession, addJobProjectRoot, addHFPrewarmTransferMetrics, refreshJobStatusForDependencySkips, addRawTelemetryStorage, addEdgeSubmissionProvenance, addEdgeAuthorizedTargets, addBugRecurrenceColumns, addJobKillAttribution, addJobCPUReserveCores, addJobSetupPolicy, addAutopilotLastPassErrorKind),
+		goose.WithGoMigrations(baseline, addProbeSeen, addAbandonedAttempts, addMoveIntentTargetHost, addMoveTargetAttempts, addMoveIntentTargetRequest, repairMoveIntentLaunchConfirmTrigger, addResultsVerifyDetail, addCampaignMachineAntiAffinity, repairCampaignAffinityMachines, addLaunchRunpodCloudType, addCheckpointAssetMetadata, addJobSubmitToken, repairCloudStartingJobStatus, optimizeJobStatusLatestAttempt, addExternalSyncWarning, dropSpeculativeHostRegistry, addLaunchDriverVersion, addAgentProtocol, addLaunchNVLinkBandwidth, addJobProgressChangedAt, addExternalCancelIntent, addCancelRequestedAt, addJobSubmitterSession, addJobProjectRoot, addHFPrewarmTransferMetrics, refreshJobStatusForDependencySkips, addRawTelemetryStorage, addEdgeSubmissionProvenance, addEdgeAuthorizedTargets, addBugRecurrenceColumns, addJobKillAttribution, addJobCPUReserveCores, addJobSetupPolicy, addAutopilotLastPassErrorKind, addLifecycleHookFailedAttempts),
 		goose.WithDisableGlobalRegistry(true),
 	)
 }
@@ -1317,6 +1322,29 @@ func dropAddAutopilotLastPassErrorKind(context.Context, *sql.DB) error {
 	return nil
 }
 
+// applyAddLifecycleHookFailedAttempts counts consecutive failed hook
+// invocations separately from total claims. A failure is an invocation that
+// exited nonzero, timed out, or returned no valid acknowledgement; an
+// acknowledged retry resets the count. Existing rows start at zero because
+// their history does not record which attempts failed.
+func applyAddLifecycleHookFailedAttempts(ctx context.Context, db *sql.DB) error {
+	exists, err := columnExists(ctx, db, "lifecycle_hook_deliveries", "failed_attempts")
+	if err != nil {
+		return fmt.Errorf("inspect lifecycle_hook_deliveries.failed_attempts: %w", err)
+	}
+	if exists {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE lifecycle_hook_deliveries ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add lifecycle_hook_deliveries.failed_attempts: %w", err)
+	}
+	return nil
+}
+
+func dropAddLifecycleHookFailedAttempts(context.Context, *sql.DB) error {
+	return nil
+}
+
 // HasPending reports whether any migration has not yet been applied to db.
 func HasPending(ctx context.Context, db *sql.DB) (bool, error) {
 	p, err := newProvider(db)
@@ -1342,7 +1370,7 @@ func Version(ctx context.Context, db *sql.DB) int64 {
 
 // goMigrationVersions enumerates versions implemented as Go migrations.
 // Keep in sync with the goose.WithGoMigrations call in newProvider.
-var goMigrationVersions = []int64{9, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 30, 31, 32, 35, 37, 39, 40, 43, 44, 45, 48, 49, 52, 55, 56, 58, 60, 61, 63, 64, 67, 68, 72}
+var goMigrationVersions = []int64{9, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 30, 31, 32, 35, 37, 39, 40, 43, 44, 45, 48, 49, 52, 55, 56, 58, 60, 61, 63, 64, 67, 68, 72, 75}
 
 // Target returns the highest migration version this binary knows about — the
 // version a fully-migrated database should report. It is the v1 baseline plus

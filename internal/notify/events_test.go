@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -126,5 +127,173 @@ func TestLegacyNotificationIgnoresReservedAgentReviewSession(t *testing.T) {
 	}
 	if disposition != "ignored" {
 		t.Fatalf("legacy disposition = %q, want ignored", disposition)
+	}
+}
+
+// agePendingDeliveries makes every pending delivery of hookID due, with the
+// given consecutive failed-attempt count and an event that occurred age ago.
+func agePendingDeliveries(t *testing.T, database *sql.DB, hookID string, failedAttempts int, age time.Duration) {
+	t.Helper()
+	if _, err := database.Exec(`UPDATE lifecycle_hook_deliveries SET attempts = attempts + ?, failed_attempts = ?, next_attempt_at = 0 WHERE hook_id = ? AND state = 'pending'`, failedAttempts, failedAttempts, hookID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE job_lifecycle_events SET occurred_at = ?`, time.Now().Add(-age).Unix()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func deliveryRows(t *testing.T, database *sql.DB, hookID string) (states []string, errors []string) {
+	t.Helper()
+	rows, err := database.Query(`SELECT state, COALESCE(last_error, '') FROM lifecycle_hook_deliveries WHERE hook_id = ? ORDER BY event_id`, hookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var state, lastError string
+		if err := rows.Scan(&state, &lastError); err != nil {
+			t.Fatal(err)
+		}
+		states = append(states, state)
+		errors = append(errors, lastError)
+	}
+	return states, errors
+}
+
+func completedJob(t *testing.T, database *sql.DB) int64 {
+	t.Helper()
+	jobID, err := db.RecordQueued(database, "test-host", t.TempDir(), "true", "review worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exit := 0
+	if err := db.CloseAttempt(database, jobID, db.StatusCompleted, &exit, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	return jobID
+}
+
+func TestPersistentlyFailingDeliveryIsAbandoned(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID := completedJob(t, database)
+	cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{
+		{ID: "failing", Command: []string{"sh", "-c", "cat >/dev/null; echo boom >&2; exit 2"}},
+	}}}
+	dispatchLifecycleEvents(database, cfg, jobID)
+	agePendingDeliveries(t, database, "failing", abandonAfterAttempts, abandonAfterAge+time.Hour)
+	dispatchLifecycleEvents(database, cfg, jobID)
+
+	states, errors := deliveryRows(t, database, "failing")
+	if len(states) != 2 {
+		t.Fatalf("deliveries = %v, want queued and terminal", states)
+	}
+	for i, state := range states {
+		if state != "rejected" {
+			t.Fatalf("delivery state = %q, want rejected", state)
+		}
+		if !strings.Contains(errors[i], "consecutive failed attempts over 25h") || !strings.Contains(errors[i], "boom") {
+			t.Fatalf("abandon reason = %q, want attempts and the hook's error", errors[i])
+		}
+	}
+}
+
+func TestFailingDeliveryIsRetainedUntilBothBoundsPass(t *testing.T) {
+	cases := []struct {
+		name     string
+		attempts int
+		age      time.Duration
+	}{
+		{"few failures", abandonAfterAttempts - 2, abandonAfterAge + time.Hour},
+		{"recent event", abandonAfterAttempts * 10, abandonAfterAge - time.Hour},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			jobID := completedJob(t, database)
+			cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{
+				{ID: "failing", Command: []string{"sh", "-c", "cat >/dev/null; exit 2"}},
+			}}}
+			dispatchLifecycleEvents(database, cfg, jobID)
+			agePendingDeliveries(t, database, "failing", tc.attempts, tc.age)
+			dispatchLifecycleEvents(database, cfg, jobID)
+			states, _ := deliveryRows(t, database, "failing")
+			for _, state := range states {
+				if state != "pending" {
+					t.Fatalf("delivery state = %q, want pending", state)
+				}
+			}
+		})
+	}
+}
+
+func TestAcknowledgedRetryIsNeverAbandoned(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID := completedJob(t, database)
+	cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{{
+		ID:      "waiting",
+		Command: []string{"sh", "-c", `cat >/dev/null; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"retry"}'`},
+	}}}}
+	dispatchLifecycleEvents(database, cfg, jobID)
+	agePendingDeliveries(t, database, "waiting", abandonAfterAttempts*10, abandonAfterAge*10)
+	dispatchLifecycleEvents(database, cfg, jobID)
+	states, _ := deliveryRows(t, database, "waiting")
+	for _, state := range states {
+		if state != "pending" {
+			t.Fatalf("delivery state = %q, want pending", state)
+		}
+	}
+}
+
+func TestFailureAfterAcknowledgedRetriesIsNotAbandoned(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID := completedJob(t, database)
+	marker := filepath.Join(t.TempDir(), "fail")
+	// The hook acknowledges retry until the marker exists, then fails.
+	cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{{
+		ID:      "flaky",
+		Command: []string{"sh", "-c", `cat >/dev/null; if [ -e "$1" ]; then exit 2; fi; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"retry"}'`, "hook", marker},
+	}}}}
+	dispatchLifecycleEvents(database, cfg, jobID)
+	for range abandonAfterAttempts * 2 {
+		if _, err := database.Exec(`UPDATE lifecycle_hook_deliveries SET next_attempt_at = 0`); err != nil {
+			t.Fatal(err)
+		}
+		dispatchLifecycleEvents(database, cfg, jobID)
+	}
+	if _, err := database.Exec(`UPDATE job_lifecycle_events SET occurred_at = ?`, time.Now().Add(-2*abandonAfterAge).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE lifecycle_hook_deliveries SET next_attempt_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dispatchLifecycleEvents(database, cfg, jobID)
+
+	states, _ := deliveryRows(t, database, "flaky")
+	for _, state := range states {
+		if state != "pending" {
+			t.Fatalf("delivery state = %q after one failure following acknowledged retries, want pending", state)
+		}
+	}
+	var failed int
+	if err := database.QueryRow(`SELECT MAX(failed_attempts) FROM lifecycle_hook_deliveries WHERE hook_id = 'flaky'`).Scan(&failed); err != nil {
+		t.Fatal(err)
+	}
+	if failed != 1 {
+		t.Fatalf("failed_attempts = %d, want 1", failed)
+	}
+}
+
+func TestDeliveryBackoffCeilings(t *testing.T) {
+	if got := deliveryBackoff(100, false); got != 128*time.Second {
+		t.Fatalf("acknowledged retry ceiling = %s, want 2m8s", got)
+	}
+	if got := deliveryBackoff(100, true); got != 1024*time.Second {
+		t.Fatalf("failure ceiling = %s, want 17m4s", got)
+	}
+	if got := deliveryBackoff(0, true); got != time.Second {
+		t.Fatalf("first backoff = %s, want 1s", got)
 	}
 }

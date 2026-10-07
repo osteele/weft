@@ -65,6 +65,9 @@ type LifecycleHookDelivery struct {
 	HookID     string
 	LeaseToken string
 	Attempts   int
+	// FailedAttempts counts consecutive invocations, before this claim, that
+	// produced no valid acknowledgement.
+	FailedAttempts int
 }
 
 // ClaimLifecycleHookDeliveries registers hookID on first sight, materializes
@@ -161,7 +164,8 @@ func ClaimLifecycleHookDeliveries(database *sql.DB, hookID string, materializeJo
 		if err := tx.QueryRow(`
 			SELECT e.event_id, e.job_id, e.event_sequence, COALESCE(e.attempt_id, 0),
 			       e.attempt_number, e.event_kind, e.status, e.occurred_at,
-			       e.project, e.project_root, e.submitter_session, d.attempts
+			       e.project, e.project_root, e.submitter_session, d.attempts,
+			       d.failed_attempts
 			FROM job_lifecycle_events AS e
 			JOIN lifecycle_hook_deliveries AS d ON d.event_id = e.event_id
 			WHERE e.event_id = ? AND d.hook_id = ?`, eventID, hookID).Scan(
@@ -177,6 +181,7 @@ func ClaimLifecycleHookDeliveries(database *sql.DB, hookID string, materializeJo
 			&delivery.Event.ProjectRoot,
 			&delivery.Event.SubmitterSession,
 			&delivery.Attempts,
+			&delivery.FailedAttempts,
 		); err != nil {
 			return nil, fmt.Errorf("load lifecycle delivery %s/%s: %w", eventID, hookID, err)
 		}
@@ -222,13 +227,24 @@ func FinishLifecycleHookDelivery(database *sql.DB, eventID, hookID, leaseToken, 
 	return count == 1, nil
 }
 
-// RecordLifecycleHookRetry releases a claimed delivery after an execution or
-// protocol failure. The error stays inspectable while the event remains due.
+// RecordLifecycleHookRetry releases a claimed delivery whose hook acknowledged
+// retry. An acknowledgement ends any run of failed invocations.
 func RecordLifecycleHookRetry(database *sql.DB, delivery LifecycleHookDelivery, detail string, now time.Time, retryAfter time.Duration) (bool, error) {
+	return releaseLifecycleHookDelivery(database, delivery, detail, now, retryAfter, "0")
+}
+
+// RecordLifecycleHookFailure releases a claimed delivery after an invocation
+// that produced no valid acknowledgement. The error stays inspectable while
+// the event remains due.
+func RecordLifecycleHookFailure(database *sql.DB, delivery LifecycleHookDelivery, detail string, now time.Time, retryAfter time.Duration) (bool, error) {
+	return releaseLifecycleHookDelivery(database, delivery, detail, now, retryAfter, "failed_attempts + 1")
+}
+
+func releaseLifecycleHookDelivery(database *sql.DB, delivery LifecycleHookDelivery, detail string, now time.Time, retryAfter time.Duration, failedAttempts string) (bool, error) {
 	result, err := database.Exec(`
 		UPDATE lifecycle_hook_deliveries
 		SET next_attempt_at = ?, lease_token = NULL, lease_until = NULL,
-		    last_error = ?, updated_at = ?
+		    last_error = ?, failed_attempts = `+failedAttempts+`, updated_at = ?
 		WHERE event_id = ? AND hook_id = ? AND state = 'pending' AND lease_token = ?`,
 		now.Add(retryAfter).Unix(), detail, now.Unix(), delivery.Event.EventID, delivery.HookID, delivery.LeaseToken)
 	if err != nil {

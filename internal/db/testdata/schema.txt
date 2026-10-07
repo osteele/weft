@@ -642,6 +642,7 @@ table lifecycle_hook_deliveries
   col 8 last_error TEXT notnull=0 default=<none> pk=0
   col 9 delivered_at INTEGER notnull=0 default=<none> pk=0
   col 10 updated_at INTEGER notnull=1 default=<none> pk=0
+  col 11 failed_attempts INTEGER notnull=1 default=0 pk=0
   fk event_id -> job_lifecycle_events(event_id) on_update=NO ACTION on_delete=CASCADE
   unique-index (event_id,hook_id) origin=pk partial=0
   check (state IN ('pending', 'delivered', 'rejected'))

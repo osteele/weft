@@ -33,6 +33,9 @@ entity HookDelivery {
     hook: LifecycleHook
     state: DeliveryState
     attempts: Integer
+    -- Failed invocations since the hook last acknowledged; an acknowledged
+    -- retry resets it.
+    consecutive_failed_attempts: Integer
     next_attempt_at: Timestamp
     lease_token: String?
     lease_until: Timestamp?
@@ -85,8 +88,22 @@ invariant HookFailureIsIsolated {
 
 invariant DeliveryIsAtLeastOnce {
     for delivery in HookDelivery where delivery.state = pending:
-        DeliveryRetainedDurablyUntilFinalAcknowledgement(delivery)
+        DeliveryRetainedDurablyUntilFinalAcknowledgementOrAbandonment(delivery)
         DeliveryMayBeInvokedMoreThanOnce(delivery)
+}
+
+-- A failed invocation exited nonzero, timed out, or returned no valid
+-- acknowledgement. An acknowledged retry is the hook's own answer and is
+-- never abandoned; only Weft's inability to get an answer is bounded.
+rule AbandonPersistentlyFailingDelivery {
+    when: HookInvocationFailed(delivery)
+    requires:
+        delivery.state = pending
+        delivery.consecutive_failed_attempts >= 32
+        now - delivery.event.occurred_at >= 24.hours
+    ensures:
+        delivery.state = rejected
+        AbandonmentReasonRecordsAttemptsAndLastFailure(delivery)
 }
 
 rule RetryDueDeliveries {
