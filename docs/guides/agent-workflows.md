@@ -126,6 +126,12 @@ terminal status, with job context in environment variables: `WEFT_JOB_ID`,
 `WEFT_JOB_DESCRIPTION`, `WEFT_JOB_HOST`, `WEFT_JOB_SUMMARY`, and
 `WEFT_JOB_SESSION_NOTE`, and `WEFT_JOB_SUBMITTER_SESSION`.
 
+The command runs only when the job's terminal transition dispatches it, and
+the daemon never runs it later. If that dispatch fails or never happens, the
+daemon closes the delivery an hour after the event: a failure is recorded as
+`rejected` with the command's error, and a delivery that was never dispatched
+as `ignored`.
+
 `WEFT_JOB_SUMMARY` is only the job-completion fact and is safe to broadcast to
 the project. `WEFT_JOB_SESSION_NOTE` is the project-scoped unprocessed count for
 the submitting session; do not broadcast it to other recipients.

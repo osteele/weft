@@ -258,3 +258,29 @@ func releaseLifecycleHookDelivery(database *sql.DB, delivery LifecycleHookDelive
 	}
 	return count == 1, nil
 }
+
+// SettleLifecycleHookDeliveriesBefore closes every pending, unleased delivery
+// for hookID whose event occurred before cutoff, without invoking the hook. A
+// never-attempted delivery is recorded as ignored with neverAttemptedDetail; an
+// attempted one as rejected, keeping its last error, or with interruptedDetail
+// when its claim expired before any outcome was recorded. It is for a hook
+// whose only delivery opportunity is the moment its event is recorded.
+func SettleLifecycleHookDeliveriesBefore(database *sql.DB, hookID string, cutoff, now time.Time, neverAttemptedDetail, interruptedDetail string) (int64, error) {
+	result, err := database.Exec(`
+		UPDATE lifecycle_hook_deliveries
+		SET state = CASE WHEN attempts = 0 THEN 'delivered' ELSE 'rejected' END,
+		    disposition = CASE WHEN attempts = 0 THEN 'ignored' ELSE 'rejected' END,
+		    last_error = CASE WHEN attempts = 0 THEN ?
+		                      WHEN last_error IS NULL OR last_error = '' THEN ?
+		                      ELSE last_error END,
+		    lease_token = NULL, lease_until = NULL, next_attempt_at = 0,
+		    delivered_at = ?, updated_at = ?
+		WHERE hook_id = ? AND state = 'pending'
+		  AND (lease_until IS NULL OR lease_until <= ?)
+		  AND event_id IN (SELECT event_id FROM job_lifecycle_events WHERE occurred_at < ?)`,
+		neverAttemptedDetail, interruptedDetail, now.Unix(), now.Unix(), hookID, now.Unix(), cutoff.Unix())
+	if err != nil {
+		return 0, fmt.Errorf("settle lifecycle deliveries for %q: %w", hookID, err)
+	}
+	return result.RowsAffected()
+}

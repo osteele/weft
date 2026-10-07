@@ -172,6 +172,20 @@ rule CompleteExplicitLifecycleMutation {
         PendingHookDeliveriesRemainAvailableToDaemon()
 }
 
+-- The legacy command's only delivery opportunity is the terminal transition
+-- that dispatches it. The daemon never runs it, so once that moment has
+-- passed the daemon closes the delivery instead of leaving it pending.
+rule SettleLegacyNotificationAfterItsTransition {
+    when: WeftDaemonReconciliationPass()
+    for delivery in HookDelivery where delivery.hook.id = "notifications/legacy"
+        and delivery.state = pending
+        and now - delivery.event.occurred_at >= 1.hour:
+    ensures:
+        delivery.attempts = 0 implies Acknowledgement(ignored)
+        delivery.attempts > 0 implies delivery.state = rejected
+        LegacyCommandIsNotInvoked(delivery)
+}
+
 rule LegacyNotificationCompatibility {
     when: LegacyNotificationHookReceives(event)
     ensures:

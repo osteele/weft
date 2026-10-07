@@ -36,6 +36,21 @@ const (
 	maxPendingAge = 7 * 24 * time.Hour
 )
 
+// legacyDeliveryWindow is how long after its event a legacy notification
+// delivery can still be dispatched by the transition that recorded it. The
+// daemon never runs the legacy command, so a delivery left pending past this
+// window has had its only chance.
+const legacyDeliveryWindow = time.Hour
+
+// SettleLegacyNotifications closes legacy notification deliveries whose only
+// delivery opportunity has passed: never-attempted ones as ignored, failed
+// ones as rejected with the command's error. It does not run the command.
+func SettleLegacyNotifications(database *sql.DB, now time.Time) (int64, error) {
+	return db.SettleLifecycleHookDeliveriesBefore(database, legacyNotificationHookID, now.Add(-legacyDeliveryWindow), now,
+		"the legacy notification runs only when its job's terminal transition dispatches it, and that did not happen",
+		"the legacy notification's dispatch was interrupted before its outcome was recorded")
+}
+
 // deliveryLease outlasts the longest hook invocation plus claim and
 // completion overhead, so no other dispatcher can reclaim an event while its
 // hook is still running and void that invocation's acknowledgement.

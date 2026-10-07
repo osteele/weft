@@ -454,3 +454,98 @@ func TestDeliveryLeaseOutlastsTheLongestHookInvocation(t *testing.T) {
 		t.Fatalf("first invocation's acknowledgement = %v, %v, want recorded", won, err)
 	}
 }
+
+func TestSettleLegacyNotificationsClosesPassedOpportunities(t *testing.T) {
+	database := db.SetupTestDB(t)
+	cfg := &config.Config{Notifications: config.NotificationsConfig{Command: `echo notifier broke >&2; exit 3`}}
+	// Register the legacy hook before any job exists.
+	if _, err := db.ClaimLifecycleHookDeliveries(database, legacyNotificationHookID, 0, -1, time.Now().Add(-time.Hour), time.Minute, 1); err != nil {
+		t.Fatal(err)
+	}
+	neverDispatched, err := db.RecordQueued(database, "test-host", t.TempDir(), "true", "never dispatched")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := completedJob(t, database)
+	// The terminal transition's one dispatch: the command fails.
+	dispatchLifecycleEvents(database, cfg, failed, 0)
+	if _, err := database.Exec(`UPDATE job_lifecycle_events SET occurred_at = ?`, time.Now().Add(-2*legacyDeliveryWindow).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	recent, err := db.RecordQueued(database, "test-host", t.TempDir(), "true", "recent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Materialize the recent job's delivery without dispatching it.
+	if _, err := db.ClaimLifecycleHookDeliveries(database, legacyNotificationHookID, 0, -1, time.Now(), time.Minute, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := SettleLegacyNotifications(database, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := database.Query(`
+		SELECT e.job_id, e.event_kind, d.state, COALESCE(d.disposition, ''), COALESCE(d.last_error, '')
+		FROM lifecycle_hook_deliveries d JOIN job_lifecycle_events e USING (event_id)
+		WHERE d.hook_id = ?`, legacyNotificationHookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := 0
+	for rows.Next() {
+		var jobID int64
+		var kind, state, disposition, lastError string
+		if err := rows.Scan(&jobID, &kind, &state, &disposition, &lastError); err != nil {
+			t.Fatal(err)
+		}
+		seen++
+		switch {
+		case jobID == recent:
+			if state != "pending" {
+				t.Errorf("recent delivery state = %q, want pending inside the window", state)
+			}
+		case jobID == neverDispatched:
+			if state != "delivered" || disposition != "ignored" || !strings.Contains(lastError, "did not happen") {
+				t.Errorf("never-dispatched delivery = %s/%s %q, want ignored with the reason", state, disposition, lastError)
+			}
+		case jobID == failed && kind == "job.terminal":
+			if state != "rejected" || !strings.Contains(lastError, "notifier broke") {
+				t.Errorf("failed delivery = %s/%s %q, want rejected keeping the command's error", state, disposition, lastError)
+			}
+		}
+	}
+	if seen < 4 {
+		t.Fatalf("legacy deliveries seen = %d, want at least four", seen)
+	}
+}
+
+func TestSettleLegacyNotificationsNamesAnInterruptedDispatch(t *testing.T) {
+	database := db.SetupTestDB(t)
+	if _, err := db.ClaimLifecycleHookDeliveries(database, legacyNotificationHookID, 0, -1, time.Now().Add(-time.Hour), time.Minute, 1); err != nil {
+		t.Fatal(err)
+	}
+	jobID := completedJob(t, database)
+	// A dispatcher claims the delivery and stops before recording an outcome.
+	claimedAt := time.Now().Add(-2 * legacyDeliveryWindow)
+	if _, err := db.ClaimLifecycleHookDeliveries(database, legacyNotificationHookID, jobID, jobID, claimedAt, time.Minute, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE job_lifecycle_events SET occurred_at = ?`, claimedAt.Unix()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := SettleLegacyNotifications(database, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	states, errors := deliveryRows(t, database, legacyNotificationHookID)
+	if len(states) == 0 {
+		t.Fatal("no legacy deliveries")
+	}
+	for i, state := range states {
+		if state != "rejected" || !strings.Contains(errors[i], "interrupted") {
+			t.Fatalf("interrupted delivery = %s %q, want rejected naming the interruption", state, errors[i])
+		}
+	}
+}

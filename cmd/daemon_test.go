@@ -451,3 +451,35 @@ func TestRunDaemonPassCountsHookDispatchInItsDuration(t *testing.T) {
 		t.Fatalf("pass line = %q, want hook count and duration", out)
 	}
 }
+
+func TestRunDaemonPassSettlesPassedLegacyNotifications(t *testing.T) {
+	database := setupDaemonTestDB(t)
+	if _, err := db.ClaimLifecycleHookDeliveries(database, "notifications/legacy", 0, -1, time.Now().Add(-time.Hour), time.Minute, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RecordQueued(database, "test-host", t.TempDir(), "true", "never dispatched"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ClaimLifecycleHookDeliveries(database, "notifications/legacy", 0, -1, time.Now(), time.Minute, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE job_lifecycle_events SET occurred_at = ?`, time.Now().Add(-2*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	oldSyncAll := daemonSyncAll
+	t.Cleanup(func() { daemonSyncAll = oldSyncAll })
+	daemonSyncAll = func(_ *sql.DB, _ *config.Config, _ syncorch.SyncOptions) syncorch.SyncResult {
+		return syncorch.SyncResult{AllCompleted: true}
+	}
+
+	// No structured hooks are configured; the sweep still runs.
+	runDaemonPass(context.Background(), database, &config.Config{}, 1, false)
+
+	var pending int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM lifecycle_hook_deliveries WHERE hook_id = 'notifications/legacy' AND state = 'pending'`).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 0 {
+		t.Fatalf("pending legacy deliveries after a daemon pass = %d, want 0", pending)
+	}
+}

@@ -323,11 +323,20 @@ const daemonHookDispatchBudget = 30 * time.Second
 // producing their result, while mutation paths retain their explicit delivery
 // semantics in notify.
 func dispatchDaemonLifecycleHooks(database *sql.DB, cfg *config.Config) (notify.DispatchSummary, bool) {
-	if database == nil || cfg == nil || len(cfg.Events.Hooks) == 0 {
+	if database == nil {
 		return notify.DispatchSummary{}, false
 	}
 	// The legacy notification command remains tied to the terminal transition
-	// that invoked it. Daemon retry drains only run structured hooks.
+	// that invoked it, so the daemon never runs it; it only closes legacy
+	// deliveries whose transition has passed. Retry drains run structured hooks.
+	if settled, err := notify.SettleLegacyNotifications(database, time.Now()); err != nil {
+		slog.Warn("daemon: settle legacy notifications", "error", err)
+	} else if settled > 0 {
+		slog.Info("daemon: settled legacy notifications", "count", settled)
+	}
+	if cfg == nil || len(cfg.Events.Hooks) == 0 {
+		return notify.DispatchSummary{}, false
+	}
 	eventConfig := &config.Config{Events: cfg.Events}
 	return notify.DispatchLifecycleEvents(database, eventConfig, daemonHookDispatchBudget), true
 }

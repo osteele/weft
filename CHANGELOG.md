@@ -74,6 +74,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Legacy notification deliveries no longer pile up**: The
+  `[notifications] command` runs only at its job's terminal transition, but a
+  failed run, or a transition that never dispatched it, left its delivery
+  pending forever; 906 had accumulated over a month. The daemon now closes
+  them an hour after the event, as `rejected` with the command's error or as
+  `ignored`. It still never runs the command itself.
+
 - **Lifecycle hook deliveries no longer retry forever**: A delivery still
   unresolved 7 days after its event is marked `rejected`, whatever the hook
   answers, with the hook's last answer in the reason. A hook's
