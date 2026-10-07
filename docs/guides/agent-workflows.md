@@ -99,8 +99,15 @@ exponentially to about 17 minutes between attempts. Weft abandons a delivery
 once its hook has failed 32 consecutive times and the event is more than 24
 hours old: the delivery becomes `rejected`, and its recorded error begins
 `weft abandoned delivery after`. Any acknowledgement, including `retry`,
-resets the failure count, so a hook that keeps answering `retry` is never
-abandoned.
+resets the failure count.
+
+A `retry` acknowledgement's `retry_after_seconds` is honored up to 5 minutes
+and acts as a minimum: repeated retries of one delivery back off to about 2
+minutes apart however short the requested delay, and a request above 5 minutes
+is shortened to 5. A delivery still unresolved 7 days after its event is
+abandoned whatever the hook answers, recorded as `rejected` with an error
+beginning `weft abandoned delivery still pending`.
+
 The resident Weft daemon retries due deliveries on each reconciliation pass,
 spending at most about 30 seconds per pass on them, with each hook limited to
 an equal share.

@@ -74,6 +74,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Lifecycle hook deliveries no longer retry forever**: A delivery still
+  unresolved 7 days after its event is marked `rejected`, whatever the hook
+  answers, with the hook's last answer in the reason. A hook's
+  `retry_after_seconds`, still capped at 5 minutes, is now a minimum: repeated
+  retries back off to about 2 minutes apart. agent-review had answered `retry` every 2 seconds for
+  events from jobs cancelled four weeks earlier.
+
 - **Daemon agent redeploys are recorded**: When the daemon, the monitor, or a
   CLI command redeploys and verifies a host's agent, the verified version is
   recorded, so `weft host agent-status` no longer reports a host as `stale`

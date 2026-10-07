@@ -30,6 +30,10 @@ const (
 	// consecutive failures; an acknowledged retry resets it.
 	abandonAfterAttempts = 32
 	abandonAfterAge      = 24 * time.Hour
+	// A delivery still unresolved this long after its event is abandoned
+	// whatever the hook answers. A consumer that keeps answering retry for a
+	// week is stuck, not behind.
+	maxPendingAge = 7 * 24 * time.Hour
 )
 
 // deliveryLease outlasts the longest hook invocation plus claim and
@@ -107,11 +111,21 @@ func dispatchLifecycleEvents(database *sql.DB, cfg *config.Config, focusJobID in
 			outcome := deliverLifecycleEvent(database, hook, delivery)
 			finishedAt := time.Now()
 			disposition, detail, retryAfter := outcome.disposition, outcome.detail, outcome.retryAfter
-			if outcome.failed && shouldAbandonDelivery(delivery, finishedAt) {
-				disposition = "rejected"
-				detail = fmt.Sprintf("weft abandoned delivery after %d consecutive failed attempts over %dh: %s",
-					delivery.FailedAttempts+1, int(finishedAt.Sub(time.Unix(delivery.Event.OccurredAt, 0)).Hours()), detail)
-				slog.Warn("notify: abandoned lifecycle hook delivery", "component", "notify", "hook_id", hook.id, "event_id", delivery.Event.EventID, "job_id", delivery.Event.JobID, "failed_attempts", delivery.FailedAttempts+1)
+			eventAge := finishedAt.Sub(time.Unix(delivery.Event.OccurredAt, 0))
+			if disposition == "retry" {
+				var reason string
+				switch {
+				case outcome.failed && shouldAbandonDelivery(delivery, finishedAt):
+					reason = fmt.Sprintf("weft abandoned delivery after %d consecutive failed attempts over %dh: %s",
+						delivery.FailedAttempts+1, int(eventAge.Hours()), detail)
+				case eventAge >= maxPendingAge:
+					reason = fmt.Sprintf("weft abandoned delivery still pending %dd after its event, after %d attempts: %s",
+						int(eventAge.Hours()/24), delivery.Attempts, detail)
+				}
+				if reason != "" {
+					disposition, detail = "rejected", reason
+					slog.Warn("notify: abandoned lifecycle hook delivery", "component", "notify", "hook_id", hook.id, "event_id", delivery.Event.EventID, "job_id", delivery.Event.JobID, "attempts", delivery.Attempts, "failed_attempts", delivery.FailedAttempts+1)
+				}
 			}
 			if disposition == "retry" && outcome.failed {
 				retryAfter = deliveryBackoff(delivery.FailedAttempts+1, true)
@@ -121,9 +135,10 @@ func dispatchLifecycleEvents(database *sql.DB, cfg *config.Config, focusJobID in
 				continue
 			}
 			if disposition == "retry" {
-				if retryAfter <= 0 {
-					retryAfter = deliveryBackoff(delivery.Attempts, false)
-				}
+				// The hook's requested delay, already capped at five minutes,
+				// is a floor: a hook that keeps asking to be called back in two
+				// seconds is spaced out like any other repeated retry.
+				retryAfter = max(retryAfter, deliveryBackoff(delivery.Attempts, false))
 				if _, err := db.RecordLifecycleHookRetry(database, delivery, detail, finishedAt, retryAfter); err != nil {
 					slog.Warn("notify: record lifecycle hook retry", "component", "notify", "hook_id", hook.id, "event_id", delivery.Event.EventID, "error", err)
 				}

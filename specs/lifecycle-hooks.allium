@@ -75,7 +75,8 @@ rule DeliverEventToHook {
         HookAcknowledgesVersion("weft-hook-ack/v1")
         Acknowledgement(handled) implies delivery.state = delivered
         Acknowledgement(ignored) implies delivery.state = delivered
-        Acknowledgement(retry) implies delivery.state = pending
+        Acknowledgement(retry) and not DeliveryPendingPastMaxAge(delivery)
+            implies delivery.state = pending
         Acknowledgement(rejected) implies delivery.state = rejected
         StaleLeaseCannotFinishDelivery(lease_token)
 }
@@ -93,8 +94,8 @@ invariant DeliveryIsAtLeastOnce {
 }
 
 -- A failed invocation exited nonzero, timed out, or returned no valid
--- acknowledgement. An acknowledged retry is the hook's own answer and is
--- never abandoned; only Weft's inability to get an answer is bounded.
+-- acknowledgement. Any acknowledgement resets the consecutive-failure count,
+-- so this bound applies only to a hook Weft cannot get an answer from.
 rule AbandonPersistentlyFailingDelivery {
     when: HookInvocationFailed(delivery)
     requires:
@@ -104,6 +105,28 @@ rule AbandonPersistentlyFailingDelivery {
     ensures:
         delivery.state = rejected
         AbandonmentReasonRecordsAttemptsAndLastFailure(delivery)
+}
+
+-- A consumer that keeps answering retry for a week is stuck rather than
+-- behind; the bound applies whatever the hook answers.
+rule AbandonDeliveryPendingPastMaxAge {
+    when: HookInvocationEndsWithoutFinalAcknowledgement(delivery)
+    requires:
+        delivery.state = pending
+        now - delivery.event.occurred_at >= 7.days
+    ensures:
+        delivery.state = rejected
+        AbandonmentReasonRecordsPendingAgeAndLastAnswer(delivery)
+}
+
+-- A retry acknowledgement's requested delay, capped at 5 minutes so a hook
+-- cannot defer its own delivery out of sight, is a lower bound on the next
+-- attempt rather than its schedule.
+rule RetryAcknowledgementDelayIsAFloor {
+    when: RetryAcknowledged(delivery, requested_delay)
+    ensures:
+        delivery.next_attempt_at >=
+            now + max(min(requested_delay, 5.minutes), RetryBackoff(delivery.attempts))
 }
 
 rule RetryDueDeliveries {

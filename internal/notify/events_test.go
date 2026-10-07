@@ -226,21 +226,63 @@ func TestFailingDeliveryIsRetainedUntilBothBoundsPass(t *testing.T) {
 	}
 }
 
-func TestAcknowledgedRetryIsNeverAbandoned(t *testing.T) {
+func TestAcknowledgedRetryIsAbandonedOnlyAfterMaxPendingAge(t *testing.T) {
+	cases := []struct {
+		name string
+		age  time.Duration
+		want string
+	}{
+		{"within a week", maxPendingAge - time.Hour, "pending"},
+		{"past a week", maxPendingAge + time.Hour, "rejected"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			jobID := completedJob(t, database)
+			cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{{
+				ID:      "waiting",
+				Command: []string{"sh", "-c", `cat >/dev/null; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"retry","detail":"still waiting"}'`},
+			}}}}
+			dispatchLifecycleEvents(database, cfg, jobID, 0)
+			if _, err := database.Exec(`UPDATE lifecycle_hook_deliveries SET attempts = 500, next_attempt_at = 0`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := database.Exec(`UPDATE job_lifecycle_events SET occurred_at = ?`, time.Now().Add(-tc.age).Unix()); err != nil {
+				t.Fatal(err)
+			}
+			dispatchLifecycleEvents(database, cfg, jobID, 0)
+			states, errors := deliveryRows(t, database, "waiting")
+			for i, state := range states {
+				if state != tc.want {
+					t.Fatalf("delivery state = %q, want %s", state, tc.want)
+				}
+				if tc.want == "rejected" && !strings.Contains(errors[i], "still pending 7d after its event") {
+					t.Fatalf("abandon reason = %q, want the pending age", errors[i])
+				}
+			}
+		})
+	}
+}
+
+func TestHookRequestedRetryDelayIsAFloor(t *testing.T) {
 	database := db.SetupTestDB(t)
 	jobID := completedJob(t, database)
 	cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{{
-		ID:      "waiting",
-		Command: []string{"sh", "-c", `cat >/dev/null; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"retry"}'`},
+		ID:      "eager",
+		Command: []string{"sh", "-c", `cat >/dev/null; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"retry","retry_after_seconds":2}'`},
 	}}}}
 	dispatchLifecycleEvents(database, cfg, jobID, 0)
-	agePendingDeliveries(t, database, "waiting", abandonAfterAttempts*10, abandonAfterAge*10)
+	if _, err := database.Exec(`UPDATE lifecycle_hook_deliveries SET attempts = 100, next_attempt_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
 	dispatchLifecycleEvents(database, cfg, jobID, 0)
-	states, _ := deliveryRows(t, database, "waiting")
-	for _, state := range states {
-		if state != "pending" {
-			t.Fatalf("delivery state = %q, want pending", state)
-		}
+	var next int64
+	if err := database.QueryRow(`SELECT MIN(next_attempt_at) FROM lifecycle_hook_deliveries WHERE hook_id = 'eager'`).Scan(&next); err != nil {
+		t.Fatal(err)
+	}
+	if delay := time.Unix(next, 0).Sub(before); delay < deliveryBackoff(100, false)-time.Second {
+		t.Fatalf("next attempt in %s after a 2s request at attempt 101, want at least the %s backoff", delay, deliveryBackoff(100, false))
 	}
 }
 
