@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	hostsyncapp "github.com/osteele/weft/internal/app/hostsync"
 	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/config"
@@ -357,10 +358,12 @@ func runDaemonPass(ctx context.Context, database *sql.DB, cfg *config.Config, pa
 		// The daemon's reconcile loop owns cloud state (see
 		// runDaemonReconcileLoop): a reconcile bounded by this pre-pass
 		// deadline never reached the instance checks on a loaded machine.
-		CloudMode:         syncorch.CloudDisabled,
-		StartQueueRunner:  true,
-		EnsureQueueRunner: ensureQueueRunnerStarted,
-		Verbose:           verbose,
+		CloudMode:        syncorch.CloudDisabled,
+		StartQueueRunner: true,
+		EnsureQueueRunner: func(host string) (bool, error) {
+			return hostsyncapp.EnsureQueueRunnerStartedWithDatabase(database, host)
+		},
+		Verbose: verbose,
 	})
 	for _, warning := range syncResult.Warnings {
 		slog.Warn("daemon pre-pass sync", "detail", secrets.RedactText(warning))

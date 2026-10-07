@@ -689,8 +689,17 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 // It also ensures the agent binary is up-to-date before starting.
 // Returns (true, nil) if the runner was started, (false, nil) if already running,
 // or (false, error) if starting failed.
+// The verified agent version is recorded so `weft host agent-status` reflects
+// the deployment; if the state database cannot be opened, the runner is still
+// started and the recording is skipped with a warning.
 func ensureQueueRunnerStarted(host string) (bool, error) {
-	return hostsyncapp.EnsureQueueRunnerStarted(host)
+	database, err := db.Open()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: cannot open state database to record the %s agent deployment: %v\n", host, err)
+		return hostsyncapp.EnsureQueueRunnerStarted(host)
+	}
+	defer database.Close()
+	return hostsyncapp.EnsureQueueRunnerStartedWithDatabase(database, host)
 }
 
 func runQueueStart(cmd *cobra.Command, args []string) error {

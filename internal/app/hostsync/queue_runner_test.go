@@ -290,3 +290,52 @@ func TestEnsureQueueRunnerStartedRecordsVerifiedAgent(t *testing.T) {
 		t.Fatalf("observations = %#v", observations)
 	}
 }
+
+func TestEnsureQueueRunnerStartedWithDatabaseRecordsVerifiedAgent(t *testing.T) {
+	originalFindHostSpec := findHostSpecFunc
+	originalEnsureAgentUpToDate := ensureAgentUpToDateFunc
+	originalLoadConfig := loadConfigFunc
+	originalGetSlackWebhook := getSlackWebhookFunc
+	originalDeployNotifyScript := deployNotifyScriptFunc
+	originalBuildRunnerEnvPrefix := buildRunnerEnvPrefixFunc
+	originalEnsureRunnerStarted := ensureRunnerStartedFunc
+	t.Cleanup(func() {
+		findHostSpecFunc = originalFindHostSpec
+		ensureAgentUpToDateFunc = originalEnsureAgentUpToDate
+		loadConfigFunc = originalLoadConfig
+		getSlackWebhookFunc = originalGetSlackWebhook
+		deployNotifyScriptFunc = originalDeployNotifyScript
+		buildRunnerEnvPrefixFunc = originalBuildRunnerEnvPrefix
+		ensureRunnerStartedFunc = originalEnsureRunnerStarted
+	})
+
+	findHostSpecFunc = func(host string) *inventory.HostSpec {
+		return &inventory.HostSpec{Name: host, OS: "darwin", Arch: "arm64"}
+	}
+	loadConfigFunc = func() (*config.Config, error) { return &config.Config{}, nil }
+	getSlackWebhookFunc = func() string { return "" }
+	deployNotifyScriptFunc = func(host, webhook string) {}
+	buildRunnerEnvPrefixFunc = func() string { return "" }
+	ensureRunnerStartedFunc = func(host, envPrefix, r2Bucket, r2QueueHost string, setupTimeout time.Duration) (bool, error) {
+		return true, nil
+	}
+	ensureAgentUpToDateFunc = func(host string, spec inventory.HostSpec, opts agentdeploy.EnsureAgentOptions) (bool, error) {
+		if opts.OnVerified == nil {
+			t.Fatal("deploy verification has no recorder")
+		}
+		opts.OnVerified("94fd107c03b0")
+		return true, nil
+	}
+
+	database := db.SetupTestDB(t)
+	if _, err := EnsureQueueRunnerStartedWithDatabase(database, "studio"); err != nil {
+		t.Fatal(err)
+	}
+	states, err := db.ListHostAgentStates(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 1 || states[0].Host != "studio" || states[0].DeployedVersion != "94fd107c03b0" {
+		t.Fatalf("recorded agent states = %+v, want studio at the verified build", states)
+	}
+}

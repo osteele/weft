@@ -74,6 +74,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Daemon agent redeploys are recorded**: When the daemon, the monitor, or a
+  CLI command redeploys and verifies a host's agent, the verified version is
+  recorded, so `weft host agent-status` no longer reports a host as `stale`
+  ("deployed binary differs from the desired build") while it runs the
+  desired build.
+
 - **Lifecycle hook timeout stretches under load**: A hook command is still
   killed after 10 seconds on an idle machine, but when the 1-minute load
   average exceeds the CPU count the limit grows in proportion, up to 60

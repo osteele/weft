@@ -933,7 +933,7 @@ func (m *Monitor) performBackgroundSync(forceAll bool) SyncResult {
 			}
 		}
 		if queueRunnerCount > 0 {
-			started, err := ensureQueueRunnerStarted(host)
+			started, err := hostsyncapp.EnsureQueueRunnerStartedQuietWithDatabase(m.db, host)
 			if err != nil {
 				if !ssh.IsConnectionError(err.Error()) {
 					result.QueueRunnerErrors = append(result.QueueRunnerErrors, fmt.Sprintf("%s: %v", host, err))
@@ -971,13 +971,6 @@ func (m *Monitor) performBackgroundSync(forceAll bool) SyncResult {
 	}
 
 	return result
-}
-
-// ensureQueueRunnerStarted checks if queue runner is running and starts it if not.
-// Uses the quiet variant so agent build progress goes to the TUI status line
-// rather than bleeding onto stderr (which corrupts the dashboard).
-func ensureQueueRunnerStarted(host string) (bool, error) {
-	return hostsyncapp.EnsureQueueRunnerStartedQuiet(host)
 }
 
 // killTombstonedJob kills a job that was tombstoned locally but may still be running remotely.

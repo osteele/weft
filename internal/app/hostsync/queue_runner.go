@@ -36,8 +36,17 @@ var (
 // EnsureQueueRunnerStarted ensures the queue runner is present and running.
 // Subprocess output from agent builds is streamed to os.Stderr; for callers
 // that render their own UI (autopilot/TUI) use EnsureQueueRunnerStartedQuiet.
+// It does not record the verified agent version; callers holding the state
+// database use EnsureQueueRunnerStartedWithDatabase.
 func EnsureQueueRunnerStarted(host string) (bool, error) {
 	return ensureQueueRunnerStarted(nil, host, agentdeploy.EnsureAgentOptions{Output: os.Stderr})
+}
+
+// EnsureQueueRunnerStartedWithDatabase is EnsureQueueRunnerStarted that also
+// records the installed agent fingerprint once deployment verification
+// succeeds, so `weft host agent-status` sees what is deployed.
+func EnsureQueueRunnerStartedWithDatabase(database *sql.DB, host string) (bool, error) {
+	return ensureQueueRunnerStarted(database, host, agentdeploy.EnsureAgentOptions{Output: os.Stderr})
 }
 
 // EnsureQueueRunnerStartedQuiet is like EnsureQueueRunnerStarted but suppresses
