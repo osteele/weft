@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -235,11 +236,8 @@ func TestTargetedStaleDataNoteDistinguishesDeadlineAndError(t *testing.T) {
 	database := db.SetupTestDB(t)
 	now := time.Now()
 	for _, host := range []string{"alpha", "beta"} {
-		if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
-			Name:        host,
-			LastUpdated: now.Add(-90 * time.Second).Unix(),
-		}); err != nil {
-			t.Fatalf("SaveCachedHostInfo %s: %v", host, err)
+		if err := db.RecordHostSync(database, host, now.Add(-90*time.Second)); err != nil {
+			t.Fatalf("RecordHostSync %s: %v", host, err)
 		}
 	}
 
@@ -782,11 +780,8 @@ func TestJobEligibleForStartedMarker_AllowsQueuedJobOnRunningInstance(t *testing
 
 func TestBuildStaleDataNote_OfflineOnly(t *testing.T) {
 	database := db.SetupTestDB(t)
-	if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
-		Name:        "alpha",
-		LastUpdated: time.Now().Add(-2 * time.Minute).Unix(),
-	}); err != nil {
-		t.Fatalf("SaveCachedHostInfo: %v", err)
+	if err := db.RecordHostSync(database, "alpha", time.Now().Add(-2*time.Minute)); err != nil {
+		t.Fatalf("RecordHostSync: %v", err)
 	}
 
 	note := buildStaleDataNote(database, []string{"alpha"}, nil)
@@ -807,11 +802,8 @@ func TestBuildStaleDataNote_OfflineOnly(t *testing.T) {
 
 func TestBuildStaleDataNote_SlowOnly(t *testing.T) {
 	database := db.SetupTestDB(t)
-	if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
-		Name:        "beta",
-		LastUpdated: time.Now().Add(-2 * time.Minute).Unix(),
-	}); err != nil {
-		t.Fatalf("SaveCachedHostInfo: %v", err)
+	if err := db.RecordHostSync(database, "beta", time.Now().Add(-2*time.Minute)); err != nil {
+		t.Fatalf("RecordHostSync: %v", err)
 	}
 
 	note := buildStaleDataNote(database, nil, []string{"beta"})
@@ -834,11 +826,8 @@ func TestBuildStaleDataNote_OfflineAndSlow(t *testing.T) {
 	database := db.SetupTestDB(t)
 	now := time.Now()
 	for _, h := range []string{"alpha", "beta"} {
-		if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
-			Name:        h,
-			LastUpdated: now.Add(-2 * time.Minute).Unix(),
-		}); err != nil {
-			t.Fatalf("SaveCachedHostInfo %s: %v", h, err)
+		if err := db.RecordHostSync(database, h, now.Add(-2*time.Minute)); err != nil {
+			t.Fatalf("RecordHostSync %s: %v", h, err)
 		}
 	}
 
@@ -854,11 +843,8 @@ func TestBuildStaleDataNote_OfflineAndSlow(t *testing.T) {
 
 func TestBuildStaleDataNote_DedupesHostInBoth(t *testing.T) {
 	database := db.SetupTestDB(t)
-	if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
-		Name:        "alpha",
-		LastUpdated: time.Now().Add(-2 * time.Minute).Unix(),
-	}); err != nil {
-		t.Fatalf("SaveCachedHostInfo: %v", err)
+	if err := db.RecordHostSync(database, "alpha", time.Now().Add(-2*time.Minute)); err != nil {
+		t.Fatalf("RecordHostSync: %v", err)
 	}
 
 	// A host that appears in both slices should be reported as unreachable only.
@@ -892,5 +878,50 @@ func TestHostSyncWarningsIncludesQueueDispatchFailure(t *testing.T) {
 	}
 	if !strings.Contains(warnings[0], "job 289 input staging failed") {
 		t.Fatalf("warning = %q", warnings[0])
+	}
+}
+
+func TestStaleDataNoteAgesFromJobSyncNotHostInfo(t *testing.T) {
+	database := db.SetupTestDB(t)
+	now := time.Now()
+	if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
+		Name:        "studio",
+		LastUpdated: now.Add(-17 * time.Minute).Unix(),
+	}); err != nil {
+		t.Fatalf("SaveCachedHostInfo: %v", err)
+	}
+	if err := db.RecordHostSync(database, "studio", now.Add(-3*time.Minute)); err != nil {
+		t.Fatalf("RecordHostSync: %v", err)
+	}
+
+	note := buildStaleDataNote(database, nil, []string{"studio"})
+
+	if !strings.Contains(note, "studio: last full sync 3m") {
+		t.Fatalf("note = %q, want the job-status sync age", note)
+	}
+	if strings.Contains(note, "17m") {
+		t.Fatalf("note = %q, reports the host-info cache age", note)
+	}
+}
+
+func TestStaleDataNoteSaysWhenNoSyncIsRecorded(t *testing.T) {
+	database := db.SetupTestDB(t)
+	note := buildStaleDataNote(database, []string{"alpha"}, nil)
+	if !strings.Contains(note, "alpha: no recorded full sync") {
+		t.Fatalf("note = %q, want no-recorded-full-sync label", note)
+	}
+}
+
+func TestStaleDataNoteWarnsEvenAfterARecentSync(t *testing.T) {
+	database := db.SetupTestDB(t)
+	if err := db.RecordHostSync(database, "alpha", time.Now().Add(-10*time.Second)); err != nil {
+		t.Fatalf("RecordHostSync: %v", err)
+	}
+	if note := buildStaleDataNote(database, []string{"alpha"}, nil); !strings.Contains(note, "Could not reach host alpha") || !regexp.MustCompile(`alpha: last full sync \d+s ago`).MatchString(note) {
+		t.Fatalf("note = %q, want the failure and the recent sync age", note)
+	}
+	note := buildTargetedStaleDataNote(database, targetedSyncOutcome{deadline: []string{"alpha"}})
+	if !strings.Contains(note, "did not finish within the quick-refresh budget") {
+		t.Fatalf("targeted note = %q, want the deadline clause", note)
 	}
 }

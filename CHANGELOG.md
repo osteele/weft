@@ -74,6 +74,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Stale-data notes report the age of the last full job-status sync**: When
+  `weft status`, `weft list`, `weft log`, or a queue command cannot refresh a
+  host in time, the note now says how long ago that host's job status was
+  last fully synced (`studio: last full sync 3m ago`), and it appears however
+  recent that sync was. It previously reported the age of the host's cached
+  hardware and metrics data, which only placement probes and interactive
+  views refresh, so a host whose job syncs were succeeding could read as many
+  minutes stale; and a host refreshed within the last minute could fail with
+  no note at all.
+
 - **Lifecycle hook deliveries that never succeed are abandoned**: A delivery
   whose hook keeps failing (nonzero exit, timeout, or no valid
   acknowledgement) is marked `rejected` once it has failed 32 consecutive

@@ -434,25 +434,32 @@ func uniqueHosts(hosts []string) []string {
 	return names
 }
 
+// hostAgeSummaries reports how long ago each host's last full job-status sync
+// was. host_info_cache is not used: it holds hardware and metrics data that is
+// refreshed only by placement probes and interactive surfaces, so it ages
+// while job-status syncs succeed. A targeted refresh of individual jobs is not
+// a full sync and does not reset this age, so the figure can overstate how old
+// a refreshed job's status is but never understates it for the rest of the
+// host. Every host gets a summary: these notes report a refresh that just
+// failed, which needs saying however recent the last success was.
 func hostAgeSummaries(database *sql.DB, hosts []string) []string {
+	syncTimes, err := db.LoadHostSyncTimes(database)
 	var summaries []string
 	for _, host := range hosts {
-		info, err := db.LoadCachedHostInfo(database, host)
-		if err != nil || info == nil || info.LastUpdated == 0 {
-			// Unknown age - include with "unknown" label
-			summaries = append(summaries, fmt.Sprintf("%s: unknown", host))
+		if err != nil {
+			summaries = append(summaries, fmt.Sprintf("%s: last full sync unknown", host))
 			continue
 		}
-		ageDuration := time.Since(time.Unix(info.LastUpdated, 0))
+		syncedAt, ok := syncTimes[host]
+		if !ok {
+			summaries = append(summaries, fmt.Sprintf("%s: no recorded full sync", host))
+			continue
+		}
+		ageDuration := time.Since(syncedAt)
 		if ageDuration < 0 {
 			ageDuration = 0
 		}
-		// Only warn if cache is more than 1 minute old
-		if ageDuration < time.Minute {
-			continue
-		}
-		age := fmt.Sprintf("%s ago", db.FormatDuration(int64(ageDuration.Seconds())))
-		summaries = append(summaries, fmt.Sprintf("%s: %s", host, age))
+		summaries = append(summaries, fmt.Sprintf("%s: last full sync %s ago", host, db.FormatDuration(int64(ageDuration.Seconds()))))
 	}
 	return summaries
 }
