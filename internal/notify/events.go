@@ -22,7 +22,6 @@ const (
 	HookAckSchemaVersion     = "weft-hook-ack/v1"
 	legacyNotificationHookID = "notifications/legacy"
 	agentReviewSessionPrefix = "agent-review-daemon/"
-	deliveryLease            = 30 * time.Second
 	maxDeliveryBatch         = 64
 	maxHookOutputBytes       = 64 << 10
 	// A delivery whose hook keeps failing without acknowledging is abandoned
@@ -32,6 +31,11 @@ const (
 	abandonAfterAttempts = 32
 	abandonAfterAge      = 24 * time.Hour
 )
+
+// deliveryLease outlasts the longest hook invocation plus claim and
+// completion overhead, so no other dispatcher can reclaim an event while its
+// hook is still running and void that invocation's acknowledgement.
+const deliveryLease = maxCommandTimeout + 30*time.Second
 
 type eventHook struct {
 	id      string
@@ -216,7 +220,7 @@ func deliverLifecycleEvent(database *sql.DB, hook eventHook, delivery db.Lifecyc
 		return acknowledged("rejected", fmt.Sprintf("encode event: %v", err), 0)
 	}
 	payload = append(payload, '\n')
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout())
 	defer cancel()
 	command := exec.CommandContext(ctx, hook.command[0], hook.command[1:]...)
 	command.Env = append(os.Environ(),

@@ -388,3 +388,27 @@ func TestDispatchBudgetBoundsTheWholeCall(t *testing.T) {
 		t.Fatalf("summary = %+v, want one delivery across all hooks, then deferral", summary)
 	}
 }
+
+func TestDeliveryLeaseOutlastsTheLongestHookInvocation(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID := completedJob(t, database)
+	now := time.Now()
+	first, err := db.ClaimLifecycleHookDeliveries(database, "slow", jobID, jobID, now, deliveryLease, 1)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first claim = %v, %v", first, err)
+	}
+	// A second dispatcher arrives just after the longest invocation the
+	// first could still be running.
+	second, err := db.ClaimLifecycleHookDeliveries(database, "slow", jobID, jobID, now.Add(maxCommandTimeout+time.Second), deliveryLease, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, delivery := range second {
+		if delivery.Event.EventID == first[0].Event.EventID {
+			t.Fatalf("event %s reclaimed while its first invocation could still be running", delivery.Event.EventID)
+		}
+	}
+	if won, err := db.FinishLifecycleHookDelivery(database, first[0].Event.EventID, "slow", first[0].LeaseToken, "handled", "", now.Add(maxCommandTimeout), 0); err != nil || !won {
+		t.Fatalf("first invocation's acknowledgement = %v, %v, want recorded", won, err)
+	}
+}

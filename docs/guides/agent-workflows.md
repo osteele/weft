@@ -90,8 +90,11 @@ does not block another hook or change job state. Pending delivery is durable and
 at least once: a crashed or retrying hook can receive the same `event_id` again,
 so consumers must commit idempotently before returning `handled`.
 
-An invocation that exits nonzero, is killed at the 10-second command timeout,
-or prints no valid acknowledgement counts as a failure. Failures back off
+Weft kills a hook command after 10 seconds on an idle machine. When this
+machine's 1-minute load average exceeds its CPU count, the limit stretches in
+proportion, up to 60 seconds, so a hook slowed only by load can still
+acknowledge. An invocation that exits nonzero, is killed at that limit, or
+prints no valid acknowledgement counts as a failure. Failures back off
 exponentially to about 17 minutes between attempts. Weft abandons a delivery
 once its hook has failed 32 consecutive times and the event is more than 24
 hours old: the delivery becomes `rejected`, and its recorded error begins

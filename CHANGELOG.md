@@ -74,6 +74,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Lifecycle hook timeout stretches under load**: A hook command is still
+  killed after 10 seconds on an idle machine, but when the 1-minute load
+  average exceeds the CPU count the limit grows in proportion, up to 60
+  seconds. At load 50–150 on an 8-CPU laptop, agent-review's hook was being
+  killed after doing its work and before it could acknowledge, so weft kept
+  retrying deliveries the hook had already processed. A claimed delivery's
+  lease lasts 90 seconds, longer than any invocation, so another dispatcher
+  cannot reclaim an event while its hook is still running.
+
 - **Lifecycle hook dispatch no longer stalls the daemon or sync**: Recording
   a job's terminal transition delivers that job's events only, instead of
   draining every hook's whole backlog inside the sync that noticed the
