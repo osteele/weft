@@ -72,7 +72,9 @@ type LifecycleHookDelivery struct {
 
 // ClaimLifecycleHookDeliveries registers hookID on first sight, materializes
 // its delivery rows for events emitted after registration plus the focused job,
-// and leases due work. claimJobID = 0 claims every due event.
+// and leases due work. claimJobID = 0 claims every due event. The delivery due
+// longest is claimed first, so deliveries a hook keeps asking to retry cannot
+// hold a budgeted dispatch ahead of newer events.
 func ClaimLifecycleHookDeliveries(database *sql.DB, hookID string, materializeJobID, claimJobID int64, now time.Time, lease time.Duration, limit int) ([]LifecycleHookDelivery, error) {
 	if database == nil {
 		return nil, fmt.Errorf("claim lifecycle hook deliveries: nil database")
@@ -116,7 +118,7 @@ func ClaimLifecycleHookDeliveries(database *sql.DB, hookID string, materializeJo
 		WHERE d.hook_id = ? AND d.state = 'pending' AND d.next_attempt_at <= ?
 		  AND (d.lease_until IS NULL OR d.lease_until <= ?)
 		  AND (? = 0 OR e.job_id = ?)
-		ORDER BY e.job_id, e.event_sequence
+		ORDER BY d.next_attempt_at, e.job_id, e.event_sequence
 		LIMIT ?`, hookID, nowUnix, nowUnix, claimJobID, claimJobID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("select lifecycle deliveries for %q: %w", hookID, err)

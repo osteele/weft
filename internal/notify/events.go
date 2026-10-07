@@ -46,23 +46,51 @@ type hookAcknowledgement struct {
 	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
 }
 
-// DispatchLifecycleEvents delivers every due event independently to each
-// configured hook.
-func DispatchLifecycleEvents(database *sql.DB, cfg *config.Config) {
-	dispatchLifecycleEvents(database, cfg, 0)
+// DispatchSummary reports one dispatch call. Deferred means the budget ran
+// out before some hook's due deliveries were exhausted or checked; anything
+// left stays pending for the next call.
+type DispatchSummary struct {
+	Delivered int
+	Deferred  bool
 }
 
-// dispatchLifecycleEvents preserves the legacy notification seam's one-job
-// scope while generic hooks drain the complete durable backlog.
-func dispatchLifecycleEvents(database *sql.DB, cfg *config.Config, legacyJobID int64) {
-	for _, hook := range configuredHooks(cfg) {
-		claimJobID := int64(0)
-		if hook.legacy != "" {
-			claimJobID = legacyJobID
+// DispatchLifecycleEvents delivers due events independently to each
+// configured hook. A positive budget bounds the call: no hook claims a
+// delivery after the budget has elapsed, and each hook also stops at an equal
+// share measured from when it starts, so one slow hook cannot take every
+// sibling's turn. The invocation in flight at the deadline can overrun it by
+// up to the command timeout; a hook whose predecessors overran gets less than
+// its share.
+func DispatchLifecycleEvents(database *sql.DB, cfg *config.Config, budget time.Duration) DispatchSummary {
+	return dispatchLifecycleEvents(database, cfg, 0, budget)
+}
+
+// dispatchLifecycleEvents delivers one job's events when focusJobID is set,
+// and every hook's due backlog otherwise. A focused call runs inside the sync
+// or command that committed the transition, so it must not wait on other
+// jobs' deliveries; the daemon drains the backlog under a budget.
+func dispatchLifecycleEvents(database *sql.DB, cfg *config.Config, focusJobID int64, budget time.Duration) DispatchSummary {
+	var summary DispatchSummary
+	hooks := configuredHooks(cfg)
+	var callDeadline time.Time
+	if budget > 0 {
+		callDeadline = time.Now().Add(budget)
+	}
+	for _, hook := range hooks {
+		claimJobID := focusJobID
+		deadline := callDeadline
+		if budget > 0 {
+			if share := time.Now().Add(budget / time.Duration(len(hooks))); share.Before(deadline) {
+				deadline = share
+			}
 		}
 		for range maxDeliveryBatch {
 			now := time.Now()
-			deliveries, err := db.ClaimLifecycleHookDeliveries(database, hook.id, legacyJobID, claimJobID, now, deliveryLease, 1)
+			if !deadline.IsZero() && !now.Before(deadline) {
+				summary.Deferred = true
+				break
+			}
+			deliveries, err := db.ClaimLifecycleHookDeliveries(database, hook.id, focusJobID, claimJobID, now, deliveryLease, 1)
 			if err != nil {
 				slog.Warn("notify: claim lifecycle hook deliveries", "component", "notify", "hook_id", hook.id, "error", err)
 				break
@@ -71,6 +99,7 @@ func dispatchLifecycleEvents(database *sql.DB, cfg *config.Config, legacyJobID i
 				break
 			}
 			delivery := deliveries[0]
+			summary.Delivered++
 			outcome := deliverLifecycleEvent(database, hook, delivery)
 			finishedAt := time.Now()
 			disposition, detail, retryAfter := outcome.disposition, outcome.detail, outcome.retryAfter
@@ -101,6 +130,7 @@ func dispatchLifecycleEvents(database *sql.DB, cfg *config.Config, legacyJobID i
 			}
 		}
 	}
+	return summary
 }
 
 func configuredHooks(cfg *config.Config) []eventHook {

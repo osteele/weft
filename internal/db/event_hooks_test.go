@@ -197,3 +197,41 @@ func TestAttemptlessTerminalRequestEmitsLifecycleEvent(t *testing.T) {
 		t.Fatalf("attempt-less routing metadata = %+v", event)
 	}
 }
+
+func TestLifecycleHookClaimsLongestDueDeliveryFirst(t *testing.T) {
+	database := SetupTestDB(t)
+	now := time.Now()
+	// Claiming for a job that does not exist registers the hook and
+	// materializes deliveries without leasing any.
+	const noJob = -1
+	if _, err := ClaimLifecycleHookDeliveries(database, "hook-a", 0, noJob, now.Add(-time.Hour), time.Minute, 1); err != nil {
+		t.Fatal(err)
+	}
+	retrying, err := RecordQueued(database, "test-host", t.TempDir(), "true", "retrying")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := RecordQueued(database, "test-host", t.TempDir(), "true", "fresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaimLifecycleHookDeliveries(database, "hook-a", 0, noJob, now, time.Minute, 1); err != nil {
+		t.Fatal(err)
+	}
+	// The older job's delivery has been retried and is due again just now;
+	// the newer job's delivery has been due since it was recorded.
+	if _, err := database.Exec(`
+		UPDATE lifecycle_hook_deliveries SET attempts = 100, next_attempt_at = ?
+		WHERE event_id IN (SELECT event_id FROM job_lifecycle_events WHERE job_id = ?)`,
+		now.Add(-time.Second).Unix(), retrying); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := ClaimLifecycleHookDeliveries(database, "hook-a", 0, 0, now, time.Minute, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 || claimed[0].Event.JobNumericID != fresh {
+		t.Fatalf("claimed = %+v, want the fresh job's delivery first", claimed)
+	}
+}

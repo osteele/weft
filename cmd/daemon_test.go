@@ -419,3 +419,35 @@ func TestNextIncompleteSyncStreak(t *testing.T) {
 		t.Errorf("completed sync must reset the streak: streak = %d, want 0", got)
 	}
 }
+
+func TestRunDaemonPassCountsHookDispatchInItsDuration(t *testing.T) {
+	database := setupDaemonTestDB(t)
+	if _, err := db.ClaimLifecycleHookDeliveries(database, "slow", 0, 0, time.Now().Add(-time.Minute), time.Minute, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RecordQueued(database, "test-host", t.TempDir(), "true", "daemon event"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{{
+		ID:      "slow",
+		Command: []string{"sh", "-c", `cat >/dev/null; sleep 0.3; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"handled"}'`},
+	}}}}
+	oldSyncAll := daemonSyncAll
+	t.Cleanup(func() { daemonSyncAll = oldSyncAll })
+	daemonSyncAll = func(_ *sql.DB, _ *config.Config, _ syncorch.SyncOptions) syncorch.SyncResult {
+		return syncorch.SyncResult{AllCompleted: true}
+	}
+
+	before := time.Now()
+	result := runDaemonPass(context.Background(), database, cfg, 1, false)
+	if result.started.After(before.Add(100 * time.Millisecond)) {
+		t.Fatalf("pass started %s after the call; hook dispatch is outside its duration", result.started.Sub(before))
+	}
+	if !result.hooksRan || result.hookSummary.Delivered != 1 || result.hookDuration < 300*time.Millisecond {
+		t.Fatalf("hook report = ran %v %+v in %s, want one 300ms delivery", result.hooksRan, result.hookSummary, result.hookDuration)
+	}
+	out := captureStdout(t, func() { emitDaemonPass(result, time.Minute) })
+	if !strings.Contains(out, "hooks=1") || !strings.Contains(out, "hookdur=") {
+		t.Fatalf("pass line = %q, want hook count and duration", out)
+	}
+}

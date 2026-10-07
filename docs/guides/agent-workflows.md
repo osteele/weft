@@ -98,7 +98,13 @@ hours old: the delivery becomes `rejected`, and its recorded error begins
 `weft abandoned delivery after`. Any acknowledgement, including `retry`,
 resets the failure count, so a hook that keeps answering `retry` is never
 abandoned.
-The resident Weft daemon retries due deliveries on each reconciliation pass.
+The resident Weft daemon retries due deliveries on each reconciliation pass,
+spending at most about 30 seconds per pass on them, with each hook limited to
+an equal share.
+Its pass log reports `hooks=` (deliveries attempted), `hookdur=`, and
+`hooks-deferred` when due deliveries were left for the next pass. A job's own
+events are delivered as soon as its transition is recorded; other jobs'
+pending deliveries wait for the daemon.
 CLI completion does not drain the hook backlog or wait for hook acknowledgements.
 Keep the daemon running to deliver pending retries.
 

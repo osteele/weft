@@ -74,6 +74,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Lifecycle hook dispatch no longer stalls the daemon or sync**: Recording
+  a job's terminal transition delivers that job's events only, instead of
+  draining every hook's whole backlog inside the sync that noticed the
+  completion. The daemon drains the backlog for at most about 30 seconds per
+  pass, and its pass log now includes that time in `dur=` and reports
+  `hooks=`, `hookdur=`, and `hooks-deferred`. The delivery that has been due
+  longest is claimed first, so deliveries a hook keeps asking to retry cannot
+  crowd newer events out of that budget. A backlog of timing-out hook calls
+  had held daemon passes for a median of six minutes outside their logged
+  duration.
+
 - **Stale-data notes report the age of the last full job-status sync**: When
   `weft status`, `weft list`, `weft log`, or a queue command cannot refresh a
   host in time, the note now says how long ago that host's job status was

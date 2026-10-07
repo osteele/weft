@@ -312,23 +312,29 @@ func daemonPrePassHostTimeout() time.Duration {
 	return FastSyncHostTimeout
 }
 
+// daemonHookDispatchBudget bounds one pass's structured-hook drain. Deliveries
+// left over stay pending for the next pass; without a bound, a backlog of
+// timing-out hooks delayed autopilot and sync by many minutes per pass.
+const daemonHookDispatchBudget = 30 * time.Second
+
 // dispatchDaemonLifecycleHooks retries the durable structured-hook backlog.
 // CLI command completion never calls this: read-only commands must return after
 // producing their result, while mutation paths retain their explicit delivery
 // semantics in notify.
-func dispatchDaemonLifecycleHooks(database *sql.DB, cfg *config.Config) {
+func dispatchDaemonLifecycleHooks(database *sql.DB, cfg *config.Config) (notify.DispatchSummary, bool) {
 	if database == nil || cfg == nil || len(cfg.Events.Hooks) == 0 {
-		return
+		return notify.DispatchSummary{}, false
 	}
 	// The legacy notification command remains tied to the terminal transition
 	// that invoked it. Daemon retry drains only run structured hooks.
 	eventConfig := &config.Config{Events: cfg.Events}
-	notify.DispatchLifecycleEvents(database, eventConfig)
+	return notify.DispatchLifecycleEvents(database, eventConfig, daemonHookDispatchBudget), true
 }
 
 func runDaemonPass(ctx context.Context, database *sql.DB, cfg *config.Config, pass int, runAutopilot bool) daemonPassResult {
-	dispatchDaemonLifecycleHooks(database, cfg)
 	started := time.Now()
+	hookSummary, hooksRan := dispatchDaemonLifecycleHooks(database, cfg)
+	hookDuration := time.Since(started)
 	var (
 		result *orchestration.GroupedAutoPilotResult
 		runErr error
@@ -378,6 +384,9 @@ func runDaemonPass(ctx context.Context, database *sql.DB, cfg *config.Config, pa
 		runErr:         runErr,
 		syncResult:     syncResult,
 		syncIncomplete: !syncResult.AllCompleted,
+		hooksRan:       hooksRan,
+		hookSummary:    hookSummary,
+		hookDuration:   hookDuration,
 	}
 	if result != nil {
 		out.blockedReasons = result.BlockedReasons
@@ -402,6 +411,10 @@ type daemonPassResult struct {
 	// reached. That is unknown state, not quiet state, so it holds the short
 	// wake cadence rather than escalating the autopilot outcome.
 	syncIncomplete bool
+	// Hook dispatch runs first in the pass and is included in its duration.
+	hooksRan     bool
+	hookSummary  notify.DispatchSummary
+	hookDuration time.Duration
 }
 
 func runDaemonPrePassSync(ctx context.Context, database *sql.DB, cfg *config.Config, opts syncorch.SyncOptions) syncorch.SyncResult {
@@ -495,6 +508,14 @@ func emitDaemonPass(p daemonPassResult, wait time.Duration) {
 		fmt.Sprintf("rebalanced=%d", rebalanced),
 		fmt.Sprintf("blocked=%d", blocked),
 		fmt.Sprintf("dur=%s", time.Since(p.started).Truncate(time.Millisecond)),
+	}
+	if p.hooksRan {
+		parts = append(parts,
+			fmt.Sprintf("hooks=%d", p.hookSummary.Delivered),
+			fmt.Sprintf("hookdur=%s", p.hookDuration.Truncate(time.Millisecond)))
+		if p.hookSummary.Deferred {
+			parts = append(parts, "hooks-deferred")
+		}
 	}
 	if len(syncResult.HostsUnreachable) > 0 {
 		parts = append(parts, fmt.Sprintf("offline=%s", strings.Join(syncResult.HostsUnreachable, ",")))

@@ -38,7 +38,7 @@ func DispatchNotProgressing(database *sql.DB, jobID int64) {
 		slog.Warn("notify: load config", "component", "notify", "job_id", jobID, "error", err)
 		return
 	}
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 }
 
 // JobTerminal drains the durable lifecycle-event outbox after a caller has
@@ -57,7 +57,7 @@ func JobTerminal(database *sql.DB, jobID int64, finalStatus string, exitCode *in
 		return
 	}
 	_ = exitCode
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 }
 
 // Run executes the legacy notify command synchronously with WEFT_JOB_* env

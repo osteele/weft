@@ -36,8 +36,8 @@ func TestLifecycleHookReceivesVersionedEventOnce(t *testing.T) {
 		ID:      "capture",
 		Command: []string{"sh", "-c", `cat >> "$1"; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"handled"}'`, "hook", out},
 	}}}}
-	dispatchLifecycleEvents(database, cfg, jobID)
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 
 	data, err := os.ReadFile(out)
 	if err != nil {
@@ -80,7 +80,7 @@ func TestLifecycleHookFailuresDoNotBlockSibling(t *testing.T) {
 		{ID: "retrying", Command: []string{"sh", "-c", "cat >/dev/null; exit 2"}},
 		{ID: "working", Command: []string{"sh", "-c", `cat >/dev/null; : > "$1"; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"handled"}'`, "hook", out}},
 	}}}
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 	if _, err := os.Stat(out); err != nil {
 		t.Fatalf("working hook did not run: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestLegacyNotificationIgnoresReservedAgentReviewSession(t *testing.T) {
 	}
 	out := filepath.Join(t.TempDir(), "legacy")
 	cfg := &config.Config{Notifications: config.NotificationsConfig{Command: `: > "` + out + `"`}}
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
 		t.Fatalf("legacy notification ran for reserved session: %v", err)
 	}
@@ -179,9 +179,9 @@ func TestPersistentlyFailingDeliveryIsAbandoned(t *testing.T) {
 	cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{
 		{ID: "failing", Command: []string{"sh", "-c", "cat >/dev/null; echo boom >&2; exit 2"}},
 	}}}
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 	agePendingDeliveries(t, database, "failing", abandonAfterAttempts, abandonAfterAge+time.Hour)
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 
 	states, errors := deliveryRows(t, database, "failing")
 	if len(states) != 2 {
@@ -213,9 +213,9 @@ func TestFailingDeliveryIsRetainedUntilBothBoundsPass(t *testing.T) {
 			cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{
 				{ID: "failing", Command: []string{"sh", "-c", "cat >/dev/null; exit 2"}},
 			}}}
-			dispatchLifecycleEvents(database, cfg, jobID)
+			dispatchLifecycleEvents(database, cfg, jobID, 0)
 			agePendingDeliveries(t, database, "failing", tc.attempts, tc.age)
-			dispatchLifecycleEvents(database, cfg, jobID)
+			dispatchLifecycleEvents(database, cfg, jobID, 0)
 			states, _ := deliveryRows(t, database, "failing")
 			for _, state := range states {
 				if state != "pending" {
@@ -233,9 +233,9 @@ func TestAcknowledgedRetryIsNeverAbandoned(t *testing.T) {
 		ID:      "waiting",
 		Command: []string{"sh", "-c", `cat >/dev/null; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"retry"}'`},
 	}}}}
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 	agePendingDeliveries(t, database, "waiting", abandonAfterAttempts*10, abandonAfterAge*10)
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 	states, _ := deliveryRows(t, database, "waiting")
 	for _, state := range states {
 		if state != "pending" {
@@ -253,12 +253,12 @@ func TestFailureAfterAcknowledgedRetriesIsNotAbandoned(t *testing.T) {
 		ID:      "flaky",
 		Command: []string{"sh", "-c", `cat >/dev/null; if [ -e "$1" ]; then exit 2; fi; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"retry"}'`, "hook", marker},
 	}}}}
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 	for range abandonAfterAttempts * 2 {
 		if _, err := database.Exec(`UPDATE lifecycle_hook_deliveries SET next_attempt_at = 0`); err != nil {
 			t.Fatal(err)
 		}
-		dispatchLifecycleEvents(database, cfg, jobID)
+		dispatchLifecycleEvents(database, cfg, jobID, 0)
 	}
 	if _, err := database.Exec(`UPDATE job_lifecycle_events SET occurred_at = ?`, time.Now().Add(-2*abandonAfterAge).Unix()); err != nil {
 		t.Fatal(err)
@@ -269,7 +269,7 @@ func TestFailureAfterAcknowledgedRetriesIsNotAbandoned(t *testing.T) {
 	if err := os.WriteFile(marker, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 
 	states, _ := deliveryRows(t, database, "flaky")
 	for _, state := range states {
@@ -295,5 +295,96 @@ func TestDeliveryBackoffCeilings(t *testing.T) {
 	}
 	if got := deliveryBackoff(0, true); got != time.Second {
 		t.Fatalf("first backoff = %s, want 1s", got)
+	}
+}
+
+func TestFocusedDispatchLeavesOtherJobsBacklogToTheDaemon(t *testing.T) {
+	database := db.SetupTestDB(t)
+	out := filepath.Join(t.TempDir(), "events.jsonl")
+	cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{{
+		ID:      "capture",
+		Command: []string{"sh", "-c", `cat >> "$1"; echo >> "$1"; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"handled"}'`, "hook", out},
+	}}}}
+	// Register the hook before either job's events exist.
+	if _, err := db.ClaimLifecycleHookDeliveries(database, "capture", 0, 0, time.Now().Add(-time.Minute), time.Minute, 1); err != nil {
+		t.Fatal(err)
+	}
+	backlogJob := completedJob(t, database)
+	focusJob := completedJob(t, database)
+
+	dispatchLifecycleEvents(database, cfg, focusJob, 0)
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"job_id":"wj`+strconv.FormatInt(backlogJob, 10)+`"`) {
+		t.Fatalf("focused dispatch delivered another job's events: %s", data)
+	}
+	if !strings.Contains(string(data), `"job_id":"wj`+strconv.FormatInt(focusJob, 10)+`"`) {
+		t.Fatalf("focused dispatch did not deliver its own job's events: %s", data)
+	}
+
+	DispatchLifecycleEvents(database, cfg, 0)
+	data, err = os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"job_id":"wj`+strconv.FormatInt(backlogJob, 10)+`"`) {
+		t.Fatalf("backlog dispatch did not deliver the other job's events: %s", data)
+	}
+}
+
+func TestDispatchBudgetDefersRemainingDeliveries(t *testing.T) {
+	database := db.SetupTestDB(t)
+	completedJob(t, database)
+	cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{{
+		ID:      "slow",
+		Command: []string{"sh", "-c", `cat >/dev/null; sleep 0.3; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"handled"}'`},
+	}}}}
+	if _, err := db.ClaimLifecycleHookDeliveries(database, "slow", 0, 0, time.Now().Add(-time.Minute), time.Minute, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE lifecycle_hook_registrations SET registered_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+
+	summary := DispatchLifecycleEvents(database, cfg, 100*time.Millisecond)
+	if summary.Delivered != 1 || !summary.Deferred {
+		t.Fatalf("summary = %+v, want one delivery then deferral", summary)
+	}
+	states, _ := deliveryRows(t, database, "slow")
+	if len(states) != 2 || states[0] == states[1] {
+		t.Fatalf("delivery states = %v, want one delivered and one pending", states)
+	}
+
+	summary = DispatchLifecycleEvents(database, cfg, 0)
+	if summary.Delivered != 1 || summary.Deferred {
+		t.Fatalf("unbounded summary = %+v, want the remaining delivery", summary)
+	}
+}
+
+func TestDispatchBudgetBoundsTheWholeCall(t *testing.T) {
+	database := db.SetupTestDB(t)
+	completedJob(t, database)
+	slow := []string{"sh", "-c", `cat >/dev/null; sleep 0.3; printf '%s\n' '{"schema_version":"weft-hook-ack/v1","disposition":"handled"}'`}
+	cfg := &config.Config{Events: config.EventsConfig{Hooks: []config.EventHookConfig{
+		{ID: "slow-a", Command: slow},
+		{ID: "slow-b", Command: slow},
+		{ID: "slow-c", Command: slow},
+	}}}
+	for _, hook := range cfg.Events.Hooks {
+		if _, err := db.ClaimLifecycleHookDeliveries(database, hook.ID, 0, 0, time.Now(), time.Minute, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := database.Exec(`UPDATE lifecycle_hook_registrations SET registered_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each hook's own share (50ms) would admit one 300ms call per hook; the
+	// call deadline admits only the first.
+	summary := DispatchLifecycleEvents(database, cfg, 150*time.Millisecond)
+	if summary.Delivered != 1 || !summary.Deferred {
+		t.Fatalf("summary = %+v, want one delivery across all hooks, then deferral", summary)
 	}
 }

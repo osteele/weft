@@ -111,6 +111,26 @@ rule RetryDueDeliveries {
     ensures:
         EveryDuePendingStructuredHookDeliveryIsEligibleForClaim()
         LegacyNotificationDeliveryIsNotDrainedOutsideItsTerminalTransition()
+        -- No hook claims a delivery once the pass budget has elapsed, and
+        -- each hook also stops at an equal share of it; unclaimed deliveries
+        -- stay due for the next pass. The invocation in flight at the
+        -- deadline may overrun it by one command timeout. The pass duration
+        -- includes this dispatch.
+        DispatchClaimsNoDeliveryAfterBudget(30.seconds)
+        EachHookStopsAtAnEqualShareOfTheBudget()
+        -- Without this, deliveries a hook keeps asking to retry, which are
+        -- always due again, would take the whole budget every pass.
+        DeliveriesAreClaimedLongestDueFirst()
+}
+
+-- A transition-triggered dispatch runs inside the sync or command that
+-- committed the transition, so its latency must not depend on other jobs'
+-- deliveries. The daemon owns the backlog.
+rule DeliverTransitionEventsPromptly {
+    when: LifecycleTransitionCommitted(event)
+    ensures:
+        OnlyDeliveriesForJobAreClaimed(event.job)
+        OtherJobsDeliveriesRemainAvailableToDaemon()
 }
 
 rule CompleteReadOnlyCLICommand {
