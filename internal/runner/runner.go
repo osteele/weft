@@ -128,7 +128,12 @@ type PostJobCapture struct {
 }
 
 type PostJobManager interface {
-	WaitForWorkdir(workdir string)
+	// WaitForWorkdir blocks until prior post-job work for workdir finishes.
+	// It returns a bounded refusal when unresolved publication custody fences
+	// the directory: the caller must not start a job there, every fence,
+	// descriptor, and byte stays preserved, and releasing the directory is an
+	// explicit operator action.
+	WaitForWorkdir(workdir string) error
 	WaitForAll()
 	StartPostJob(capture PostJobCapture)
 }
@@ -462,10 +467,9 @@ func (r *Runner) evaluateLoadedPendingJob(jobID int64, job *opsqueue.CommandJob,
 	}
 
 	if waitForPostJob && r.PostJobManager != nil {
-		if HasBenchmarkTag(rj) {
-			r.PostJobManager.WaitForAll()
-		} else {
-			r.PostJobManager.WaitForWorkdir(ExpandTilde(job.Dir))
+		if err := r.waitForPostJobCustody(rj, job.Dir); err != nil {
+			decision.reason = postJobCustodyGateReason(err)
+			return decision
 		}
 		decision.waitedForPostJob = true
 	}
@@ -656,18 +660,37 @@ func (r *Runner) applyPendingDecision(decision pendingStartDecision) {
 		r.benchmarkLastReason = ""
 	}
 
-	r.state.RemovePending(jobID)
-
 	// Wait for prior post-job uploads from this workdir before reusing it.
+	// The pending entry is removed only after admission succeeds, so a
+	// refusal keeps the job queued with the operator-actionable reason.
 	if r.PostJobManager != nil && !decision.waitedForPostJob {
-		if HasBenchmarkTag(rj) {
-			r.PostJobManager.WaitForAll()
-		} else {
-			r.PostJobManager.WaitForWorkdir(ExpandTilde(job.Dir))
+		if err := r.waitForPostJobCustody(rj, job.Dir); err != nil {
+			r.state.AddPendingWithReason(jobID, postJobCustodyGateReason(err))
+			r.saveState()
+			return
 		}
 	}
 
+	r.state.RemovePending(jobID)
 	r.startPendingJob(decision)
+}
+
+// waitForPostJobCustody drains prior post-job work before a start: everything
+// for a benchmark, otherwise just the job's workdir. It returns the workdir
+// admission refusal, if any — including for benchmarks, whose barrier drains
+// active workers but not parked custody or unknown ownership.
+func (r *Runner) waitForPostJobCustody(rj *RunnerJob, dir string) error {
+	if HasBenchmarkTag(rj) {
+		r.PostJobManager.WaitForAll()
+	}
+	return r.PostJobManager.WaitForWorkdir(ExpandTilde(dir))
+}
+
+// postJobCustodyGateReason renders a workdir admission refusal as a pending
+// gate reason so the operator-actionable blocker is visible while the job
+// stays queued.
+func postJobCustodyGateReason(err error) string {
+	return "post-job custody gate: " + err.Error()
 }
 
 func (r *Runner) markBenchmarkIdleWait(decision pendingStartDecision) {
@@ -696,10 +719,17 @@ func (r *Runner) tryStartAfterGatedBenchmark(candidateIDs []int64) bool {
 		if depResult := checkJobDependencies(decision.job, r.logDir); depResult.Result != DepOK {
 			continue
 		}
-		r.state.RemovePending(jobID)
+		// The gated-benchmark bypass skips the benchmark barrier but not
+		// custody: draining workers does not resolve parked custody or
+		// unknown ownership, so the workdir admission check still gates the
+		// start, and a refused candidate stays pending with the reason.
 		if r.PostJobManager != nil {
-			r.PostJobManager.WaitForWorkdir(ExpandTilde(decision.job.Dir))
+			if err := r.waitForPostJobCustody(decision.rj, decision.job.Dir); err != nil {
+				r.state.SetPendingReason(jobID, postJobCustodyGateReason(err))
+				continue
+			}
 		}
+		r.state.RemovePending(jobID)
 		r.startPendingJob(decision)
 		return true
 	}

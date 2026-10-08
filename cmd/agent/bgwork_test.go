@@ -150,7 +150,7 @@ func TestBGWorkManager_RetainedByteLimitBackpressuresAdmission(t *testing.T) {
 func TestBGWorkManager_RecoversPersistedDescriptor(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	scope := "test-recovery"
-	m1 := newBGWorkManagerForScope(nil, true, 1, 4, nil, scope)
+	m1 := newBGWorkManagerForScope(nil, true, 1, 4, nil, scope, true)
 	blocked := make(chan struct{})
 	started := make(chan struct{})
 	m1.stageRunner = func(*queuedPostJobWork) bool {
@@ -339,6 +339,45 @@ func TestPublicationReportSnapshotExcludesTerminalReportingChain(t *testing.T) {
 	}
 }
 
+func TestPublicationReportSnapshotIsCoherentDuringCustodyRefresh(t *testing.T) {
+	remaining, workdirBytes, snapshotBytes := int64(1), int64(1), int64(0)
+	work := &queuedPostJobWork{
+		pw:             postJobWork{jobID: 77, runID: 3, workDir: "/tmp/reporting-chain"},
+		estimatedBytes: &remaining,
+		workdirBytes:   &workdirBytes,
+		snapshotBytes:  &snapshotBytes,
+	}
+	m := &bgWorkManager{
+		state:  &publicationState{},
+		active: map[string]*queuedPostJobWork{work.key(): work},
+	}
+	start, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		<-start
+		for i := range 10000 {
+			remaining, workdirBytes := int64(i%2+1), int64(i%2+1)
+			m.mu.Lock()
+			work.pw = postJobWork{jobID: 77, runID: 3, workDir: "/tmp/reporting-chain"}
+			work.estimatedBytes = &remaining
+			work.workdirBytes = &workdirBytes
+			m.mu.Unlock()
+		}
+	}()
+	defer func() { <-done }()
+	close(start)
+	for range 10000 {
+		got := m.runnerPublicationSnapshot(time.Now(), nil)
+		if got.InflightBytes == nil || got.RetainedBytes == nil {
+			t.Fatal("known custody sizes became unknown")
+		}
+		if *got.InflightBytes != *got.RetainedBytes {
+			t.Fatalf("mixed custody generations: inflight=%d retained=%d",
+				*got.InflightBytes, *got.RetainedBytes)
+		}
+	}
+}
+
 func TestBGWorkManager_RegisterNewJobs(t *testing.T) {
 	m := newBGWorkManager(nil, true)
 	defer m.Close()
@@ -434,7 +473,7 @@ func TestBGWorkManager_WaitForUploadsInWorkdir_BlocksUntilSameWorkdirUploadFinis
 		m.completeUpload(dir)
 	}()
 
-	m.WaitForUploadsInWorkdir(dir)
+	waitUploadsFinished(t, m, dir)
 	if !released.Load() {
 		t.Fatalf("WaitForUploadsInWorkdir returned before upload completed")
 	}
@@ -449,7 +488,7 @@ func TestBGWorkManager_WaitForUploadsInWorkdir_DifferentWorkdirsDoNotBlock(t *te
 
 	doneB := make(chan struct{})
 	go func() {
-		m.WaitForUploadsInWorkdir(dirB)
+		waitUploadsFinished(t, m, dirB)
 		close(doneB)
 	}()
 
@@ -464,7 +503,7 @@ func TestBGWorkManager_WaitForUploadsInWorkdir_NoUploadsReturnsImmediately(t *te
 	m := newBGWorkManager(nil, true)
 	done := make(chan struct{})
 	go func() {
-		m.WaitForUploadsInWorkdir("/tmp/no-uploads-here")
+		waitUploadsFinished(t, m, "/tmp/no-uploads-here")
 		close(done)
 	}()
 	select {
@@ -572,12 +611,15 @@ type errForTest string
 
 func (e errForTest) Error() string { return string(e) }
 
-// TestWaitForUploadsInWorkdir_BlocksAcrossConcurrentRegistration pins the
-// SharedWorkdirUploadBarrierBeforeNextJob invariant (specs/job-lifecycle.allium):
-// a waiter must not return while any upload for the workdir is pending,
-// including one registered after the waiter parked. The previous
-// sync.WaitGroup implementation made that registration an Add-after-Wait
-// misuse, which could let the barrier release early.
+// waitUploadsFinished runs WaitForUploadsInWorkdir and fails if the wait
+// returns a bounded admission refusal instead of a completed drain.
+func waitUploadsFinished(t *testing.T, m *bgWorkManager, workdir string) {
+	t.Helper()
+	if err := m.WaitForUploadsInWorkdir(workdir); err != nil {
+		t.Errorf("WaitForUploadsInWorkdir(%q) refused: %v", workdir, err)
+	}
+}
+
 func TestWaitForUploadsInWorkdir_BlocksAcrossConcurrentRegistration(t *testing.T) {
 	m := newBGWorkManager(nil, true)
 	defer m.Close()
@@ -586,8 +628,9 @@ func TestWaitForUploadsInWorkdir_BlocksAcrossConcurrentRegistration(t *testing.T
 	m.registerUpload(dir)
 
 	returned := make(chan struct{})
+	var waitErr error
 	go func() {
-		m.WaitForUploadsInWorkdir(dir)
+		waitErr = m.WaitForUploadsInWorkdir(dir)
 		close(returned)
 	}()
 
@@ -618,18 +661,19 @@ func TestWaitForUploadsInWorkdir_BlocksAcrossConcurrentRegistration(t *testing.T
 	case <-time.After(5 * time.Second):
 		t.Fatal("waiter did not return after all uploads completed")
 	}
+	if waitErr != nil {
+		t.Fatalf("waiter refused after uploads completed: %v", waitErr)
+	}
 }
 
-// TestWaitForUploadsInWorkdir_UnregisteredDirReturnsImmediately pins the
-// empty-workdir fast paths: no registration, no blocking.
 func TestWaitForUploadsInWorkdir_UnregisteredDirReturnsImmediately(t *testing.T) {
 	m := newBGWorkManager(nil, true)
 	defer m.Close()
 
 	done := make(chan struct{})
 	go func() {
-		m.WaitForUploadsInWorkdir("")
-		m.WaitForUploadsInWorkdir("/tmp/never-registered")
+		waitUploadsFinished(t, m, "")
+		waitUploadsFinished(t, m, "/tmp/never-registered")
 		close(done)
 	}()
 	select {

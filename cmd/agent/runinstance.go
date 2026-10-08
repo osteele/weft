@@ -522,8 +522,61 @@ func uploadArtifactManifestEntriesForAttempt(
 	outputFiles []runner.OutputFile,
 	endUnix int64,
 ) runner.OutputUploadResult {
+	return uploadArtifactManifestFileForAttempt(
+		runner.ExpandTilde(artifacts.RemoteManifestPath(jobID)),
+		bucket, jobID, runID, workDir, outputDirs, outputFiles, endUnix,
+	)
+}
+
+// artifactSourceResolver maps a declaration's logical source (the local path
+// the attempt's manifest names, see attemptArtifactSource) to the path that
+// holds the attempt's bytes. Retained publication maps logical sources into
+// attempt-owned custody; an error means the bytes are unknown, never absent.
+type artifactSourceResolver func(logical string) (string, error)
+
+// attemptArtifactSource is the logical local path of one declaration: the
+// path the attempt wrote, resolved against the manifest's artifact root or
+// the attempt's original working directory. Upload, readiness, retry and
+// estimation all derive sources through this one function.
+func attemptArtifactSource(manifest artifacts.Manifest, workDir, artifactPath string) string {
+	root := runner.ExpandTilde(artifacts.ResolveArtifactRoot(manifest, workDir))
+	return runner.ExpandTilde(artifacts.ResolveRemotePath(root, artifactPath))
+}
+
+// uploadArtifactManifestFileForAttempt publishes the declarations in
+// manifestPath, reading each declaration from its logical source.
+func uploadArtifactManifestFileForAttempt(
+	manifestPath string,
+	bucket string,
+	jobID, runID int64,
+	workDir string,
+	outputDirs []string,
+	outputFiles []runner.OutputFile,
+	endUnix int64,
+) runner.OutputUploadResult {
+	return uploadArtifactManifestFileFromSources(
+		manifestPath, bucket, jobID, runID, workDir, nil, outputDirs, outputFiles, endUnix,
+	)
+}
+
+// uploadArtifactManifestFileFromSources publishes the declarations in
+// manifestPath. workDir is the attempt's original working directory and
+// alone determines logical sources and payload keys; resolve (nil means
+// identity) chooses where the bytes are read. Retained publication passes
+// the attempt-owned manifest snapshot and a custody resolver, so a later
+// attempt cannot change what is replayed and keys stay those of the original
+// attempt.
+func uploadArtifactManifestFileFromSources(
+	manifestPath string,
+	bucket string,
+	jobID, runID int64,
+	workDir string,
+	resolve artifactSourceResolver,
+	outputDirs []string,
+	outputFiles []runner.OutputFile,
+	endUnix int64,
+) runner.OutputUploadResult {
 	startedAt := time.Now()
-	manifestPath := runner.ExpandTilde(artifacts.RemoteManifestPath(jobID))
 	manifest, err := artifacts.ReadManifestFile(manifestPath, jobID)
 	if err != nil && !errors.Is(err, artifacts.ErrManifestMissing) {
 		// An unreadable manifest fails the whole upload
@@ -550,8 +603,6 @@ func uploadArtifactManifestEntriesForAttempt(
 		}
 	}
 
-	root := artifacts.ResolveArtifactRoot(manifest, workDir)
-	root = runner.ExpandTilde(root)
 	filesPrefix := r2keys.JobAttemptArtifactFilesPrefix(jobID, runID)
 	outputsPrefix := r2keys.JobAttemptOutputsPrefix(jobID, runID)
 
@@ -576,9 +627,15 @@ func uploadArtifactManifestEntriesForAttempt(
 			continue
 		}
 		attempted++
-		remotePath := artifacts.ResolveRemotePath(root, spec.Path)
-		remotePath = runner.ExpandTilde(remotePath)
-		info, statErr := os.Stat(remotePath)
+		remotePath := attemptArtifactSource(manifest, workDir, spec.Path)
+		var info fs.FileInfo
+		var statErr error
+		if resolve != nil {
+			remotePath, statErr = resolve(remotePath)
+		}
+		if statErr == nil {
+			info, statErr = os.Stat(remotePath)
+		}
 		if statErr == nil && endUnix > 0 {
 			late, fenceErr := outputPathModifiedAfter(remotePath, time.Unix(endUnix, 0).Add(artifacts.AttemptOutputEndSlack))
 			switch {

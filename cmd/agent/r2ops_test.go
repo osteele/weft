@@ -100,8 +100,8 @@ type recordingPublicationManager struct {
 	captures []runner.PostJobCapture
 }
 
-func (m *recordingPublicationManager) WaitForWorkdir(string) {}
-func (m *recordingPublicationManager) WaitForAll()           {}
+func (m *recordingPublicationManager) WaitForWorkdir(string) error { return nil }
+func (m *recordingPublicationManager) WaitForAll()                 {}
 func (m *recordingPublicationManager) StartPostJob(capture runner.PostJobCapture) {
 	m.captures = append(m.captures, capture)
 }

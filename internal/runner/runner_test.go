@@ -171,27 +171,49 @@ func TestTryStartNextJob_GPUClassBlockedByExternalVRAM_RequeuesWithoutStarting(t
 	}
 }
 
-func TestTryStartNextJob_WaitsForPostJobWorkdirBeforeStartGates(t *testing.T) {
-	r, oplogPath := initTestRunner(t)
+type recordingPostJobManager struct {
+	waitErrFor func(workdir string) error
+	captures   []PostJobCapture
+}
 
-	fakeBinDir := writeFakeNvidiaSmi(t, filepath.Dir(oplogPath), "0, 28672, 81920\n")
-	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	r.gpuInv = &GPUInventory{
-		Devices:      []GPUInfo{{Index: "0", Name: "NVIDIA A100-PCIE-80GB", TotalMemGB: 80}},
-		hasNvidiaSmi: true,
+func (m *recordingPostJobManager) WaitForWorkdir(workdir string) error {
+	if m.waitErrFor == nil {
+		return nil
 	}
+	return m.waitErrFor(workdir)
+}
 
-	workDir := t.TempDir()
-	manager := &recordingPostJobManager{}
+func (*recordingPostJobManager) WaitForAll() {}
+
+func (m *recordingPostJobManager) StartPostJob(capture PostJobCapture) {
+	m.captures = append(m.captures, capture)
+}
+
+var errPostJobCustodyRefusal = errors.New("retained publication custody is unresolved")
+
+// A custody refusal must not start the job, must not drop the queued entry,
+// and must surface the operator-actionable refusal as the pending reason.
+func TestTryStartNextJob_PostJobCustodyRefusalKeepsJobPendingWithoutStarting(t *testing.T) {
+	r, _ := initTestRunner(t)
+	r.cpuConfig.HostLoadCeiling = 0
+	r.gpuInv = &GPUInventory{}
+
+	refusedDir := t.TempDir()
+	manager := &recordingPostJobManager{
+		waitErrFor: func(workdir string) error {
+			if workdir == refusedDir {
+				return errPostJobCustodyRefusal
+			}
+			return nil
+		},
+	}
 	r.PostJobManager = manager
 
-	jobID := int64(102)
+	jobID := int64(104)
 	job := &opsqueue.CommandJob{
-		ID:       jobID,
-		Dir:      workDir,
-		Cmd:      "echo should-not-run",
-		GPUClass: "a100",
-		GPUMem:   gpuMemPtr(60),
+		ID:  jobID,
+		Dir: refusedDir,
+		Cmd: "echo should-not-run",
 	}
 	if err := writeJobFile(r.queueDir, job); err != nil {
 		t.Fatalf("write job file: %v", err)
@@ -200,25 +222,153 @@ func TestTryStartNextJob_WaitsForPostJobWorkdirBeforeStartGates(t *testing.T) {
 
 	r.tryStartNextJob()
 
-	if manager.waitedWorkdir != workDir {
-		t.Fatalf("waited workdir = %q, want %q", manager.waitedWorkdir, workDir)
+	if got := r.state.Pending; len(got) != 1 || got[0] != jobID {
+		t.Fatalf("pending = %v, want [%d]; a custody refusal must preserve the queued entry", got, jobID)
+	}
+	reason := r.state.PendingReasons[fmt.Sprintf("%d", jobID)]
+	if !strings.Contains(reason, errPostJobCustodyRefusal.Error()) {
+		t.Fatalf("pending reason = %q, want the propagated custody refusal", reason)
 	}
 	assertJobNotStarted(t, r.logDir, jobID)
 }
 
-type recordingPostJobManager struct {
-	waitedWorkdir string
-	captures      []PostJobCapture
+// A refusal fences only its own workdir: the refused job stays queued with
+// its blocker while an unrelated healthy job still starts.
+func TestTryStartNextJob_CustodyRefusalAdvancesUnrelatedWorkdir(t *testing.T) {
+	r, _ := initTestRunner(t)
+	r.cpuConfig.HostLoadCeiling = 0
+	r.gpuInv = &GPUInventory{}
+	cleanupRunnerProcesses(t, r)
+
+	refusedDir, healthyDir := t.TempDir(), t.TempDir()
+	manager := &recordingPostJobManager{
+		waitErrFor: func(workdir string) error {
+			if workdir == refusedDir {
+				return errPostJobCustodyRefusal
+			}
+			return nil
+		},
+	}
+	r.PostJobManager = manager
+
+	refusedID, healthyID := int64(105), int64(106)
+	for _, job := range []*opsqueue.CommandJob{
+		{ID: refusedID, Dir: refusedDir, Cmd: "echo refused"},
+		{ID: healthyID, Dir: healthyDir, Cmd: "sleep 5"},
+	} {
+		if err := writeJobFile(r.queueDir, job); err != nil {
+			t.Fatalf("write job file %d: %v", job.ID, err)
+		}
+		r.state.AddPending(job.ID)
+	}
+
+	// Two runner ticks: the first refuses the head, the second admits the
+	// unrelated healthy job behind it.
+	r.tryStartNextJob()
+	r.tryStartNextJob()
+
+	if got := r.state.Pending; len(got) != 1 || got[0] != refusedID {
+		t.Fatalf("pending = %v, want [%d]", got, refusedID)
+	}
+	reason := r.state.PendingReasons[fmt.Sprintf("%d", refusedID)]
+	if !strings.Contains(reason, errPostJobCustodyRefusal.Error()) {
+		t.Fatalf("refused pending reason = %q, want the propagated custody refusal", reason)
+	}
+	if _, ok := r.state.Running[fmt.Sprintf("%d", healthyID)]; !ok {
+		t.Fatalf("healthy job %d was not started; running=%v", healthyID, r.state.Running)
+	}
+	assertJobNotStarted(t, r.logDir, refusedID)
 }
 
-func (m *recordingPostJobManager) WaitForWorkdir(workdir string) {
-	m.waitedWorkdir = workdir
+// A benchmark head's WaitForAll barrier drains workers, not parked custody:
+// the workdir admission check still gates the start.
+func TestTryStartNextJob_BenchmarkDrainsAllButStillChecksWorkdirCustody(t *testing.T) {
+	r, _ := initTestRunner(t)
+	forceBenchmarkIdleGate(r)
+
+	workDir := t.TempDir()
+	manager := &recordingPostJobManager{
+		waitErrFor: func(workdir string) error {
+			if workdir == workDir {
+				return errPostJobCustodyRefusal
+			}
+			return nil
+		},
+	}
+	r.PostJobManager = manager
+
+	benchmarkID := int64(107)
+	benchmark := &opsqueue.CommandJob{
+		ID:   benchmarkID,
+		Dir:  workDir,
+		Cmd:  "echo benchmark",
+		Tags: []string{"benchmark-isolation"},
+	}
+	if err := writeJobFile(r.queueDir, benchmark); err != nil {
+		t.Fatalf("write benchmark job file: %v", err)
+	}
+	r.state.AddPending(benchmarkID)
+
+	r.tryStartNextJob()
+
+	if got := r.state.Pending; len(got) != 1 || got[0] != benchmarkID {
+		t.Fatalf("pending = %v, want [%d]", got, benchmarkID)
+	}
+	reason := r.state.PendingReasons[fmt.Sprintf("%d", benchmarkID)]
+	if !strings.Contains(reason, errPostJobCustodyRefusal.Error()) {
+		t.Fatalf("pending reason = %q, want the propagated custody refusal", reason)
+	}
+	if got := r.state.RunningCount(); got != 0 {
+		t.Fatalf("running count = %d, want 0", got)
+	}
+	assertJobNotStarted(t, r.logDir, benchmarkID)
 }
 
-func (m *recordingPostJobManager) WaitForAll() {}
+// The gated-benchmark bypass skips the benchmark barrier, not custody: a
+// candidate whose workdir custody is refused stays pending while an
+// unrelated healthy candidate still starts.
+func TestTryStartNextJob_GatedBenchmarkCandidateCannotSkipCustodyCheck(t *testing.T) {
+	r, _ := initTestRunner(t)
+	cleanupRunnerProcesses(t, r)
+	forceBenchmarkIdleGate(r)
 
-func (m *recordingPostJobManager) StartPostJob(capture PostJobCapture) {
-	m.captures = append(m.captures, capture)
+	benchmarkDir, refusedDir, healthyDir := t.TempDir(), t.TempDir(), t.TempDir()
+	manager := &recordingPostJobManager{
+		waitErrFor: func(workdir string) error {
+			if workdir == refusedDir {
+				return errPostJobCustodyRefusal
+			}
+			return nil
+		},
+	}
+	r.PostJobManager = manager
+
+	benchmarkID, refusedID, healthyID := int64(108), int64(109), int64(110)
+	for _, job := range []*opsqueue.CommandJob{
+		{ID: benchmarkID, Dir: benchmarkDir, Cmd: "echo benchmark", Tags: []string{"benchmark-isolation"}},
+		{ID: refusedID, Dir: refusedDir, Cmd: "echo refused"},
+		{ID: healthyID, Dir: healthyDir, Cmd: "sleep 5"},
+	} {
+		if err := writeJobFile(r.queueDir, job); err != nil {
+			t.Fatalf("write job file %d: %v", job.ID, err)
+		}
+		r.state.AddPending(job.ID)
+	}
+
+	r.tryStartNextJob()
+
+	reason := r.state.PendingReasons[fmt.Sprintf("%d", refusedID)]
+	if !strings.Contains(reason, errPostJobCustodyRefusal.Error()) {
+		t.Fatalf("refused candidate reason = %q, want the propagated custody refusal", reason)
+	}
+	if got := r.state.Pending; len(got) != 2 || got[0] != benchmarkID || got[1] != refusedID {
+		t.Fatalf("pending = %v, want [%d %d]", got, benchmarkID, refusedID)
+	}
+	if _, ok := r.state.Running[fmt.Sprintf("%d", healthyID)]; !ok {
+		t.Fatalf("healthy candidate %d was not started; running=%v", healthyID, r.state.Running)
+	}
+	assertJobNotStarted(t, r.logDir, refusedID)
+	assertJobNotStarted(t, r.logDir, benchmarkID)
 }
 
 func TestTryStartNextJob_BenchmarkWarmupRecordsPendingReason(t *testing.T) {

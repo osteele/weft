@@ -71,14 +71,18 @@ type inventoryPostJobManager struct {
 func newInventoryPostJobManager(r2Bucket string) *inventoryPostJobManager {
 	return &inventoryPostJobManager{
 		r2Bucket: r2Bucket,
+		// The persistent inventory manager is the only construction with the
+		// explicit retention policy: its descriptors and retained custody
+		// outlive the process, so an incomplete publication can park for a
+		// bounded restart retry.
 		bgm: newBGWorkManagerForScope(
-			nil, true, defaultPublicationWorkers, defaultPublicationQueueCapacity, nil, "inventory",
+			nil, true, defaultPublicationWorkers, defaultPublicationQueueCapacity, nil, "inventory", true,
 		),
 	}
 }
 
-func (m *inventoryPostJobManager) WaitForWorkdir(workdir string) {
-	m.bgm.WaitForUploadsInWorkdir(runner.ExpandTilde(workdir))
+func (m *inventoryPostJobManager) WaitForWorkdir(workdir string) error {
+	return m.bgm.WaitForUploadsInWorkdir(runner.ExpandTilde(workdir))
 }
 
 func (m *inventoryPostJobManager) WaitForAll() {
@@ -89,6 +93,14 @@ func (m *inventoryPostJobManager) StartPostJob(capture runner.PostJobCapture) {
 	if capture.RunID <= 0 {
 		oplog.Log(oplog.OpR2Copy, oplog.WithJobID(capture.JobID),
 			oplog.WithDetail("inventory post-job snapshot"), oplog.WithError(fmt.Errorf("missing run ID")))
+		return
+	}
+	// An attempt that already has a chain owns its log snapshot (the same
+	// job/run-keyed directory) and any retained custody. Re-snapshotting would
+	// overwrite those logs from the shared log directory, which may now hold a
+	// later attempt's files, and a rejected admission would delete them. A
+	// parked chain is requeued instead: recovery retries publication only.
+	if m.bgm.resumeKnownPublication(capture.JobID, capture.RunID) {
 		return
 	}
 	logSnapshot, err := snapshotInventoryJobLogDir(capture.LogDir, capture.JobID, capture.RunID)
@@ -112,7 +124,7 @@ func (m *inventoryPostJobManager) StartPostJob(capture runner.PostJobCapture) {
 		outputFiles:           append([]runner.OutputFile(nil), capture.OutputFiles...),
 		cleanupDir:            capture.CleanupDir,
 	})
-	if !accepted {
+	if !accepted && !m.bgm.tracksPublication(capture.JobID, capture.RunID) {
 		_ = os.RemoveAll(logSnapshot)
 	}
 }

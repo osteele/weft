@@ -1,6 +1,7 @@
 package r2upload
 
 import (
+	"bytes"
 	"encoding/json"
 	"regexp"
 	"strconv"
@@ -8,32 +9,47 @@ import (
 )
 
 // statsLineRE matches the bytes-transferred section of rclone's "--stats-one-line"
-// summary, e.g. "Transferred: 1.234 MiB / 100.000 MiB, 1%, ...". Capture group 1
+// summary, e.g. "Transferred: 1.234 MiB / 100.000 MiB, 1%". Capture group 1
 // is the count, group 2 is the unit (possibly empty for bare bytes).
 var statsLineRE = regexp.MustCompile(`Transferred:\s+([\d.]+)\s*([KMGT]i?B|B)?\s*/`)
 
-// jsonMsg is the subset of an rclone --use-json-log line we care about.
-type jsonMsg struct {
-	Msg string `json:"msg"`
+// jsonStatsLine is the subset of an rclone --use-json-log line we care about.
+type jsonStatsLine struct {
+	Msg   string         `json:"msg"`
+	Stats *jsonStatsByte `json:"stats"`
+}
+
+type jsonStatsByte struct {
+	Raw json.RawMessage `json:"bytes"`
 }
 
 // extractBytes parses a single rclone stderr line and returns the cumulative
 // bytes-transferred count when the line is a stats summary. ok == false for
 // any other line (per-file messages, errors, etc.).
 //
-// Handles both the JSON-log form (--use-json-log) and the raw text form, so
-// older rclone versions still drive the watchdog correctly.
+// Structured stats.bytes is authoritative when present. If it is absent, the
+// legacy display-text formats remain supported.
 func extractBytes(line string) (n int64, ok bool) {
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return 0, false
 	}
-	// JSON form: {"level":"notice","msg":"Transferred: 1.234 MiB / ...", ...}
-	if len(line) > 0 && line[0] == '{' {
-		var m jsonMsg
-		if err := json.Unmarshal([]byte(line), &m); err == nil && m.Msg != "" {
-			line = m.Msg
+	if line[0] == '{' {
+		var m jsonStatsLine
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			return 0, false
 		}
+		if m.Stats != nil {
+			raw := bytes.TrimSpace(m.Stats.Raw)
+			if len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+				v, err := strconv.ParseInt(string(raw), 10, 64)
+				if err != nil || v < 0 {
+					return 0, false
+				}
+				return v, true
+			}
+		}
+		line = m.Msg
 	}
 	match := statsLineRE.FindStringSubmatch(line)
 	if len(match) < 2 {

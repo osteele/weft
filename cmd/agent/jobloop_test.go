@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osteele/weft/internal/artifacts"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/dataloc"
@@ -1774,4 +1775,130 @@ esac
 			}
 		})
 	}
+}
+
+// wb205 review: the retention policy must be wired off at the actual rental
+// constructor callsites in runJobSequence (sequential and slotted). Through
+// those callsites a real publication-edge failure must finalize as a terminal
+// failed publication with no retained pending drain — no parked descriptor,
+// no retained custody, nothing rewritten to pending — while the command
+// itself succeeds. Mutating the retention argument at either callsite fails
+// the matching subtest.
+func TestRunJobSequenceRentalPublicationFailureFinalizesTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		slotted bool
+	}{{"sequential", false}, {"slotted", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			fakes := installRetainedPublicationFakes(t)
+			fakes.failUploads.Store(true)
+			prevList := graceR2List
+			t.Cleanup(func() { graceR2List = prevList })
+			graceR2List = func(_, _ string) ([]string, error) { return nil, nil }
+			if tc.slotted {
+				fakeTwoGPUSlotHost(t)
+			}
+			const instanceID = int64(4242)
+			scope := fmt.Sprintf("instance-%d", instanceID)
+
+			type rentalJob struct {
+				jobID, runID int64
+				artifact     string
+			}
+			var jobs []cloud.AgentJob
+			var rental []rentalJob
+			gpus := []string{"0", "1"}
+			specs := []struct {
+				jobID, runID int64
+			}{{int64(940001), int64(720001)}, {int64(940002), int64(720002)}}
+			if !tc.slotted {
+				specs = specs[:1]
+			}
+			for i, spec := range specs {
+				rel := fmt.Sprintf(".agent-execution/offload/rental-%s-%d.json", tc.name, spec.jobID)
+				if err := artifacts.WriteManifestFile(runner.ExpandTilde(artifacts.RemoteManifestPath(spec.jobID)), artifacts.Manifest{
+					JobID: spec.jobID, Artifacts: []artifacts.ArtifactSpec{{Name: "result", Path: rel}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				workDir := t.TempDir()
+				script := "#!/bin/sh\nmkdir -p .agent-execution/offload\nprintf rental > " + fmt.Sprintf("%q", rel) + "\n"
+				if err := os.WriteFile(filepath.Join(workDir, "produce.sh"), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				registerSourceMounts([]cloud.SourceMount{{RemoteDir: workDir, R2Key: fmt.Sprintf("sources/rental-%d.tar.gz", spec.jobID)}})
+				job := cloud.AgentJob{
+					ID: spec.jobID, RunID: spec.runID, Dir: workDir,
+					Command: "./produce.sh",
+				}
+				if tc.slotted {
+					job.SlotGPU = true
+					job.GPU = gpus[i]
+					job.GPUCount = 1
+				}
+				jobs = append(jobs, job)
+				rental = append(rental, rentalJob{spec.jobID, spec.runID, filepath.Join(job.Dir, filepath.FromSlash(rel))})
+			}
+
+			state := &publicationState{}
+			result := runJobSequence(jobs, jobSequenceConfig{
+				R2Bucket: "bucket", InstanceID: instanceID, LogDir: t.TempDir(),
+				StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+				PublicationState: state,
+			})
+			if result.AnyFailed || result.AnyCanceled || result.StartedJobCount != len(rental) {
+				t.Fatalf("sequence result = %+v; the commands must run and exit 0 — the publication failure is post-job", result)
+			}
+			for _, r := range rental {
+				if _, err := os.Stat(r.artifact); err != nil {
+					t.Fatalf("job %d artifact missing after the failed pass: %v", r.jobID, err)
+				}
+				report := fakes.lastReport(t, r.jobID, r.runID)
+				if report.Facets.DrainState != runner.PublicationFailed || report.Facets.DrainCompletedAtUnix == nil ||
+					report.Facets.RequiredArtifactsState != runner.PublicationFailed {
+					t.Fatalf("job %d facets = %+v; the rental failed pass must be terminal failed, not pending", r.jobID, report.Facets)
+				}
+				if len(report.Artifacts) != 1 || report.Artifacts[0].State != runner.PublicationFailed {
+					t.Fatalf("job %d artifacts = %+v; a non-retaining rental must not rewrite the failed transfer to pending", r.jobID, report.Artifacts)
+				}
+			}
+			// A per-job report can include another slotted job's live bytes.
+			// The shared counter reaches zero only after the sequence drains.
+			if snapshot := state.get(); snapshot.RetainedBytes == nil || *snapshot.RetainedBytes != 0 {
+				t.Fatalf("terminal rental snapshot = %+v; want known zero retained bytes", snapshot)
+			}
+			if entries, err := os.ReadDir(publicationDescriptorDir(scope)); !errors.Is(err, os.ErrNotExist) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("rental descriptor scope %s holds %v; a non-retaining rental must not persist descriptors or retained custody", scope, entries)
+				}
+			}
+		})
+	}
+}
+
+// fakeTwoGPUSlotHost puts a two-GPU nvidia-smi on PATH so the slotted
+// sequence passes its GPU-shape preflight on a host without real GPUs.
+func fakeTwoGPUSlotHost(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	script := `#!/bin/sh
+case "$1" in
+  --query-gpu=index) printf '0\n1\n' ;;
+  --query-gpu=index,name,memory.used,memory.total) printf '0, NVIDIA A100, 100, 81920\n1, NVIDIA A100, 100, 81920\n' ;;
+  --query-gpu=index,memory.used,memory.total) printf '0, 100, 81920\n1, 100, 81920\n' ;;
+  --query-gpu=index,utilization.gpu) printf '0, 0\n1, 0\n' ;;
+  --query-gpu=index,uuid) printf '0, GPU-a\n1, GPU-b\n' ;;
+  --query-compute-apps=gpu_uuid,pid,used_memory) printf 'GPU-a, 1234, 100\nGPU-b, 1234, 100\n' ;;
+  *) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "nvidia-smi"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }

@@ -100,7 +100,66 @@ of the current design:
   per-workdir barrier
   (`SharedWorkdirUploadBarrierBeforeNextJob`) prevents the next job in the
   same directory from starting while the prior job's upload walk is still
-  running.
+  running. Upload progress accounting prefers rclone's structured
+  `stats.bytes` telemetry, with the legacy `Transferred:` display text still
+  supported.
+- **Incomplete publication on R2-enabled on-prem runners** is retained, not
+  discarded. Retention is an explicit manager policy, never inferred from the
+  descriptor scope: only the persistent inventory manager keeps incomplete
+  publication. Cloud rentals keep per-instance descriptors (`instance-<id>`)
+  for recovery across an agent restart, but their local data does not survive
+  instance teardown. They finalize failed publication without parking or
+  rewriting failed artifacts as pending. Terminal failure reports mark the
+  drain `failed` and preserve each facet's own outcome: a logs-only failure
+  leaves successful required artifacts `ready`. Finalization releases the
+  sources and same-workdir fence. On the inventory runner, if a
+  transfer, the maintenance report, the completion marker,
+  or the ready publication report fails, the runner keeps the attempt's log
+  snapshot and publication descriptor
+  (`~/.cache/weft/publication/<scope>/<job>-<run>.json`) and takes custody of
+  the payload under `~/.cache/weft/publication/<scope>/retained/<job>-<run>/`.
+  Payload sources needed for replay are copied there with their modification
+  times: declared, attributed, and in-window convention outputs, absolute
+  declarations inside or outside the working directory, and relative
+  declarations under a custom artifact root. An isolated job's source root is
+  deleted only after custody and its descriptor are durable. Replay publishes the
+  retained bytes under the same per-attempt keys, so changing or deleting an
+  original source after the failed pass cannot change what a retry publishes.
+  The per-workdir barrier is released once custody is settled. When the copy
+  or the descriptor write fails, nothing is released: the chain keeps the
+  same-workdir fence held, because the directory must not be reused while the
+  chain still reads it, while publication for unrelated working directories
+  and agent shutdown still proceed. Settled custody includes the attempt's
+  logs and completion record, so they survive temp-directory cleanup and
+  stale-log pruning. A retry uses that owned snapshot instead of re-snapshotting
+  a shared log directory that may already hold a successor's files.
+  Restarting the runner, or recovering the
+  same attempt, retries the failed stages from custody under the same
+  per-attempt keys. The command does not run again, and nothing retries
+  automatically in a loop. Retryable transfer failures leave `drain_state`
+  and the affected artifacts `pending`, with the failure and custody location
+  in the detail. Publication retries do not change the command's recorded
+  execution result. A missing, unreadable, or mismatched custody record leaves
+  ownership unknown: the runner records an error, preserves the descriptor
+  and bytes, and holds the source-workdir fence rather than publishing from
+  mutable originals. Retained bytes are released after publication commits.
+  A declaration confirmed absent or modified after the attempt ended remains
+  `failed`; a pass with only these unrecoverable failures can finalize. The
+  same-workdir barrier also refuses admission instead of blocking forever
+  when a workdir cannot make progress: a durable descriptor that cannot be
+  recovered fences the working directory it names — or every workdir when no
+  directory can be recovered from the damaged bytes — and a parked chain
+  whose custody copy or
+  descriptor write failed holds its fence with no active worker. Waiting
+  returns an actionable error naming the repair/reconcile and
+  restart/recover action while every
+  fence, descriptor, and byte stays preserved — no directory is guessed from
+  job or run identifiers, no evidence is deleted or quarantined, and no
+  fence expires. Workdirs with known ownership and finished uploads are
+  still admitted. The inventory runner keeps a refused job pending with the
+  refusal as its visible gate reason and stays responsive; a rental agent
+  records the refused job as an early infrastructure failure (the command
+  never runs) and stops its sequence.
 - **On-prem runners without R2** get a host-local completion-time snapshot
   for declared outputs: when the terminal transition is observed,
   `RecordJobOutputs` (`internal/ops/artifacts.go`) copies each `--output

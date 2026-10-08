@@ -864,6 +864,9 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 	bgm := cfg.BGWorkManager
 	ownsBGWork := bgm == nil
 	if bgm == nil {
+		// Rental construction: descriptors exist per instance scope, but the
+		// retention policy is off — retained custody and parked descriptors
+		// would die at self-destruction while consumers wait on pending.
 		bgm = newBGWorkManagerForScope(
 			jobs,
 			cfg.SkipWorkdirDeletion,
@@ -871,6 +874,7 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			cfg.PublicationQueueCapacity,
 			cfg.PublicationState,
 			fmt.Sprintf("instance-%d", cfg.InstanceID),
+			false,
 		)
 		bgm.maxRetainedBytes = cfg.PublicationMaxRetained
 	} else {
@@ -930,8 +934,26 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 		}
 
 		// See rule SharedWorkdirUploadBarrierBeforeNextJob in
-		// specs/job-lifecycle.allium.
-		bgm.WaitForUploadsInWorkdir(runner.ExpandTilde(job.Dir))
+		// specs/job-lifecycle.allium. A refusal is bounded: unresolved
+		// publication custody fences the directory until an operator repairs
+		// it, so this job must not start and the sequence stops rather than
+		// walking every remaining job into the same fence. The refusal and
+		// the preserved evidence are reported through the existing early
+		// infra-failure lifecycle.
+		if err := bgm.WaitForUploadsInWorkdir(runner.ExpandTilde(job.Dir)); err != nil {
+			reason, infra := publicationCustodyAdmissionFailure(err)
+			fmt.Fprintf(os.Stderr, "post-job publication refused workdir admission for job %d: %v\n", job.ID, err)
+			oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithDetail(reason), oplog.WithError(err))
+			result.AnyFailed = true
+			if infra {
+				result.AnyInfraFailed = true
+			}
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+			appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("workdir admission refused: %v", err))
+			recordEarlyJobFailure(cfg, job, reason, 1)
+			setSequencePhase(cfg, "ready_for_next_job", job.ID)
+			break
+		}
 
 		// GPU warmup (opt-in via config): prime system-level CUDA caches
 		// before the first benchmark job to avoid cold-start bias.
@@ -1342,6 +1364,9 @@ func runSlottedJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequ
 	bgm := cfg.BGWorkManager
 	ownsBGWork := bgm == nil
 	if bgm == nil {
+		// Rental construction (see runJobSequence): the retention policy is
+		// off, so failed passes stay terminal instead of parking bytes that
+		// die with the instance.
 		bgm = newBGWorkManagerForScope(
 			jobs,
 			cfg.SkipWorkdirDeletion,
@@ -1349,6 +1374,7 @@ func runSlottedJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequ
 			cfg.PublicationQueueCapacity,
 			cfg.PublicationState,
 			fmt.Sprintf("instance-%d", cfg.InstanceID),
+			false,
 		)
 		bgm.maxRetainedBytes = cfg.PublicationMaxRetained
 	}
@@ -1533,6 +1559,17 @@ func recordEarlyJobFailure(cfg jobSequenceConfig, job cloud.AgentJob, reason str
 
 func sourceRecoveryFailureReason(_ error) string {
 	return db.FailureReasonSourceRestoreFailed
+}
+
+// publicationCustodyAdmissionFailure classifies a bounded workdir admission
+// refusal as a weft-owned pre-command infrastructure failure: the user
+// command never started, and the fence is repairable on a fresh instance.
+func publicationCustodyAdmissionFailure(err error) (string, bool) {
+	reason, infra := db.ClassifyInfraFailure(db.PhaseCloudArtifactStaging, 1, err.Error())
+	if reason == "" {
+		reason = db.FailureReasonArtifactStageFailed
+	}
+	return reason, infra
 }
 
 func appendFailureDiagnostic(logDir string, jobID int64, detail string) {

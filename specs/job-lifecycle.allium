@@ -1481,6 +1481,16 @@ rule DeclaredOutputPublicationSurvivesWaiterLoss {
         -- attempt-scoped publication report whose drain_state is ready fences
         -- replay; the execution completion marker does not.
         --
+        -- A pass that does not reach a durable ready report keeps its
+        -- descriptor and log snapshot and moves the attempt's payload into
+        -- attempt-owned custody (background-work.allium
+        -- IncompletePublicationParksWithAttemptCustody) before an R2-isolated
+        -- per-job root or a shared workdir can be reused. Replay publishes
+        -- from that custody under the same per-attempt keys, so a later
+        -- attempt of the same job cannot replace the bytes being retried, and
+        -- a recovery request for a known attempt requeues its parked chain
+        -- instead of snapshotting the runner's logs again.
+        --
         -- The agent maps a manifest declaration to the per-run outputs key
         -- when the attempt's output_files captured that workspace-relative
         -- path. Both declared-artifact uploads and convention-directory walks
@@ -1655,6 +1665,26 @@ rule SharedWorkdirUploadBarrierBeforeNextJob {
         -- runJobSequence calls bgm.WaitForUploadsInWorkdir(job.Dir)
         -- at the top of each iteration after the benchmark barrier.
 }
+
+-- The same-workdir wait returns a bounded refusal instead of blocking the
+-- runner forever when the workdir cannot make progress: a durable
+-- publication record whose ownership is unknown fences every workdir, an
+-- unrecoverable record whose work_dir survives the damage fences the
+-- directory it names, and a parked chain whose custody copy or descriptor
+-- persist failed holds its fence with no active worker
+-- (background-work.allium §
+-- UnresolvedPublicationRefusesAdmissionWithoutBlocking). The runner fails
+-- closed without losing work: the refused job keeps its pending entry with
+-- the operator-actionable refusal as its visible gate reason, its command is
+-- never started, and benchmark and gated-benchmark paths check the same
+-- refusal even though their barrier drains active workers. The runner loop
+-- stays responsive and still admits jobs whose workdir ownership is known.
+-- Releasing the directory is an explicit operator action; no automatic
+-- release, retry loop, or evidence deletion exists.
+-- These runner consequences are implementation behavior rather than modeled
+-- fields: a custody refusal preserves the queued job and its visible reason,
+-- never starts its command, keeps the loop responsive for unrelated known
+-- workdirs, and preserves every fence, descriptor, and retained byte.
 
 rule PackedSlotsUseIsolatedWorkdirs {
     when: EvaluatePackedSlotsUseIsolatedWorkdirs() -- legacy: a rental manifest runs multiple jobs concurrently via per-GPU slots

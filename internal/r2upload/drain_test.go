@@ -139,6 +139,36 @@ func TestDrainHappyPath(t *testing.T) {
 	}
 }
 
+// oneLineStatsJSON matches the structured one-line stats emitted by rclone.
+func oneLineStatsJSON(bytes, total int64) string {
+	return `{"level":"notice","msg":"    5.871 MiB / 20.288 MiB, 29%, 29.461 KiB/s, ETA 8m21s\n","stats":{"bytes":` +
+		strconv.FormatInt(bytes, 10) + `,"totalBytes":` + strconv.FormatInt(total, 10) + `,"errors":0}}`
+}
+
+func TestDrainStructuredJSONStatsReachWatchdog(t *testing.T) {
+	proc := newStubProcess([]scriptedLine{
+		{delay: 5 * time.Millisecond, text: oneLineStatsJSON(6156288, 21273029)},
+		{delay: 5 * time.Millisecond, text: oneLineStatsJSON(12345678, 21273029)},
+	}, 0, nil)
+	r := Drain(context.Background(), Options{
+		Source: "/tmp/x", DestRemote: "r2:b/k", TotalBytes: 21273029,
+		Runner:           &stubRunner{proc: proc},
+		StallTimeout:     80 * time.Millisecond,
+		HeartbeatTimeout: 5 * time.Second,
+		TickInterval:     10 * time.Millisecond,
+		MaxDrain:         5 * time.Second,
+	})
+	if r.Status != StatusStalled {
+		t.Fatalf("status = %q (reason=%q stderr=%q), want stalled", r.Status, r.Reason, r.StderrTail)
+	}
+	if r.StallKind != StallKindMidTransfer {
+		t.Errorf("StallKind = %q, want %q", r.StallKind, StallKindMidTransfer)
+	}
+	if r.BytesUploaded != 12345678 {
+		t.Errorf("BytesUploaded = %d, want 12345678", r.BytesUploaded)
+	}
+}
+
 func TestDrainStallKill(t *testing.T) {
 	// One progress line then nothing — should trigger mid-transfer stall.
 	proc := newStubProcess([]scriptedLine{
