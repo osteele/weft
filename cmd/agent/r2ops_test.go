@@ -21,12 +21,12 @@ func writeFakeRclone(t *testing.T, dir string) string {
 	}
 
 	script := `#!/bin/sh
-if [ "$1" != "cat" ]; then
+if [ "$1" != "cat" ] || [ "$2" != "--no-traverse" ]; then
   echo "unexpected command: $*" >&2
   exit 1
 fi
 
-case "$2" in
+case "$3" in
   r2:test-bucket/missing)
     echo "ERROR : object not found" >&2
     exit 1
@@ -39,7 +39,7 @@ case "$2" in
     printf 'hello world\n'
     ;;
   *)
-    echo "unexpected path: $2" >&2
+    echo "unexpected path: $3" >&2
     exit 1
     ;;
 esac
@@ -164,5 +164,22 @@ func TestRecoverInventoryPublicationReadyDrainIsTerminal(t *testing.T) {
 
 	if len(manager.captures) != 0 || putCalls != 0 {
 		t.Fatalf("ready drain retried publication: captures=%+v puts=%d", manager.captures, putCalls)
+	}
+}
+
+func TestR2GetContextUsesNoTraverse(t *testing.T) {
+	invocationLog := filepath.Join(t.TempDir(), "rclone.log")
+	t.Setenv("RCLONE_INVOCATION_LOG", invocationLog)
+	installFakeRcloneForSourceTarballs(t, t.TempDir())
+
+	if _, err := r2GetContext(t.Context(), "bucket", "key"); err != nil {
+		t.Fatalf("r2GetContext: %v", err)
+	}
+	data, err := os.ReadFile(invocationLog)
+	if err != nil {
+		t.Fatalf("read invocation log: %v", err)
+	}
+	if got, want := strings.TrimSpace(string(data)), "cat --no-traverse r2:bucket/key"; got != want {
+		t.Fatalf("rclone invocation = %q, want %q", got, want)
 	}
 }

@@ -493,6 +493,12 @@ copy_key() {
   cp "$source" "$dest"
 }
 case "$1" in
+  cat)
+    if [ "$2" != "--no-traverse" ]; then
+      echo "missing --no-traverse: $*" >&2
+      exit 1
+    fi
+    ;;
   copyto)
     src="$2"
     dest="$3"

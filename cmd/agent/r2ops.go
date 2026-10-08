@@ -36,7 +36,8 @@ func r2GetContext(ctx context.Context, bucket, key string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, r2Timeout)
 	defer cancel()
 	start := time.Now()
-	cmd := exec.CommandContext(ctx, "rclone", "cat", fmt.Sprintf("r2:%s/%s", bucket, key))
+	// Without --no-traverse, rclone lists the parent prefix, unbounded for per-request ack prefixes.
+	cmd := exec.CommandContext(ctx, "rclone", "cat", "--no-traverse", fmt.Sprintf("r2:%s/%s", bucket, key))
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout

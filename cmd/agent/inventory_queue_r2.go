@@ -149,6 +149,9 @@ func (b *inventoryQueueR2Bridge) processRequest(key string) error {
 	if err := b.delete(b.bucket, key); err != nil {
 		return fmt.Errorf("delete request: %w", err)
 	}
+	if err := b.delete(b.bucket, ackKey); err != nil {
+		return fmt.Errorf("delete ack: %w", err)
+	}
 	return nil
 }
 

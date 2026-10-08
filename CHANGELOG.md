@@ -74,6 +74,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Inventory runners no longer stall on their own acknowledgements**: The
+  runner's R2 reads used `rclone cat`, which lists the object's parent prefix,
+  and inventory-queue acks were never deleted. Once a host's ack prefix grew
+  past what rclone could list in 15 seconds, every ack check timed out, the
+  checked requests were never removed from the inbox, and each pass re-checked
+  them, so runner state was published only every couple of minutes and dispatch
+  held jobs as stale. Reads now pass `--no-traverse`, and an ack is deleted
+  once its request has been.
+
 - **Legacy notification deliveries no longer pile up**: The
   `[notifications] command` runs only at its job's terminal transition, but a
   failed run, or a transition that never dispatched it, left its delivery
