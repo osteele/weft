@@ -18,9 +18,10 @@ const (
 	ReasonBadSignature   ReasonCode = "bad_signature"
 
 	// Schema failures, evaluated only after the signature verified.
-	ReasonMalformed       ReasonCode = "malformed"
-	ReasonUnknownProtocol ReasonCode = "unknown_protocol_version"
-	ReasonUnknownKind     ReasonCode = "unknown_payload_kind"
+	ReasonMalformed            ReasonCode = "malformed"
+	ReasonIdempotencyKeyFenced ReasonCode = "idempotency_key_fenced"
+	ReasonUnknownProtocol      ReasonCode = "unknown_protocol_version"
+	ReasonUnknownKind          ReasonCode = "unknown_payload_kind"
 	// ReasonHostMismatch marks an envelope whose self-reported submitter host
 	// disagrees with the host bound to the verifying key.
 	ReasonHostMismatch ReasonCode = "submitter_host_mismatch"

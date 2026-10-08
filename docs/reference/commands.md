@@ -1315,12 +1315,30 @@ JSON with `api_version` `weft.job.lookup.v1`:
 | --- | --- |
 | `idempotency_key` | The key looked up. |
 | `found` | Whether a submission with that key was recorded. |
+| `fenced` | True when no job exists and the key is permanently fenced. |
 | `receipt` | When found, the `weft.run.receipt.v1` receipt a deduplicated `weft run --json` returns, including `job_id`. |
 
 `"found": false` is conclusive only once no `weft run` with that key is still
 running, since a submission in flight may not have recorded its job yet. A
 lookup that cannot read the ledger exits nonzero and prints nothing on stdout;
-it never reports `found: false` for a lookup it could not make.
+it never reports `found: false` for a lookup it could not make. `found: false`
+with `fenced: true` is final: no later admission can bind that key.
+
+### weft job fence
+
+```bash
+weft job fence --idempotency-key KEY
+```
+
+Atomically returns the job receipt bound to KEY, or permanently fences the key
+so no later direct or edge admission can accept it. Output is always JSON with
+`api_version` `weft.job.fence.v1`; a found job gives `fenced: false` and a
+receipt, while a newly or previously fenced key gives `fenced: true` without a
+receipt. A fence reserves the key for the job it reported: if that job is later
+deleted (a provisional `--if-online` record that loses admission, for example),
+the key reports `fenced: true` and can never be bound again. Run this command
+against the database that admits the job; for edge submissions, run it on the
+hub.
 
 A caller with a time budget can also avoid waiting on the post-submission host
 sync altogether with `weft run --no-sync`: the job is recorded before the sync

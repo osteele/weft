@@ -153,6 +153,7 @@ var edgeCommandModes = map[string]edgeModeEntry{
 	"job inspect":          {edgeModeMirror, ""},
 	"job list":             {edgeModeMirror, ""},
 	"job lookup":           {edgeModeMirror, ""},
+	"job fence":            {edgeModeDisabled, "an idempotency key is fenced in the ledger that admits its job, which only the hub holds"},
 	"job log":              {edgeModeMirror, ""},
 	"job predict":          {edgeModeMirror, ""},
 	"job recommend":        {edgeModeMirror, ""},

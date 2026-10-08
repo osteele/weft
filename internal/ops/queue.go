@@ -474,6 +474,13 @@ func validateNamedAssetRefs(database *sql.DB, inputs, needs []string) error {
 
 func recordQueuedJobTx(tx *sql.Tx, explicitJobID int64, params QueueJobParams, explicitID, draft bool, gpu string, gpuMemGB *int, project string, metadata *db.JobMetadata, submitToken string) (int64, error) {
 	if submitToken != "" {
+		fenced, err := db.IsSubmitTokenFenced(tx, submitToken)
+		if err != nil {
+			return 0, fmt.Errorf("check submit token fence: %w", err)
+		}
+		if fenced {
+			return 0, fmt.Errorf("refuse queued job: %w", db.ErrSubmitTokenFenced)
+		}
 		if jobID, ok, err := db.FindJobIDBySubmitToken(tx, submitToken); err != nil {
 			return 0, fmt.Errorf("lookup submit token: %w", err)
 		} else if ok {

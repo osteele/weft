@@ -2867,6 +2867,9 @@ func SetJobSubmitToken(db dbExecer, jobID int64, token string) error {
 		v = strings.TrimSpace(token)
 	}
 	_, err := db.Exec(`UPDATE jobs SET submit_token = ? WHERE id = ?`, v, jobID)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "submit token fenced") {
+		return fmt.Errorf("%w: %v", ErrSubmitTokenFenced, err)
+	}
 	return err
 }
 

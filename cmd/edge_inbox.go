@@ -282,6 +282,9 @@ func handleEdgeJobSubmission(ctx context.Context, database *sql.DB, deps edgeInb
 			return ops.RecordQueuedJobContext(ctx, database, request)
 		})
 	if err != nil {
+		if errors.Is(err, db.ErrSubmitTokenFenced) {
+			return edge.Ack{}, &edge.Refusal{Code: edge.ReasonIdempotencyKeyFenced, Detail: err.Error()}, nil
+		}
 		return edge.Ack{}, nil, fmt.Errorf("record admitted job: %w", err)
 	}
 	ack := acceptedEdgeAck(admission, deps.HubHost, ids.FormatJobID(jobID))

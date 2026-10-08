@@ -19,6 +19,7 @@ type jobLookupResult struct {
 	APIVersion     string                `json:"api_version"`
 	IdempotencyKey string                `json:"idempotency_key"`
 	Found          bool                  `json:"found"`
+	Fenced         bool                  `json:"fenced"`
 	Receipt        *runSubmissionReceipt `json:"receipt,omitempty"`
 }
 
@@ -39,8 +40,9 @@ was recorded, and if so its receipt, as JSON (` + jobLookupAPIVersion + `).
 
 The receipt is the one a deduplicated ` + "`weft run --json`" + ` returns. "found": false is
 conclusive only once no ` + "`weft run`" + ` with that key is still running: a submission
-in flight may not have recorded its job yet. A lookup that cannot read the
-ledger exits nonzero and prints nothing on stdout.
+in flight may not have recorded its job yet. "found": false together with
+"fenced": true is final; no future submission can be accepted. A lookup that
+cannot read the ledger exits nonzero and prints nothing on stdout.
 
 Examples:
   weft job lookup --idempotency-key 6011eeabc774406ca10f454716aa0b63`,
@@ -68,6 +70,12 @@ func runJobLookup(cmd *cobra.Command, args []string) error {
 	jobID, found, err := db.FindJobIDBySubmitToken(database, idempotencySubmitToken(key))
 	if err != nil {
 		return fmt.Errorf("look up idempotency key: %w", err)
+	}
+	if !found {
+		result.Fenced, err = db.IsSubmitTokenFenced(database, idempotencySubmitToken(key))
+		if err != nil {
+			return fmt.Errorf("check idempotency key fence: %w", err)
+		}
 	}
 	if found {
 		job, err := db.GetJobByID(database, jobID)

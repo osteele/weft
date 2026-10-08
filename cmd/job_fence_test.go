@@ -1,0 +1,124 @@
+package cmd
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/ids"
+	"github.com/spf13/cobra"
+)
+
+func runFence(t *testing.T, key string) (jobFenceResult, string, error) {
+	t.Helper()
+	previous := jobFenceIdempotencyKey
+	jobFenceIdempotencyKey = key
+	t.Cleanup(func() { jobFenceIdempotencyKey = previous })
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	err := runJobFence(cmd, nil)
+	var result jobFenceResult
+	if err == nil {
+		if decodeErr := json.Unmarshal(out.Bytes(), &result); decodeErr != nil {
+			t.Fatalf("fence output is not JSON: %v\n%s", decodeErr, out.String())
+		}
+	}
+	return result, out.String(), err
+}
+
+func TestJobFenceFencesAnUnboundKeyIdempotently(t *testing.T) {
+	database := db.SetupTestDBWithOpen(t)
+	const key = "never-submitted"
+	for attempt := 1; attempt <= 2; attempt++ {
+		result, out, err := runFence(t, key)
+		if err != nil {
+			t.Fatalf("fence attempt %d: %v", attempt, err)
+		}
+		if result.APIVersion != jobFenceAPIVersion || result.IdempotencyKey != key || !result.Fenced || result.Receipt != nil {
+			t.Fatalf("fence attempt %d = %s, want fenced:true with no receipt", attempt, out)
+		}
+	}
+	fenced, err := db.IsSubmitTokenFenced(database, idempotencySubmitToken(key))
+	if err != nil || !fenced {
+		t.Fatalf("IsSubmitTokenFenced = %t, %v; want true", fenced, err)
+	}
+	lookup, _, err := runLookup(t, key)
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if lookup.Found || !lookup.Fenced {
+		t.Fatalf("lookup of a fenced key = %+v, want found=false fenced=true", lookup)
+	}
+}
+
+func TestJobFenceReportsTheJobABoundKeyAlreadyHolds(t *testing.T) {
+	database := db.SetupTestDBWithOpen(t)
+	const key = "task-bound"
+	jobID, err := db.RecordQueued(database, "studio", "/tmp/proj", "echo hi", "keyed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobSubmitToken(database, jobID, idempotencySubmitToken(key)); err != nil {
+		t.Fatal(err)
+	}
+
+	result, out, err := runFence(t, key)
+	if err != nil {
+		t.Fatalf("fence: %v", err)
+	}
+	if result.Fenced || result.Receipt == nil || result.Receipt.JobID != ids.FormatJobID(jobID) ||
+		result.Receipt.APIVersion != runReceiptAPIVersion {
+		t.Fatalf("fence of a bound key = %s, want fenced:false with job %d's receipt", out, jobID)
+	}
+	fenced, err := db.IsSubmitTokenFenced(database, idempotencySubmitToken(key))
+	if err != nil || fenced {
+		t.Fatalf("IsSubmitTokenFenced = %t, %v; a bound key must not be fenced", fenced, err)
+	}
+}
+
+func TestJobFenceRejectsInvalidKeys(t *testing.T) {
+	db.SetupTestDBWithOpen(t)
+	for _, key := range []string{"", "  ", strings.Repeat("k", 201), "two\nlines"} {
+		if _, out, err := runFence(t, key); err == nil || out != "" {
+			t.Fatalf("fence of %q: err=%v out=%q, want a usage error and no output", key, err, out)
+		}
+	}
+}
+func TestRunRejectsFencedIdempotencyKey(t *testing.T) {
+	resetRunGlobals(t)
+	database := db.SetupTestDBWithOpen(t)
+	const key = "fenced-run-key"
+	if _, found, err := db.FenceSubmitToken(database, idempotencySubmitToken(key), time.Now()); err != nil || found {
+		t.Fatalf("FenceSubmitToken = found %t, err %v", found, err)
+	}
+	previousKey, previousJSON := runIdempotencyKey, runJSON
+	t.Cleanup(func() { runIdempotencyKey, runJSON = previousKey, previousJSON })
+	runIdempotencyKey = key
+	runJSON = true
+	cmd := newRunTestCommand()
+	var out, progress bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&progress)
+	err := runRun(cmd, []string{"echo fenced"})
+	if err == nil {
+		t.Fatal("runRun accepted a fenced idempotency key")
+	}
+	var receipt runSubmissionReceipt
+	if decodeErr := json.Unmarshal(out.Bytes(), &receipt); decodeErr != nil {
+		t.Fatalf("run output is not a JSON receipt: %v\n%s", decodeErr, out.String())
+	}
+	if receipt.PlacementDecision != "not_accepted" || receipt.Rejection == nil || receipt.Rejection.Code != "idempotency_key_fenced" {
+		t.Fatalf("run receipt = %+v, want fenced not_accepted rejection", receipt)
+	}
+	var jobs int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Fatalf("jobs recorded = %d, want 0", jobs)
+	}
+}

@@ -812,6 +812,11 @@ table provider_status_transitions
   col 3 old_status TEXT notnull=1 default='' pk=0
   col 4 new_status TEXT notnull=1 default=<none> pk=0
   fk launch_id -> launches(id) on_update=NO ACTION on_delete=NO ACTION
+table submit_token_fences
+  col 0 token TEXT notnull=0 default=<none> pk=1
+  col 1 fenced_at TEXT notnull=1 default=<none> pk=0
+  col 2 bound_job_id INTEGER notnull=0 default=<none> pk=0
+  unique-index (token) origin=pk partial=0
 table transfer_observations
   col 0 id INTEGER notnull=0 default=<none> pk=1
   col 1 source_key TEXT notnull=1 default=<none> pk=0
@@ -886,6 +891,10 @@ trigger job_timeseries_validate_job_run_ownership_on_update
   sql CREATE TRIGGER job_timeseries_validate_job_run_ownership_on_update BEFORE UPDATE OF job_id, attempt_id ON job_timeseries FOR EACH ROW WHEN NEW.attempt_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM job_attempts WHERE id = NEW.attempt_id AND job_id = NEW.job_id) BEGIN SELECT RAISE(ABORT, 'job_timeseries.attempt_id must reference an attempt owned by job_timeseries.job_id'); END
 trigger jobs_lifecycle_attemptless_terminal_update
   sql CREATE TRIGGER jobs_lifecycle_attemptless_terminal_update AFTER UPDATE OF requested_status ON jobs FOR EACH ROW WHEN NEW.requested_status IN ('killed', 'canceled', 'skipped') AND COALESCE(OLD.requested_status, '') != NEW.requested_status AND NOT EXISTS ( SELECT 1 FROM authoritative_job_attempts WHERE job_id = NEW.id ) BEGIN INSERT OR IGNORE INTO job_lifecycle_events ( event_id, job_id, event_sequence, attempt_id, attempt_number, event_kind, status, occurred_at, project, project_root, submitter_session ) VALUES ( lower(hex(randomblob(16))), NEW.id, (SELECT COALESCE(MAX(event_sequence), 0) + 1 FROM job_lifecycle_events WHERE job_id = NEW.id), NULL, 0, 'job.terminal', NEW.requested_status, unixepoch(), COALESCE(NEW.project, ''), COALESCE(NEW.project_root, ''), COALESCE(NEW.submitter_session, '') ); END
+trigger jobs_submit_token_fence_insert
+  sql CREATE TRIGGER jobs_submit_token_fence_insert BEFORE INSERT ON jobs WHEN NEW.submit_token IS NOT NULL AND NEW.submit_token != '' AND EXISTS (SELECT 1 FROM submit_token_fences WHERE token = NEW.submit_token AND (bound_job_id IS NULL OR bound_job_id IS NOT NEW.id)) BEGIN SELECT RAISE(ABORT, 'weft: submit token fenced'); END
+trigger jobs_submit_token_fence_update
+  sql CREATE TRIGGER jobs_submit_token_fence_update BEFORE UPDATE OF submit_token ON jobs WHEN NEW.submit_token IS NOT NULL AND NEW.submit_token != '' AND EXISTS (SELECT 1 FROM submit_token_fences WHERE token = NEW.submit_token AND (bound_job_id IS NULL OR bound_job_id IS NOT NEW.id)) BEGIN SELECT RAISE(ABORT, 'weft: submit token fenced'); END
 trigger launch_live_state_orphan_open_queued_attempts_on_insert
   sql CREATE TRIGGER launch_live_state_orphan_open_queued_attempts_on_insert AFTER INSERT ON launch_live_state FOR EACH ROW WHEN lower( CASE WHEN instr(COALESCE(NEW.instance_phase, ''), ':') > 0 THEN substr(NEW.instance_phase, 1, instr(NEW.instance_phase, ':') - 1) ELSE COALESCE(NEW.instance_phase, '') END ) = 'destroying' BEGIN UPDATE jobs SET requested_status = 'queued' WHERE id IN ( SELECT job_id FROM job_attempts WHERE launch_id = NEW.launch_id AND end_time IS NULL AND status IN ('queued', 'pending_placement') ); UPDATE job_attempts SET status = 'canceled', end_time = strftime('%s','now'), cloud_outcome = 'orphaned', pending_status = NULL WHERE launch_id = NEW.launch_id AND end_time IS NULL AND status IN ('queued', 'pending_placement'); END
 trigger launch_live_state_orphan_open_queued_attempts_on_update

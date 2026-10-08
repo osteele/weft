@@ -820,6 +820,44 @@ rule AdmissionTimePayloadArtifacts {
 		-- this namespace before output-artifact latest-attempt selection.
 }
 
+rule FenceIdempotencyKey {
+    when: FenceIdempotencyKey(key)
+
+    ensures: SubmitTokenFenceRecorded(key)
+    ensures: FenceHolder(key) = ExistingJobForSubmitToken(key)
+
+    if Job.exists(FenceHolder(key)):
+        ensures: FenceReportsJob(FenceHolder(key))
+    else:
+        ensures: FenceReportsNoJob()
+
+    -- @guidance
+    -- The fence and its holder (the job bound to the key at that moment, or
+    -- none) are recorded by one statement, so a job bound concurrently is
+    -- either the holder or refused. The fence reserves the key for its holder
+    -- alone and is never removed: a reported job that is later deleted, such
+    -- as a provisional --if-online record that loses admission, leaves the
+    -- key fenced with no job rather than free for a new submission.
+}
+
+rule FencedIdempotencyKeyIsNeverAdmitted {
+    when: AdmitSubmission(options)
+
+    requires: SubmitTokenFenceRecorded(options.idempotency_key)
+    requires: not Job.exists(FenceHolder(options.idempotency_key))
+
+    ensures: AdmissionDecision() = not_accepted
+    ensures: ReceiptRejectionCode() = "idempotency_key_fenced"
+    ensures: not NewJobCreated()
+
+    -- @guidance
+    -- Holds on every admission path that binds a submit token, direct `weft
+    -- run` and hub-side edge admission alike: the jobs table refuses a fenced
+    -- token, so a submission already in flight when the fence lands is
+    -- refused when it records its job. A fence binds only the ledger that
+    -- holds it, so it must run where the job would be admitted.
+}
+
 rule OnlineOnlyAdmissionContract {
     when: SubmitJobOnlineOnly(command, working_dir, options)
 

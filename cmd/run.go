@@ -619,6 +619,23 @@ func init() {
 
 var recordQueuedJobMutationFunc = localmutate.RecordQueuedJob
 
+// refuseFencedRun returns err, first emitting a not_accepted receipt under
+// --json when err is a fenced idempotency key: a key fenced while this run was
+// in flight is refused by the database when the job is recorded.
+func refuseFencedRun(cmd *cobra.Command, err error) error {
+	if !runJSON || !errors.Is(err, db.ErrSubmitTokenFenced) {
+		return err
+	}
+	if emitErr := emitRunReceipt(cmd, runSubmissionReceipt{
+		PlacementDecision: "not_accepted",
+		IdempotencyKey:    runIdempotencyKey,
+		Rejection:         newRunRejection("idempotency_key_fenced", err),
+	}); emitErr != nil {
+		return emitErr
+	}
+	return err
+}
+
 func recordQueuedJobSingleWriter(database *sql.DB, params ops.QueueJobParams) (int64, error) {
 	return recordQueuedJobMutationFunc(context.Background(), database, params)
 }
@@ -1485,6 +1502,13 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 
 	if !edgeSubmit && runIdempotencyKey != "" {
+		fenced, fenceErr := db.IsSubmitTokenFenced(database, submitToken)
+		if fenceErr != nil {
+			return fmt.Errorf("check idempotency key fence: %w", fenceErr)
+		}
+		if fenced {
+			return refuseFencedRun(cmd, fmt.Errorf("idempotency key %q: %w", runIdempotencyKey, db.ErrSubmitTokenFenced))
+		}
 		if existingID, ok, lookupErr := db.FindJobIDBySubmitToken(database, submitToken); lookupErr != nil {
 			return fmt.Errorf("look up idempotency key: %w", lookupErr)
 		} else if ok {
@@ -1755,7 +1779,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		jobID, err := recordAndPlaceRunRequest(cmd.Context(), database, params, nil, recordQueuedJobMutationFunc)
 		endSubmit()
 		if err != nil {
-			return fmt.Errorf("submit job: %w", err)
+			return refuseFencedRun(cmd, fmt.Errorf("submit job: %w", err))
 		}
 		if submissionNonce != "" {
 			recorded, getErr := db.GetJobByID(database, jobID)
@@ -2053,7 +2077,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		jobID, err := recordQueuedJobSingleWriter(database, params)
 		endSubmit()
 		if err != nil {
-			return fmt.Errorf("record unplaced job: %w", err)
+			return refuseFencedRun(cmd, fmt.Errorf("record unplaced job: %w", err))
 		}
 		recordRunPlacementTelemetry(database, cfg, jobID, "run", "cheap", nil, placementResult, predict)
 		if reasons, reasonErr := placement.ExplainUnplaced(database, placementConstraints); reasonErr != nil {

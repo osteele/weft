@@ -193,8 +193,13 @@ currently reachable inventory worker and returns a
 use its fallback without leaving work that Weft might execute later.
 
 Pass a stable external assignment ID with `--idempotency-key`; retrying that ID
-returns the existing job instead of submitting a duplicate. Agent workers can
-be selected with `--agent codex` (equivalent to
+returns the existing job instead of submitting a duplicate. If an outcome is
+unknown and no further submission under that key should be accepted, use
+`weft job fence --idempotency-key KEY`; it returns an existing job or
+permanently fences the key. Run the fence on the host whose database admits the
+job (for edge submissions, this is the hub). `weft job lookup` reports
+`fenced: true` when a missing job is now final. Agent workers can be selected
+with `--agent codex` (equivalent to
 `--require-capability agent:codex`). Weft does not validate the name — `--agent`
 accepts any string and prefixes `agent:`. Required capabilities are a hard
 eligibility filter, so a name no host declares makes every target ineligible and

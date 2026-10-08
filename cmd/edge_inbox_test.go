@@ -1558,3 +1558,96 @@ func TestEdgeMissingBugNoteDrainsAsActionFailure(t *testing.T) {
 		t.Fatalf("missing-bug acknowledgement = %#v", ack)
 	}
 }
+
+func TestEdgeSubmissionWithFencedSubmitTokenIsRefused(t *testing.T) {
+	ctx := context.Background()
+	transport, err := edge.NewFSTransport(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSTransport: %v", err)
+	}
+	database := db.SetupTestDB(t)
+	const token = "external:fenced-edge-key"
+	if _, found, err := db.FenceSubmitToken(database, token, time.Now()); err != nil || found {
+		t.Fatalf("FenceSubmitToken: found=%t err=%v", found, err)
+	}
+
+	now := time.Now().UTC()
+	signer, publicKey, err := edge.GenerateSigner("edge-alpha-plan-1", "edge-alpha")
+	if err != nil {
+		t.Fatalf("GenerateSigner: %v", err)
+	}
+	publicKey.PlanID = "plan-1"
+	publicKey.NotBefore = now.Add(-time.Hour)
+	publicKey.NotAfter = now.Add(time.Hour)
+	publicKey.SpendCeilingUSD = 10
+	keyring := edge.NewKeyring()
+	if err := keyring.Add(publicKey); err != nil {
+		t.Fatalf("Keyring.Add: %v", err)
+	}
+	policy, err := edge.NewPolicy("hub-alpha", []string{"host-alpha"}, 10)
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	seen, err := edge.NewFileSeenSet(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileSeenSet: %v", err)
+	}
+	hub := &edge.Runtime{Transport: transport, Keyring: keyring, Policy: policy, Seen: seen, Kinds: edge.DefaultKindRegistry()}
+
+	workingDir := t.TempDir()
+	if err := os.WriteFile(workingDir+"/main.go", []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write source fixture: %v", err)
+	}
+	sourceMetadata, sourceDigest, sourceClosure, err := buildEdgeSourceClosure(workingDir, nil)
+	if err != nil {
+		t.Fatalf("buildEdgeSourceClosure: %v", err)
+	}
+	request := ops.QueueJobParams{
+		WorkingDir:   workingDir,
+		Command:      "echo fenced",
+		Project:      "edge-project",
+		Metadata:     &db.JobMetadata{Source: sourceMetadata},
+		CLIOverrides: &db.CLIResourceOverrides{},
+		SubmitToken:  token,
+	}
+	queueParams, err := json.Marshal(request)
+	if err != nil {
+		t.Fatalf("marshal queue params: %v", err)
+	}
+	payload, err := edge.EncodeWeftJobPayload(edge.WeftJobPayload{
+		Command: request.Command, WorkingDir: request.WorkingDir, Project: request.Project,
+		SourceDigest: sourceDigest, QueueParams: queueParams, SpendCeilingUSD: 5,
+	})
+	if err != nil {
+		t.Fatalf("EncodeWeftJobPayload: %v", err)
+	}
+	result, err := edge.Submit(ctx, transport, signer, edge.SubmitRequest{
+		SubmitterHost: "edge-alpha", DeploymentSourceDigest: "sha256:deployment",
+		Kind: edge.KindWeftJobSubmission, Payload: payload,
+		SourceClosure: sourceClosure, SourceDigest: sourceDigest,
+	}, now)
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	pending, err := pollEdgeInboxOnce(ctx, database, edgeInboxDeps{
+		Transport: transport, Runtime: hub,
+		SourceStore: filesystemSourceWriter{transport: transport}, HubHost: "hub-alpha",
+	})
+	if err != nil {
+		t.Fatalf("pollEdgeInboxOnce: %v", err)
+	}
+	if pending != 0 {
+		t.Fatalf("pending pointers after poll = %d, want 0 (a fenced key is a terminal refusal)", pending)
+	}
+	if _, found, err := db.FindJobIDBySubmitToken(database, token); err != nil || found {
+		t.Fatalf("fenced token bound a job: found=%t err=%v", found, err)
+	}
+	ack, err := edgeFetchAck(ctx, hub, result.Nonce)
+	if err != nil {
+		t.Fatalf("edgeFetchAck: %v", err)
+	}
+	if ack.Accepted || ack.ReasonCode != string(edge.ReasonIdempotencyKeyFenced) {
+		t.Fatalf("ack = accepted %t reason %q, want refusal %q", ack.Accepted, ack.ReasonCode, edge.ReasonIdempotencyKeyFenced)
+	}
+}
