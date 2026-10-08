@@ -1321,7 +1321,8 @@ JSON with `api_version` `weft.job.lookup.v1`:
 `"found": false` is conclusive only once no `weft run` with that key is still
 running, since a submission in flight may not have recorded its job yet. A
 lookup that cannot read the ledger exits nonzero and prints nothing on stdout;
-it never reports `found: false` for a lookup it could not make. `found: false`
+it never reports `found: false` for a lookup it could not make. Output is always
+JSON; `--json` is accepted and changes nothing. `found: false`
 with `fenced: true` is final: no later admission can bind that key.
 
 ### weft job fence
@@ -1332,7 +1333,7 @@ weft job fence --idempotency-key KEY
 
 Atomically returns the job receipt bound to KEY, or permanently fences the key
 so no later direct or edge admission can accept it. Output is always JSON with
-`api_version` `weft.job.fence.v1`; a found job gives `fenced: false` and a
+`api_version` `weft.job.fence.v1` (`--json` is accepted and changes nothing); a found job gives `fenced: false` and a
 receipt, while a newly or previously fenced key gives `fenced: true` without a
 receipt. A fence reserves the key for the job it reported: if that job is later
 deleted (a provisional `--if-online` record that loses admission, for example),

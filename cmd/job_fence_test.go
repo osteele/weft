@@ -122,3 +122,43 @@ func TestRunRejectsFencedIdempotencyKey(t *testing.T) {
 		t.Fatalf("jobs recorded = %d, want 0", jobs)
 	}
 }
+
+// executeJobJSONCommand runs `weft job <sub> --idempotency-key key` through the
+// root command, with --json appended when withJSON is set, and returns stdout.
+func executeJobJSONCommand(t *testing.T, sub, key string, withJSON bool) string {
+	t.Helper()
+	args := []string{"job", sub, "--idempotency-key", key}
+	if withJSON {
+		args = append(args, "--json")
+	}
+	var out, errOut bytes.Buffer
+	rootCmd.SetArgs(args)
+	rootCmd.SetOut(&out)
+	rootCmd.SetErr(&errOut)
+	t.Cleanup(func() {
+		rootCmd.SetArgs(nil)
+		rootCmd.SetOut(nil)
+		rootCmd.SetErr(nil)
+		for _, cmd := range []*cobra.Command{jobFenceCmd, jobLookupCmd} {
+			_ = cmd.Flags().Set("json", "false")
+		}
+	})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("weft %s: %v\n%s", strings.Join(args, " "), err, errOut.String())
+	}
+	return out.String()
+}
+
+// TestJobFenceAndLookupAcceptJSONFlag: both commands always print JSON, and
+// --json is accepted without changing a byte of it.
+func TestJobFenceAndLookupAcceptJSONFlag(t *testing.T) {
+	db.SetupTestDBWithOpen(t)
+	const key = "json-flag-key"
+	for _, sub := range []string{"fence", "lookup"} {
+		plain := executeJobJSONCommand(t, sub, key, false)
+		flagged := executeJobJSONCommand(t, sub, key, true)
+		if plain == "" || plain != flagged {
+			t.Fatalf("weft job %s output with --json = %q, without = %q; want identical JSON", sub, flagged, plain)
+		}
+	}
+}

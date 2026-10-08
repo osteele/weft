@@ -53,6 +53,7 @@ Examples:
 func init() {
 	jobLookupCmd.Flags().StringVar(&jobLookupIdempotencyKey, "idempotency-key", "", "Key passed to `weft run --idempotency-key`")
 	_ = jobLookupCmd.MarkFlagRequired("idempotency-key")
+	jobLookupCmd.Flags().Bool("json", false, "Print JSON (the default and only output format; accepted for consistency)")
 }
 
 func runJobLookup(cmd *cobra.Command, args []string) error {

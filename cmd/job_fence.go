@@ -31,6 +31,7 @@ var jobFenceCmd = &cobra.Command{
 func init() {
 	jobFenceCmd.Flags().StringVar(&jobFenceIdempotencyKey, "idempotency-key", "", "Key to find or permanently fence")
 	_ = jobFenceCmd.MarkFlagRequired("idempotency-key")
+	jobFenceCmd.Flags().Bool("json", false, "Print JSON (the default and only output format; accepted for consistency)")
 }
 
 func runJobFence(cmd *cobra.Command, args []string) error {

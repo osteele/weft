@@ -10,7 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`weft job fence --idempotency-key`**: Atomically returns the existing keyed
   job or permanently fences the key against future direct and edge submissions.
-  `weft job lookup` reports whether an absent key is fenced.
+  `weft job lookup` reports whether an absent key is fenced. Both commands
+  always print JSON and accept `--json`, which changes nothing.
 
 - **`weft job lookup --idempotency-key`**: Finds the job a keyed `weft run`
   submission recorded and prints its run receipt as versioned JSON, so a
