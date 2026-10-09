@@ -312,6 +312,12 @@ type QueueJobParams struct {
 	// the environment here, because this function also runs inside long-lived
 	// processes that may have inherited an unrelated session's environment.
 	SubmitterSession string
+	// Attributes is opaque client key/value metadata (`weft run --attr
+	// KEY=VALUE`, `weft queue add --attr KEY=VALUE`, or the daemon submit
+	// path). Weft stores, filters, and displays attributes and never reads
+	// them for behaviour; see db.JobMetadata.Attributes. Set at submission
+	// only.
+	Attributes map[string]string
 	// EdgeProvenance is set only by the authenticated hub inbox poller.
 	EdgeProvenance *db.EdgeSubmissionProvenance
 	// Metadata is persisted to job_attempts.job_metadata as part of the same
@@ -404,7 +410,12 @@ func recordQueuedJob(ctx context.Context, database *sql.DB, explicitJobID int64,
 	if err != nil {
 		return 0, fmt.Errorf("resolve project: %w", err)
 	}
-	metadata := mergeJobMetadata(params.Metadata, params.Disk, params.BestEffortInputs)
+	// Attribute validation mirrors the CLI's usage errors so daemon
+	// submissions behave identically to `weft run`/`weft queue add`.
+	if err := db.ValidateJobAttributes(params.Attributes); err != nil {
+		return 0, fmt.Errorf("attributes: %w", err)
+	}
+	metadata := mergeJobMetadata(params.Metadata, params.Disk, params.BestEffortInputs, params.Attributes)
 	submitToken := strings.TrimSpace(params.SubmitToken)
 
 	return db.RetryOnDatabaseLockedValue(ctx, "record queued job", func() (int64, error) {
@@ -654,8 +665,8 @@ func requireMatchingPayloads(tx *sql.Tx, jobID int64, submitted []db.JobPayload)
 	return nil
 }
 
-func mergeJobMetadata(meta *db.JobMetadata, disk *db.JobDiskMetadata, bestEffortInputs []string) *db.JobMetadata {
-	if meta == nil && disk == nil && len(bestEffortInputs) == 0 {
+func mergeJobMetadata(meta *db.JobMetadata, disk *db.JobDiskMetadata, bestEffortInputs []string, attributes map[string]string) *db.JobMetadata {
+	if meta == nil && disk == nil && len(bestEffortInputs) == 0 && len(attributes) == 0 {
 		return nil
 	}
 	if meta == nil {
@@ -666,6 +677,9 @@ func mergeJobMetadata(meta *db.JobMetadata, disk *db.JobDiskMetadata, bestEffort
 	}
 	if len(bestEffortInputs) > 0 {
 		meta.BestEffortInputs = append([]string(nil), bestEffortInputs...)
+	}
+	if len(attributes) > 0 {
+		meta.Attributes = db.CloneJobAttributes(attributes)
 	}
 	return meta
 }

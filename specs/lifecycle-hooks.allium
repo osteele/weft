@@ -20,6 +20,9 @@ entity JobLifecycleEvent {
     project: String
     project_root: String
     submitter_session: String
+    -- The job's opaque client attributes, populated at delivery time from the
+    -- job's stored metadata. Weft attaches no behaviour to any key.
+    attributes: Map<String, String>
 }
 
 entity LifecycleHook {

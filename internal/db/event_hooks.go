@@ -25,6 +25,11 @@ type JobLifecycleEvent struct {
 	Project          string `json:"project"`
 	ProjectRoot      string `json:"project_root"`
 	SubmitterSession string `json:"submitter_session"`
+	// Attributes carries the job's opaque client key/value metadata,
+	// populated at delivery time from the job's stored metadata (it is not a
+	// column of job_lifecycle_events). Additive field: schema_version stays
+	// weft-job-event/v1. Weft never attaches behaviour to any key.
+	Attributes map[string]string `json:"attributes,omitempty"`
 }
 
 // EnsureJobTerminalEvent backfills the trigger-owned event when a legacy
@@ -188,12 +193,46 @@ func ClaimLifecycleHookDeliveries(database *sql.DB, hookID string, materializeJo
 			return nil, fmt.Errorf("load lifecycle delivery %s/%s: %w", eventID, hookID, err)
 		}
 		delivery.Event.JobID = fmt.Sprintf("wj%d", delivery.Event.JobNumericID)
+		// Attributes are delivered from the job's stored metadata, not from
+		// an event column: the event row keeps its original schema, and every
+		// delivery of the same event reflects the job's submission-time
+		// attributes.
+		if err := attachJobAttributesToLifecycleEvent(tx, delivery.Event.JobNumericID, &delivery.Event); err != nil {
+			return nil, fmt.Errorf("load job attributes for lifecycle delivery %s/%s: %w", eventID, hookID, err)
+		}
 		claimed = append(claimed, delivery)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit lifecycle hook claims: %w", err)
 	}
 	return claimed, nil
+}
+
+// attachJobAttributesToLifecycleEvent loads the job's stored metadata and
+// copies its opaque client attributes onto the event delivered to hooks. The
+// lookup mirrors the job_status view's metadata projection
+// (COALESCE(latest_attempt.job_metadata, jobs.job_metadata)); attributes are
+// carried across attempts, so any attempt's copy is the submission's copy.
+func attachJobAttributesToLifecycleEvent(tx *sql.Tx, jobID int64, event *JobLifecycleEvent) error {
+	var raw sql.NullString
+	err := tx.QueryRow(
+		`SELECT COALESCE(
+			(SELECT job_metadata FROM job_attempts WHERE job_id = ? ORDER BY attempt_number DESC LIMIT 1),
+			j.job_metadata)
+		 FROM jobs j WHERE j.id = ?`,
+		jobID, jobID,
+	).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	meta := decodeJobMetadata(raw)
+	if meta != nil {
+		event.Attributes = CloneJobAttributes(meta.Attributes)
+	}
+	return nil
 }
 
 // FinishLifecycleHookDelivery records an acknowledgement from the worker that

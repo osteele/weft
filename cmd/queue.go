@@ -220,6 +220,7 @@ var (
 	queueDiskMaxGB      int
 	queueRuntimeDiskGB  int
 	queueTags           []string
+	queueAttrs          []string
 	queueAfter          int64
 	queueAfterRaw       string
 	queueAfterAny       int64
@@ -332,6 +333,7 @@ func init() {
 	queueAddCmd.Flags().IntVar(&queueRuntimeDiskGB, "runtime-disk", 0, "Extra rental scratch/cache disk headroom in GB")
 	queueAddCmd.Flags().IntVar(&queueDiskMaxGB, "disk-max", 0, "Cap the estimated rental disk at this many GB (may lower the request below the estimate)")
 	queueAddCmd.Flags().StringSliceVar(&queueTags, "tag", nil, "Tag to attach to the job (can be repeated). Reserved tags: 'exclusive' runs alone; 'benchmark-isolation' waits for system-wide idle; 'rental' skips local placement; 'inventory' blocks rental placement; 'interruptible' allows interruptible cloud placement ('preemptible' is accepted as a synonym)")
+	queueAddCmd.Flags().StringArrayVar(&queueAttrs, "attr", nil, "Opaque client attribute KEY=VALUE recorded on the job and never read by weft (repeatable, at most 32; keys match ^[a-z][a-z0-9_.-]{0,63}$, values are 1-256 bytes of UTF-8 without control characters)")
 	queueAddCmd.Flags().StringVar(&queueAfterRaw, "after", "", "Start job after another job succeeds (job ID)")
 	queueAddCmd.Flags().StringVar(&queueAfterRaw, "depends-on", "", "Alias for --after; start job after another job succeeds (job ID)")
 	queueAddCmd.Flags().StringVar(&queueAfterAnyRaw, "after-any", "", "Start job after another job completes, success or failure (job ID)")
@@ -428,6 +430,10 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 	}
 	if queueWait && queueDraft {
 		return fmt.Errorf("--wait cannot be combined with --draft")
+	}
+	queueAttributes, err := db.ParseJobAttributeMap(queueAttrs)
+	if err != nil {
+		return usageError{err: err}
 	}
 	diskMeta := buildDiskMetadata(queueDiskGB, queueDiskMaxGB, queueRuntimeDiskGB)
 	cliOverrides := &db.CLIResourceOverrides{}
@@ -567,8 +573,8 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 				return fmt.Errorf("record draft output dirs: %w", err)
 			}
 		}
-		if len(cloudAfter) > 0 || diskMeta != nil || sourceMeta != nil {
-			meta := &db.JobMetadata{Disk: diskMeta, Source: sourceMeta}
+		if len(cloudAfter) > 0 || diskMeta != nil || sourceMeta != nil || len(queueAttributes) > 0 {
+			meta := &db.JobMetadata{Disk: diskMeta, Source: sourceMeta, Attributes: queueAttributes}
 			if len(cloudAfter) > 0 {
 				meta.Dependencies = &db.JobDependencyMetadata{
 					CloudAfter: append([]db.JobDependencyRef(nil), cloudAfter...),
@@ -627,6 +633,7 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 		CloudAfter:   cloudAfter,
 		Disk:         diskMeta,
 		Source:       sourceMeta,
+		Attributes:   queueAttributes,
 		CLIOverrides: cliOverrides,
 	})
 	if err != nil {

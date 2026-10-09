@@ -794,6 +794,7 @@ func cloneJobMetadata(source *db.JobMetadata) *db.JobMetadata {
 		reconciliation := *source.Reconciliation
 		clone.Reconciliation = &reconciliation
 	}
+	clone.Attributes = db.CloneJobAttributes(source.Attributes)
 	return &clone
 }
 
@@ -895,6 +896,9 @@ func persistentAttemptMetadata(meta *db.JobMetadata) *db.JobMetadata {
 		source.Execution = nil
 		out.Source = &source
 	}
+	// Attributes are submission facts, like the constraints above: a retry is
+	// the same client submission, so its attributes survive unchanged.
+	out.Attributes = db.CloneJobAttributes(meta.Attributes)
 	out.WallTimeSeconds = meta.WallTimeSeconds
 	if meta.GPUIdleTimeoutSeconds != nil {
 		v := *meta.GPUIdleTimeoutSeconds
@@ -911,7 +915,7 @@ func persistentOrNonEmptyJobMetadata(meta *db.JobMetadata) *db.JobMetadata {
 	if meta == nil {
 		return nil
 	}
-	if meta.CPU == nil && meta.Resource == nil && meta.Telemetry == nil && meta.Dependencies == nil && meta.Disk == nil && meta.Source == nil && meta.Agent == nil && meta.Reconciliation == nil && meta.SubmissionNonce == "" && len(meta.BestEffortInputs) == 0 && meta.WallTimeSeconds == 0 && meta.GPUIdleTimeoutSeconds == nil && meta.StdoutSilenceTimeoutSeconds == nil {
+	if meta.CPU == nil && meta.Resource == nil && meta.Telemetry == nil && meta.Dependencies == nil && meta.Disk == nil && meta.Source == nil && meta.Agent == nil && meta.Reconciliation == nil && meta.SubmissionNonce == "" && len(meta.BestEffortInputs) == 0 && len(meta.Attributes) == 0 && meta.WallTimeSeconds == 0 && meta.GPUIdleTimeoutSeconds == nil && meta.StdoutSilenceTimeoutSeconds == nil {
 		return nil
 	}
 	return meta

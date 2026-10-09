@@ -747,7 +747,19 @@ func carryForwardPersistentMetadata(execer dbExecer, jobID, newAttemptID int64) 
 	}
 	meta.Agent = clonePersistentJobAgent(agent)
 
-	if meta.Dependencies == nil && meta.Source == nil && meta.Agent == nil {
+	// Attributes are opaque client metadata recorded at submission; like the
+	// declared constraints above, an attribute absent from the new attempt is
+	// not surfaced anywhere, so they are carried forward unchanged.
+	attributes := (map[string]string)(nil)
+	if previous != nil {
+		attributes = previous.Attributes
+	}
+	if len(attributes) == 0 && submission != nil {
+		attributes = submission.Attributes
+	}
+	meta.Attributes = CloneJobAttributes(attributes)
+
+	if meta.Dependencies == nil && meta.Source == nil && meta.Agent == nil && meta.Attributes == nil {
 		return nil
 	}
 

@@ -152,6 +152,8 @@ var (
 	runOutputs                  []string
 	runProduces                 []string
 	runNeeds                    []string
+	runAttrs                    []string
+	runAttributes               map[string]string
 	runDryRun                   bool
 	runNoSync                   bool
 	runIfOnline                 bool
@@ -483,6 +485,7 @@ type draftRunParams struct {
 	Needs                       []string
 	Disk                        *db.JobDiskMetadata
 	Source                      *db.JobSourceMetadata
+	Attributes                  map[string]string
 	WallTimeSeconds             int
 	GPUIdleTimeoutSeconds       *int
 	StdoutSilenceTimeoutSeconds *int
@@ -515,6 +518,7 @@ func recordDraftRunJob(cmd *cobra.Command, database *sql.DB, params draftRunPara
 		Produces:         params.Produces,
 		Needs:            params.Needs,
 		Disk:             params.Disk,
+		Attributes:       params.Attributes,
 		Metadata:         metadata,
 		CLIOverrides:     params.CLIOverrides,
 		MaxComputeCap:    params.MaxComputeCap,
@@ -606,6 +610,7 @@ func init() {
 	runCmd.Flags().StringSliceVar(&runProduces, "produces", nil, "Artifact path this job produces (repeatable, e.g., output/model.pt or output/model.pt:100)")
 	runCmd.Flags().StringSliceVar(&runNeeds, "needs", nil, "Artifact path:version this job needs (repeatable, e.g., output/model.pt:100)")
 	runCmd.Flags().StringArrayVar(&runPayloads, "payload", nil, "Immutable input artifact NAME=PATH (repeatable)")
+	runCmd.Flags().StringArrayVar(&runAttrs, "attr", nil, "Opaque client attribute KEY=VALUE recorded on the job and never read by weft (repeatable, at most 32; keys match ^[a-z][a-z0-9_.-]{0,63}$, values are 1-256 bytes of UTF-8 without control characters)")
 	runCmd.Flags().BoolVar(&runDryRun, "dry-run", false, "Show placement scores without submitting the job")
 	runCmd.Flags().BoolVar(&runNoSync, "no-sync", false, "Record the job without pushing it to its host now; the daemon dispatches it on its next pass (the source snapshot is still pinned)")
 	runCmd.Flags().BoolVar(&runIfOnline, "if-online", false, "Submit immediately to an online inventory host, or create no job")
@@ -679,6 +684,11 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if err := parseRunJobIDFlags(); err != nil {
 		return err
 	}
+	attributes, err := db.ParseJobAttributeMap(runAttrs)
+	if err != nil {
+		return usageError{err: err}
+	}
+	runAttributes = attributes
 	edgeSubmit := activeEdgeSubmit != nil
 	if edgeSubmit {
 		switch {
@@ -865,6 +875,11 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 		if len(runNeeds) == 0 {
 			runNeeds = append([]string(nil), fromJob.Needs...)
+		}
+		if len(runAttrs) == 0 && fromJob.Metadata != nil {
+			// --from copies submission settings; opaque client attributes
+			// travel with them unless this submission declares its own.
+			runAttributes = db.CloneJobAttributes(fromJob.Metadata.Attributes)
 		}
 		if len(runCapabilities) == 0 && runAgent == "" && fromJob.Metadata != nil && fromJob.Metadata.Agent != nil {
 			runCapabilities = append([]string(nil), fromJob.Metadata.Agent.RequiredCapabilities...)
@@ -1618,6 +1633,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			Produces:         runProduces,
 			Needs:            resolvedNeeds,
 			Disk:             diskMeta,
+			Attributes:       runAttributes,
 			Metadata: &db.JobMetadata{
 				Source:                      sourceMeta,
 				Agent:                       agentMetadata,
@@ -2041,6 +2057,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			Needs:                       resolvedNeeds,
 			Disk:                        diskMeta,
 			Source:                      sourceMeta,
+			Attributes:                  runAttributes,
 			WallTimeSeconds:             effectiveWallTimeSeconds,
 			GPUIdleTimeoutSeconds:       effectiveGPUIdleTimeoutSeconds,
 			StdoutSilenceTimeoutSeconds: effectiveStdoutSilenceTimeoutSeconds,
@@ -2161,6 +2178,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			GPUMemStrict:                true, // GPUMemGB is already resolved above; avoid re-applying headroom.
 			Disk:                        diskMeta,
 			Source:                      sourceMeta,
+			Attributes:                  runAttributes,
 			WallTimeSeconds:             effectiveWallTimeSeconds,
 			GPUIdleTimeoutSeconds:       effectiveGPUIdleTimeoutSeconds,
 			StdoutSilenceTimeoutSeconds: effectiveStdoutSilenceTimeoutSeconds,

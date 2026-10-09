@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Opaque client job attributes**: `weft run --attr KEY=VALUE` and
+  `weft queue add --attr KEY=VALUE` (repeatable, at most 32; keys
+  `^[a-z][a-z0-9_.-]{0,63}$`, values 1–256 bytes of UTF-8 without control
+  characters) record structured facts about each job — submitting library,
+  review procedure, subject, model — on the job itself, so programs that
+  submit weft jobs on someone's behalf no longer smuggle them through
+  `project`, `submitter_session`, tags, or free text. The daemon submission
+  path accepts the same values. Attributes survive retry, restart, requeue,
+  and move; they have no edit path. `weft job list --format json` and
+  `weft job inspect --json` expose them, the daemon activity view and
+  lifecycle hook events carry them, and `weft job list --attr KEY=VALUE`
+  (also on `weft project jobs`) filters on exact matches. Weft stores,
+  filters, and displays attributes and never attaches behaviour to any key:
+  placement, admission, the runner, remediation, and every scheduler path
+  ignore them.
+
 - **`weft job fence --idempotency-key`**: Atomically returns the existing keyed
   job or permanently fences the key against future direct and edge submissions.
   `weft job lookup` reports whether an absent key is fenced. Both commands

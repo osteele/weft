@@ -72,3 +72,15 @@ achieve Q, accepting D.*
   the watchdogs independent of autopilot pass length and of the pre-pass
   cadence, accepting a reconcile that runs concurrently with autopilot passes
   in the same process.
+
+- **2026-10-10** — In the context of job attributes (`--attr KEY=VALUE`), which
+  submitting libraries such as agent-review and agent-offload use to say who
+  submitted a job and what it is, facing the temptation to special-case a
+  well-known key (for example placing or admitting by `client`), we decided
+  that weft stores, filters, and displays attributes but attaches no behaviour
+  to any key, extending to job metadata the opacity
+  [0022](0022-attach-capability-behaviour-to-the-namespace-prefix.md) set for
+  capability names, and neglected key-specific semantics for the common
+  clients, so that a new client or key never needs a weft change and weft
+  holds no fact about any client, accepting that a client wanting weft to act
+  on its jobs must use tags, capabilities, or flags that weft does define.

@@ -128,6 +128,7 @@ type queueJobOptions struct {
 	CloudNeeds                  []string
 	Disk                        *db.JobDiskMetadata
 	Source                      *db.JobSourceMetadata
+	Attributes                  map[string]string
 	WallTimeSeconds             int
 	GPUIdleTimeoutSeconds       *int
 	StdoutSilenceTimeoutSeconds *int
@@ -331,6 +332,7 @@ func queueJob(database *sql.DB, opts queueJobOptions) (*queueJobResult, error) {
 		Produces:         opts.Produces,
 		Needs:            opts.Needs,
 		Payloads:         opts.Payloads,
+		Attributes:       opts.Attributes,
 		Metadata:         buildJobExecutorMetadata(opts.CloudAfter, opts.CloudNeeds, opts.Source, opts.WallTimeSeconds, opts.GPUIdleTimeoutSeconds, opts.StdoutSilenceTimeoutSeconds),
 		Disk:             opts.Disk,
 		CLIOverrides:     cliOverrides,

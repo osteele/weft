@@ -1509,6 +1509,8 @@ func resetRunGlobals(t *testing.T) {
 	runOutputs = nil
 	runProduces = nil
 	runNeeds = nil
+	runAttrs = nil
+	runAttributes = nil
 	runDryRun = false
 	runNoSync = false
 	runHFToken = false

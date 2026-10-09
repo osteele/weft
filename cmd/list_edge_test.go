@@ -238,3 +238,45 @@ func TestJobListEdgeFreshEmpty(t *testing.T) {
 		t.Fatalf("no provenance line in %q", stdout)
 	}
 }
+
+// TestJobListEdgeNarrowsByAttribute: --attr runs on the edge against the
+// published rows rather than being ignored and returning every job.
+func TestJobListEdgeNarrowsByAttribute(t *testing.T) {
+	database := db.SetupTestDB(t)
+	seedListFixture(t, database)
+	jobs, err := db.ListJobs(database, "", "", 0, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagged := jobs[0]
+	if err := db.SetJobMetadata(database, tagged.ID, &db.JobMetadata{
+		Attributes: map[string]string{"client": "agent-review"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	em := edgeTestRuntime(t, edgeViewDeps{DB: database})
+
+	savedAttrs := listAttrs
+	t.Cleanup(func() { listAttrs = savedAttrs })
+	setListFlags(t, func() {
+		listFormat = "json"
+		listAttrs = []string{"client=agent-review"}
+	})
+	stdout, _, err := captureEdgeCmd(t, "list", func(cmd *cobra.Command) error {
+		return runListEdge(cmd, nil, em)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatal(err)
+	}
+	rows := doc["jobs"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("edge --attr returned %d jobs, want only the attributed one: %v", len(rows), rows)
+	}
+	if got := rows[0].(map[string]any)["attributes"].(map[string]any)["client"]; got != "agent-review" {
+		t.Fatalf("edge --attr returned the wrong job: %v", rows[0])
+	}
+}

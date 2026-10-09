@@ -815,6 +815,7 @@ func restoreListFlags(t *testing.T) {
 	origAll := listAll
 	origTags := listTags
 	origExcludeTags := listExcludeTags
+	origAttrs := listAttrs
 	origProject := listProject
 	origProcessed := listProcessed
 	origUnprocessed := listUnprocessed
@@ -845,6 +846,7 @@ func restoreListFlags(t *testing.T) {
 		listAll = origAll
 		listTags = origTags
 		listExcludeTags = origExcludeTags
+		listAttrs = origAttrs
 		listProject = origProject
 		listProcessed = origProcessed
 		listUnprocessed = origUnprocessed
@@ -875,6 +877,7 @@ func restoreListFlags(t *testing.T) {
 	listAll = false
 	listTags = nil
 	listExcludeTags = nil
+	listAttrs = nil
 	listProject = ""
 	listProcessed = false
 	listUnprocessed = false

@@ -72,6 +72,7 @@ type normalizedJobRecord struct {
 	Priority             int                         `json:"priority,omitempty"`
 	Env                  []string                    `json:"env,omitempty"`
 	Tags                 []string                    `json:"tags,omitempty"`
+	Attributes           map[string]string           `json:"attributes,omitempty"`
 	Inputs               []string                    `json:"inputs,omitempty"`
 	ObservedInputs       []string                    `json:"observed_inputs,omitempty"`
 	Outputs              []string                    `json:"outputs,omitempty"`
@@ -200,6 +201,14 @@ func loadNormalizedJobRecord(database *sql.DB, jobID int64) (*normalizedJobRecor
 	return rec, nil
 }
 
+// jobAttributeMap returns the job's stored opaque client attributes, or nil.
+func jobAttributeMap(job *db.Job) map[string]string {
+	if job == nil || job.Metadata == nil {
+		return nil
+	}
+	return job.Metadata.Attributes
+}
+
 func normalizeJobRecord(job *db.Job, attempts []db.JobAttempt) *normalizedJobRecord {
 	rec := &normalizedJobRecord{
 		ID:                   ids.FormatJobID(job.ID),
@@ -224,6 +233,7 @@ func normalizeJobRecord(job *db.Job, attempts []db.JobAttempt) *normalizedJobRec
 		Priority:             job.Priority,
 		Env:                  redactEnvVars(job.EnvVars),
 		Tags:                 sortedCopy(job.Tags),
+		Attributes:           db.CloneJobAttributes(jobAttributeMap(job)),
 		Inputs:               sortedCopy(job.Inputs),
 		ObservedInputs:       sortedCopy(job.ObservedInputs),
 		Outputs:              sortedCopy(job.Outputs),

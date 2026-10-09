@@ -129,7 +129,8 @@ func filterJobListEdge(jobs []*db.Job, published jobListJSONSelection) ([]*db.Jo
 
 	narrowed := statusFilter != "" || processedFilter != "" || failedOnly ||
 		listHost != "" || len(listTags) > 0 || len(listExcludeTags) > 0 ||
-		listProject != "" || listMine || wantRental || wantInventory || listActive
+		listProject != "" || listMine || wantRental || wantInventory || listActive ||
+		len(listAttrs) > 0
 	if !narrowed && listLimit == defaultListLimit {
 		return jobs, published, nil
 	}
@@ -144,6 +145,12 @@ func filterJobListEdge(jobs []*db.Job, published jobListJSONSelection) ([]*db.Jo
 	filtered = filterJobsByPlacementScope(filtered, wantRental, wantInventory)
 	if listActive {
 		filtered = filterActiveJobs(filtered)
+	}
+	// Published rows carry each job's metadata, so the attribute filter is a
+	// pure function of them like the filters above.
+	filtered, err = filterJobsByListAttributes(filtered)
+	if err != nil {
+		return nil, published, err
 	}
 
 	constraints := make([]jobListJSONConstraint, 0, 2)

@@ -155,6 +155,17 @@ fallback authority independently of the receipt's admission state.
   detecting one from the configured submitter-session environment variables.
   Integration processes use this to distinguish their child jobs from jobs
   submitted by the interactive session they inherited.
+- `--attr KEY=VALUE`: Record an opaque client attribute on the job (repeatable,
+  at most 32 per job). Keys match `^[a-z][a-z0-9_.-]{0,63}$`; values are 1–256
+  bytes of UTF-8 with no control characters. A duplicate key, a missing `=`,
+  or any limit violation is a usage error naming the offending `--attr`
+  argument, and no job is created. Attributes are stored on the job, shown by
+  `weft job list --format json` and `weft job inspect --json`, filterable with
+  `weft job list --attr KEY=VALUE`, and carried on lifecycle hook events. They
+  survive retry, restart, requeue, and move. **Weft attaches no behaviour to
+  any attribute key**: attributes never influence placement, admission, the
+  runner, remediation, or any scheduler decision. A `--from` copy inherits the
+  source job's attributes unless the new submission passes its own `--attr`.
 - `-e, --env VAR=value`: Set environment variable (can be repeated)
 - `--tag TAG`: Tag to attach to the job (can be repeated). Most tags are user-defined; reserved scheduler tags such as `rental`, `inventory`, `benchmark-isolation`, `exclusive`, `interruptible`, and `cpu-intensive` are described in the [Placement guide](../guides/placement.md#reserved-tags).
 - `--draft`: Record the job locally in draft status (never contacts the host until you later promote it)
@@ -1211,6 +1222,12 @@ weft jobs list [flags]      # Alias
 - `--host HOST`: Filter by host (replaces old `check <host>` command)
 - `--search QUERY`: Search by description or command
 - `--tag TAG`: Filter by tag (can be repeated)
+- `--attr KEY=VALUE`: Filter by client attribute (exact string equality;
+  repeatable, all pairs must match). The key/value limits are the
+  `weft run --attr` limits. Attributes are opaque client metadata recorded at
+  submission (`weft run --attr`, `weft queue add --attr`, or the daemon
+  submission path); weft stores, filters, and displays them and attaches no
+  behaviour to any key. `weft project jobs` accepts the same flag.
 - `--limit N`: Limit results (default: 50; `0` for no limit). Results are
   ordered newest first, so the most recently submitted jobs are the ones
   kept when the limit applies. When it drops rows, the count is reported on
@@ -1266,6 +1283,11 @@ been established. It does not infer a path from `project` or `dir` labels.
 For a complete cached running-job projection use `--running --all --all-hosts
 --limit 0 --no-sync` with those format and column flags.
 
+The default JSON columns also include `attributes`: a JSON object holding the
+job's opaque client attributes, `{}` when it has none. It is an additive
+column — the envelope version and every other column are unchanged — and is
+not part of the default text table.
+
 **Examples:**
 ```bash
 weft job list                          # Recent jobs
@@ -1277,6 +1299,9 @@ weft job list --unprocessed            # Jobs missing the processed tag
 weft job list --rental                 # Rental-tagged or rental-assigned jobs
 weft job list --inventory              # Inventory-only or inventory-assigned jobs
 weft job list --tag exp-012            # Jobs with a tag
+weft job list --attr submitter=agent-review   # Jobs carrying a client attribute
+weft job list --attr submitter=agent-review --attr subject=weft/11229  # All pairs must match
+weft job list --format json            # JSON envelope; rows include an attributes object
 weft job list --status unprocessed     # Jobs missing the processed tag
 weft job list --search training        # Search jobs
 weft job list --plain | grep failed    # One-shot output for shell pipelines
@@ -2441,6 +2466,12 @@ weft queue add [flags] <host> <command...>
 - `-C, --directory DIR`: Working directory (default: current directory path)
 - `-d, --description TEXT`: Description of the job
 - `-e, --env VAR=value`: Set environment variable (can be repeated)
+- `--attr KEY=VALUE`: Record an opaque client attribute on the job (repeatable,
+  at most 32). Keys match `^[a-z][a-z0-9_.-]{0,63}$`; values are 1–256 bytes of
+  UTF-8 with no control characters. A duplicate key, a missing `=`, or any
+  limit violation is a usage error naming the offending `--attr` argument, and
+  no job is created. As with `weft run --attr`, weft stores, filters, and
+  displays attributes and attaches no behaviour to any key.
 - `--draft`: Save a draft queue entry locally without touching the remote queue file
 - `--after, --depends-on ID`: Start job after another job succeeds
 - `--after-any ID`: Start job after another job completes (success or failure)

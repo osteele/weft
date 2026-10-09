@@ -77,6 +77,11 @@ entity Job {
 	                                   -- logical-job-scoped, never attempt-selected
     tags: Set<Tag>
     env_vars: List<String>
+    -- Opaque client key/value metadata (`weft run --attr KEY=VALUE`). Set at
+    -- submission only; preserved across retry/requeue and describe rebuilds;
+    -- never read by any weft rule. Weft stores, filters, and displays
+    -- attributes and attaches no behaviour to any key.
+    attributes: Map<String, String>
     dep_spec: String?           -- host-local dependency on another job (e.g. "42" or "42:any")
     wall_time_seconds: Integer  -- optional whole-attempt budget; zero disables
     -- Launch-time derived manifest fields (not persisted on the job row):

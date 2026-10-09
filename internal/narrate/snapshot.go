@@ -38,17 +38,21 @@ type JobView struct {
 	// ProjectDisplayName is the project's short display name from the user
 	// config or the project's .weft.toml; omitted when it has none. Display
 	// only: consumers fall back to Project and filter and act on Project.
-	ProjectDisplayName string                 `json:"project_display_name,omitempty"`
-	SubmitterSession   string                 `json:"submitter_session,omitempty"`
-	Description        string                 `json:"description,omitempty"`
-	Command            string                 `json:"command,omitempty"`      // compatibility summary, capped at 200 bytes
-	CommandFull        string                 `json:"command_full,omitempty"` // complete effective command
-	ExitCode           *int                   `json:"exit_code,omitempty"`
-	StartTime          int64                  `json:"start_time,omitempty"` // authoritative execution-start time
-	EndTime            *int64                 `json:"end_time,omitempty"`
-	StateSince         int64                  `json:"state_since,omitempty"`
-	LaunchID           *int64                 `json:"instance_id,omitempty"`
-	Tags               []string               `json:"tags,omitempty"`
+	ProjectDisplayName string   `json:"project_display_name,omitempty"`
+	SubmitterSession   string   `json:"submitter_session,omitempty"`
+	Description        string   `json:"description,omitempty"`
+	Command            string   `json:"command,omitempty"`      // compatibility summary, capped at 200 bytes
+	CommandFull        string   `json:"command_full,omitempty"` // complete effective command
+	ExitCode           *int     `json:"exit_code,omitempty"`
+	StartTime          int64    `json:"start_time,omitempty"` // authoritative execution-start time
+	EndTime            *int64   `json:"end_time,omitempty"`
+	StateSince         int64    `json:"state_since,omitempty"`
+	LaunchID           *int64   `json:"instance_id,omitempty"`
+	Tags               []string `json:"tags,omitempty"`
+	// Attributes is the job's opaque client key/value metadata (set at
+	// submission via --attr). Display only: weft never attaches behaviour to
+	// any attribute key.
+	Attributes         map[string]string      `json:"attributes,omitempty"`
 	GPU                string                 `json:"gpu,omitempty"`
 	GPUClass           string                 `json:"gpu_class,omitempty"`
 	GPUMemGB           *int                   `json:"gpu_mem_gb,omitempty"`
@@ -225,6 +229,7 @@ func jobToView(database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiv
 		StateSince:         jobStateSince(j, bucket, placementStatus.DisplayAt),
 		LaunchID:           j.LaunchID,
 		Tags:               append([]string(nil), j.Tags...),
+		Attributes:         db.CloneJobAttributes(jobAttributeMap(j)),
 		GPU:                jobGPUDisplay(j),
 		GPUClass:           j.GPUClass,
 		GPUMemGB:           cloneIntPtr(j.GPUMemGB),
@@ -273,6 +278,14 @@ func newDisplayNamer(database *sql.DB, jobs []*db.Job) *projectname.Namer {
 		userNames = cfg.ProjectShortNames
 	}
 	return projectname.NewNamer(userNames, config.ProjectShortName)
+}
+
+// jobAttributeMap returns the job's stored opaque client attributes, or nil.
+func jobAttributeMap(j *db.Job) map[string]string {
+	if j == nil || j.Metadata == nil {
+		return nil
+	}
+	return j.Metadata.Attributes
 }
 
 func jobGPUDisplay(j *db.Job) string {

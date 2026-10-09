@@ -28,6 +28,13 @@ type JobMetadata struct {
 	// agent picks by host cost tier; a non-nil zero disables that watchdog.
 	GPUIdleTimeoutSeconds       *int `json:"gpu_idle_timeout_seconds,omitempty"`
 	StdoutSilenceTimeoutSeconds *int `json:"stdout_silence_timeout_seconds,omitempty"`
+	// Attributes is opaque client key/value metadata set at submission
+	// (`weft run --attr KEY=VALUE`, `weft queue add --attr KEY=VALUE`, or the
+	// daemon submission path). Weft stores, filters, and displays attributes
+	// and never reads them for behaviour: placement, admission, the runner,
+	// remediation, and every scheduler path ignore them. There is no edit
+	// path; the map is preserved across retry, restart, requeue, and move.
+	Attributes map[string]string `json:"attributes,omitempty"`
 }
 
 // JobReconciliationMetadata records durable evidence about an attempt whose

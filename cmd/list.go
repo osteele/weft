@@ -75,6 +75,7 @@ var (
 	listAll         bool
 	listTags        []string
 	listExcludeTags []string
+	listAttrs       []string
 	listProject     string
 	listProcessed   bool
 	listUnprocessed bool
@@ -125,7 +126,8 @@ func addListQueryFlags(cmd *cobra.Command) {
 	cmd.Flags().BoolVarP(&listAll, "all", "a", false, "Include jobs older than 7 days")
 	cmd.Flags().StringVar(&listFormat, "format", "table", `Output format: "table", "json", "tsv" (alias: "tab")`)
 	cmd.Flags().BoolVar(&listNoTruncate, "no-truncate", false, "Disable column truncation in table mode")
-	cmd.Flags().StringSliceVar(&listColumns, "columns", nil, "Columns to display (comma-separated: id, host, status, started, project, project_root, dir, description, command, exit_code, duration, tags, gpu, submitter_session, kill_actor, kill_reason, killed_at)")
+	cmd.Flags().StringSliceVar(&listColumns, "columns", nil, "Columns to display (comma-separated: id, host, status, started, project, project_root, dir, description, command, exit_code, duration, tags, attributes, gpu, submitter_session, kill_actor, kill_reason, killed_at)")
+	cmd.Flags().StringArrayVar(&listAttrs, "attr", nil, "Filter by client attribute KEY=VALUE (exact match, repeatable; all must match)")
 }
 
 // addListFlags registers all list-related flags on a command.
@@ -607,7 +609,7 @@ func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
 	// Handle search
 	if listSearch != "" {
 		searchLimit := listLimit
-		if listNewestFirst || len(listTags) > 0 || processedFilter != "" || failedOnly || len(listExcludeTags) > 0 || len(hostFilterHosts) > 0 || listProject != "" || listMine || wantRental || wantInventory || listSince != "" || listActive {
+		if listNewestFirst || len(listTags) > 0 || processedFilter != "" || failedOnly || len(listExcludeTags) > 0 || len(hostFilterHosts) > 0 || listProject != "" || listMine || wantRental || wantInventory || listSince != "" || listActive || len(listAttrs) > 0 {
 			searchLimit = 0
 		}
 		jobs, err := db.SearchJobs(database, listSearch, searchLimit)
@@ -766,7 +768,26 @@ func applyPostListFilters(jobs []*db.Job) ([]*db.Job, error) {
 	if listActive {
 		jobs = filterActiveJobs(jobs)
 	}
+	jobs, err = filterJobsByListAttributes(jobs)
+	if err != nil {
+		return nil, err
+	}
 	return jobs, nil
+}
+
+// filterJobsByListAttributes applies the repeatable --attr KEY=VALUE filter:
+// a job matches when every filter pair equals its stored attributes exactly.
+// Metadata is decoded in Go after the SQL query; there is no reasonable SQL
+// expression for JSON-map equality.
+func filterJobsByListAttributes(jobs []*db.Job) ([]*db.Job, error) {
+	if len(listAttrs) == 0 {
+		return jobs, nil
+	}
+	filter, err := db.ParseJobAttributeMap(listAttrs)
+	if err != nil {
+		return nil, usageError{err: err}
+	}
+	return db.FilterJobsByAttributes(jobs, filter), nil
 }
 
 func filterJobsSince(jobs []*db.Job, cutoff time.Time) []*db.Job {
