@@ -1203,6 +1203,41 @@ func TestSyncArtifactsForPinnedJob_DoesNotReplaceFailedCloudPayload(t *testing.T
 	}
 }
 
+func TestSyncArtifactsForJobDoesNotReplaceUnknownCustody(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", "/project", "echo hi", "retained artifact")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobOutputDirs(database, jobID, []string{"output"}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousLocal, previousOutputs := syncLocalJobArtifacts, syncJobOutputsFunc
+	t.Cleanup(func() {
+		syncLocalJobArtifacts, syncJobOutputsFunc = previousLocal, previousOutputs
+	})
+	syncLocalJobArtifacts = func(*sql.DB, *db.Job, time.Duration) (artifacts.SyncResult, error) {
+		return artifacts.SyncResult{}, fmt.Errorf("%w: incomplete snapshot", artifacts.ErrCustodyUnavailable)
+	}
+	syncJobOutputsFunc = func(*sql.DB, *db.Job) (artifacts.SyncResult, error) {
+		t.Fatal("unknown custody must not serve mutable working-directory outputs")
+		return artifacts.SyncResult{}, nil
+	}
+	if err := syncArtifactsForJob(database, job, nil, time.Second); !errors.Is(err, artifacts.ErrCustodyUnavailable) {
+		t.Fatalf("custody error = %v", err)
+	}
+	var out bytes.Buffer
+	command := &cobra.Command{}
+	command.SetOut(&out)
+	if err := runArtifactSync(command, []string{ids.FormatJobID(jobID)}); err == nil || !strings.Contains(err.Error(), artifacts.ErrCustodyUnavailable.Error()) {
+		t.Fatalf("explicit sync custody error = %v", err)
+	}
+}
+
 func TestSyncCloudJobArtifactsWithStore_ConventionOutputBackingAndLegacyFallback(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	tests := []struct {

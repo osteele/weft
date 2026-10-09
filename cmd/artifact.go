@@ -337,7 +337,7 @@ func runArtifactSync(cmd *cobra.Command, args []string) error {
 				errorsList = append(errorsList, fmt.Sprintf("job %s: convention-based output sync failed: %v", ids.FormatJobID(jobID), syncErr))
 				continue
 			}
-			if hasFilesystemOutputDeclarations(job) {
+			if !errors.Is(err, artifacts.ErrCustodyUnavailable) && hasFilesystemOutputDeclarations(job) {
 				if outResult, syncErr := syncJobOutputsFunc(database, job); syncErr == nil {
 					if outResult.Added > 0 {
 						fmt.Fprintf(cmd.OutOrStdout(), "Job %s: synced %d declared outputs%s\n", ids.FormatJobID(jobID), outResult.Added, syncDestinationNote(jobID, outResult.Added))
@@ -3344,7 +3344,7 @@ func syncArtifactsForJob(database *sql.DB, job *db.Job, r2Client *r2.Client, tim
 	_, err := syncLocalJobArtifacts(database, artifactJob, timeout)
 	if errors.Is(err, artifacts.ErrManifestMissing) {
 		_, err = syncJobOutputsFunc(database, job)
-	} else if err != nil && hasFilesystemOutputDeclarations(job) {
+	} else if err != nil && !errors.Is(err, artifacts.ErrCustodyUnavailable) && hasFilesystemOutputDeclarations(job) {
 		if result, outputErr := syncJobOutputsFunc(database, job); outputErr == nil && result.Added > 0 {
 			err = nil
 		}

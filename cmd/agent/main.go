@@ -30,6 +30,7 @@ subcommands:
   r2                    host-side R2 content helpers (content-info, put-content)
   heartbeat-sidecar     upload instance heartbeats to R2
   batch-status          print compact status for job ids
+  artifact-custody       resolve retained artifact sources for a job/run (JSON v1)
 `
 
 func main() {
@@ -81,6 +82,13 @@ func runAgentSubcommand(name string, rest []string) int {
 
 	case "heartbeat-sidecar":
 		runHeartbeatSidecar(rest)
+		return 0
+
+	case "artifact-custody":
+		if err := runArtifactCustody(rest, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "artifact-custody: %v\n", err)
+			return 1
+		}
 		return 0
 
 	case "batch-status":

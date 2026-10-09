@@ -222,10 +222,24 @@ list/get mismatch reports (wb11, wb16, wb20, wb40). The contract is
 
 When every rung misses, the error names each source checked.
 
-`weft artifact sync` (per job or sweep) fetches the host manifest over SSH
-and scp's each entry into the cache; if the manifest is missing it falls
-back to convention-output rsync; for launch jobs it downloads the R2
-manifest and files instead.
+`weft artifact sync` (per job or sweep) asks the host agent for the latest
+recorded run's retained custody before reading the job-level host manifest.
+The read-only `weft-agent artifact-custody JOB_ID RUN_ID` command returns a
+version-1 JSON response with the attempt identity, retained manifest, and
+logical-path-to-source-path mapping. The CLI copies those sources over SSH
+while preserving declaration names and paths in its cache.
+
+Custody lookup validates the exact attempt, ownership record, descriptor,
+and captured source coverage. Missing or damaged named custody, ambiguous
+ownership, and transfer failures are errors; they cannot trigger a fallback
+to mutable working-directory outputs. Confirmed absence of retained custody
+permits the ordinary host manifest and convention-output paths. Hosts need
+an agent supporting `artifact-custody`; an unsupported command reports an
+agent-update requirement.
+
+Retrieval neither retries publication nor restarts the runner. Retained
+results remain accessible after isolated source cleanup and while R2
+publication is pending. Launch jobs retrieve their R2 manifest and files.
 
 Cloud manifest sync attempts every declaration, even after one fails. It has
 no download size cap or timestamp filter: the manifest selects the run and

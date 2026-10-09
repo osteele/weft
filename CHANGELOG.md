@@ -79,6 +79,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Retained artifact retrieval (wb206)**: `artifact get`, `cat`, and `sync`
+  retrieve declared results from validated per-attempt host custody after
+  isolated source cleanup, including results awaiting R2 publication.
+  Unknown custody fails explicitly without falling back to reused source
+  directories. Retrieval leaves the queue runner and job execution untouched.
+
 - **Inventory runners no longer stall on their own acknowledgements**: The
   runner's R2 reads used `rclone cat`, which lists the object's parent prefix,
   and inventory-queue acks were never deleted. Once a host's ack prefix grew

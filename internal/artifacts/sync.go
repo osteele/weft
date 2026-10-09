@@ -47,7 +47,7 @@ func FetchManifest(host string, jobID int64, timeout time.Duration) (Manifest, e
 
 // SyncJob fetches artifacts from a remote host into the local store and DB.
 func SyncJob(database *sql.DB, job *db.Job, timeout time.Duration) (SyncResult, error) {
-	manifest, err := FetchManifest(job.Host, job.ID, timeout)
+	manifest, sources, err := fetchJobManifest(job, timeout)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -64,13 +64,17 @@ func SyncJob(database *sql.DB, job *db.Job, timeout time.Duration) (SyncResult, 
 			result.Skipped++
 			continue
 		}
-		remotePath := ResolveRemotePath(root, spec.Path)
+		remotePath := artifactSourcePath(root, spec, sources)
 		storedPath, size, sha, err := copyRemoteArtifact(job, spec, remotePath, localRoot, ssh.CopyFromWithRetry)
 		if err != nil {
+			if sources != nil {
+				err = fmt.Errorf("%w: %w", ErrCustodyUnavailable, err)
+			}
 			return result, err
 		}
 		if err := db.UpsertArtifact(database, db.Artifact{
 			JobID:      job.ID,
+			JobRunID:   job.LatestRunID,
 			Name:       spec.Name,
 			Path:       spec.Path,
 			StoredPath: storedPath,
@@ -86,7 +90,7 @@ func SyncJob(database *sql.DB, job *db.Job, timeout time.Duration) (SyncResult, 
 
 // SyncOutstandingJob fetches artifacts that are not already cached locally.
 func SyncOutstandingJob(database *sql.DB, job *db.Job, timeout time.Duration) (SyncResult, error) {
-	manifest, err := FetchManifest(job.Host, job.ID, timeout)
+	manifest, sources, err := fetchJobManifest(job, timeout)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -114,7 +118,7 @@ func SyncOutstandingJob(database *sql.DB, job *db.Job, timeout time.Duration) (S
 		}
 
 		if art, ok := existingByPath[spec.Path]; ok {
-			if art.StoredPath != "" {
+			if art.StoredPath != "" && (job.LatestRunID == nil || (art.JobRunID != nil && *art.JobRunID == *job.LatestRunID)) {
 				localPath := filepath.Join(localRoot, art.StoredPath)
 				if _, err := os.Stat(localPath); err == nil {
 					result.Skipped++
@@ -123,13 +127,17 @@ func SyncOutstandingJob(database *sql.DB, job *db.Job, timeout time.Duration) (S
 			}
 		}
 
-		remotePath := ResolveRemotePath(root, spec.Path)
+		remotePath := artifactSourcePath(root, spec, sources)
 		storedPath, size, sha, err := copyRemoteArtifact(job, spec, remotePath, localRoot, ssh.CopyFromWithRetry)
 		if err != nil {
+			if sources != nil {
+				err = fmt.Errorf("%w: %w", ErrCustodyUnavailable, err)
+			}
 			return result, err
 		}
 		if err := db.UpsertArtifact(database, db.Artifact{
 			JobID:      job.ID,
+			JobRunID:   job.LatestRunID,
 			Name:       spec.Name,
 			Path:       spec.Path,
 			StoredPath: storedPath,
