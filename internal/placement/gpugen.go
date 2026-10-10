@@ -318,6 +318,21 @@ func (c GPUConstraint) MatchesGPU(inventoryClass string) bool {
 	return false
 }
 
+// RequestsAppleOnly reports whether every GPU satisfying the constraint is
+// an Apple GPU: the "apple" family, an Apple generation ("m2", "m2+"), or an
+// Apple model.
+func (c GPUConstraint) RequestsAppleOnly() bool {
+	switch c.mode {
+	case constraintFamily:
+		return c.normalized == "apple"
+	case constraintExactGen, constraintMinGen:
+		return c.generation.isApple()
+	case constraintExactModel:
+		return generationOf(c.normalized).isApple()
+	}
+	return false
+}
+
 // IsFloatable returns true if the constraint does not pin to a specific GPU
 // model — i.e., it is a family constraint ("nvidia"), an exact generation
 // ("ampere"), or a minimum generation ("ampere+"). Floatable constraints

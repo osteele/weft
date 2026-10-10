@@ -105,6 +105,15 @@ type Constraints struct {
 	// MinDriverVersionDerived is provenance for the CUDACompatibilityChain
 	// contract in specs/campaign-lifecycle.allium, not an enforced axis.
 	MinDriverVersionDerived bool `enforce:"-"`
+	// CUDAFloorExplicit is provenance for the target-compatibility rule in
+	// target.go (cudaRuntimeCompatibilityAppliesToTarget), not an enforced
+	// axis. It records that the CUDA or driver floor came from
+	// --cuda-driver-min / min-driver (.weft.toml, script metadata, or CLI)
+	// rather than from dependency pins. On a target confirmed to have no
+	// CUDA-capable GPU, an explicit floor still binds a job requesting Apple
+	// GPUs, while an inferred one is waived; a job requesting no GPU has
+	// its floors waived there either way.
+	CUDAFloorExplicit bool `enforce:"-"`
 
 	// Minimum native userland compatibility required by the job. These apply
 	// to CPU and GPU jobs because on-prem execution uses the host userland.
@@ -262,6 +271,7 @@ func resolveConstraints(src ConstraintSource, failOnRuntimeFloorError bool) (Res
 		}
 		c.MinCUDAVersion = rf.Req.MinCUDAVersion
 		c.MinDriverVersion = rf.Req.MinDriverVersion
+		c.CUDAFloorExplicit = rf.CUDAExplicit || rf.DriverExplicit
 		c.MinDriverVersionDerived = rf.Req.MinDriverVersion > 0 && rf.Req.MinCUDAVersion != "" && !rf.DriverExplicit
 	}
 	if floor := ToolchainFloorForJob(src.LocalDir, src.Command); floor.GLIBCXXVersion != "" {
@@ -1388,7 +1398,7 @@ func hostGPUPassReasons(host inventory.HostSpec, c Constraints) []string {
 	var firstMatch *inventory.GPUSpec
 	for i, gpu := range host.GPUs {
 		device := TargetDeviceFromGPU(gpu.Class, gpu.Name, inventory.ParseMemGB(gpu.Memory), gpuDeviceCount(gpu), gpu.Indices)
-		if !deviceSatisfiesPerDeviceConstraints(device, gc, c, false) {
+		if !deviceSatisfiesPerDeviceConstraints(device, gc, c, false, true) {
 			continue
 		}
 		if firstMatch == nil {

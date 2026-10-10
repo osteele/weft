@@ -430,8 +430,28 @@ func targetCompatibilityViolation(c Constraints, t TargetSpec) (EligibilityReaso
 	return EligibilityReason{}, false
 }
 
+// cudaRuntimeCompatibilityAppliesToTarget reports whether the job's CUDA and
+// NVIDIA-driver requirements bind this target. On a target confirmed to have
+// no CUDA-capable GPU (including a GPU-less host), a job that requests no GPU
+// will not run CUDA there, so its floors are waived whatever their source. A
+// job requesting Apple GPUs has its inferred floors waived too (wb207):
+// floors inferred from dependency pins (a torch pin's cuXXX wheel, library
+// floors) describe the CUDA build those dependencies resolve to, not a need
+// for CUDA. An explicit floor on an Apple-requesting job (CUDAFloorExplicit)
+// still binds. A job requesting an unspecified or NVIDIA GPU keeps every
+// floor, which keeps a CUDA-pinned project off Apple hosts. Unknown GPU
+// inventory confirms nothing, so every floor binds. Only resolveConstraints
+// sets CUDAFloorExplicit; Constraints built for rental targets leave it
+// false, which is safe because rental targets report NVIDIA devices and are
+// never confirmed CUDA-less.
 func cudaRuntimeCompatibilityAppliesToTarget(c Constraints, t TargetSpec) bool {
-	return c.NeedsGPU() || !targetConfirmedNoCUDACapableGPU(t)
+	if !targetConfirmedNoCUDACapableGPU(t) {
+		return true
+	}
+	if !c.NeedsGPU() {
+		return false
+	}
+	return c.CUDAFloorExplicit || !ParseGPUConstraint(c.GPUClass).RequestsAppleOnly()
 }
 
 func targetConfirmedNoCUDACapableGPU(t TargetSpec) bool {
@@ -487,7 +507,7 @@ func candidateDeviceSignals(t TargetSpec, c Constraints) []string {
 	gc := ParseGPUConstraint(c.GPUClass)
 	signals := make([]string, 0, len(t.Devices))
 	for _, d := range t.Devices {
-		if deviceSatisfiesPerDeviceConstraints(d, gc, c, t.MaxComputeCapUnknownFailsClosed) {
+		if deviceSatisfiesPerDeviceConstraints(d, gc, c, t.MaxComputeCapUnknownFailsClosed, t.GPUInventoryKnown) {
 			signals = append(signals, d.Name+" "+d.Class)
 		}
 	}
@@ -509,7 +529,13 @@ func matchingDeviceCount(t TargetSpec, c Constraints) (matching int, classMatche
 		if c.GPUMemGB > 0 && d.MemoryGB >= c.GPUMemGB {
 			memMatched = true
 		}
-		if c.MaxComputeCap != "" {
+		// Compute-capability bounds are CUDA architecture bounds (wb207):
+		// for a job requesting Apple GPUs, an Apple device in confirmed
+		// inventory neither satisfies nor is rejected by them, so it sets
+		// none of the match flags either. Unknown inventory keeps the
+		// fail-closed treatment below.
+		archBoundsApply := !appleDeviceExemptFromArchBounds(d, gc, t.GPUInventoryKnown)
+		if c.MaxComputeCap != "" && archBoundsApply {
 			if d.ComputeCap == "" {
 				sawUnknownMax = true
 				if !t.MaxComputeCapUnknownFailsClosed {
@@ -519,22 +545,36 @@ func matchingDeviceCount(t TargetSpec, c Constraints) (matching int, classMatche
 				maxMatched = true
 			}
 		}
-		if c.MinComputeCap != "" && d.ComputeCap != "" && CompareComputeCap(d.ComputeCap, c.MinComputeCap) >= 0 {
+		if c.MinComputeCap != "" && archBoundsApply && d.ComputeCap != "" && CompareComputeCap(d.ComputeCap, c.MinComputeCap) >= 0 {
 			minMatched = true
 		}
-		if deviceSatisfiesPerDeviceConstraints(d, gc, c, t.MaxComputeCapUnknownFailsClosed) {
+		if deviceSatisfiesPerDeviceConstraints(d, gc, c, t.MaxComputeCapUnknownFailsClosed, t.GPUInventoryKnown) {
 			matching += deviceCount(d)
 		}
 	}
 	return matching, classMatched, memMatched, maxMatched, minMatched, sawUnknownMax
 }
 
-func deviceSatisfiesPerDeviceConstraints(d TargetDevice, gc GPUConstraint, c Constraints, unknownMaxFailsClosed bool) bool {
+func appleDeviceExemptFromArchBounds(d TargetDevice, gc GPUConstraint, inventoryKnown bool) bool {
+	return d.Family == "apple" && inventoryKnown && gc.RequestsAppleOnly()
+}
+
+func deviceSatisfiesPerDeviceConstraints(d TargetDevice, gc GPUConstraint, c Constraints, unknownMaxFailsClosed, inventoryKnown bool) bool {
 	if c.GPUClass != "" && !d.matchesGPUConstraint(gc) {
 		return false
 	}
 	if c.GPUMemGB > 0 && d.MemoryGB < c.GPUMemGB {
 		return false
+	}
+	// Compute-capability bounds are CUDA architecture bounds. For a job
+	// requesting Apple GPUs, an Apple device in confirmed inventory — which
+	// has no compute capability — is neither satisfied nor rejected by them
+	// (wb207); the class and memory constraints above still apply. A job
+	// requesting any other GPU keeps the bounds, so a CUDA-pinned project
+	// asking for "a GPU" is not placed on an Apple device. Unknown inventory
+	// fails closed through the checks below.
+	if appleDeviceExemptFromArchBounds(d, gc, inventoryKnown) {
+		return true
 	}
 	if c.MaxComputeCap != "" {
 		if d.ComputeCap == "" {
@@ -581,7 +621,7 @@ func freeMatchingDeviceCount(t TargetSpec, c Constraints) (free, matching, reser
 	anonMatching := 0
 	gc := ParseGPUConstraint(c.GPUClass)
 	for _, d := range t.Devices {
-		if !deviceSatisfiesPerDeviceConstraints(d, gc, c, t.MaxComputeCapUnknownFailsClosed) {
+		if !deviceSatisfiesPerDeviceConstraints(d, gc, c, t.MaxComputeCapUnknownFailsClosed, t.GPUInventoryKnown) {
 			continue
 		}
 		if len(d.Indices) > 0 {
@@ -629,8 +669,8 @@ func reservationOverlapsTarget(t TargetSpec, res GPUReservation, c Constraints) 
 	gc := ParseGPUConstraint(c.GPUClass)
 	rgc := ParseGPUConstraint(rc.GPUClass)
 	for _, d := range t.Devices {
-		if deviceSatisfiesPerDeviceConstraints(d, gc, c, t.MaxComputeCapUnknownFailsClosed) &&
-			deviceSatisfiesPerDeviceConstraints(d, rgc, rc, t.MaxComputeCapUnknownFailsClosed) {
+		if deviceSatisfiesPerDeviceConstraints(d, gc, c, t.MaxComputeCapUnknownFailsClosed, t.GPUInventoryKnown) &&
+			deviceSatisfiesPerDeviceConstraints(d, rgc, rc, t.MaxComputeCapUnknownFailsClosed, t.GPUInventoryKnown) {
 			return true
 		}
 	}

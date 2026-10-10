@@ -108,6 +108,11 @@ type RuntimeFloor struct {
 	// (script metadata or .weft.toml) rather than backfilled from the CUDA
 	// floor.
 	DriverExplicit bool
+	// CUDAExplicit reports that MinCUDAVersion was set by an explicit source
+	// (.weft.toml, script [tool.weft], --cuda-driver-min) rather than
+	// inferred from dependency pins. Cleared when an explicit "any"/"none"
+	// value clears the floor.
+	CUDAExplicit bool
 	// ProjectEnvOwnsTorch is true when the project's uv-managed environment
 	// (as opposed to a PEP 723 script-isolated environment) is the one that
 	// will import torch/CUDA packages. Image selection uses this to decide
@@ -160,6 +165,9 @@ func (rf *RuntimeFloor) ApplyExplicit(minDriver, minCUDA, source string) error {
 			return fmt.Errorf("%s cuda-driver-min: %w", source, err)
 		}
 		rf.Req.MinCUDAVersion = parsed
+		// An explicit value replaces the inferred floor, so the explicit
+		// provenance bit replaces the inferred one; "any"/"none" clears both.
+		rf.CUDAExplicit = parsed != ""
 		if parsed == "" {
 			rf.CUDAOrigin = ""
 		} else {
