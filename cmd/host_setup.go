@@ -146,12 +146,12 @@ func runHostSetup(cmd *cobra.Command, args []string) error {
 	// Step 5: Deploy rclone config (if R2 configured)
 	fmt.Fprintf(os.Stderr, "  [%d/%d] Deploying rclone config...", nextStep(), totalSteps)
 	var r2Bucket, r2QueueHost string
-	if cfg, cfgErr := config.Load(); cfgErr == nil && cfg.Vastai.R2.Bucket != "" {
-		r2Bucket = cfg.Vastai.R2.Bucket
+	if cfg, cfgErr := config.Load(); cfgErr == nil && cfg.R2Settings().Bucket != "" {
+		r2Bucket = cfg.R2Settings().Bucket
 		if cfg.HostQueueTransport(host) == "r2_pull" {
 			r2QueueHost = host
 		}
-		r2Cfg := cfg.Vastai.R2.ToCloudR2Config()
+		r2Cfg := cfg.R2Settings().ToCloudR2Config()
 		if rcloneErr := agentdeploy.EnsureRcloneConfig(host, r2Cfg); rcloneErr != nil {
 			fmt.Fprintf(os.Stderr, " warning: %v\n", rcloneErr)
 		} else {

@@ -102,12 +102,12 @@ func syncCloud(ctx context.Context, cfg *config.Config, database *sql.DB, opts C
 		discovery := cloudproviders.Discover(cfg)
 		clients = discovery.Clients
 	}
-	if r2Client == nil && cfg.Vastai.R2.Bucket != "" && cfg.Vastai.R2.AccessKeyID != "" {
+	if r2Client == nil && cfg.R2Settings().Bucket != "" && cfg.R2Settings().AccessKeyID != "" {
 		c, err := r2.New(r2.Config{
-			AccountID:       cfg.Vastai.R2.AccountID,
-			AccessKeyID:     cfg.Vastai.R2.AccessKeyID,
-			SecretAccessKey: cfg.Vastai.R2.SecretAccessKey,
-			Bucket:          cfg.Vastai.R2.Bucket,
+			AccountID:       cfg.R2Settings().AccountID,
+			AccessKeyID:     cfg.R2Settings().AccessKeyID,
+			SecretAccessKey: cfg.R2Settings().SecretAccessKey,
+			Bucket:          cfg.R2Settings().Bucket,
 		})
 		if err == nil {
 			r2Client = c

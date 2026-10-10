@@ -27,7 +27,7 @@ var signalLivePhaseJobKill = func(jobID, launchID int64) {
 		slog.Warn("cannot signal live-phase job stop without config", "component", "reconcile", "job_id", jobID, "instance", launchID, "error", err)
 		return
 	}
-	r2Cfg := cfg.Vastai.R2.ToCloudR2Config()
+	r2Cfg := cfg.R2Settings().ToCloudR2Config()
 	r2Client, err := r2.New(r2.Config{
 		AccountID:       r2Cfg.AccountID,
 		AccessKeyID:     r2Cfg.AccessKeyID,

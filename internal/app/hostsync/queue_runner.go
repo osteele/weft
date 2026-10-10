@@ -87,12 +87,12 @@ func ensureQueueRunnerStarted(database *sql.DB, host string, agentOpts agentdepl
 	}
 
 	var r2Bucket, r2QueueHost string
-	if cfg, err := loadConfigFunc(); err == nil && cfg != nil && cfg.Vastai.R2.Bucket != "" {
-		r2Bucket = cfg.Vastai.R2.Bucket
+	if cfg, err := loadConfigFunc(); err == nil && cfg != nil && cfg.R2Settings().Bucket != "" {
+		r2Bucket = cfg.R2Settings().Bucket
 		if cfg.HostQueueTransport(host) == "r2_pull" {
 			r2QueueHost = host
 		}
-		if err := ensureRcloneConfigFunc(host, cfg.Vastai.R2.ToCloudR2Config()); err != nil {
+		if err := ensureRcloneConfigFunc(host, cfg.R2Settings().ToCloudR2Config()); err != nil {
 			slog.Warn("failed to deploy rclone config", "host", host, "error", err)
 		}
 	}

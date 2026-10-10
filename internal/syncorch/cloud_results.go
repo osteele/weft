@@ -72,7 +72,7 @@ func SyncCloudJobResultsWithOptions(parent context.Context, cfg *config.Config, 
 		}
 	}
 
-	if cfg == nil || cfg.Vastai.R2.Bucket == "" || cfg.Vastai.R2.AccessKeyID == "" {
+	if cfg == nil || cfg.R2Settings().Bucket == "" || cfg.R2Settings().AccessKeyID == "" {
 		return updated
 	}
 
@@ -136,7 +136,7 @@ func SyncCloudJobResultsRepair(parent context.Context, cfg *config.Config, datab
 	if parent == nil {
 		parent = context.Background()
 	}
-	if cfg == nil || cfg.Vastai.R2.Bucket == "" || cfg.Vastai.R2.AccessKeyID == "" {
+	if cfg == nil || cfg.R2Settings().Bucket == "" || cfg.R2Settings().AccessKeyID == "" {
 		return 0
 	}
 
@@ -436,7 +436,7 @@ func SyncTargetedCloudJobResults(parent context.Context, cfg *config.Config, dat
 	if parent == nil {
 		parent = context.Background()
 	}
-	if cfg == nil || cfg.Vastai.R2.Bucket == "" || cfg.Vastai.R2.AccessKeyID == "" {
+	if cfg == nil || cfg.R2Settings().Bucket == "" || cfg.R2Settings().AccessKeyID == "" {
 		return 0
 	}
 	r2Client, err := r2.New(R2Config(cfg))
@@ -1039,10 +1039,10 @@ func updateInstanceTerminationReason(database *sql.DB, instanceID int64) {
 
 func R2Config(cfg *config.Config) r2.Config {
 	return r2.Config{
-		AccountID:       cfg.Vastai.R2.AccountID,
-		AccessKeyID:     cfg.Vastai.R2.AccessKeyID,
-		SecretAccessKey: cfg.Vastai.R2.SecretAccessKey,
-		Bucket:          cfg.Vastai.R2.Bucket,
+		AccountID:       cfg.R2Settings().AccountID,
+		AccessKeyID:     cfg.R2Settings().AccessKeyID,
+		SecretAccessKey: cfg.R2Settings().SecretAccessKey,
+		Bucket:          cfg.R2Settings().Bucket,
 	}
 }
 

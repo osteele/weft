@@ -736,7 +736,7 @@ func runDataPublish(cmd *cobra.Command, args []string) error {
 				Path:        source.RemotePath,
 				Key:         key,
 				ContentType: content.ContentType,
-				R2:          cfg.Vastai.R2.ToCloudR2Config(),
+				R2:          cfg.R2Settings().ToCloudR2Config(),
 			}); err != nil {
 				return fmt.Errorf("upload %s:%s to R2: %w", source.RemoteHost, source.RemotePath, err)
 			}

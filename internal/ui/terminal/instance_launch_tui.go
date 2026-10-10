@@ -1163,7 +1163,7 @@ func hasLaunchR2Config(cfg *config.Config) bool {
 	if cfg == nil {
 		return false
 	}
-	r2Cfg := cfg.Vastai.R2
+	r2Cfg := cfg.R2Settings()
 	return strings.TrimSpace(r2Cfg.AccountID) != "" &&
 		strings.TrimSpace(r2Cfg.AccessKeyID) != "" &&
 		strings.TrimSpace(r2Cfg.SecretAccessKey) != "" &&
@@ -1179,7 +1179,7 @@ func (m launchModel) startAssetStagingForGroups(groups []campaign.InstanceGroup)
 		return nil
 	}
 	phaseCh := m.assetStageCh
-	r2Cfg := m.appConfig.Vastai.R2.ToCloudR2Config()
+	r2Cfg := m.appConfig.R2Settings().ToCloudR2Config()
 	return func() tea.Msg {
 		stager, err := campaign.StartR2AssetStagingWithReporter(r2Cfg, groups, func(_ campaign.AssetStageStatus) {
 			select {
@@ -2360,7 +2360,7 @@ func (m launchModel) launchInstances() tea.Cmd {
 			selectedEstimates = campaign.EstimateCosts(m.database, launchGroupOffers, predCfg, overheadModel, nil, survivalModel, nil)
 		}
 
-		r2Cfg := cfg.Vastai.R2.ToCloudR2Config()
+		r2Cfg := cfg.R2Settings().ToCloudR2Config()
 		sendCampaignPhase("preparing instance launch")
 		opts.PlacementAlternatives = campaign.PlacementAlternativesByLaunchGroup(launchGroupOffers)
 

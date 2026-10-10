@@ -167,7 +167,7 @@ func autoPublishMissingCheckpoints(ctx context.Context, database *sql.DB, cfg *c
 				reasons[job.ID] = fmt.Sprintf("checkpoint auto-publish deferred: could not record attempt for %s: %v", asset.Ref(), err)
 				continue
 			}
-			result, err := autoPilotPublishCheckpointToR2(ctx, database, r2Client, cfg.Vastai.R2.ToCloudR2Config(), asset)
+			result, err := autoPilotPublishCheckpointToR2(ctx, database, r2Client, cfg.R2Settings().ToCloudR2Config(), asset)
 			if err != nil {
 				if errors.Is(err, campaign.ErrCheckpointPublishDeferred) {
 					reasons[job.ID] = fmt.Sprintf("checkpoint auto-publish deferred: %v", err)

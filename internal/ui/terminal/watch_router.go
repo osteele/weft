@@ -191,7 +191,7 @@ func (m watchRouterModel) startBanners() watchRouterModel {
 	// configured. R2 needs bucket+credentials; Vast.ai needs the CLI
 	// installed. Probing without configuration would just generate noise.
 	cloudCfg := monitor.CloudHealthConfig{Bus: m.bannerBus}
-	if cfg := m.config; cfg != nil && cfg.Vastai.R2.Bucket != "" {
+	if cfg := m.config; cfg != nil && cfg.R2Settings().Bucket != "" {
 		if r2Client, err := buildR2Client(cfg); err == nil && r2Client != nil {
 			cloudCfg.R2 = r2Client
 		}
@@ -577,8 +577,8 @@ func (m watchRouterModel) prepareLaunch() tea.Cmd {
 			return launchPlanReadyMsg{flash: msg}
 		}
 
-		if cfg.Vastai.R2.Bucket == "" || cfg.Vastai.R2.AccessKeyID == "" {
-			return launchPlanReadyMsg{err: fmt.Errorf("R2 not configured in ~/.config/weft/config.toml (vastai.r2)")}
+		if cfg.R2Settings().Bucket == "" || cfg.R2Settings().AccessKeyID == "" {
+			return launchPlanReadyMsg{err: fmt.Errorf("R2 not configured in ~/.config/weft/config.toml (r2)")}
 		}
 
 		r2Client, err := buildR2Client(cfg)

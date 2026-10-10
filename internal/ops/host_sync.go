@@ -1594,10 +1594,10 @@ func defaultR2Client() (*r2.Client, error) {
 		return nil, fmt.Errorf("load config for R2: %w", err)
 	}
 	return r2.New(r2.Config{
-		AccountID:       cfg.Vastai.R2.AccountID,
-		AccessKeyID:     cfg.Vastai.R2.AccessKeyID,
-		SecretAccessKey: cfg.Vastai.R2.SecretAccessKey,
-		Bucket:          cfg.Vastai.R2.Bucket,
+		AccountID:       cfg.R2Settings().AccountID,
+		AccessKeyID:     cfg.R2Settings().AccessKeyID,
+		SecretAccessKey: cfg.R2Settings().SecretAccessKey,
+		Bucket:          cfg.R2Settings().Bucket,
 	})
 }
 

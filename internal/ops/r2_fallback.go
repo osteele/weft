@@ -95,7 +95,7 @@ func newInventoryR2Client() (*r2.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
-	r2Cfg := cfg.Vastai.R2
+	r2Cfg := cfg.R2Settings()
 	if r2Cfg.Bucket == "" || r2Cfg.AccessKeyID == "" {
 		return nil, fmt.Errorf("R2 not configured")
 	}

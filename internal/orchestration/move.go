@@ -879,7 +879,7 @@ func executeMoveOption(
 
 	var r2Cfg cloud.R2Config
 	if cfg != nil {
-		r2Cfg = cfg.Vastai.R2.ToCloudR2Config()
+		r2Cfg = cfg.R2Settings().ToCloudR2Config()
 	}
 	client := cloudClientForProvider(cloudClients, offer.Provider)
 	if client == nil {
@@ -1293,7 +1293,7 @@ func MoveQueuedJobsToNewInstances(database *sql.DB, jobs []*db.Job, separateEach
 		Groups:     launchGroups,
 		Offers:     launchOffers,
 		LaunchOpts: opts,
-		R2Config:   cfg.Vastai.R2.ToCloudR2Config(),
+		R2Config:   cfg.R2Settings().ToCloudR2Config(),
 		CreateOptions: func(provider cloud.Provider) (cloud.CreateOpts, error) {
 			return createOptsForProvider(cfg, provider)
 		},
@@ -1500,7 +1500,7 @@ func BuildR2Client(cfg *config.Config) (*r2.Client, error) {
 	if cfg == nil {
 		return nil, nil
 	}
-	r2Cfg := cfg.Vastai.R2
+	r2Cfg := cfg.R2Settings()
 	if r2Cfg.Bucket == "" || r2Cfg.AccessKeyID == "" {
 		return nil, nil
 	}

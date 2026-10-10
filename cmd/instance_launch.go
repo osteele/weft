@@ -221,8 +221,8 @@ func runInstanceLaunch(cmd *cobra.Command, args []string) error {
 	}
 
 	// Check R2 config before entering interactive mode
-	if cfg.Vastai.R2.Bucket == "" || cfg.Vastai.R2.AccessKeyID == "" {
-		return fmt.Errorf("R2 not configured in ~/.config/weft/config.toml (vastai.r2)")
+	if cfg.R2Settings().Bucket == "" || cfg.R2Settings().AccessKeyID == "" {
+		return fmt.Errorf("R2 not configured in ~/.config/weft/config.toml (r2)")
 	}
 
 	// Non-interactive mode (explicit via --yes/--plain or automatic).
@@ -577,7 +577,7 @@ func runNonInteractiveLaunch(cmd *cobra.Command, database *sql.DB, cfg *config.C
 		printAutoBudget(opts)
 	}
 
-	r2Cfg := cfg.Vastai.R2.ToCloudR2Config()
+	r2Cfg := cfg.R2Settings().ToCloudR2Config()
 	var launchTUI *terminal.LaunchProgressTUI
 	if watchTUI {
 		launchTUI = terminal.StartLaunchProgressTUI(0, len(groupsToLaunch))

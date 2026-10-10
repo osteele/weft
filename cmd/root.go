@@ -57,6 +57,9 @@ func Execute() error {
 	if keys := config.UnknownTOMLKeys; len(keys) > 0 {
 		fmt.Fprintf(os.Stderr, "warning: %s: unknown key(s): %s\n", config.ConfigPath(), strings.Join(keys, ", "))
 	}
+	for _, msg := range config.ConfigWarnings {
+		fmt.Fprintf(os.Stderr, "warning: %s: %s\n", config.ConfigPath(), msg)
+	}
 	os.Args = rewriteRootArgs(os.Args, cfg)
 
 	logging.Setup(os.Stderr, "text")

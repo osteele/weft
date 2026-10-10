@@ -21,6 +21,13 @@ import (
 // a single warning to the user without coupling config loading to stderr.
 var UnknownTOMLKeys []string
 
+// ConfigWarnings is set by Load when the config file decodes but contains a
+// conflict worth surfacing once at startup — today, R2 settings present under
+// both the canonical [r2] table and the legacy [vastai.r2] location. Callers
+// (the CLI bootstrap) can read this to surface a single warning to the user
+// without coupling config loading to stderr.
+var ConfigWarnings []string
+
 // Config holds application configuration
 type Config struct {
 	// Edge configures edge/hub submission. Absent means hub with edge
@@ -111,7 +118,12 @@ type Config struct {
 	// Predictor holds job-estimator configuration for duration/resource estimation
 	Predictor PredictorConfig `yaml:"predictor" toml:"predictor"`
 
-	// Vastai holds Vast.ai cloud GPU and R2 result storage configuration
+	// R2 holds Cloudflare R2 settings: the launcher's own key plus optional
+	// rental and inventory overrides. Canonical location; [vastai.r2] remains
+	// read as a legacy alternative (see R2Settings).
+	R2 R2Config `yaml:"r2" toml:"r2"`
+
+	// Vastai holds Vast.ai cloud GPU configuration
 	Vastai VastaiConfig `yaml:"vastai" toml:"vastai"`
 
 	// Runpod holds Runpod cloud GPU configuration
@@ -510,7 +522,8 @@ type VastaiConfig struct {
 	DefaultImage string `yaml:"default_image" toml:"default_image"`
 	// MaxRuntime is the auto-kill threshold (e.g., "4h")
 	MaxRuntime string `yaml:"max_runtime" toml:"max_runtime"`
-	// R2 holds Cloudflare R2 result storage configuration
+	// R2 holds Cloudflare R2 result storage configuration. Legacy location;
+	// [r2] on Config is canonical. Read only when [r2] has no fields set.
 	R2 R2Config `yaml:"r2" toml:"r2"`
 	// SyncTimeout is the timeout in seconds for R2 sync checks (default: 5)
 	SyncTimeout int `yaml:"sync_timeout" toml:"sync_timeout"`
@@ -758,6 +771,9 @@ type R2Config struct {
 	// Rental is the key rental instances receive in place of the key above.
 	// Unset, rentals receive the launcher's key.
 	Rental R2Credentials `yaml:"rental" toml:"rental"`
+	// Inventory is the key inventory hosts receive in place of the key
+	// above. Unset, inventory hosts receive the launcher's key.
+	Inventory R2Credentials `yaml:"inventory" toml:"inventory"`
 }
 
 // R2Credentials is an R2 access key pair.
@@ -769,13 +785,35 @@ type R2Credentials struct {
 // ToCloudR2Config converts to the cloud package R2Config type.
 func (r R2Config) ToCloudR2Config() cloud.R2Config {
 	return cloud.R2Config{
-		AccountID:             r.AccountID,
-		AccessKeyID:           r.AccessKeyID,
-		SecretAccessKey:       r.SecretAccessKey,
-		Bucket:                r.Bucket,
-		RentalAccessKeyID:     r.Rental.AccessKeyID,
-		RentalSecretAccessKey: r.Rental.SecretAccessKey,
+		AccountID:                r.AccountID,
+		AccessKeyID:              r.AccessKeyID,
+		SecretAccessKey:          r.SecretAccessKey,
+		Bucket:                   r.Bucket,
+		RentalAccessKeyID:        r.Rental.AccessKeyID,
+		RentalSecretAccessKey:    r.Rental.SecretAccessKey,
+		InventoryAccessKeyID:     r.Inventory.AccessKeyID,
+		InventorySecretAccessKey: r.Inventory.SecretAccessKey,
 	}
+}
+
+// R2Settings returns the effective R2 settings: the [r2] table when it has
+// any field set, otherwise the legacy [vastai.r2] location. When both are
+// set, [r2] wins and Load records the conflict in ConfigWarnings.
+func (c *Config) R2Settings() R2Config {
+	if c == nil {
+		return R2Config{}
+	}
+	if c.R2.hasAnyField() {
+		return c.R2
+	}
+	return c.Vastai.R2
+}
+
+// hasAnyField reports whether any R2 setting is present, including the
+// rental and inventory overrides.
+func (r R2Config) hasAnyField() bool {
+	return r.AccountID != "" || r.AccessKeyID != "" || r.SecretAccessKey != "" ||
+		r.Bucket != "" || r.Rental != (R2Credentials{}) || r.Inventory != (R2Credentials{})
 }
 
 // RunpodConfig holds Runpod cloud GPU settings.
@@ -1638,6 +1676,7 @@ func Load() (*Config, error) {
 	}
 
 	UnknownTOMLKeys = nil
+	ConfigWarnings = nil
 	switch filepath.Ext(path) {
 	case ".toml":
 		// Decode in strict mode so unknown keys are reported. The decoder still
@@ -1659,6 +1698,11 @@ func Load() (*Config, error) {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return cfg, err
 		}
+	}
+
+	if cfg.R2.hasAnyField() && cfg.Vastai.R2.hasAnyField() {
+		ConfigWarnings = append(ConfigWarnings,
+			"R2 settings are set under both [r2] and [vastai.r2]; using [r2] ([vastai.r2] remains read as a legacy location)")
 	}
 
 	if err := cfg.Edge.Validate(); err != nil {

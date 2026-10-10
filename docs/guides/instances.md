@@ -22,7 +22,7 @@ vastai set api-key YOUR_API_KEY
 weft provider list
 
 # 2. Configure R2 for result upload (in ~/.config/weft/config.toml)
-# [vastai.r2]
+# [r2]
 # bucket = "my-results-bucket"
 # account_id = "..."
 # access_key_id = "..."
@@ -63,7 +63,7 @@ weft runpod setup
 
 `weft runpod setup` enables RunPod in the provider policy. RunPod launch
 readiness depends on the shared R2 bootstrap config under
-`[vastai.r2]` plus a compatible `runpod.bootstrap_template_id`. Use
+`[r2]` plus a compatible `runpod.bootstrap_template_id`. Use
 `weft runpod template print-bootstrap` to inspect the exact startup command
 that the managed template must run.
 
@@ -319,7 +319,7 @@ instance. Store `hf` with `weft secret set hf "$HF_TOKEN"` and use
 `--hf-token` or declare an `hf:` / `hf-dataset:` input to attach
 `HF_TOKEN=secret:hf` without writing the token into the job database. The
 resolved value travels in the launch manifest; see
-[Rental credentials](#rental-credentials).
+[Rental and inventory credentials](#rental-and-inventory-credentials).
 
 Jobs that may run on interruptible instances should normally load the latest
 checkpoint when it exists on disk. `WEFT_RESUMED=1` identifies a same-disk
@@ -847,7 +847,7 @@ retry_next_cost_limit = 0.25   # USD
 identity_file = "~/.ssh/weft_cloud_ed25519"
 public_key_file = "~/.ssh/weft_cloud_ed25519.pub"
 
-[vastai.r2]
+[r2]
 bucket = "my-results-bucket"
 account_id = "..."
 access_key_id = "..."
@@ -868,19 +868,43 @@ minutes of drain allowance on top of it.
 `campaign.reliability` is used during provider offer search. The default is
 `0.95`; set it to `0` to allow offers regardless of provider reliability.
 
-### Rental credentials
+### Rental and inventory credentials
 
-A rental instance receives these long-lived credentials and no others:
+Weft's R2 settings live in one config table with two optional scoped
+overrides:
 
-| Credential | Where weft reads it | How it reaches the instance |
+```toml
+# ~/.config/weft/config.toml
+[r2]
+account_id = "..."
+bucket = "..."
+access_key_id = "..."        # the launcher's own key
+secret_access_key = "..."
+
+[r2.rental]                  # optional: the key rental instances receive
+access_key_id = "..."
+secret_access_key = "..."
+
+[r2.inventory]               # optional: the key inventory hosts receive
+access_key_id = "..."
+secret_access_key = "..."
+```
+
+`[vastai.r2]` and `[vastai.r2.rental]` remain read as a legacy location when
+`[r2]` has no fields set. A scoped key with only one half configured is an
+error, never a silent fallback to the launcher's key.
+
+| Credential | Where weft reads it | How it reaches the instance or host |
 |---|---|---|
-| R2 key | `[vastai.r2.rental]`, or `[vastai.r2]` when no rental key is configured | `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` in the container environment |
+| R2 launcher key | `[r2]` (legacy `[vastai.r2]`) | Stays on the launching machine; also the fallback when a scoped key is unset |
+| R2 rental key | `[r2.rental]`, or the launcher key when unset | `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` in the rental container environment |
+| R2 inventory key | `[r2.inventory]`, or the launcher key when unset | The `[r2]` remote in the host's `~/.config/rclone/rclone.conf`, converged by `weft host setup` and whenever weft starts the host's queue runner |
 | Vast.ai rental key | the `vast-rental` weft secret | Inside the self-destruct command in the launch manifest |
 | Hugging Face token | the `hf` weft secret | `HF_TOKEN` in the environment of jobs that request it (`--hf-token`, `--secret`, or an `hf:` / `hf-dataset:` input); donor instances that stage HF assets receive it in the container environment |
 | Other job secrets | `--secret KEY=secret:<name>` | In that job's environment |
 
-The launcher's own credentials stay on the launching machine: the
-`[vastai.r2]` key when a rental key is configured, the Vast.ai account key in
+The launcher's own credentials stay on the launching machine: the `[r2]` key
+when a rental or inventory key is configured, the Vast.ai account key in
 `~/.config/vastai/vast_api_key`, and any `HF_TOKEN` in the launcher's
 environment. RunPod pods destroy themselves with the pod-scoped
 `RUNPOD_API_KEY` RunPod injects; Vast.ai instances use the instance-scoped
@@ -892,7 +916,7 @@ account that runs weft there:
 
 ```toml
 # ~/.config/weft/config.toml
-[vastai.r2.rental]
+[r2.rental]
 access_key_id = "..."
 secret_access_key = "..."
 ```

@@ -2195,7 +2195,7 @@ set with `--env` or `--secret`.
 Rentals receive the `hf` secret only through these job references; an
 `HF_TOKEN` in the launcher's own environment is not forwarded. The
 `vast-rental` secret holds the Vast.ai key a rental's self-destruct falls back
-on. See [Rental credentials](../guides/instances.md#rental-credentials) for
+on. See [Rental and inventory credentials](../guides/instances.md#rental-and-inventory-credentials) for
 everything a rental receives.
 
 **Automatic environment file loading**:

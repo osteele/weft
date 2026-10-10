@@ -438,7 +438,7 @@ func NewModelWithOptions(database *sql.DB, opts ModelOptions) Model {
 		// Create and start sync worker (with cloud clients for full reconciliation).
 		var r2Client *r2.Client
 		if appCfg != nil {
-			r2Cfg := appCfg.Vastai.R2
+			r2Cfg := appCfg.R2Settings()
 			if r2Cfg.Bucket != "" && r2Cfg.AccessKeyID != "" {
 				var err error
 				r2Client, err = r2.New(r2.Config{

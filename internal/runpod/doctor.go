@@ -161,7 +161,7 @@ func setupPrereqsReady(diag *Diagnosis) bool {
 
 func launchChecksForConfig(cfg *config.Config, imageCheckOK bool, imageCheckDetail string) []Check {
 	checks := []Check{
-		{Name: "shared R2 config", OK: cfg != nil && cfg.Vastai.R2.Bucket != "" && cfg.Vastai.R2.AccessKeyID != "", Detail: r2Detail(cfg)},
+		{Name: "shared R2 config", OK: cfg != nil && cfg.R2Settings().Bucket != "" && cfg.R2Settings().AccessKeyID != "", Detail: r2Detail(cfg)},
 		{Name: "runpod.default_image", OK: imageCheckOK, Detail: imageCheckDetail},
 	}
 	return checks
@@ -241,10 +241,10 @@ func valueOrMissing(value, missing string) string {
 }
 
 func r2Detail(cfg *config.Config) string {
-	if cfg == nil || cfg.Vastai.R2.Bucket == "" || cfg.Vastai.R2.AccessKeyID == "" {
-		return "missing `vastai.r2.bucket` or `vastai.r2.access_key_id`"
+	if cfg == nil || cfg.R2Settings().Bucket == "" || cfg.R2Settings().AccessKeyID == "" {
+		return "missing `r2.bucket` or `r2.access_key_id`"
 	}
-	return fmt.Sprintf("bucket=%s", cfg.Vastai.R2.Bucket)
+	return fmt.Sprintf("bucket=%s", cfg.R2Settings().Bucket)
 }
 
 func isRunpodImage(image string) bool {

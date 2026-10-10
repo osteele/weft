@@ -1057,7 +1057,7 @@ func syncRentalJobsStatusWithTimeout(database *sql.DB, timeout time.Duration) bo
 	// Try to create R2 client for stuck-job recovery. Falls back to DB-only
 	// if R2 is not configured.
 	var r2Client *r2.Client
-	if cfg.Vastai.R2.Bucket != "" && cfg.Vastai.R2.AccessKeyID != "" {
+	if cfg.R2Settings().Bucket != "" && cfg.R2Settings().AccessKeyID != "" {
 		r2Client, _ = r2.New(r2Config(cfg))
 	}
 

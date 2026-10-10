@@ -53,7 +53,7 @@ func RelaunchOrphanedJobs(
 	minReliability := cfg.CampaignReliability()
 	relaunchCfg := campaign.RelaunchConfig{
 		Clients:               clients,
-		R2Cfg:                 cfg.Vastai.R2.ToCloudR2Config(),
+		R2Cfg:                 cfg.R2Settings().ToCloudR2Config(),
 		CreateOptsForProvider: cfg.CloudCreateOpts,
 		LaunchOpts:            campaign.LaunchOpts{GracePeriodSeconds: 15 * 60, GPUWarmup: cfg.Campaign.GPUWarmup},
 		MaxAttempts:           retrypolicy.MaxAttemptsWithExtra(extraAttempts),

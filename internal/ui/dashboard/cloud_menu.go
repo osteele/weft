@@ -248,11 +248,11 @@ func (m *Model) launchCloudJob(job *db.Job, offering placement.CloudOffering) te
 		}
 
 		// Check R2 config
-		r2Cfg := m.appConfig.Vastai.R2
+		r2Cfg := m.appConfig.R2Settings()
 		if r2Cfg.Bucket == "" || r2Cfg.AccessKeyID == "" {
 			return cloudJobLaunchedMsg{
 				jobID: job.ID,
-				err:   fmt.Errorf("R2 not configured (set vastai.r2 in config.toml)"),
+				err:   fmt.Errorf("R2 not configured (set [r2] in config.toml)"),
 			}
 		}
 

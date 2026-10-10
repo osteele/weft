@@ -74,9 +74,10 @@ type R2PutFromHostRequest struct {
 	R2          cloud.R2Config
 }
 
-// R2PutFromHost runs the upload on the holder host. R2 credentials are piped to
-// the remote `weft r2 put-content` process on stdin, never placed in its argv or
-// environment, and never written to a file on the host.
+// R2PutFromHost runs the upload on the holder host. The inventory-scoped R2
+// credentials (the [r2.inventory] key when configured, else the launcher's
+// key) are piped to the remote `weft r2 put-content` process on stdin, never
+// placed in its argv or environment, and never written to a file on the host.
 func R2PutFromHost(_ context.Context, host string, req R2PutFromHostRequest) error {
 	if strings.TrimSpace(host) == "" {
 		return fmt.Errorf("host is required")
@@ -87,8 +88,12 @@ func R2PutFromHost(_ context.Context, host string, req R2PutFromHostRequest) err
 	if strings.TrimSpace(req.Key) == "" {
 		return fmt.Errorf("R2 key is required")
 	}
-	if req.R2.Bucket == "" || req.R2.AccountID == "" || req.R2.AccessKeyID == "" || req.R2.SecretAccessKey == "" {
+	if req.R2.Bucket == "" || req.R2.AccountID == "" {
 		return fmt.Errorf("R2 credentials are incomplete")
+	}
+	accessKeyID, secretAccessKey, err := req.R2.InventoryCredentials()
+	if err != nil {
+		return err
 	}
 	contentType := req.ContentType
 	if contentType == "" {
@@ -96,8 +101,8 @@ func R2PutFromHost(_ context.Context, host string, req R2PutFromHostRequest) err
 	}
 	credsJSON, err := json.Marshal(RemoteR2Credentials{
 		AccountID:       req.R2.AccountID,
-		AccessKeyID:     req.R2.AccessKeyID,
-		SecretAccessKey: req.R2.SecretAccessKey,
+		AccessKeyID:     accessKeyID,
+		SecretAccessKey: secretAccessKey,
 		Bucket:          req.R2.Bucket,
 	})
 	if err != nil {

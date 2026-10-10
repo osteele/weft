@@ -185,7 +185,7 @@ func LaunchNewInstanceWithRebalance(ctx context.Context, database *sql.DB, cfg *
 			Strategy:           strategy,
 			MinSurvival:        minSurvival,
 		},
-		R2Config:          cfg.Vastai.R2.ToCloudR2Config(),
+		R2Config:          cfg.R2Settings().ToCloudR2Config(),
 		CreateOptions:     createOptions,
 		OnEvent:           opts.OnEvent,
 		OnCampaignCreated: opts.OnCampaign,

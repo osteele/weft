@@ -217,15 +217,18 @@ type RegistryAuth struct {
 // R2Config holds Cloudflare R2 credentials for instance-side uploads.
 //
 // AccessKeyID and SecretAccessKey are the launcher's own key. The Rental pair,
-// when configured, is the key rental instances receive instead, so that a
-// compromised rental never holds the launcher's credential.
+// when configured, is the key rental instances receive instead; the Inventory
+// pair is the key inventory hosts receive. Scoped pairs keep a compromised
+// rental or host from holding the launcher's credential.
 type R2Config struct {
-	AccountID             string
-	AccessKeyID           string
-	SecretAccessKey       string
-	Bucket                string
-	RentalAccessKeyID     string
-	RentalSecretAccessKey string
+	AccountID                string
+	AccessKeyID              string
+	SecretAccessKey          string
+	Bucket                   string
+	RentalAccessKeyID        string
+	RentalSecretAccessKey    string
+	InventoryAccessKeyID     string
+	InventorySecretAccessKey string
 }
 
 // InstanceCredentials returns the R2 key a rental instance receives: the
@@ -237,7 +240,22 @@ func (c R2Config) InstanceCredentials() (accessKeyID, secretAccessKey string, er
 	case c.RentalAccessKeyID != "" && c.RentalSecretAccessKey != "":
 		return c.RentalAccessKeyID, c.RentalSecretAccessKey, nil
 	case c.RentalAccessKeyID != "" || c.RentalSecretAccessKey != "":
-		return "", "", fmt.Errorf("R2 rental credentials are incomplete: set both access_key_id and secret_access_key under [vastai.r2.rental]")
+		return "", "", fmt.Errorf("R2 rental credentials are incomplete: set both access_key_id and secret_access_key under [r2.rental]")
+	default:
+		return c.AccessKeyID, c.SecretAccessKey, nil
+	}
+}
+
+// InventoryCredentials returns the R2 key inventory hosts receive: the
+// inventory key when one is configured, otherwise the launcher's key. An
+// inventory key with only one half configured is an error rather than a
+// silent fallback to the launcher's key.
+func (c R2Config) InventoryCredentials() (accessKeyID, secretAccessKey string, err error) {
+	switch {
+	case c.InventoryAccessKeyID != "" && c.InventorySecretAccessKey != "":
+		return c.InventoryAccessKeyID, c.InventorySecretAccessKey, nil
+	case c.InventoryAccessKeyID != "" || c.InventorySecretAccessKey != "":
+		return "", "", fmt.Errorf("R2 inventory credentials are incomplete: set both access_key_id and secret_access_key under [r2.inventory]")
 	default:
 		return c.AccessKeyID, c.SecretAccessKey, nil
 	}
