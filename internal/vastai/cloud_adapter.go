@@ -160,40 +160,47 @@ func (c *CloudClient) CopyBetweenInstances(srcInstanceID, srcPath, dstInstanceID
 	return c.inner.CopyBetweenInstances(srcID, srcPath, dstID, dstPath)
 }
 
-func (c *CloudClient) SelfDestructCmd(providerInstanceID string) string {
-	return c.selfDestructCmdWithKey(providerInstanceID, ReadAPIKey())
+func (c *CloudClient) SelfDestructCmd(providerInstanceID, rentalAPIKey string) string {
+	return c.selfDestructCmdWithKey(providerInstanceID, rentalAPIKey)
 }
 
-// selfDestructCmdWithKey tries the per-instance Vast credentials first and
-// falls back to the user key on *any* failure (auth, network, missing var) —
-// not just when CONTAINER_API_KEY is unset. On HTTP failure the helper writes
+// selfDestructCmdWithKey tries the per-instance Vast credentials first. When a
+// rental-scoped key is supplied it falls back to that key on *any* failure
+// (auth, network, missing var) — not just when CONTAINER_API_KEY is unset,
+// because Vast has been observed issuing unauthorized container keys (wi1517).
+// With no rental key the command uses only CONTAINER_API_KEY: the account key
+// that creates instances never reaches one. On HTTP failure the helper writes
 // "HTTP=<code> url=<url> body=<body>" to stderr so termination-intent.json's
 // LastError distinguishes 401/403/404/5xx instead of all looking like
 // "exit status 22".
 //
-// The user API key is passed through the WEFT_VAST_API_KEY environment variable
-// rather than interpolated into the command string. This keeps the literal key
+// The rental key is passed through the WEFT_VAST_API_KEY environment variable
+// rather than interpolated into the curl invocation. This keeps the literal key
 // out of argv/process listings on the instance and prevents shell metacharacters
-// in the key from breaking the curl invocation. The container-key path overrides
-// the variable for that single _d call.
-func (c *CloudClient) selfDestructCmdWithKey(providerInstanceID, userKey string) string {
-	return fmt.Sprintf(
-		`WEFT_VAST_API_KEY=%s; `+
-			`_d() { `+
-			`local url=$1 body code; body=$(mktemp); `+
-			`code=$(curl -sS -o "$body" -w '%%{http_code}' -X DELETE "$url" `+
-			`-H "Authorization: Bearer ${WEFT_VAST_API_KEY:-}" 2>>"$body"); `+
-			`case "$code" in `+
-			`2*) rm -f "$body"; return 0;; `+
-			`*) printf 'HTTP=%%s url=%%s body=%%s\n' "$code" "$url" `+
-			`"$(tr -d "\n" < "$body" | head -c 500)" >&2; rm -f "$body"; return 22;; `+
-			`esac; `+
-			`}; `+
-			`{ [ -n "${CONTAINER_API_KEY:-}" ] && `+
-			`WEFT_VAST_API_KEY="$CONTAINER_API_KEY" _d "https://console.vast.ai/api/v0/instances/${CONTAINER_ID:-%s}/"; } || `+
-			`_d "https://console.vast.ai/api/v0/instances/%s/"`,
-		shellQuoteSingle(userKey), providerInstanceID, providerInstanceID,
+// in the key from breaking the request. The container-key path overrides the
+// variable for that single _d call.
+func (c *CloudClient) selfDestructCmdWithKey(providerInstanceID, rentalKey string) string {
+	helper := `_d() { ` +
+		`local url=$1 body code; body=$(mktemp); ` +
+		`code=$(curl -sS -o "$body" -w '%{http_code}' -X DELETE "$url" ` +
+		`-H "Authorization: Bearer ${WEFT_VAST_API_KEY:-}" 2>>"$body"); ` +
+		`case "$code" in ` +
+		`2*) rm -f "$body"; return 0;; ` +
+		`*) printf 'HTTP=%s url=%s body=%s\n' "$code" "$url" ` +
+		`"$(tr -d "\n" < "$body" | head -c 500)" >&2; rm -f "$body"; return 22;; ` +
+		`esac; ` +
+		`}; `
+	containerAttempt := fmt.Sprintf(
+		`{ [ -n "${CONTAINER_API_KEY:-}" ] && `+
+			`WEFT_VAST_API_KEY="$CONTAINER_API_KEY" _d "https://console.vast.ai/api/v0/instances/${CONTAINER_ID:-%s}/"; }`,
+		providerInstanceID,
 	)
+	if rentalKey == "" {
+		return helper + containerAttempt
+	}
+	return fmt.Sprintf(`WEFT_VAST_API_KEY=%s; `, shellQuoteSingle(rentalKey)) +
+		helper + containerAttempt +
+		fmt.Sprintf(` || _d "https://console.vast.ai/api/v0/instances/%s/"`, providerInstanceID)
 }
 
 // ReadAPIKey reads the API key from the vastai config file.

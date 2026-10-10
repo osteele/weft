@@ -214,7 +214,11 @@ type Client interface {
 
 	// SelfDestructCmd returns the shell command for an instance to destroy itself.
 	// providerInstanceID is the provider-specific instance ID (e.g., Vast.ai instance number).
-	SelfDestructCmd(providerInstanceID string) string
+	// rentalAPIKey is a rental-scoped provider key the command may fall back on
+	// when the provider-injected instance credential fails; empty means the
+	// command uses only the injected credential. Providers whose injected
+	// credential is sufficient ignore it.
+	SelfDestructCmd(providerInstanceID, rentalAPIKey string) string
 }
 
 // BidClient is an optional extension for providers that can update the bid

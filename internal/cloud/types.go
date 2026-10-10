@@ -215,11 +215,32 @@ type RegistryAuth struct {
 }
 
 // R2Config holds Cloudflare R2 credentials for instance-side uploads.
+//
+// AccessKeyID and SecretAccessKey are the launcher's own key. The Rental pair,
+// when configured, is the key rental instances receive instead, so that a
+// compromised rental never holds the launcher's credential.
 type R2Config struct {
-	AccountID       string
-	AccessKeyID     string
-	SecretAccessKey string
-	Bucket          string
+	AccountID             string
+	AccessKeyID           string
+	SecretAccessKey       string
+	Bucket                string
+	RentalAccessKeyID     string
+	RentalSecretAccessKey string
+}
+
+// InstanceCredentials returns the R2 key a rental instance receives: the
+// rental key when one is configured, otherwise the launcher's key. A rental
+// key with only one half configured is an error rather than a silent fallback
+// to the launcher's key.
+func (c R2Config) InstanceCredentials() (accessKeyID, secretAccessKey string, err error) {
+	switch {
+	case c.RentalAccessKeyID != "" && c.RentalSecretAccessKey != "":
+		return c.RentalAccessKeyID, c.RentalSecretAccessKey, nil
+	case c.RentalAccessKeyID != "" || c.RentalSecretAccessKey != "":
+		return "", "", fmt.Errorf("R2 rental credentials are incomplete: set both access_key_id and secret_access_key under [vastai.r2.rental]")
+	default:
+		return c.AccessKeyID, c.SecretAccessKey, nil
+	}
 }
 
 // ProgressFunc is called at each lifecycle phase to report status.

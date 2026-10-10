@@ -124,6 +124,33 @@ func TestSelfDestructCmdUsesUserKeyWhenContainerKeyUnset(t *testing.T) {
 	}
 }
 
+// Without a rental key the command must use only the instance-injected
+// credential: no fallback request and no key assignment in the command text.
+func TestSelfDestructCmdWithoutRentalKeyUsesOnlyContainerKey(t *testing.T) {
+	t.Parallel()
+	cmd := runSelfDestructCommand(t, "")
+	if strings.Contains(cmd, "WEFT_VAST_API_KEY=''") || strings.HasPrefix(cmd, "WEFT_VAST_API_KEY=") {
+		t.Fatalf("command assigns a fallback key with none supplied:\n%s", cmd)
+	}
+	if n := strings.Count(cmd, `_d "https://`); n != 1 {
+		t.Fatalf("command makes %d delete attempts, want only the container-key one:\n%s", n, cmd)
+	}
+	_, stderr, err := runSelfDestruct(t, "", map[string]string{
+		"CONTAINER_API_KEY": "user-key",
+		"CONTAINER_ID":      "12345",
+	})
+	if err != nil {
+		t.Fatalf("expected container-key path to succeed; err=%v stderr=%s", err, stderr)
+	}
+	_, stderr, err = runSelfDestruct(t, "", map[string]string{
+		"CONTAINER_API_KEY": "rejected",
+		"CONTAINER_ID":      "12345",
+	})
+	if err == nil {
+		t.Fatalf("expected failure when the container key is rejected and no rental key exists; stderr=%s", stderr)
+	}
+}
+
 // When both keys are rejected, the helper must record HTTP=<code> and url=...
 // to stderr so termination-intent.json LastError distinguishes 401/403/404/5xx.
 func TestSelfDestructCmdEmitsHTTPDiagnostic(t *testing.T) {

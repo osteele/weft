@@ -267,12 +267,12 @@ func TestBootstrapERRTrapRunsRealSelfDestructCommand(t *testing.T) {
 		wantArg string
 	}{
 		"vastai": {
-			cmd:     (&vastai.CloudClient{}).SelfDestructCmd("12345"),
+			cmd:     (&vastai.CloudClient{}).SelfDestructCmd("12345", "rental-key"),
 			env:     []string{"CONTAINER_API_KEY=scoped", "CONTAINER_ID=12345"},
 			wantArg: "https://console.vast.ai/api/v0/instances/12345/",
 		},
 		"runpod": {
-			cmd:     (&runpod.CloudClient{}).SelfDestructCmd("pod-1"),
+			cmd:     (&runpod.CloudClient{}).SelfDestructCmd("pod-1", ""),
 			env:     []string{"RUNPOD_API_KEY=scoped", "RUNPOD_POD_ID=pod-1"},
 			wantArg: "pod-1",
 		},

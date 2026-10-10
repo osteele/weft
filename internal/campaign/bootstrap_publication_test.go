@@ -78,11 +78,11 @@ type bootstrapPublicationClient struct {
 	*cloud.MockClient
 }
 
-func (c *bootstrapPublicationClient) SelfDestructCmd(id string) string {
+func (c *bootstrapPublicationClient) SelfDestructCmd(id, rentalAPIKey string) string {
 	if c.Provider() == cloud.ProviderRunpod {
-		return runpod.NewCloudClient().SelfDestructCmd(id)
+		return runpod.NewCloudClient().SelfDestructCmd(id, rentalAPIKey)
 	}
-	return vastai.NewCloudClient(nil).SelfDestructCmd(id)
+	return vastai.NewCloudClient(nil).SelfDestructCmd(id, rentalAPIKey)
 }
 
 func assertBootstrapRuntimeDestroyID(t *testing.T, command string, provider cloud.Provider) {

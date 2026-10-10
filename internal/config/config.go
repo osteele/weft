@@ -755,15 +755,26 @@ type R2Config struct {
 	SecretAccessKey string `yaml:"secret_access_key" toml:"secret_access_key"`
 	// Bucket is the R2 bucket name for storing results
 	Bucket string `yaml:"bucket" toml:"bucket"`
+	// Rental is the key rental instances receive in place of the key above.
+	// Unset, rentals receive the launcher's key.
+	Rental R2Credentials `yaml:"rental" toml:"rental"`
+}
+
+// R2Credentials is an R2 access key pair.
+type R2Credentials struct {
+	AccessKeyID     string `yaml:"access_key_id" toml:"access_key_id"`
+	SecretAccessKey string `yaml:"secret_access_key" toml:"secret_access_key"`
 }
 
 // ToCloudR2Config converts to the cloud package R2Config type.
 func (r R2Config) ToCloudR2Config() cloud.R2Config {
 	return cloud.R2Config{
-		AccountID:       r.AccountID,
-		AccessKeyID:     r.AccessKeyID,
-		SecretAccessKey: r.SecretAccessKey,
-		Bucket:          r.Bucket,
+		AccountID:             r.AccountID,
+		AccessKeyID:           r.AccessKeyID,
+		SecretAccessKey:       r.SecretAccessKey,
+		Bucket:                r.Bucket,
+		RentalAccessKeyID:     r.Rental.AccessKeyID,
+		RentalSecretAccessKey: r.Rental.SecretAccessKey,
 	}
 }
 

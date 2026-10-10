@@ -2192,6 +2192,12 @@ When an `hf:` or `hf-dataset:` input is declared and the `hf` secret exists,
 weft automatically attaches `HF_TOKEN=secret:hf` unless `HF_TOKEN` is already
 set with `--env` or `--secret`.
 
+Rentals receive the `hf` secret only through these job references; an
+`HF_TOKEN` in the launcher's own environment is not forwarded. The
+`vast-rental` secret holds the Vast.ai key a rental's self-destruct falls back
+on. See [Rental credentials](../guides/instances.md#rental-credentials) for
+everything a rental receives.
+
 **Automatic environment file loading**:
 
 The queue runner automatically loads environment files from the job's working directory before executing the command. Files are loaded in this order (later files override earlier ones):

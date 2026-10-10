@@ -35,7 +35,7 @@ func (panicCloudClient) DestroyInstance(string) error {
 func (panicCloudClient) CopyBetweenInstances(string, string, string, string) error {
 	panic("cloud client should not be contacted while lease is held")
 }
-func (panicCloudClient) SelfDestructCmd(string) string { return "" }
+func (panicCloudClient) SelfDestructCmd(string, string) string { return "" }
 
 func TestSyncCloudDefaultLeaseSkipsProviderWhenHeld(t *testing.T) {
 	database := db.SetupTestDB(t)

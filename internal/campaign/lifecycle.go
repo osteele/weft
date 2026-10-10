@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -33,7 +32,6 @@ import (
 	"github.com/osteele/weft/internal/retrypolicy"
 	"github.com/osteele/weft/internal/secrets"
 	weftsync "github.com/osteele/weft/internal/sync"
-	"github.com/osteele/weft/internal/vastai"
 	"github.com/osteele/weft/internal/workdir"
 )
 
@@ -1479,20 +1477,15 @@ func launchCampaignWithStager(
 					abortDonor("failed to upload donor bootstrap: " + uploadErr.Error())
 				} else {
 					// Build env vars and create opts for donor
+					var donorEnvVars map[string]string
 					if donorCfg != nil {
-						donorEnvVars := map[string]string{
-							"R2_ACCESS_KEY_ID":     r2Cfg.AccessKeyID,
-							"R2_SECRET_ACCESS_KEY": r2Cfg.SecretAccessKey,
-							"R2_ENDPOINT":          donorAssets.Client.Endpoint(),
-							"R2_BUCKET":            r2Cfg.Bucket,
+						var envErr error
+						if donorEnvVars, envErr = donorInstanceEnv(r2Cfg, donorAssets.Client.Endpoint(), donorCfg); envErr != nil {
+							slog.Warn("donor credentials unavailable", "component", "donor", "error", envErr)
+							abortDonor("donor credentials unavailable: " + envErr.Error())
 						}
-						if apiKey := vastai.ReadAPIKey(); apiKey != "" {
-							donorEnvVars["VASTAI_API_KEY"] = apiKey
-						}
-						if token := os.Getenv("HF_TOKEN"); token != "" {
-							donorEnvVars["HF_TOKEN"] = token
-							donorEnvVars["HUGGING_FACE_HUB_TOKEN"] = token
-						}
+					}
+					if donorCfg != nil {
 						donorCreateOpts.EnvVars = donorEnvVars
 						if donorCreateOpts.Image != "" {
 							if err := db.UpdateLaunchDockerImage(database, donorInstanceID, donorCreateOpts.Image); err != nil {
@@ -2692,12 +2685,16 @@ func LaunchInstance(
 	// Build the bootstrap key using the DB instance ID (known before CreateInstance)
 	bootstrapKey := r2keys.BootstrapScript(instanceID)
 
-	// Build R2 env vars for the instance
-	envVars := map[string]string{
-		"R2_ACCESS_KEY_ID":     r2Cfg.AccessKeyID,
-		"R2_SECRET_ACCESS_KEY": r2Cfg.SecretAccessKey,
-		"R2_ENDPOINT":          r2Assets.Client.Endpoint(),
-		"R2_BUCKET":            r2Cfg.Bucket,
+	// Build the instance's credential env. Rentals get the rental R2 key when
+	// one is configured, and no provider account key or ambient HF token: a job
+	// that needs Hugging Face carries its own HF_TOKEN=secret:hf.
+	envVars, err := rentalR2Env(r2Cfg, r2Assets.Client.Endpoint())
+	if err != nil {
+		return failLaunchBeforeCreate("rental credentials unavailable", err)
+	}
+	rentalVastKey, err := rentalVastAPIKey()
+	if err != nil {
+		return failLaunchBeforeCreate("rental credentials unavailable", fmt.Errorf("read %s secret: %w", RentalVastKeySecret, err))
 	}
 	// OnStart probe: a presigned PUT URL the container hits before any
 	// rclone/apt setup. If this object appears in R2, we know the
@@ -2719,18 +2716,10 @@ func LaunchInstance(
 		}
 	}
 	cancelProbe()
-	// Pass Vast.ai API key for self-destruct (read from local config)
-	if apiKey := vastai.ReadAPIKey(); apiKey != "" {
-		envVars["VASTAI_API_KEY"] = apiKey
-	}
-	// Forward HF token for gated model downloads
-	if token := os.Getenv("HF_TOKEN"); token != "" {
-		envVars["HF_TOKEN"] = token
-		envVars["HUGGING_FACE_HUB_TOKEN"] = token
-	}
 	// RunPod injects a pod-scoped RUNPOD_API_KEY that can delete its own pod
-	// through v2 (verified on live pods 2026-10-02); the in-pod self-destruct
-	// uses it, so the launcher never passes the account key into a pod.
+	// through v2 (verified on live pods 2026-10-02), and Vast.ai an
+	// instance-scoped CONTAINER_API_KEY; the in-instance self-destruct uses
+	// those, falling back on Vast only to the stored rental key.
 
 	// Merge env vars into createOpts
 	if createOpts.EnvVars == nil {
@@ -2808,7 +2797,7 @@ func LaunchInstance(
 		if attemptClient.Provider() == cloud.ProviderRunpod {
 			providerID = "${RUNPOD_POD_ID:?missing RUNPOD_POD_ID}"
 		}
-		selfDestructCmd := attemptClient.SelfDestructCmd(providerID)
+		selfDestructCmd := attemptClient.SelfDestructCmd(providerID, rentalVastKey)
 		emitProgress("uploading bootstrap")
 		manifest := cloud.CampaignManifest{
 			Jobs:                agentJobs,

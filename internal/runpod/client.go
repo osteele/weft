@@ -277,7 +277,7 @@ func (c *CloudClient) CopyBetweenInstances(_, _ string, _, _ string) error {
 	return fmt.Errorf("RunPod does not support inter-instance copy")
 }
 
-func (c *CloudClient) SelfDestructCmd(providerInstanceID string) string {
+func (c *CloudClient) SelfDestructCmd(providerInstanceID, _ string) string {
 	return `curl --fail --show-error --silent -X DELETE -H "Authorization: Bearer ${RUNPOD_API_KEY:-}" "https://api.runpod.io/v2/pods/${RUNPOD_POD_ID:-` + providerInstanceID + `}"`
 }
 

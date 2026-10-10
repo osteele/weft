@@ -97,7 +97,7 @@ func (m *MockClient) CopyBetweenInstances(srcID, srcPath, dstID, dstPath string)
 	return nil
 }
 
-func (m *MockClient) SelfDestructCmd(providerInstanceID string) string {
+func (m *MockClient) SelfDestructCmd(providerInstanceID, _ string) string {
 	if m.SelfDestructCmdVal != "" {
 		return m.SelfDestructCmdVal
 	}

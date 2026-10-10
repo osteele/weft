@@ -76,7 +76,7 @@ func TestV2TemplateCommandAllowsCommas(t *testing.T) {
 
 func TestSelfDestructCmdDoesNotMaskDeleteFailure(t *testing.T) {
 	client := NewCloudClient()
-	cmd := client.SelfDestructCmd("pod-123")
+	cmd := client.SelfDestructCmd("pod-123", "")
 	if strings.Contains(cmd, "|| true") {
 		t.Fatalf("SelfDestructCmd masks delete failures: %q", cmd)
 	}

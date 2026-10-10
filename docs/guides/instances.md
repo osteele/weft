@@ -317,7 +317,9 @@ account for pause time separately.
 User-supplied secret env vars are resolved before the job is sent to the
 instance. Store `hf` with `weft secret set hf "$HF_TOKEN"` and use
 `--hf-token` or declare an `hf:` / `hf-dataset:` input to attach
-`HF_TOKEN=secret:hf` without writing the token into the job database.
+`HF_TOKEN=secret:hf` without writing the token into the job database. The
+resolved value travels in the launch manifest; see
+[Rental credentials](#rental-credentials).
 
 Jobs that may run on interruptible instances should normally load the latest
 checkpoint when it exists on disk. `WEFT_RESUMED=1` identifies a same-disk
@@ -865,6 +867,53 @@ minutes of drain allowance on top of it.
 
 `campaign.reliability` is used during provider offer search. The default is
 `0.95`; set it to `0` to allow offers regardless of provider reliability.
+
+### Rental credentials
+
+A rental instance receives these long-lived credentials and no others:
+
+| Credential | Where weft reads it | How it reaches the instance |
+|---|---|---|
+| R2 key | `[vastai.r2.rental]`, or `[vastai.r2]` when no rental key is configured | `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` in the container environment |
+| Vast.ai rental key | the `vast-rental` weft secret | Inside the self-destruct command in the launch manifest |
+| Hugging Face token | the `hf` weft secret | `HF_TOKEN` in the environment of jobs that request it (`--hf-token`, `--secret`, or an `hf:` / `hf-dataset:` input); donor instances that stage HF assets receive it in the container environment |
+| Other job secrets | `--secret KEY=secret:<name>` | In that job's environment |
+
+The launcher's own credentials stay on the launching machine: the
+`[vastai.r2]` key when a rental key is configured, the Vast.ai account key in
+`~/.config/vastai/vast_api_key`, and any `HF_TOKEN` in the launcher's
+environment. RunPod pods destroy themselves with the pod-scoped
+`RUNPOD_API_KEY` RunPod injects; Vast.ai instances use the instance-scoped
+`CONTAINER_API_KEY` first and fall back to the `vast-rental` key only if that
+fails. With no `vast-rental` secret stored, the fallback is omitted.
+
+Set the rental credentials on every machine that launches rentals, as the
+account that runs weft there:
+
+```toml
+# ~/.config/weft/config.toml
+[vastai.r2.rental]
+access_key_id = "..."
+secret_access_key = "..."
+```
+
+```bash
+pbpaste | weft secret set vast-rental   # the value is read from piped stdin
+pbpaste | weft secret set hf            # the token rentals should use
+```
+
+A rental key with only one of its two fields set fails the launch rather than
+falling back to the launcher's key. A credential store that cannot be read
+fails the launch as well.
+
+Resolved job secrets and the Vast.ai rental key are written into the launch
+manifest, an object in the weft R2 bucket. Anyone holding an R2 key for that
+bucket, including every rental, can read them. Scope each rental credential to
+what a rental needs: read and write on the weft bucket for R2, permission to
+destroy instances for Vast.ai, and read access for Hugging Face.
+
+`--hf-token-from env:<NAME>` stores the named variable's value as the `hf`
+secret, replacing whatever token was stored there.
 
 ### Source sync
 
