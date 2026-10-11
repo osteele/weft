@@ -2225,9 +2225,14 @@ rule QueueRunnerDispatch {
     -- legacy: requires: candidate.target_kind in {inventory_host, rental_instance}
 
     -- Warm-up gate: while any running job on this host is still within
-    -- its warm-up window, do not start additional jobs. This lets new
-    -- jobs' CPU use stabilize before the runner makes further decisions.
-    -- legacy: requires: host.running_jobs.all(j =>
+    -- its warm-up window, its CPU use is not yet reflected in measured
+    -- load, so no decision may rely on measurement. Measured-load admission
+    -- (below) waits for every warm-up to end, and so does a benchmark
+    -- candidate. A candidate whose reservation fits the books is admitted
+    -- during warm-up: the books never exceed the host target, and the host
+    -- load ceiling and RAM gate still apply.
+    -- legacy: requires: candidate.has_tag(benchmark_isolation) implies
+    -- legacy: host.running_jobs.all(j =>
     -- legacy: now >= j.latest_attempt.start_time + config.warmup_duration)
 
     -- CPU capacity gate: the sum of local allotments for running jobs plus
@@ -2247,7 +2252,8 @@ rule QueueRunnerDispatch {
     --
     -- Measured-load admission: when the bookkeeping gate blocks a candidate
     -- that declared neither cpu_allotment nor cpu_reserve_cores (a default
-    -- estimate), and measured one-minute host load is below
+    -- estimate), no running job is within its warm-up window, and measured
+    -- one-minute host load is below
     -- host_cpu_utilization_target, the runner admits the candidate at
     -- min(initial estimate, target - running sum), never below
     -- min_cpu_allotment. If the affordable amount is below min_cpu_allotment,

@@ -95,6 +95,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Queue runners no longer serialize jobs behind each other's warmup**: A
+  runner refused every new start while any running job was in its two-minute
+  warmup, so short jobs ran one at a time even when their reservations left
+  most of the host free (studio ran one-core agent jobs singly on 12 cores).
+  Warmup now blocks only measured-load admission, which relies on load the
+  warming job has not yet produced, and benchmark jobs; a job whose declared
+  reservation fits the CPU books starts during warmup.
+
 - **Finished inventory jobs no longer read as "Artifacts: pending" after
   their upload completes**: The laptop re-read an R2-pull host's attempt
   publication report only while the job was still active, so a result that

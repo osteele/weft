@@ -398,9 +398,11 @@ func (r *Runner) tryStartNextJob() {
 		return
 	}
 
-	// Don't start during warmup
-	if r.warmupActive() {
-		r.annotateBenchmarkWarmupWait()
+	// A benchmark head waits out every running job's warmup. Other jobs are
+	// admitted during warmup only when their reservation fits the books;
+	// tryMeasuredLoadAdmission, which trusts measured load, refuses until
+	// warmup ends.
+	if r.warmupActive() && r.annotateBenchmarkWarmupWait() {
 		return
 	}
 
@@ -594,6 +596,12 @@ func (r *Runner) tryMeasuredLoadAdmission(decision *pendingStartDecision, curren
 	if r.cpuConfig.HostLoadCeiling <= 0 || r.cpuCount <= 0 {
 		return false
 	}
+	// A warming job's load is not yet reflected in the one-minute average,
+	// so measured load cannot justify shrinking a reservation until warmup
+	// ends.
+	if r.warmupActive() {
+		return false
+	}
 	loadPct := int((hostLoadAvg1() * 100.0) / float64(r.cpuCount))
 	if loadPct >= r.cpuConfig.HostUtilizationTarget {
 		return false
@@ -783,17 +791,20 @@ func isRetryablePreflight(err error) bool {
 	return errors.As(err, &target)
 }
 
-func (r *Runner) annotateBenchmarkWarmupWait() {
+// annotateBenchmarkWarmupWait records the warmup wait on a benchmark head
+// and reports whether the head is one.
+func (r *Runner) annotateBenchmarkWarmupWait() bool {
 	jobID, ok := r.state.PeekPending()
 	if !ok {
-		return
+		return false
 	}
 	job, err := ReadJobFile(r.queueDir, jobID)
 	if err != nil || !HasBenchmarkTag(&RunnerJob{Data: job, ID: jobID}) {
-		return
+		return false
 	}
 	r.state.SetPendingReason(jobID, "benchmark gate: waiting for propitious conditions (runner warmup)")
 	r.saveState()
+	return true
 }
 
 type processDeadlineState struct {

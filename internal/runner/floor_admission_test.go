@@ -109,3 +109,47 @@ func TestMeasuredLoadAdmissionDisabledWithoutLoadCeiling(t *testing.T) {
 		t.Fatalf("decision = %+v, want cpu gate block", decision)
 	}
 }
+
+// TestWarmupAdmitsAJobWhoseReservationFitsTheBooks: a running job's warmup
+// must not hold back a job whose declared reservation fits the books. Studio
+// ran one-core agent jobs one at a time because every start waited out the
+// previous job's two-minute warmup, though the books had room for eight.
+func TestWarmupAdmitsAJobWhoseReservationFitsTheBooks(t *testing.T) {
+	r, _ := initTestRunner(t)
+	cleanupRunnerProcesses(t, r)
+	stubHostLoad(t, 0.5)
+	r.state.AddRunning("900", RunningJobState{
+		StartedAt:      r.now().Unix(),
+		WarmupUntil:    r.now().Unix() + 60,
+		LocalAllotment: ReserveCoresAllotment(1, r.cpuCount),
+	})
+	job := &opsqueue.CommandJob{ID: 901, Dir: t.TempDir(), Cmd: "sleep 5", CPUReserveCores: 1}
+	if err := writeJobFile(r.queueDir, job); err != nil {
+		t.Fatalf("write job file: %v", err)
+	}
+	r.state.AddPending(job.ID)
+
+	r.tryStartNextJob()
+
+	if _, ok := r.state.GetRunning("901"); !ok {
+		t.Fatalf("job whose reservation fits was not started during warmup; pending reasons %v", r.state.PendingReasons)
+	}
+}
+
+// TestWarmupRefusesMeasuredLoadAdmission: measured load does not yet include
+// a warming job, so it cannot justify admitting a default-estimated job the
+// books cannot fit.
+func TestWarmupRefusesMeasuredLoadAdmission(t *testing.T) {
+	r, _ := initTestRunner(t)
+	stubHostLoad(t, 0.5)
+	r.state.AddRunning("900", RunningJobState{
+		StartedAt:      r.now().Unix(),
+		WarmupUntil:    r.now().Unix() + 60,
+		LocalAllotment: 30,
+	})
+	job := &opsqueue.CommandJob{ID: 901, Dir: t.TempDir(), Cmd: "true"}
+	decision := r.evaluateLoadedPendingJob(job.ID, job, false)
+	if decision.canStart || !strings.HasPrefix(decision.reason, "cpu gate:") {
+		t.Fatalf("decision = %+v, want cpu gate block during warmup", decision)
+	}
+}
