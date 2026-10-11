@@ -75,9 +75,10 @@ func runTorchPreflight(jobID int64, workingDir, jobCommand string, envVars []str
 	cmdStr := torchPreflightShellCommand(workingDir, jobCommand)
 	appendSetupLog(paths.Log, []byte("weft: torch preflight: "+cmdStr+"\n"))
 
-	cmd := exec.CommandContext(ctx, "bash", "-lc", cmdStr)
+	env := preflightEnv(envVars)
+	cmd := exec.CommandContext(ctx, "bash", "-lc", restoreJobPath(env)+cmdStr)
 	cmd.Dir = workingDir
-	cmd.Env = preflightEnv(envVars)
+	cmd.Env = env
 	var output bytes.Buffer
 	var commandOutput io.Writer = &output
 	logFile, openErr := os.OpenFile(paths.Log, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -104,6 +105,25 @@ func runTorchPreflight(jobID int64, workingDir, jobCommand string, envVars []str
 	}
 	stage := torchPreflightFailureStage(output.String())
 	return ei, stage, fmt.Errorf("torch preflight failed during %s stage (exit %d): %w", stage, ei.ExitCode, runErr)
+}
+
+// restoreJobPath returns a shell prefix that re-exports env's PATH. The
+// preflight runs under a login shell, whose profiles can rebuild PATH
+// (runpod/base's drops ~/.local/bin, where the rental bootstrap installs uv),
+// while the job command runs under `bash -c` with env unchanged. Restoring
+// the job's own PATH after the profiles makes the preflight find the same uv
+// and python the job will, without adding directories of its own.
+func restoreJobPath(env []string) string {
+	path := ""
+	for _, entry := range env {
+		if value, ok := strings.CutPrefix(entry, "PATH="); ok {
+			path = value
+		}
+	}
+	if path == "" {
+		return ""
+	}
+	return "export PATH=" + shellQuote(path) + "; "
 }
 
 func torchPreflightDeadline(workingDir, jobCommand string, setupTimeout time.Duration) time.Duration {

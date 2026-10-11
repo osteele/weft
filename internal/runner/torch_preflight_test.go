@@ -382,3 +382,69 @@ func TestShouldRunTorchPreflight_SkipsProjectEnvForDirectUVRunScript(t *testing.
 		t.Error("preflight skipped for a project-env command that declares torch")
 	}
 }
+
+// TestRunTorchPreflightFindsUVWhenLoginProfileRebuildsPath is a regression
+// test for wb209: runpod/base's login profile rebuilds PATH without
+// ~/.local/bin, where the rental bootstrap installs uv and which it puts on
+// the agent's PATH, so the preflight's `bash -lc` failed with
+// `uv: command not found` (exit 127) although the job command, which runs
+// under `bash -c` with that PATH, could find uv.
+func TestRunTorchPreflightFindsUVWhenLoginProfileRebuildsPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeLoginProfileResettingPath(t, home)
+	localBin := filepath.Join(home, ".local", "bin")
+	writeExecutable(t, filepath.Join(localBin, "uv"), "#!/bin/sh\necho 'weft: torch preflight ok'\n")
+	t.Setenv("PATH", localBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "uv.lock"), []byte("version = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logDir := t.TempDir()
+
+	_, stage, err := runTorchPreflight(42, dir, "python train.py", nil, NewJobPaths(logDir, 42), 30*time.Second)
+	if err != nil {
+		logData, _ := os.ReadFile(NewJobPaths(logDir, 42).Log)
+		t.Fatalf("runTorchPreflight: %v (stage %q); log:\n%s", err, stage, logData)
+	}
+}
+
+// TestRunTorchPreflightProbesTheJobsPython: the preflight stands in for the
+// job, so it must select the python the job's PATH selects, not one from a
+// tool directory the job never sees.
+func TestRunTorchPreflightProbesTheJobsPython(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeLoginProfileResettingPath(t, home)
+	jobBin := t.TempDir()
+	for _, name := range []string{"python", "python3"} {
+		writeExecutable(t, filepath.Join(jobBin, name), "#!/bin/sh\necho 'weft: torch preflight ok'\n")
+		writeExecutable(t, filepath.Join(home, ".local", "share", "mise", "installs", "python", "latest", "bin", name),
+			"#!/bin/sh\necho 'not the job python' >&2\nexit 3\n")
+	}
+	t.Setenv("PATH", jobBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	logDir := t.TempDir()
+
+	_, stage, err := runTorchPreflight(42, t.TempDir(), "python train.py", nil, NewJobPaths(logDir, 42), 30*time.Second)
+	if err != nil {
+		logData, _ := os.ReadFile(NewJobPaths(logDir, 42).Log)
+		t.Fatalf("runTorchPreflight: %v (stage %q); log:\n%s", err, stage, logData)
+	}
+}
+
+func writeLoginProfileResettingPath(t *testing.T, home string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("PATH=/usr/bin:/bin\nexport PATH\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeExecutable(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}

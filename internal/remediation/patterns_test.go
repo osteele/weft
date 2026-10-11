@@ -93,6 +93,24 @@ func TestTimeoutRule_IgnoresWeftHarnessNarration(t *testing.T) {
 	}
 }
 
+// TestCUDAImageWheelMismatchIgnoresWeftHarnessNarration: the torch
+// preflight's narration names vllm, torch.cuda and "failed" in one line, so a
+// preflight that failed for an unrelated reason must not read as a wheel
+// mismatch (wb209).
+func TestCUDAImageWheelMismatchIgnoresWeftHarnessNarration(t *testing.T) {
+	log := `weft: torch preflight: uv run --isolated --with 'vllm==0.30.0' python -c "import torch; torch.cuda.init()"
+Segmentation fault (core dumped)
+weft: torch preflight failed during environment stage (exit 139): exit status 139`
+	if got := DiagnoseFromLog(log); got != nil && got.Pattern == "cuda_image_wheel_mismatch" {
+		t.Fatalf("harness narration alone must not diagnose a wheel mismatch, got %+v", got)
+	}
+
+	withReal := log + "\nvllm engine core failed to initialize: CUDA wheel cu128 is incompatible with image CUDA 12.4"
+	if got := DiagnoseFromLog(withReal); got == nil || got.Pattern != "cuda_image_wheel_mismatch" {
+		t.Fatalf("a job-body wheel mismatch should still classify, got %+v", got)
+	}
+}
+
 func TestDataPatterns_HFRepoNotFoundDoesNotMatchGated(t *testing.T) {
 	log := `Traceback (most recent call last):
 huggingface_hub.errors.RepositoryNotFoundError: 401 Client Error. Repository Not Found for url: https://huggingface.co/llama-3.1-8b/resolve/main/config.json.
@@ -426,6 +444,16 @@ AttributeError: 'LlamaTokenizerFast' object has no attribute 'tokenizer_config'`
 			name:        "cuda image wheel mismatch",
 			log:         "vllm engine core failed to initialize: CUDA wheel cu128 is incompatible with image CUDA 12.4",
 			wantPattern: "cuda_image_wheel_mismatch",
+		},
+		{
+			// wb209: the preflight narration names vllm, torch.cuda and
+			// "failed", which must not read as a wheel mismatch when the
+			// real failure is a missing uv.
+			name: "missing uv in torch preflight is not a wheel mismatch",
+			log: `weft: torch preflight: uv run --isolated --python '>=3.11,<3.14' --with 'vllm==0.30.0' python -c "import torch; sys.exit('torch.cuda.is_available() is false') if not torch.cuda.is_available() else None; torch.cuda.init()"
+bash: line 1: uv: command not found
+weft: torch preflight failed during environment stage (exit 127): exit status 127`,
+			wantPattern: "command_not_found",
 		},
 		{
 			name: "disk full beats broad vllm cuda preflight",

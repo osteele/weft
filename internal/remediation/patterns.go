@@ -129,12 +129,24 @@ var specificCauseRules = []failurePatternRule{
 		re:         regexp.MustCompile(`(?is)No space left on device|disk quota exceeded|EDQUOT|ENOSPC`),
 	},
 	{
+		patternID:  "command_not_found",
+		category:   "environment",
+		message:    "A command the job runs is not installed or not on PATH on the host",
+		solution:   "Check the instance bootstrap stages for the tool (uv is installed to ~/.local/bin by weft's onstart), or use an image that ships it; the failing command is named in the details.",
+		confidence: 0.9,
+		re:         regexp.MustCompile(`(?m)^(?:/bin/|/usr/bin/)?(?:bash|sh|zsh|dash)(?:: line \d+)?: ([A-Za-z0-9._+-]+): command not found`),
+	},
+	{
 		patternID:  "cuda_image_wheel_mismatch",
 		category:   "environment",
 		message:    "Selected CUDA image is older than the resolved Python CUDA wheels",
 		solution:   "Use an image whose CUDA version is at least the wheel CUDA requirement, pin older compatible wheels, or omit the image and let weft choose one.",
 		confidence: 0.9,
-		re:         regexp.MustCompile(`(?is)(?:engine core|engine_core|vllm).*?(?:CUDA|cu12[0-9]|driver|wheel).*?(?:mismatch|incompatible|too old|failed)|(?:CUDA|driver).*?(?:too old|insufficient|incompatible).*?(?:vllm|engine core|engine_core|wheel)`),
+		// The torch preflight's own narration names vllm, torch.cuda and
+		// "failed" in one line, which this loose cross-line rule would read
+		// as a wheel mismatch for any preflight failure (wb209).
+		ignore: weftHarnessNarration,
+		re:     regexp.MustCompile(`(?is)(?:engine core|engine_core|vllm).*?(?:CUDA|cu12[0-9]|driver|wheel).*?(?:mismatch|incompatible|too old|failed)|(?:CUDA|driver).*?(?:too old|insufficient|incompatible).*?(?:vllm|engine core|engine_core|wheel)`),
 	},
 	{
 		patternID: "cuda_driver_too_old",

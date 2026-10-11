@@ -95,6 +95,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The torch preflight finds uv on rentals whose login profile rebuilds
+  PATH**: The preflight runs under `bash -lc`, and runpod/base's login profile
+  drops `~/.local/bin`, where weft's bootstrap installs uv, so jobs on RunPod
+  failed the preflight with `uv: command not found` (exit 127) although uv was
+  installed. The preflight now restores the job's own PATH after the profiles
+  run, so it finds the same uv and python the job command will.
+  The failure was also diagnosed as a CUDA image/wheel mismatch, because that
+  rule matched the preflight's own log narration; it now ignores weft's
+  narration, and a new `command_not_found` diagnosis names the missing command.
+
 - **Retained artifact retrieval (wb206)**: `artifact get`, `cat`, and `sync`
   retrieve declared results from validated per-attempt host custody after
   isolated source cleanup, including results awaiting R2 publication.
