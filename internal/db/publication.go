@@ -455,3 +455,59 @@ func IngestAttemptPublicationReport(database *sql.DB, data []byte, jobID, attemp
 	}
 	return UpsertAttemptPublicationState(database, state)
 }
+
+// unsettledPublicationPredicate selects finished inventory jobs whose latest
+// attempt's publication may still settle: a stored report whose execution
+// facet is complete but whose required-artifact or drain facet is not
+// terminal, observed no earlier than unsettledSince; or no stored report at
+// all for an attempt that ended no earlier than missingSince, as
+// when the first report upload failed or landed after completion was synced.
+// Its agent keeps uploading after the job leaves the active set and rewrites
+// the attempt report when it settles, so these rows are stale until re-read.
+const unsettledPublicationPredicate = `effective_target_kind = ? AND tombstoned = 0
+		AND status NOT IN (?, ?, ?, ?, ?, ?)
+		AND (
+			latest_run_id IN (
+				SELECT attempt_id FROM attempt_publication_state
+				WHERE execution_state = ? AND observed_at >= ?
+				AND (required_artifacts_state NOT IN (?, ?) OR drain_state NOT IN (?, ?)))
+			OR (end_time >= ?
+				AND latest_run_id NOT IN (SELECT attempt_id FROM attempt_publication_state)))`
+
+func unsettledPublicationArgs(unsettledSince, missingSince int64) []any {
+	return []any{string(JobTargetInventoryHost),
+		StatusRunning, StatusStarting, StatusPaused, StatusQueued, StatusUnresolved, StatusDraft,
+		PublicationExecutionComplete, unsettledSince,
+		PublicationStateReady, PublicationStateFailed, PublicationStateReady, PublicationStateFailed,
+		missingSince}
+}
+
+// ListJobsWithUnsettledPublication returns host's finished inventory jobs
+// whose publication may still settle (see unsettledPublicationPredicate).
+func ListJobsWithUnsettledPublication(database *sql.DB, host string, unsettledSince, missingSince int64) ([]*Job, error) {
+	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE host = ? AND %s ORDER BY id ASC`,
+		jobSelectColumns, unsettledPublicationPredicate)
+	args := append([]any{host}, unsettledPublicationArgs(unsettledSince, missingSince)...)
+	return queryJobs(database, query, args...)
+}
+
+// ListHostsWithUnsettledPublication returns the hosts that have finished
+// inventory jobs whose publication may still settle, so a sync pass can visit
+// a host after its last active job has finished.
+func ListHostsWithUnsettledPublication(database *sql.DB, unsettledSince, missingSince int64) ([]string, error) {
+	rows, err := database.Query(`SELECT DISTINCT host FROM job_status WHERE host != '' AND `+
+		unsettledPublicationPredicate+` ORDER BY host`, unsettledPublicationArgs(unsettledSince, missingSince)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var hosts []string
+	for rows.Next() {
+		var host string
+		if err := rows.Scan(&host); err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, host)
+	}
+	return hosts, rows.Err()
+}

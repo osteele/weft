@@ -170,3 +170,67 @@ func parseCompletionRecordTimes(data []byte) (runID, startTime, endTime int64) {
 	runID, _, startTime, endTime = parseCompletionRecord(data)
 	return runID, startTime, endTime
 }
+
+// unsettledPublicationWindow bounds how long after its last stored
+// observation a finished job's attempt report is still re-read. An agent that
+// retains custody of a slow upload keeps retrying within this window; past it,
+// the stored state stays as last observed rather than costing an R2 read on
+// every sync.
+const unsettledPublicationWindow = 7 * 24 * time.Hour
+
+// missingPublicationWindow bounds how long after a finished job ended its
+// attempt report is looked for when none was ever stored. It is shorter than
+// unsettledPublicationWindow because a job whose agent never publishes a
+// report would otherwise cost an R2 read on every sync for the full window.
+const missingPublicationWindow = 24 * time.Hour
+
+func publicationRefreshBounds(now time.Time) (unsettledSince, missingSince int64) {
+	return now.Add(-unsettledPublicationWindow).Unix(), now.Add(-missingPublicationWindow).Unix()
+}
+
+// HostsWithSettlingPublication returns the R2-pull hosts that have finished
+// jobs whose publication may still settle. A sync pass must visit them even
+// when they have no active job, or a report that settles after a host's last
+// job finished is never read.
+func HostsWithSettlingPublication(database *sql.DB, now time.Time) []string {
+	unsettledSince, missingSince := publicationRefreshBounds(now)
+	hosts, err := db.ListHostsWithUnsettledPublication(database, unsettledSince, missingSince)
+	if err != nil {
+		slog.Debug("failed to list hosts with unsettled publication", "component", "sync", "error", err)
+		return nil
+	}
+	selected := hosts[:0]
+	for _, host := range hosts {
+		if hostUsesR2Queue(host) {
+			selected = append(selected, host)
+		}
+	}
+	return selected
+}
+
+// syncSettlingInventoryPublications re-reads the attempt publication report
+// of finished jobs on an R2-pull host whose publication may still settle.
+// Active jobs are refreshed by the batch sync; a job leaves that set when
+// execution completes, often while its result is still uploading, and
+// without this its stored state stays pending although the report settled.
+// Jobs already handled this pass are skipped.
+func syncSettlingInventoryPublications(database *sql.DB, host string, seen map[int64]bool, now time.Time) int {
+	unsettledSince, missingSince := publicationRefreshBounds(now)
+	jobs, err := db.ListJobsWithUnsettledPublication(database, host, unsettledSince, missingSince)
+	if err != nil {
+		slog.Debug("failed to list jobs with unsettled publication", "component", "sync", "host", host, "error", err)
+		return 0
+	}
+	pending := jobs[:0]
+	for _, job := range jobs {
+		if !seen[job.ID] {
+			pending = append(pending, job)
+		}
+	}
+	if len(pending) == 0 {
+		return 0
+	}
+	return syncInventoryPublicationReportsFunc(database, pending)
+}
+
+var syncInventoryPublicationReportsFunc = syncInventoryPublicationReports

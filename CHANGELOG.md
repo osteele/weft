@@ -95,6 +95,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Finished inventory jobs no longer read as "Artifacts: pending" after
+  their upload completes**: The laptop re-read an R2-pull host's attempt
+  publication report only while the job was still active, so a result that
+  finished uploading after the job completed stayed `pending` in `weft info`
+  and `weft job inspect` even though it was published and retrievable. Host
+  sync now also re-reads the reports of finished jobs whose stored publication
+  has not settled (for up to seven days after their last observation) or that
+  never stored a report (for a day after they ended), and visits such hosts
+  even when they have no active job.
+
 - **The torch preflight finds uv on rentals whose login profile rebuilds
   PATH**: The preflight runs under `bash -lc`, and runpod/base's login profile
   drops `~/.local/bin`, where weft's bootstrap installs uv, so jobs on RunPod

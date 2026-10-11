@@ -99,7 +99,7 @@ func runSync(cmd *cobra.Command, args []string) error {
 	} else {
 		// Get all unique hosts with running or queued jobs
 		var err error
-		hosts, err = db.ListUniqueActiveHosts(database)
+		hosts, err = syncorch.DefaultSyncHosts(database)
 		if err != nil {
 			return fmt.Errorf("list hosts: %w", err)
 		}
@@ -189,7 +189,7 @@ func syncHost(database *sql.DB, host string) (ops.HostSyncResult, error) {
 // Returns (completed, unreachable, slow) — unreachable = hard connection failures,
 // slow = non-connection errors or deadline expirations.
 func performSyncWithTimeout(database *sql.DB, timeout time.Duration, verbose bool) (bool, []string, []string) {
-	hosts, err := db.ListUniqueActiveHosts(database)
+	hosts, err := syncorch.DefaultSyncHosts(database)
 	if err != nil || len(hosts) == 0 {
 		return true, nil, nil
 	}

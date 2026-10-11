@@ -237,6 +237,10 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 			}
 		}
 
+		if hostUsesR2Queue(host) {
+			result.Updated += syncSettlingInventoryPublications(database, host, seenJobs, time.Now())
+		}
+
 		// Ensure locally-queued jobs exist on the remote queue.
 		// This catches jobs that were recorded locally while the host was
 		// unreachable, or that the batch status path couldn't detect.

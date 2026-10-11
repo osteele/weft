@@ -296,6 +296,39 @@ rule RunnerFinishedObservationIsAttemptFenced {
     -- Publication readiness remains a separate fact.
 }
 
+rule FinishedInventoryPublicationIsReread {
+    when: HostSyncPass(host)
+
+    requires: HostUsesR2Queue(host)
+
+    ensures: AttemptPublicationReportsReread(FinishedJobsWithUnsettledPublication(host))
+
+    -- @guidance
+    -- A job leaves the active sync set when execution completes, often while
+    -- its result is still uploading, and its agent rewrites the attempt
+    -- report when publication settles. The batch status sync refreshes only
+    -- active jobs, so a finished job is re-read on each pass, unless this
+    -- pass already handled it, while either its stored report has a complete
+    -- execution facet and a required-artifact or drain facet that is not yet
+    -- ready or failed (for seven days after that report was observed), or no
+    -- report was ever stored (for one day after the job ended: the first
+    -- upload can fail or land after completion is synced). A stored row is
+    -- never downgraded, since terminal facets are kept.
+}
+
+rule SettlingPublicationBringsSyncToIdleHost {
+    when: DefaultSyncHostsSelected()
+
+    for host in Hosts:
+        if HostUsesR2Queue(host) and FinishedJobsWithUnsettledPublication(host) != {}:
+            ensures: host in DefaultSyncHosts()
+
+    -- @guidance
+    -- Without this, a host whose last active job has finished is never
+    -- visited by an unnamed `weft sync`, `weft status --sync`, or daemon pass,
+    -- and FinishedInventoryPublicationIsReread never runs for it.
+}
+
 rule BatchStatusWriteFailureIsIsolated {
     when: BatchStatusWriteFailed(host, job)
 

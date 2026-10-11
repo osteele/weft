@@ -32,11 +32,10 @@ func SyncHosts(database *sql.DB, opts SyncOptions) HostSyncResult {
 	hosts := uniqueHosts(opts.Hosts)
 	if len(hosts) == 0 {
 		var err error
-		hosts, err = db.ListUniqueActiveHosts(database)
+		hosts, err = DefaultSyncHosts(database)
 		if err != nil || len(hosts) == 0 {
 			return HostSyncResult{Completed: true}
 		}
-		hosts = uniqueHosts(hosts)
 	}
 	if len(hosts) == 0 {
 		return HostSyncResult{Completed: true}
@@ -136,6 +135,17 @@ func hostSyncWarnings(host string, result ops.HostSyncResult) []string {
 		warnings = append(warnings, fmt.Sprintf("Warning: queue runner error on %s: %s", host, result.QueueRunnerError))
 	}
 	return warnings
+}
+
+// DefaultSyncHosts returns the hosts a sync pass visits when none are named:
+// hosts with active jobs, plus R2-pull hosts whose finished jobs' publication
+// may still settle, which have nothing else to bring a pass to them.
+func DefaultSyncHosts(database *sql.DB) ([]string, error) {
+	hosts, err := db.ListUniqueActiveHosts(database)
+	if err != nil {
+		return nil, err
+	}
+	return uniqueHosts(append(hosts, ops.HostsWithSettlingPublication(database, time.Now())...)), nil
 }
 
 func uniqueHosts(hosts []string) []string {

@@ -1211,7 +1211,7 @@ func showActiveJobs(database *sql.DB) error {
 	// default so it does not fan out to every on-prem host; --sync requests
 	// an explicit live refresh.
 	if statusSync && !statusNoSync {
-		hosts, err := db.ListUniqueActiveHosts(database)
+		hosts, err := syncorch.DefaultSyncHosts(database)
 		if err == nil && len(hosts) > 0 {
 			sshTimeout, hostTimeout := statusHostSyncBounds()
 			completed, unreachable, slow := statusSyncHostsFunc(database, hosts, sshTimeout, hostTimeout, false)
