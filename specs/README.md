@@ -2,12 +2,12 @@
 
 These files are executable behavioral specifications for Weft's scheduling,
 placement, synchronization, and lifecycle contracts. They target Allium
-language version 3 and are validated with Allium CLI 3.5.3.
+language version 3 and are validated with Allium CLI >= 3.5.3, < 4.0.0.
 
 Install the validator and run the project check with:
 
 ```bash
-cargo install allium-cli --version 3.5.3 --locked
+cargo install allium-cli --locked
 just check-specs
 ```
 
