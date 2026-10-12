@@ -21,6 +21,7 @@ import (
 
 	"github.com/osteele/weft/internal/artifacts"
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/oplog"
@@ -226,15 +227,29 @@ func runInstance(args []string) {
 	stopDiskMonitor := startDiskMonitor(r2Bucket, instanceIDInt, diskPath, logDir, phaseKey, manifest.SelfDestructCmd, currentPhase.Get, onPhase)
 	defer stopDiskMonitor()
 
-	// Reclaim disk from prior tenants on instance reuse: drop any HF
-	// cache entries that aren't declared by the current manifest. Done
-	// before the disk-cap probe so the probe sees post-purge totals.
-	runHFCacheHygieneAtStartup(manifest.Jobs)
+	// Record the actual hardware before either admission gate can terminate the
+	// rental. A failed probe is evidence too: upload it rather than silently
+	// falling back to the offer's advertised driver.
+	gpuCount := 1 // empty manifests may be GPU hedge probes
+	if len(manifest.Jobs) > 0 {
+		gpuCount = 0
+		for _, job := range manifest.Jobs {
+			if job.UsesGPU || job.GPUCount > 0 || job.GPU != "" {
+				gpuCount = 1
+				break
+			}
+		}
+	}
+	gpuProbe := compat.ProbeGPU(gpuCount)
+	if data, err := json.Marshal(gpuProbe); err == nil {
+		if err := r2Put(r2Bucket, r2keys.InstanceGPUProbe(instanceIDInt), string(data)); err != nil {
+			fmt.Fprintf(os.Stderr, "upload GPU probe: %v\n", err)
+		}
+	}
 
-	// Verify the provider actually allocated the container disk we asked
-	// for. Vast.ai (and others) can silently cap the request on a
-	// multi-tenant host. Failing fast here avoids running for hours and
-	// hitting ENOSPC mid-job.
+	// Purge stale cache before measuring the provisioned disk. A disk cap
+	// failure can terminate the rental, but its GPU observation is already saved.
+	runHFCacheHygieneAtStartup(manifest.Jobs)
 	if checkDiskCap(r2Bucket, instanceIDInt, manifest.RequestedDiskGB, diskPath, manifest.SelfDestructCmd) {
 		return
 	}
@@ -285,6 +300,7 @@ func runInstance(args []string) {
 	// work when the budget the supervisor sees is spent, not a full MaxTime
 	// later.
 	sequenceCfg := jobSequenceConfig{
+		GPUProbe:                 &gpuProbe,
 		R2Bucket:                 r2Bucket,
 		InstanceID:               instanceIDInt,
 		PhaseKey:                 phaseKey,
@@ -313,6 +329,7 @@ func runInstance(args []string) {
 		if anyFailed && !seqResult.AnyInfraFailed && gracePeriod > 0 {
 			fmt.Printf("Jobs failed. Entering grace period (%s).\n", gracePeriod)
 			graceWaitLoop(graceWaitConfig{
+				GPUProbe:            &gpuProbe,
 				InstanceID:          instanceID,
 				R2Bucket:            r2Bucket,
 				Timeout:             gracePeriod,

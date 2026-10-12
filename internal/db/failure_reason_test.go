@@ -90,6 +90,7 @@ func TestIsRentalTargetIncompatibleFailureReason(t *testing.T) {
 		FailureReasonGPUCountPreflightFailed,
 		FailureReasonInfraCUDAHardwareFault,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonTorchPreflightPlacementDefect,
 		FailureReasonInfraGPUOccupied,
 	} {
 		if !IsRentalTargetIncompatibleFailureReason(reason) {

@@ -93,6 +93,8 @@ const (
 	// FailureReasonInfraTorchPreflightFailed marks a weft-owned torch CUDA
 	// preflight failure before the user command started.
 	FailureReasonInfraTorchPreflightFailed = "infra_torch_preflight_failed"
+	// Positive evidence that admission/placement selected an incompatible host.
+	FailureReasonTorchPreflightPlacementDefect = "torch_preflight_placement_defect"
 
 	// Positive pre-command GPU occupancy, not an inference from user OOM.
 	FailureReasonInfraGPUOccupied = "infra_gpu_occupied"
@@ -187,6 +189,7 @@ func IsKnownFailureReason(reason string) bool {
 		FailureReasonInfraCloudArtifactStageFailed,
 		FailureReasonInfraCUDAHardwareFault,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonTorchPreflightPlacementDefect,
 		FailureReasonInfraGPUOccupied,
 		FailureReasonBenchmarkNotIdle,
 		FailureReasonTorchPreflightEnvironmentFailed,
@@ -316,6 +319,7 @@ func IsRentalTargetIncompatibleFailureReason(reason string) bool {
 		FailureReasonGPUCountPreflightFailed,
 		FailureReasonInfraCUDAHardwareFault,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonTorchPreflightPlacementDefect,
 		FailureReasonInfraGPUOccupied:
 		return true
 	default:

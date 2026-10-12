@@ -1298,6 +1298,10 @@ func retryDriverFloorNote(database *sql.DB, job *db.Job) string {
 	}
 	switch job.FailureReason {
 	case db.FailureReasonCUDADriverTooOld, db.FailureReasonInfraTorchPreflightFailed:
+	case db.FailureReasonTorchPreflightPlacementDefect:
+		// Positive driver/architecture incompatibility calls for a compatible
+		// target, not advice that another target meeting the floor cannot help.
+		return ""
 	default:
 		return ""
 	}

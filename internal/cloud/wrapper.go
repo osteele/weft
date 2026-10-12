@@ -94,8 +94,8 @@ type CampaignManifest struct {
 	// RequiredDriverMajor is the minimum NVIDIA driver major version that
 	// the wheels installed by this campaign's jobs need at runtime, derived
 	// from the placement-time MinDriverVersion. The agent queries
-	// nvidia-smi at startup and fails fast (infra_failure) when the host's
-	// driver is below this. Defense in depth: at offer-search time some
+	// nvidia-smi at startup and fails fast as a non-retryable placement
+	// defect when the host's driver is below this. Defense in depth: at offer-search time some
 	// providers don't expose driver_version (RunPod) so we may have landed
 	// on an old-driver host even with the cuda/driver floors applied. Zero
 	// means no check (job has no driver floor).

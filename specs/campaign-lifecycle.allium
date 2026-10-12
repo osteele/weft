@@ -796,7 +796,7 @@ contract CUDACompatibilityChain {
 -- compares against CampaignManifest.RequiredDriverMajor (populated from
 -- group.MinDriverVersion at launch time). On insufficient driver, it
 -- uploads a structured failure report to R2 and self-destructs the
--- instance with infra_failure rather than running the full ~3-5 minute
+-- instance as a non-retryable placement defect (weft_bug), rather than running the full ~3-5 minute
 -- setup before vLLM/torch hits the runtime driver check. Catches the
 -- fallback path where weft selected an unknown-compat (RunPod) offer
 -- whose driver turned out to be too old, and is a safety net for cases
@@ -817,11 +817,17 @@ contract CUDACompatibilityChain {
 -- stage-specific diagnosis instead of silently running the user script on CPU.
 -- Runner-owned output markers distinguish failure before Python starts, during
 -- torch import, and after torch imports when the CUDA probe runs. Only the last
--- class is infrastructure-side: dependency resolution, interpreter selection,
--- and torch import belong to the job environment and must not trigger rental
--- replacement or machine avoidance. A CUDA-stage failure terminates the
--- instance as infra_failure, resets the job to the queue, and lets autopilot
--- place it on a fresh instance.
+-- class uses the bootstrap observation: a driver below the job's floor or
+-- a GPU outside the pinned wheel's arch range is a placement defect, not a
+-- rental failure; it must not trigger an infrastructure relaunch. With a
+-- compatible recorded driver or no usable observation, CUDA-stage failures
+-- retain infrastructure attribution; unknown driver evidence is explicit in
+-- the failure detail. Dependency resolution, interpreter selection, and torch
+-- import belong to the job environment and must not trigger rental replacement.
+-- At bootstrap the agent uploads the observed driver, driver-supported CUDA
+-- API version, and each GPU's model and compute capability (or a failed/no-GPU
+-- status). Controller sync persists this separately from offer metadata; old
+-- rows remain unrecorded.
 --
 -- Bounded recovery: a job may be auto-requeued for at most three distinct
 -- instance launches that fail torch preflight. After the third distinct

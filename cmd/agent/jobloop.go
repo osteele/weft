@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
@@ -30,6 +31,7 @@ const setupPrewarmLogDir = "weft-setup-prewarm"
 type jobSequenceConfig struct {
 	R2Bucket            string
 	InstanceID          int64
+	GPUProbe            *compat.GPUProbe
 	PhaseKey            string
 	LogDir              string
 	DiskPath            string
@@ -1626,7 +1628,8 @@ func singleJobConfigForAgentJob(job cloud.AgentJob, cfg jobSequenceConfig, workD
 		gpuMem = &v
 	}
 	jobCfg := runner.SingleJobConfig{
-		JobID: job.ID,
+		GPUProbe: cfg.GPUProbe,
+		JobID:    job.ID,
 		Job: opsqueue.CommandJob{
 			Cmd:             job.Command,
 			Tags:            append([]string(nil), job.Tags...),

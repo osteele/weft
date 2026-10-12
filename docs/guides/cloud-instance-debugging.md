@@ -338,6 +338,50 @@ and the failure is closer to `infra_failure` than over-provisioning. New
 instances catch this proactively at boot via the disk-cap probe; pre-fix
 runs need this manual check.
 
+### Recorded GPU compatibility
+
+`weft instance info <id>` and `weft instance diagnose <id>` show the NVIDIA
+driver, driver-supported CUDA API version, and each GPU's model and compute
+capability observed at agent startup. These observations are stored separately
+from advertised offer metadata and remain available after teardown.
+
+```bash
+weft instance info <id> --no-sync       # read the retained observation
+weft instance info <id> --json          # GPU observation and instance identity
+weft instance diagnose <id> --json      # observation plus diagnosis summary
+```
+
+JSON output accepts cloud instance IDs, not inventory host names.
+
+The JSON schema is `weft.instance.gpu-probe/v1`. `gpu_probe` is `null` when no
+observation is recorded. Its status is `ok`, `failed` (with an error), or
+`not_applicable` for a CPU-only manifest. Lookup errors produce a warning;
+they do not establish that the instance lacked a GPU. A RunPod rejection before
+agent startup can retain only the observed driver, with CUDA support and GPU
+details unrecorded.
+
+The CUDA API version describes what the **host driver supports**, not the CUDA
+toolkit in the image or the runtime bundled with the torch wheel. Compare it
+with the job's recorded driver floor and wheel requirements. Reuse admission
+prefers a usable observed driver over the advertised version.
+
+A CUDA preflight failure with positive evidence of a driver below the job's
+floor or an unsupported GPU architecture is reported as
+`torch_preflight_placement_defect`, outside the infrastructure retry policy.
+Other CUDA-stage failures retain bounded infrastructure recovery. A driver
+meeting its floor does not establish the cause of a generic CUDA error.
+An explicit retry excludes the known-incompatible provider machine when its
+identity was recorded; the failure also appears in the infrastructure-suspected
+session inbox.
+
+Retries can select either enabled provider when the job is not provider-pinned.
+Known-compatible offers take precedence over unknown-compatible offers.
+Infrastructure outcomes also affect provider/GPU reliability estimates, but
+Weft has no environment-specific rule that forces a switch from RunPod to
+Vast.ai after repeated failures. CUDA-preflight recovery stops after three
+distinct failed instances for the same job; submitting a new job creates a
+separate attempt history.
+
 ### Torch driver too old (`cuda_driver_too_old`)
 
 Job fails seconds into the run with:

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/dataplane"
@@ -73,6 +74,30 @@ func testSGLangProjectDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+func TestMatchPlacementCompatibility_UsesObservedDriverForReuse(t *testing.T) {
+	floor := placement.Constraints{MinDriverVersion: 570}
+	inst := &db.Launch{
+		Provider:      string(cloud.ProviderVastai),
+		DriverVersion: "580.12",
+		GPUClass:      "RTX_4090",
+		NumGPUs:       1,
+		GPUProbe:      &compat.GPUProbe{Status: "ok", DriverVersion: "550.127.05"},
+	}
+	if ok, reason, code := matchPlacementCompatibility(floor, inst); ok || code != MismatchCompatibility {
+		t.Fatalf("observed driver below floor accepted: ok=%v reason=%q code=%q", ok, reason, code)
+	}
+	inst.GPUProbe = &compat.GPUProbe{Status: "ok", DriverVersion: "570.133.07"}
+	if ok, reason, _ := matchPlacementCompatibility(floor, inst); !ok {
+		t.Fatalf("observed driver at floor rejected: %s", reason)
+	}
+	for _, probe := range []*compat.GPUProbe{nil, {Status: "failed", Error: "nvidia-smi unavailable"}, {Status: "ok", DriverVersion: "garbled"}} {
+		inst.GPUProbe = probe
+		if ok, reason, _ := matchPlacementCompatibility(floor, inst); !ok {
+			t.Fatalf("missing/unusable probe should use advertised driver: %s", reason)
+		}
+	}
 }
 
 func TestMatchPlacementCompatibility_EnforcesArchFloorWithoutGPURequest(t *testing.T) {

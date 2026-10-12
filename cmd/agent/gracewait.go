@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/instanceintent"
@@ -33,6 +34,7 @@ type graceStatus struct {
 // graceWaitConfig holds parameters for the grace-wait loop.
 type graceWaitConfig struct {
 	InstanceID          string
+	GPUProbe            *compat.GPUProbe
 	R2Bucket            string
 	Timeout             time.Duration
 	SelfDestructCmd     string
@@ -301,6 +303,7 @@ func runGraceResubmission(cfg graceWaitConfig, instanceID int64, phaseKey string
 	}
 	jobStart := time.Now()
 	seqResult := runJobSequenceForGrace(jobs, jobSequenceConfig{
+		GPUProbe:            cfg.GPUProbe,
 		R2Bucket:            cfg.R2Bucket,
 		InstanceID:          instanceID,
 		PhaseKey:            phaseKey,

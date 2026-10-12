@@ -129,6 +129,10 @@ func InstanceDriverFailure(instanceID int64) string {
 	return controlplane.InstanceDriverFailure(instanceID)
 }
 
+func InstanceGPUProbe(instanceID int64) string {
+	return controlplane.InstanceGPUProbe(instanceID)
+}
+
 func InstanceGPUCountFailure(instanceID int64) string {
 	return controlplane.InstanceGPUCountFailure(instanceID)
 }

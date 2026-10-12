@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
@@ -182,6 +183,26 @@ type SyncInstanceStateOpts struct {
 	AgentVersionFetched bool
 }
 
+func recordSyncedGPUProbe(database *sql.DB, ci *db.Launch, text string, found bool, err error) {
+	if err != nil {
+		slog.Warn("GPU probe lookup failed; observation unknown", "instance_id", ci.ID, "error", err)
+		return
+	}
+	if !found {
+		return
+	}
+	var probe compat.GPUProbe
+	if err := json.Unmarshal([]byte(text), &probe); err != nil {
+		slog.Warn("invalid GPU probe observation", "instance_id", ci.ID, "error", err)
+		return
+	}
+	if err := db.RecordLaunchGPUProbe(database, ci.ID, probe); err != nil {
+		slog.Warn("persist GPU probe observation failed", "instance_id", ci.ID, "error", err)
+		return
+	}
+	ci.GPUProbe = &probe
+}
+
 // SyncInstanceState polls external sources (R2 markers) for a running cloud
 // instance and persists the observed state to launch_live_state. It also
 // performs side effects: marking queued jobs as running, detecting grace
@@ -209,7 +230,14 @@ func SyncInstanceState(
 		TerminationIntent: ci.TerminationIntent,
 	}
 
-	if r2Client == nil || (ci.Status != db.LaunchStatusRunning && ci.Status != db.LaunchStatusGrace) {
+	if r2Client == nil {
+		return s
+	}
+	if ci.Status != db.LaunchStatusRunning && ci.Status != db.LaunchStatusGrace {
+		if ci.GPUProbe == nil && (ci.Status == db.LaunchStatusFailed || ci.Status == db.LaunchStatusCompleted || ci.Status == db.LaunchStatusCancelled) {
+			text, found, err := fetchR2Marker(ctx, r2Client, r2keys.InstanceGPUProbe(ci.ID))
+			recordSyncedGPUProbe(database, ci, text, found, err)
+		}
 		return s
 	}
 
@@ -228,6 +256,18 @@ func SyncInstanceState(
 		intentErr     error
 	)
 	wave1.Add(2)
+	// Only a bootstrap observation may populate this field. Retry missing
+	// observations on later syncs; never promote advertised offer metadata.
+	var gpuProbeText string
+	var gpuProbeFound bool
+	var gpuProbeErr error
+	if ci.GPUProbe == nil {
+		wave1.Add(1)
+		go func() {
+			defer wave1.Done()
+			gpuProbeText, gpuProbeFound, gpuProbeErr = fetchR2Marker(ctx, r2Client, r2keys.InstanceGPUProbe(instanceID))
+		}()
+	}
 	go func() {
 		defer wave1.Done()
 		fetchedIntent, intentErr = syncFetchTermIntent(ctx, r2Client, instanceID)
@@ -246,6 +286,7 @@ func SyncInstanceState(
 		}()
 	}
 	wave1.Wait()
+	recordSyncedGPUProbe(database, ci, gpuProbeText, gpuProbeFound, gpuProbeErr)
 
 	if intentErr == nil && fetchedIntent != nil {
 		s.TerminationIntent = fetchedIntent

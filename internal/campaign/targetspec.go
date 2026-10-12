@@ -48,7 +48,12 @@ func TargetSpecFromCloudInstance(inst db.Launch) placement.TargetSpec {
 		MachineKey:                      db.ProviderMachineKey(inst.Provider, inst.MachineID),
 		MaxComputeCapUnknownFailsClosed: true,
 	}
-	if version, major, ok := parseDriverMajor(inst.DriverVersion); ok {
+	// Reuse must use the host's observed driver when available: offer metadata
+	// can be stale, and the agent's startup gate is not repeated for new jobs.
+	if inst.GPUProbe != nil && inst.GPUProbe.Status == "ok" && inst.GPUProbe.DriverMajor() > 0 {
+		spec.NVIDIADriverVersion = inst.GPUProbe.DriverVersion
+		spec.NVIDIADriverMajor = inst.GPUProbe.DriverMajor()
+	} else if version, major, ok := parseDriverMajor(inst.DriverVersion); ok {
 		spec.NVIDIADriverVersion = version
 		spec.NVIDIADriverMajor = major
 	}

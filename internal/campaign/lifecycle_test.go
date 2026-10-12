@@ -729,6 +729,7 @@ func TestLaunchInstanceRunpodDriverCompatibilityRejectsOldDriver(t *testing.T) {
 		},
 		probeOutput: "550.127.05\n",
 	}
+	store := newBootstrapTestStore(t, "")
 
 	instanceID, err := LaunchInstance(
 		client, []cloud.Client{client}, database, nil, group,
@@ -736,7 +737,7 @@ func TestLaunchInstanceRunpodDriverCompatibilityRejectsOldDriver(t *testing.T) {
 		LaunchOpts{},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: newBootstrapTestStore(t, "").client},
+		R2Assets{Client: store.client},
 		nil,
 		func(string) {},
 		nil,
@@ -767,8 +768,17 @@ func TestLaunchInstanceRunpodDriverCompatibilityRejectsOldDriver(t *testing.T) {
 	if ci.Status != db.LaunchStatusFailed {
 		t.Fatalf("status = %q, want failed", ci.Status)
 	}
-	if ci.TerminationReason != db.TerminationReasonInfraFailure {
-		t.Fatalf("termination reason = %q, want infra_failure", ci.TerminationReason)
+	if ci.TerminationReason != db.TerminationReasonWeftBug {
+		t.Fatalf("termination reason = %q, want weft_bug", ci.TerminationReason)
+	}
+	if ci.TerminationIntent == nil || ci.TerminationIntent.TerminationReason != db.TerminationReasonWeftBug {
+		t.Fatalf("destroy intent = %#v, want weft_bug", ci.TerminationIntent)
+	}
+	if ci.GPUProbe == nil || ci.GPUProbe.Status != "ok" || ci.GPUProbe.DriverVersion != "550.127.05" {
+		t.Fatalf("GPU probe = %#v, want observed RunPod driver", ci.GPUProbe)
+	}
+	if !strings.Contains(string(store.object(controlplane.InstanceGPUProbe(instanceID))), `"driver_version":"550.127.05"`) {
+		t.Fatal("rejected pod GPU probe not published to R2")
 	}
 	if ci.EffectiveProviderID() != "pod-old-driver" || ci.MachineID != "machine-old" {
 		t.Fatalf("provider/machine = %q/%q, want pod-old-driver/machine-old", ci.EffectiveProviderID(), ci.MachineID)
@@ -777,8 +787,8 @@ func TestLaunchInstanceRunpodDriverCompatibilityRejectsOldDriver(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetLaunchLiveState: %v", err)
 	}
-	if state == nil || state.InstancePhase != phaseDriverTooOld {
-		t.Fatalf("instance phase = %#v, want %q", state, phaseDriverTooOld)
+	if state == nil || state.InstancePhase != "placement-defect:driver-too-old" {
+		t.Fatalf("instance phase = %#v, want placement-defect:driver-too-old", state)
 	}
 	resetJob, err := db.GetJobByID(database, job.ID)
 	if err != nil {
@@ -880,6 +890,9 @@ func TestLaunchInstanceRunpodDriverCompatibilityHoldsBlockerForReplan(t *testing
 	}
 	if !ci.Cordoned || !strings.Contains(ci.CordonReason, "below required major 570") {
 		t.Fatalf("cordon = %v %q, want driver rejection reason", ci.Cordoned, ci.CordonReason)
+	}
+	if ci.GPUProbe == nil || ci.GPUProbe.Status != "ok" || ci.GPUProbe.DriverVersion != "550.127.05" {
+		t.Fatalf("held blocker GPU probe = %#v, want observed driver", ci.GPUProbe)
 	}
 	resetJob, err := db.GetJobByID(database, job.ID)
 	if err != nil {

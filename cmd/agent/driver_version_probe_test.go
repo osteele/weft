@@ -81,12 +81,15 @@ func TestNewFailureTerminationIntent_PreservesDiagnosticDetail(t *testing.T) {
 	marker := newFailureTerminationIntent(
 		phaseDriverTooOld,
 		0,
-		db.TerminationReasonInfraFailure,
+		db.TerminationReasonWeftBug,
 		"host driver 550.67 is below required major 560",
 		requestedAt,
 	)
 	if got, want := marker.Detail, "host driver 550.67 is below required major 560"; got != want {
 		t.Fatalf("Detail = %q, want %q", got, want)
+	}
+	if marker.TerminationReason != db.TerminationReasonWeftBug || db.IsInfrastructureTermination(marker.TerminationReason) {
+		t.Fatalf("driver below floor must not cause infra relaunch: %+v", marker)
 	}
 	if got := marker.RequestedAtUnix; got != requestedAt.Unix() {
 		t.Fatalf("RequestedAtUnix = %d, want %d", got, requestedAt.Unix())

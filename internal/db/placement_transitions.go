@@ -196,9 +196,10 @@ func FailedGPUAdmissionMachineIDs(database *sql.DB, jobID int64) (map[string]str
 		 WHERE ja.job_id = ?
 		   AND ja.launch_id IS NOT NULL
 		   AND COALESCE(l.machine_id, '') != ''
-		   AND COALESCE(ja.failure_reason, '') IN (?, ?)`,
+		   AND COALESCE(ja.failure_reason, '') IN (?, ?, ?)`,
 		jobID,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonTorchPreflightPlacementDefect,
 		FailureReasonInfraGPUOccupied,
 	)
 	if err != nil {
@@ -236,8 +237,8 @@ func GPUAdmissionBlockedJobs(database *sql.DB, provider, machineID string) (map[
 	rows, err := database.Query(`SELECT DISTINCT ja.job_id
 		FROM job_attempts ja JOIN launches l ON l.id = ja.launch_id
 		WHERE l.provider = ? AND l.machine_id = ?
-		  AND ja.failure_reason IN (?, ?)`,
-		provider, machineID, FailureReasonInfraTorchPreflightFailed, FailureReasonInfraGPUOccupied)
+		  AND ja.failure_reason IN (?, ?, ?)`,
+		provider, machineID, FailureReasonInfraTorchPreflightFailed, FailureReasonTorchPreflightPlacementDefect, FailureReasonInfraGPUOccupied)
 	if err != nil {
 		return nil, err
 	}

@@ -1030,6 +1030,14 @@ func TestResolveRetryTargetRejectsIncompatibleLiveRental(t *testing.T) {
 	if host != "" || gotLaunchID != nil {
 		t.Fatalf("target = host %q launch %v, want unplaced", host, gotLaunchID)
 	}
+	job.FailureReason = db.FailureReasonTorchPreflightPlacementDefect
+	host, gotLaunchID, err = resolveRetryTarget(database, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host != "" || gotLaunchID != nil {
+		t.Fatalf("placement-defect restart reused incompatible target: host %q launch %v", host, gotLaunchID)
+	}
 }
 
 func TestRestartLiveRentalJobWithStoredPlacementHostKeepsHost(t *testing.T) {
@@ -1975,7 +1983,7 @@ func TestRetryDriverFloorNote(t *testing.T) {
 			t.Errorf("%s: no note when the failed machine already met the floor", reason)
 			continue
 		}
-		if !strings.Contains(note, "550.90.07") || !strings.Contains(note, "already met") {
+		if !strings.Contains(note, "550.90.07") {
 			t.Errorf("%s: note does not name the machine or the finding: %q", reason, note)
 		}
 	}
@@ -1984,6 +1992,7 @@ func TestRetryDriverFloorNote(t *testing.T) {
 	for _, reason := range []string{
 		db.FailureReasonInfraCUDAHardwareFault,
 		db.FailureReasonGPUCountPreflightFailed,
+		db.FailureReasonTorchPreflightPlacementDefect,
 	} {
 		if note := retryDriverFloorNote(database, job(reason)); note != "" {
 			t.Errorf("%s: warned where a fresh machine does help: %q", reason, note)

@@ -2,8 +2,10 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -18,6 +20,8 @@ import (
 	"github.com/osteele/weft/internal/ui/terminal"
 	"github.com/spf13/cobra"
 )
+
+var instanceDiagnoseJSON bool
 
 var instanceDiagnoseCmd = &cobra.Command{
 	Use:   "diagnose <instance-id>",
@@ -146,11 +150,18 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 	if inst == nil {
 		return fmt.Errorf("instance %s not found", ids.FormatInstanceID(instanceID))
 	}
+	if err := hydrateInstanceGPUProbe(nil, inst); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: GPU probe lookup failed; observation unknown: %v\n", err)
+	}
 
 	// Refine termination reason if it's a generic job_failure.
 	if inst.TerminationReason == db.TerminationReasonJobFailure {
 		_ = db.RefineInstanceTerminationReason(database, inst.ID)
 		if refreshed, err := db.GetLaunch(database, inst.ID); err == nil && refreshed != nil {
+			// The R2 bootstrap observation may not have been persisted yet.
+			if refreshed.GPUProbe == nil {
+				refreshed.GPUProbe = inst.GPUProbe
+			}
 			inst = refreshed
 		}
 	}
@@ -281,6 +292,12 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 		StartupTrace:              startupTrace,
 	}
 
+	if instanceDiagnoseJSON {
+		return json.NewEncoder(os.Stdout).Encode(struct {
+			instanceGPUProbeOutput
+			Diagnosis string `json:"diagnosis"`
+		}{instanceGPUProbeOutput: instanceGPUProbeJSON(inst), Diagnosis: report.Diagnosis.Summary})
+	}
 	fmt.Print(formatInstanceDiagnoseReport(report))
 	return nil
 }
@@ -546,6 +563,7 @@ func formatInstanceDiagnoseReport(report *instanceDiagnoseReport) string {
 		fmt.Fprintf(&b, " (%s)", pid)
 	}
 	b.WriteString("\n")
+	b.WriteString(formatInstanceGPUProbe(inst))
 	if inst.DataCenter != "" {
 		fmt.Fprintf(&b, "  Location:  %s\n", inst.DataCenter)
 	}

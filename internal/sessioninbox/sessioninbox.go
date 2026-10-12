@@ -302,6 +302,7 @@ func isInfraSuspectedReason(reason string) bool {
 		db.FailureReasonInfraPrewarmDownloadFailed,
 		db.FailureReasonInfraCloudArtifactStageFailed,
 		db.FailureReasonInfraTorchPreflightFailed,
+		db.FailureReasonTorchPreflightPlacementDefect,
 		db.FailureReasonInfraGPUOccupied,
 		db.FailureReasonInfraCUDAHardwareFault,
 		db.FailureReasonR2ResultsNotSynced,

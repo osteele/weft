@@ -12,11 +12,13 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/artifacts"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/opsqueue"
+	"github.com/osteele/weft/internal/placement"
 	"github.com/osteele/weft/internal/remediation"
 	"github.com/osteele/weft/internal/vastai"
 )
@@ -24,6 +26,7 @@ import (
 // SingleJobConfig configures a single-shot job execution.
 type SingleJobConfig struct {
 	JobID                    int64
+	GPUProbe                 *compat.GPUProbe // nil for on-prem/older agents
 	Job                      opsqueue.CommandJob
 	LogDir                   string
 	WorkingDir               string             // Override job.Dir if non-empty
@@ -358,6 +361,13 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 		ei, failureStage, preflightErr := runTorchPreflight(cfg.JobID, expandedDir, command, envVars, paths, timeout)
 		if preflightErr != nil {
 			reason, _ := db.ClassifyInfraFailure(torchPreflightFailurePhase(failureStage), ei.ExitCode, "")
+			if failureStage == TorchPreflightFailureCUDA {
+				runtime, _ := placement.ResolveEffectiveRuntime(expandedDir, command, placement.EffectiveRuntimeOptions{FloorMode: placement.RuntimeFloorExact})
+				var detail string
+				reason, detail = classifyTorchCUDAProbe(cfg.GPUProbe, runtime.Floor.Req.MinDriverVersion, expandedDir, command, gpuDevices...)
+				preflightErr = fmt.Errorf("%w; %s", preflightErr, detail)
+				appendSetupLog(paths.Log, []byte("weft: "+detail+"\n"))
+			}
 			if wallLimited && ei.ExitCode == 124 {
 				reason = FailureReasonWallTimeout
 			}

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -92,6 +93,7 @@ var instanceSSHPrint bool
 var instanceSubmitCommand string
 var instanceStatusSync bool
 var instanceStatusNoSync bool
+var instanceInfoJSON bool
 
 var instanceSubmitCmd = &cobra.Command{
 	Use:   "submit <instance-id> <job-id>",
@@ -217,6 +219,8 @@ func init() {
 	instanceCmd.AddCommand(instanceMarkWeftBugCmd)
 
 	instanceSSHCmd.Flags().BoolVar(&instanceSSHPrint, "print", false, "Print the SSH command instead of connecting")
+	instanceDiagnoseCmd.Flags().BoolVar(&instanceDiagnoseJSON, "json", false, "Output instance diagnosis as JSON")
+	instanceInfoCmd.Flags().BoolVar(&instanceInfoJSON, "json", false, "Output instance GPU probe as JSON")
 	instanceSubmitCmd.Flags().StringVar(&instanceSubmitCommand, "command", "", "Override the job command")
 	instanceCordonCmd.Flags().StringVar(&instanceCordonReason, "reason", "", "Optional human-readable reason (recorded with the cordon)")
 	for _, cmd := range []*cobra.Command{instanceStatusCmd, instanceInfoCmd} {
@@ -877,12 +881,15 @@ func runInstanceStatus(cmd *cobra.Command, args []string) error {
 
 	forceLive, noLive := instanceStatusSyncMode(cmd)
 	for i, arg := range args {
-		if i > 0 {
+		if i > 0 && !instanceInfoJSON {
 			fmt.Println()
 		}
 
 		id, err := ids.ParseInstanceID(arg)
 		if err != nil {
+			if instanceInfoJSON {
+				return fmt.Errorf("--json requires cloud instance IDs; invalid ID %q: %w", arg, err)
+			}
 			if handled, hostErr := printInventoryTargetStatus(database, arg); handled || hostErr != nil {
 				return hostErr
 			}
@@ -927,6 +934,17 @@ func runInstanceStatus(cmd *cobra.Command, args []string) error {
 			}
 		}
 
+		if !noLive {
+			if err := hydrateInstanceGPUProbe(database, ci); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: GPU probe lookup for %s failed; observation unknown: %v\n", ids.FormatInstanceID(ci.ID), err)
+			}
+		}
+		if instanceInfoJSON {
+			if err := json.NewEncoder(os.Stdout).Encode(instanceGPUProbeJSON(ci)); err != nil {
+				return err
+			}
+			continue
+		}
 		statusLabel := instanceInfoStatusLabel(ci, inst)
 		fmt.Printf("Instance %s — %s — %s\n", ids.FormatInstanceID(ci.ID), ci.DisplayGPUBrief(), statusLabel)
 		if ci.TerminationReason != "" {
@@ -967,6 +985,7 @@ func runInstanceStatus(cmd *cobra.Command, args []string) error {
 			fmt.Printf("  Machine:  %s\n", machine)
 		}
 
+		fmt.Print(formatInstanceGPUProbe(ci))
 		if ci.DataCenter != "" {
 			fmt.Printf("  Location: %s\n", ci.DataCenter)
 		}

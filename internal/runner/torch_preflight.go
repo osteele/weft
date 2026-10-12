@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/dataloc"
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/placement"
 )
@@ -137,6 +139,46 @@ func torchPreflightDeadline(workingDir, jobCommand string, setupTimeout time.Dur
 		return setupTimeout
 	}
 	return torchPreflightTimeout
+}
+
+// classifyTorchCUDAProbe only condemns placement with positive, recorded
+// evidence. A missing or failed observation must not invent a driver version.
+func classifyTorchCUDAProbe(probe *compat.GPUProbe, floor int, dir, command string, devices ...string) (string, string) {
+	if probe == nil || probe.Status != "ok" || probe.DriverMajor() == 0 {
+		detail := "torch CUDA preflight: bootstrap driver unknown"
+		if probe != nil && probe.Error != "" {
+			detail += " (" + probe.Error + ")"
+		}
+		return db.FailureReasonInfraTorchPreflightFailed, detail
+	}
+	if floor > 0 && probe.DriverMajor() < floor {
+		return db.FailureReasonTorchPreflightPlacementDefect, fmt.Sprintf("torch CUDA preflight: placement defect: host driver %s below required >=%d", probe.DriverVersion, floor)
+	}
+	minCap := placement.MinComputeCapForJob(dir)
+	maxCap := dataloc.ResolveJobTorchMaxComputeCapForPersistence(dir, command)
+	if maxCap == dataloc.MaxComputeCapAny {
+		maxCap = ""
+	}
+	if minCap != "" || maxCap != "" {
+		for index, gpu := range probe.GPUs {
+			if len(devices) > 0 {
+				assigned := false
+				for _, device := range devices {
+					if device == fmt.Sprint(index) {
+						assigned = true
+						break
+					}
+				}
+				if !assigned {
+					continue // Unmapped device IDs are not positive arch evidence.
+				}
+			}
+			if minCap != "" && placement.CompareComputeCap(gpu.ComputeCapability, minCap) < 0 || maxCap != "" && placement.CompareComputeCap(gpu.ComputeCapability, maxCap) > 0 {
+				return db.FailureReasonTorchPreflightPlacementDefect, fmt.Sprintf("torch CUDA preflight: placement defect: GPU %s (sm_%s) outside torch arch range %s..%s", gpu.Name, gpu.ComputeCapability, minCap, maxCap)
+			}
+		}
+	}
+	return db.FailureReasonInfraTorchPreflightFailed, fmt.Sprintf("torch CUDA preflight: host driver %s (CUDA driver API %s) meets driver floor >=%d; treating as host infrastructure", probe.DriverVersion, probe.CUDADriverVersion, floor)
 }
 
 func torchPreflightFailureStage(output string) TorchPreflightFailureStage {

@@ -160,6 +160,10 @@ func InstanceDiskCapFailure(instanceID int64) string {
 	return fmt.Sprintf("instance/%d/disk-cap-failure.json", instanceID)
 }
 
+func InstanceGPUProbe(instanceID int64) string {
+	return fmt.Sprintf("instance/%d/gpu-probe.json", instanceID)
+}
+
 func InstanceDriverFailure(instanceID int64) string {
 	return fmt.Sprintf("instance/%d/driver-failure.json", instanceID)
 }

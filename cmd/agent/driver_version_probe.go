@@ -15,9 +15,9 @@ import (
 	"github.com/osteele/weft/internal/r2keys"
 )
 
-// phaseDriverTooOld is the lifecycle phase string for the infra failure raised
-// when the host's NVIDIA driver is below what the campaign's wheels need.
-const phaseDriverTooOld = "infra-failure:driver-too-old"
+// phaseDriverTooOld marks admission of a host below the job's driver floor.
+// It is a placement defect, not evidence of a randomly broken rental.
+const phaseDriverTooOld = "placement-defect:driver-too-old"
 
 type driverFailureReport struct {
 	TimestampUnix   int64  `json:"timestamp_unix"`
@@ -30,7 +30,7 @@ type driverFailureReport struct {
 // checkDriverVersion probes the host's NVIDIA driver via nvidia-smi and
 // compares it to the major version weft inferred at placement time. If the
 // host's driver is too old, it uploads a structured failure report to R2 and
-// self-destructs the instance with infra_failure rather than letting jobs run
+// self-destructs the instance with weft_bug (non-retryable) rather than letting jobs run
 // up to several minutes of setup before failing with cuda_driver_too_old.
 //
 // Returns true if the instance was terminated. Returns false (with a logged
@@ -73,13 +73,13 @@ func checkDriverVersion(r2Bucket string, instanceID int64, requiredMajor int, se
 	data, _ := json.MarshalIndent(report, "", "  ")
 	_ = r2Put(r2Bucket, r2keys.InstanceDriverFailure(instanceID), string(data))
 
-	msg := fmt.Sprintf("host driver %s (major %d) is below required major %d; terminating before workloads run",
+	msg := fmt.Sprintf("placement defect: host driver %s (major %d) is below required major %d; terminating before workloads run",
 		version, major, requiredMajor)
 	fmt.Fprintln(os.Stderr, "driver probe: "+msg)
 	oplog.Log(oplog.OpPhaseTransition, oplog.WithDetail(phaseDriverTooOld))
 
 	terminateInstanceWithReason(r2Bucket, instanceID, selfDestructCmd, phaseDriverTooOld, 0,
-		db.TerminationReasonInfraFailure, msg)
+		db.TerminationReasonWeftBug, msg)
 	return true
 }
 

@@ -291,6 +291,8 @@ func humanizeFailureReason(reason string) string {
 		return "setup phase exceeded its time budget (slow rental network/download or heavy uv sync); will retry on a different rental"
 	case db.FailureReasonInfraTorchPreflightFailed:
 		return "CUDA probe failed before user code started"
+	case db.FailureReasonTorchPreflightPlacementDefect:
+		return "CUDA probe found a rental incompatible with the job's driver or GPU architecture requirements"
 	case db.FailureReasonInfraGPUOccupied:
 		return "GPU was occupied before the benchmark command started"
 	case db.FailureReasonBenchmarkNotIdle:

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/instanceintent"
 )
@@ -35,7 +36,7 @@ const launchSelectColumns = `id, campaign_id, status, provider, gpu_spec, gpu_cl
 		provider_running_at,
 		instance_type, runpod_cloud_type, max_bid_price_cents, on_demand_ref_cents,
 		cordoned, cordon_reason, cordoned_at,
-		hedge_cohort_id, first_onstart_probe_seen_unix, driver_version`
+		hedge_cohort_id, first_onstart_probe_seen_unix, driver_version, gpu_probe_json`
 
 // Launch status constants (same values used for both Launch and Campaign).
 const (
@@ -269,9 +270,11 @@ type Launch struct {
 	// driver at search, and rows predate the column — reuse then cannot
 	// re-check a driver-major floor and falls back to launch-time enforcement.
 	DriverVersion string
-	CPUCores      int
-	CPUName       string
-	RAMGB         int
+	// GPUProbe is nil for older instances, not a zero-valued observation.
+	GPUProbe *compat.GPUProbe
+	CPUCores int
+	CPUName  string
+	RAMGB    int
 
 	// Provider machine identifier (for reliability tracking)
 	MachineID string
@@ -2856,7 +2859,7 @@ func scanLaunchFrom(s cloudInstanceScanner) (*Launch, error) {
 	var cordonedAt sql.NullInt64
 	var hedgeCohortID sql.NullInt64
 	var firstOnStartProbeSeen sql.NullInt64
-	var driverVersion sql.NullString
+	var driverVersion, gpuProbeJSON sql.NullString
 
 	err := s.Scan(
 		&c.ID, &campaignID, &c.Status, &c.Provider, &gpuSpec, &gpuClass, &gpuMemGB,
@@ -2877,7 +2880,7 @@ func scanLaunchFrom(s cloudInstanceScanner) (*Launch, error) {
 		&providerRunningAt,
 		&instanceType, &runpodCloudType, &maxBidPriceCents, &onDemandRefCents,
 		&cordoned, &cordonReason, &cordonedAt,
-		&hedgeCohortID, &firstOnStartProbeSeen, &driverVersion,
+		&hedgeCohortID, &firstOnStartProbeSeen, &driverVersion, &gpuProbeJSON,
 	)
 	if err != nil {
 		return nil, err
@@ -2948,6 +2951,16 @@ func scanLaunchFrom(s cloudInstanceScanner) (*Launch, error) {
 	}
 	if driverVersion.Valid {
 		c.DriverVersion = driverVersion.String
+	}
+	if gpuProbeJSON.Valid && gpuProbeJSON.String != "" {
+		var probe compat.GPUProbe
+		if err := json.Unmarshal([]byte(gpuProbeJSON.String), &probe); err != nil {
+			return nil, fmt.Errorf("decode launch GPU probe: %w", err)
+		}
+		if err := probe.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid launch GPU probe: %w", err)
+		}
+		c.GPUProbe = &probe
 	}
 	if cpuCores.Valid {
 		c.CPUCores = int(cpuCores.Int64)

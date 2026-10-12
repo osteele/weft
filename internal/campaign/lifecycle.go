@@ -22,6 +22,7 @@ import (
 	"github.com/osteele/weft/internal/agentdeploy"
 	"github.com/osteele/weft/internal/bidding"
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
@@ -622,7 +623,7 @@ const (
 // offerSoldOutBeforeCreate reports a create that failed because the offer was
 // gone, with no provider instance created. The post-create rejections also
 // wrap ErrOfferUnavailable (to steer the replacement loop to another offer),
-// but a rental existed for them, so they stay infrastructure failures.
+// but a rental existed for them, so they must not be treated as pre-create sellouts.
 func offerSoldOutBeforeCreate(err error) bool {
 	if !errors.Is(err, cloud.ErrOfferUnavailable) {
 		return false
@@ -665,7 +666,7 @@ func (e *distinctMachinePostCreateConflictError) Unwrap() error {
 	return cloud.ErrOfferUnavailable
 }
 
-const phaseDriverTooOld = "infra-failure:driver-too-old"
+const phaseDriverTooOld = "placement-defect:driver-too-old"
 
 type postCreateDriverCompatibilityError struct {
 	LaunchID      int64
@@ -769,6 +770,12 @@ func runpodPostCreateDriverCompatibility(
 		return nil
 	}
 
+	// The agent never reaches its bootstrap GPU probe for a rejected pod.
+	// Record the driver we did observe without inventing GPU/CUDA facts.
+	probe := compat.GPUProbe{Status: "ok", DriverVersion: version}
+	if err := db.RecordLaunchGPUProbe(database, instanceID, probe); err != nil {
+		slog.Warn("persist rejected RunPod GPU probe failed", "launch_id", instanceID, "error", err)
+	}
 	report := postCreateDriverFailureReport{
 		TimestampUnix:   time.Now().Unix(),
 		RequiredMajor:   requiredMajor,
@@ -777,6 +784,9 @@ func runpodPostCreateDriverCompatibility(
 		NvidiaSmiOutput: out,
 	}
 	if r2Client != nil && r2Client.IsConfigured() {
+		if data, marshalErr := json.Marshal(probe); marshalErr == nil {
+			_ = r2Client.PutObject(ctx, r2keys.InstanceGPUProbe(instanceID), bytes.NewReader(data), "application/json")
+		}
 		if data, marshalErr := json.MarshalIndent(report, "", "  "); marshalErr == nil {
 			_ = r2Client.PutObject(ctx, r2keys.InstanceDriverFailure(instanceID), bytes.NewReader(data), "application/json")
 		}
@@ -2939,11 +2949,10 @@ func LaunchInstance(
 	}
 
 	providerInstID := inst.ProviderID
-	// failLaunchInfra performs the shared post-create failure transition. The
-	// write-ahead intent closes the process-crash window between provider
+	// The write-ahead intent closes the process-crash window between provider
 	// destruction and the atomic launch/job transition.
-	failLaunchInfra := func(detail string, cause error) error {
-		intent, err := db.RecordLaunchDestroyIntent(database, instanceID, db.LaunchStatusFailed, db.TerminationReasonInfraFailure)
+	failLaunchWithReason := func(detail string, cause error, reason string) error {
+		intent, err := db.RecordLaunchDestroyIntent(database, instanceID, db.LaunchStatusFailed, reason)
 		if err != nil {
 			return fmt.Errorf("record post-create destroy intent: %w", err)
 		}
@@ -2954,7 +2963,7 @@ func LaunchInstance(
 		intent.DestroySucceededAtUnix = time.Now().Unix()
 		if _, err := db.ApplyLaunchTerminalTransition(database, instanceID, db.LaunchTerminalTransition{
 			Status:            db.LaunchStatusFailed,
-			TerminationReason: db.TerminationReasonInfraFailure,
+			TerminationReason: reason,
 			TerminationDetail: detail + ": " + cause.Error(),
 			ResetJobs:         true,
 			AttemptOutcome:    db.AttemptOutcomeOrphaned,
@@ -2963,8 +2972,11 @@ func LaunchInstance(
 			return fmt.Errorf("commit post-create terminal transition: %w", err)
 		}
 		oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
-			"launch_id=%d reason=infra_failure detail=%s: %s", instanceID, detail, cause))
+			"launch_id=%d reason=%s detail=%s: %s", instanceID, reason, detail, cause))
 		return nil
+	}
+	failLaunchInfra := func(detail string, cause error) error {
+		return failLaunchWithReason(detail, cause, db.TerminationReasonInfraFailure)
 	}
 	oplog.Log(oplog.OpLaunchLaunchCreated, oplog.WithDetailf(
 		"launch_id=%d provider=%s provider_instance_id=%s requested_disk_gb=%d offer_id=%s status=%s",
@@ -3143,7 +3155,7 @@ func LaunchInstance(
 			return instanceID, err
 		}
 		_, _ = db.SetLaunchLiveInstancePhase(database, instanceID, phaseDriverTooOld)
-		if cleanupErr := failLaunchInfra("driver compatibility rejected", err); cleanupErr != nil {
+		if cleanupErr := failLaunchWithReason("driver compatibility rejected", err, db.TerminationReasonWeftBug); cleanupErr != nil {
 			return instanceID, errors.Join(err, cleanupErr)
 		}
 		return instanceID, err
