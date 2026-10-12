@@ -1296,6 +1296,11 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 			var err error
 			claimedJob, err = claimJobForLaunchWithOpts(database, job.ID, instanceID, false)
 			if err != nil {
+				if errors.Is(err, db.ErrJobCanceled) {
+					slog.Info("job canceled, skipping reuse claim",
+						"component", "reuse", "job_id", job.ID, "instance_id", instanceID)
+					continue
+				}
 				rollbackErr := rollbackClaims()
 				if rollbackErr != nil {
 					return fmt.Errorf("claim job %s for instance %s: %w (rollback: %v)", ids.FormatJobID(job.ID), ids.FormatInstanceID(instanceID), err, rollbackErr)
@@ -1308,6 +1313,9 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 		if prior.LaunchID > 0 && prior.LaunchID != instanceID && prior.AttemptID > 0 {
 			cancelByLaunch[prior.LaunchID] = append(cancelByLaunch[prior.LaunchID], prior.AttemptID)
 		}
+	}
+	if len(claimedJobs) == 0 {
+		return nil
 	}
 	opCtx, opCancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer opCancel()

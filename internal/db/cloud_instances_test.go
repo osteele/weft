@@ -4226,3 +4226,143 @@ func TestEveryTerminationReasonPassesLaunchesCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestSetJobLaunchID_RejectsCanceledOrKilledJob(t *testing.T) {
+	database := setupTestDB(t)
+
+	launchID, err := CreateLaunch(database, &Launch{
+		Status:   LaunchStatusRunning,
+		Provider: "vastai",
+		GPUSpec:  "RTX3090",
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch: %v", err)
+	}
+
+	// 1. Canceled job via SetRequestedStatus
+	canceledJobID, err := RecordQueued(database, "", t.TempDir(), "echo test", "canceled job")
+	if err != nil {
+		t.Fatalf("RecordQueued: %v", err)
+	}
+	if err := SetRequestedStatus(database, canceledJobID, StatusCanceled); err != nil {
+		t.Fatalf("SetRequestedStatus: %v", err)
+	}
+	err = SetJobLaunchID(database, canceledJobID, launchID)
+	if !errors.Is(err, ErrJobCanceled) {
+		t.Fatalf("SetJobLaunchID on canceled job: want ErrJobCanceled, got %v", err)
+	}
+	// Verify requested_status was not overwritten to NULL
+	job, err := GetJobByID(database, canceledJobID)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	if job.Status != StatusCanceled {
+		t.Fatalf("job status = %q, want %q", job.Status, StatusCanceled)
+	}
+
+	// 2. Killed job via SetKillRequestedStatus
+	killedJobID, err := RecordQueued(database, "", t.TempDir(), "echo test", "killed job")
+	if err != nil {
+		t.Fatalf("RecordQueued: %v", err)
+	}
+	if err := SetKillRequestedStatus(database, killedJobID, "test-user", "stopped", time.Now().Unix()); err != nil {
+		t.Fatalf("SetKillRequestedStatus: %v", err)
+	}
+	err = SetJobLaunchID(database, killedJobID, launchID)
+	if !errors.Is(err, ErrJobCanceled) {
+		t.Fatalf("SetJobLaunchID on killed job: want ErrJobCanceled, got %v", err)
+	}
+}
+
+func TestResetLaunchJobs_DoesNotResurrectCanceledJob(t *testing.T) {
+	database := setupTestDB(t)
+
+	launchID, err := CreateLaunch(database, &Launch{
+		Status:   LaunchStatusRunning,
+		Provider: "runpod",
+		GPUSpec:  "RTX4090",
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch: %v", err)
+	}
+
+	jobID, err := RecordQueued(database, "", t.TempDir(), "echo test", "test job")
+	if err != nil {
+		t.Fatalf("RecordQueued: %v", err)
+	}
+	if err := SetJobLaunchID(database, jobID, launchID); err != nil {
+		t.Fatalf("SetJobLaunchID: %v", err)
+	}
+
+	// User cancels job while launch is running
+	if err := SetRequestedStatus(database, jobID, StatusCanceled); err != nil {
+		t.Fatalf("SetRequestedStatus: %v", err)
+	}
+
+	// Launch fails with provider failure / infra failure
+	resetCount, err := ApplyLaunchTerminalTransition(database, launchID, LaunchTerminalTransition{
+		Status:            LaunchStatusFailed,
+		TerminationReason: TerminationReasonOfferUnavailable,
+		ResetJobs:         true,
+		AttemptOutcome:    AttemptOutcomeFailed,
+	})
+	if err != nil {
+		t.Fatalf("ApplyLaunchTerminalTransition: %v", err)
+	}
+	if resetCount != 0 {
+		t.Fatalf("resetCount = %d, want 0 (canceled job should not be reset)", resetCount)
+	}
+
+	// Verify job remains canceled and was not requeued
+	job, err := GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	if job.Status != StatusCanceled {
+		t.Fatalf("job status = %q, want %q", job.Status, StatusCanceled)
+	}
+
+	// Verify the attempt was closed
+	var openAttempts int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id = ? AND end_time IS NULL`, jobID).Scan(&openAttempts); err != nil {
+		t.Fatalf("count open attempts: %v", err)
+	}
+	if openAttempts != 0 {
+		t.Fatalf("open attempts = %d, want 0", openAttempts)
+	}
+}
+
+func TestLaunchLiveStateDestroyingDoesNotResurrectCanceledJob(t *testing.T) {
+	database := setupTestDB(t)
+
+	ci := &Launch{Status: LaunchStatusRunning, Provider: "vastai", GPUSpec: "RTX3090"}
+	instanceID, err := CreateLaunch(database, ci)
+	if err != nil {
+		t.Fatalf("CreateLaunch: %v", err)
+	}
+
+	insertTestJob(t, database, 10, "echo hello", "/tmp", StatusQueued)
+	if err := SetJobLaunchID(database, 10, instanceID); err != nil {
+		t.Fatalf("SetJobLaunchID: %v", err)
+	}
+
+	// User cancels the job
+	if err := SetRequestedStatus(database, 10, StatusCanceled); err != nil {
+		t.Fatalf("SetRequestedStatus: %v", err)
+	}
+
+	if _, err := UpsertLaunchLiveState(database, LaunchLiveState{
+		LaunchID:      instanceID,
+		InstancePhase: "destroying",
+	}); err != nil {
+		t.Fatalf("UpsertLaunchLiveState: %v", err)
+	}
+
+	job, err := GetJobByID(database, 10)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	if job.Status != StatusCanceled {
+		t.Fatalf("job status = %q, want %q", job.Status, StatusCanceled)
+	}
+}

@@ -1950,6 +1950,30 @@ func setJobLaunchIDOnce(database *sql.DB, jobID, instanceID int64, allowSupersed
 		}
 	}
 
+	var (
+		jobRequestedStatus sql.NullString
+		cancelRequestedAt  sql.NullInt64
+		derivedStatus      sql.NullString
+	)
+	if err := tx.QueryRow(`
+		SELECT j.requested_status, j.cancel_requested_at, js.status
+		FROM jobs j
+		JOIN job_status js ON js.id = j.id
+		WHERE j.id = ?`, jobID,
+	).Scan(&jobRequestedStatus, &cancelRequestedAt, &derivedStatus); err != nil {
+		tx.Rollback()
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrJobNotFound
+		}
+		return err
+	}
+	if jobRequestedStatus.String == StatusCanceled || jobRequestedStatus.String == StatusKilled ||
+		derivedStatus.String == StatusCanceled || derivedStatus.String == StatusKilled ||
+		(cancelRequestedAt.Valid && cancelRequestedAt.Int64 > 0) {
+		tx.Rollback()
+		return fmt.Errorf("job %d: %w", jobID, ErrJobCanceled)
+	}
+
 	// Capture the latest pre-existing attempt id (if any) so the new
 	// attempt can record it as its predecessor — letting runtime-estimation
 	// queries follow the relaunch chain across instances.
@@ -1979,8 +2003,11 @@ func setJobLaunchIDOnce(database *sql.DB, jobID, instanceID int64, allowSupersed
 			return fmt.Errorf("link predecessor attempt %d -> %d: %w", predecessorID.Int64, newAttemptID, err)
 		}
 	}
-	// Clear requested_status since the job is now placed.
-	if _, err := tx.Exec(`UPDATE jobs SET requested_status = NULL WHERE id = ?`, jobID); err != nil {
+	// Clear requested_status since the job is now placed (without clobbering terminal intents).
+	if _, err := tx.Exec(
+		`UPDATE jobs SET requested_status = NULL WHERE id = ? AND COALESCE(requested_status, '') NOT IN (?, ?, ?)`,
+		jobID, StatusCanceled, StatusKilled, StatusDraft,
+	); err != nil {
 		tx.Rollback()
 		return err
 	}
@@ -2494,13 +2521,29 @@ func resetLaunchJobsTx(tx *sql.Tx, instanceID int64, outcome string) (int64, err
 			  )
 			  AND js.tombstoned = 0
 			  AND COALESCE((SELECT requested_status FROM jobs WHERE jobs.id = js.id), '') NOT IN (?, ?, ?)
+			  AND COALESCE((SELECT cancel_requested_at FROM jobs WHERE jobs.id = js.id), 0) = 0
 			ORDER BY js.id ASC`, qualifiedJobSelectColumns("js")),
 		queryArgs...,
 	)
 	if err != nil {
 		return 0, err
 	}
+	now := time.Now().Unix()
 	if len(jobs) == 0 {
+		if outcome != "" {
+			attemptStatus := StatusCanceled
+			if outcome == AttemptOutcomeFailed {
+				attemptStatus = StatusFailed
+			}
+			if _, err := tx.Exec(
+				`UPDATE job_attempts
+				 SET status = ?, cloud_outcome = ?, end_time = COALESCE(NULLIF(end_time, 0), ?), pending_status = NULL
+				 WHERE launch_id = ? AND (end_time IS NULL OR end_time = 0)`,
+				attemptStatus, outcome, now, instanceID,
+			); err != nil {
+				return 0, fmt.Errorf("close remaining attempts for launch %d: %w", instanceID, err)
+			}
+		}
 		if err := markCappedTorchPreflightFailuresTx(tx, instanceID); err != nil {
 			return 0, err
 		}
@@ -2512,7 +2555,6 @@ func resetLaunchJobsTx(tx *sql.Tx, instanceID int64, outcome string) (int64, err
 		jobIDs = append(jobIDs, job.ID)
 	}
 
-	now := time.Now().Unix()
 	unplacedJobIDs := make([]int64, 0, len(jobIDs))
 	restoredJobIDs := make([]int64, 0)
 	for _, job := range jobs {
@@ -2529,8 +2571,13 @@ func resetLaunchJobsTx(tx *sql.Tx, instanceID int64, outcome string) (int64, err
 			return 0, fmt.Errorf("requeue job %d: %w", jobID, err)
 		}
 		if retryInfraFailed && job.Status == StatusFailed && IsInfraFailureReason(job.FailureReason) {
-			if _, err := createAttemptTx(tx, jobID, "", nil, StatusQueued); err != nil {
-				return 0, fmt.Errorf("create retry attempt for infra-failed job %d: %w", jobID, err)
+			var reqStatus sql.NullString
+			var cancelAt sql.NullInt64
+			_ = tx.QueryRow(`SELECT requested_status, cancel_requested_at FROM jobs WHERE id = ?`, jobID).Scan(&reqStatus, &cancelAt)
+			if reqStatus.String != StatusCanceled && reqStatus.String != StatusKilled && reqStatus.String != StatusDraft && (!cancelAt.Valid || cancelAt.Int64 <= 0) {
+				if _, err := createAttemptTx(tx, jobID, "", nil, StatusQueued); err != nil {
+					return 0, fmt.Errorf("create retry attempt for infra-failed job %d: %w", jobID, err)
+				}
 			}
 		}
 		// Clear start_time on orphaned attempts so the retry budget doesn't
@@ -2543,6 +2590,23 @@ func resetLaunchJobsTx(tx *sql.Tx, instanceID int64, outcome string) (int64, err
 			}
 		}
 		unplacedJobIDs = append(unplacedJobIDs, jobID)
+	}
+
+	// Close any remaining open attempts for this launch that were not requeued
+	// (e.g. jobs that were canceled, killed, or already terminal).
+	if outcome != "" {
+		attemptStatus := StatusCanceled
+		if outcome == AttemptOutcomeFailed {
+			attemptStatus = StatusFailed
+		}
+		if _, err := tx.Exec(
+			`UPDATE job_attempts
+			 SET status = ?, cloud_outcome = ?, end_time = COALESCE(NULLIF(end_time, 0), ?), pending_status = NULL
+			 WHERE launch_id = ? AND (end_time IS NULL OR end_time = 0)`,
+			attemptStatus, outcome, now, instanceID,
+		); err != nil {
+			return 0, fmt.Errorf("close remaining attempts for launch %d: %w", instanceID, err)
+		}
 	}
 
 	var n int64

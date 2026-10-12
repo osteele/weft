@@ -124,8 +124,12 @@ func closeAttemptsAndRequeueWithOutcome(db dbExecer, jobID int64, now int64, clo
 		}
 	}
 	_, err := db.Exec(
-		`UPDATE jobs SET requested_status = ? WHERE id = ? AND COALESCE(requested_status, '') != ?`,
-		StatusQueued, jobID, StatusCanceled)
+		`UPDATE jobs
+		    SET requested_status = ?
+		  WHERE id = ?
+		    AND COALESCE(requested_status, '') NOT IN (?, ?, ?)
+		    AND (cancel_requested_at IS NULL OR cancel_requested_at = 0)`,
+		StatusQueued, jobID, StatusCanceled, StatusKilled, StatusDraft)
 	return err
 }
 

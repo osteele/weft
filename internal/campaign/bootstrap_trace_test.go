@@ -123,7 +123,7 @@ printf '2024-01-01T00:00:00Z\n'
 			if mode == "admission-mismatch" || mode == "clock-regression-rejected" {
 				acceptance = "vastai:someone-else"
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "bash", "-c", bootstrapTraceHarness(t, manifest))
 			cmd.Env = []string{

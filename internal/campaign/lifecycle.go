@@ -2541,6 +2541,11 @@ func LaunchInstance(
 						"component", "launch", "job_id", job.ID, "launch_id", instanceID)
 					continue
 				}
+				if errors.Is(err, db.ErrJobCanceled) {
+					slog.Info("job canceled, skipping launch claim",
+						"component", "launch", "job_id", job.ID, "launch_id", instanceID)
+					continue
+				}
 				oplog.Log(oplog.OpCloudSetJobInstance,
 					oplog.WithDetailf("job_id: %d, instance_id: %d", job.ID, instanceID),
 					oplog.WithError(err),
@@ -2561,12 +2566,12 @@ func LaunchInstance(
 	}
 	_ = cancelByLaunch
 
-	// If all jobs were claimed by other launches, clean up the empty launch.
+	// If all jobs were claimed by other launches or canceled, clean up the empty launch.
 	// Hedge probes are exempt: they intentionally launch with no jobs.
 	if len(claimedJobs) == 0 && !opts.HedgeProbe {
 		_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusCancelled,
-			db.TerminationReasonCancelled, "all jobs claimed by other launches")
-		return instanceID, fmt.Errorf("launch %d: all %d jobs claimed by other launches", instanceID, len(group.Jobs))
+			db.TerminationReasonCancelled, "all jobs claimed or canceled before launch")
+		return instanceID, fmt.Errorf("launch %d: all %d jobs claimed or canceled before launch", instanceID, len(group.Jobs))
 	}
 	group.Jobs = claimedJobs
 	resetLaunchJobsForFailure := func(outcome string, reason string) {

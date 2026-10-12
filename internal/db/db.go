@@ -2223,7 +2223,7 @@ func RequeueByIDTx(tx *sql.Tx, id int64) error {
 	// to that state on the next view query — the cloud branch
 	// (RequeueFreshAttemptByID) handles this; the on-prem branch did not.
 	// See specs/job-lifecycle.allium UserRequeuesJob.
-	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, StatusQueued, id); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ?, cancel_requested_at = NULL WHERE id = ?`, StatusQueued, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE jobs SET placement_blocked = NULL WHERE id = ?`, id); err != nil {
@@ -2293,7 +2293,7 @@ func RequeueFreshAttemptByTargetTx(tx *sql.Tx, id int64, host string, launchID *
 		StatusQueued, now, attemptID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, StatusQueued, id); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ?, cancel_requested_at = NULL WHERE id = ?`, StatusQueued, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE jobs SET placement_blocked = NULL WHERE id = ?`, id); err != nil {
@@ -2386,7 +2386,7 @@ func moveQueuedJobToUnplaced(database *sql.DB, id int64, reason string, promoteT
 			return err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, StatusQueued, id); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ?, cancel_requested_at = NULL WHERE id = ?`, StatusQueued, id); err != nil {
 		tx.Rollback()
 		return err
 	}
@@ -2444,7 +2444,7 @@ func ResetJobToUnplacedTx(tx *sql.Tx, jobID int64, job *Job) error {
 	if _, err := createAttemptTx(tx, jobID, "", nil, StatusQueued); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, StatusQueued, jobID); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ?, cancel_requested_at = NULL WHERE id = ?`, StatusQueued, jobID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE jobs SET placement_reasons = ? WHERE id = ?`,

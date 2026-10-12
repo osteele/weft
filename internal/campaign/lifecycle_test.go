@@ -2440,3 +2440,66 @@ func TestLaunchInstanceMissingSecretFailsJobWithoutRequeue(t *testing.T) {
 		t.Fatalf("job status = %s, want failed (not requeued)", after.Status)
 	}
 }
+
+func TestLaunchInstanceCanceledJobSkipsClaimAndCancelsEmptyLaunch(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+
+	created := false
+	mockClient := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		CreateInstanceFunc: func(offerID string, opts cloud.CreateOpts) (*cloud.Instance, error) {
+			created = true
+			return &cloud.Instance{ProviderID: "p1", Status: cloud.ProviderStatusRunning}, nil
+		},
+	}
+
+	jobID, err := db.RecordQueued(database, "", t.TempDir(), "echo hello", "test")
+	if err != nil {
+		t.Fatalf("record queued: %v", err)
+	}
+	// Cancel the job before launch claims it
+	if err := db.SetRequestedStatus(database, jobID, db.StatusCanceled); err != nil {
+		t.Fatalf("set requested status: %v", err)
+	}
+
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+
+	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24, Jobs: []*db.Job{job}}
+
+	instanceID, err := LaunchInstance(
+		mockClient, nil, database, nil, group,
+		cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai},
+		LaunchOpts{},
+		cloud.R2Config{Bucket: "test", AccountID: "test"},
+		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
+		R2Assets{Client: &r2.Client{}},
+		nil, func(string) {}, nil,
+	)
+	if err == nil {
+		t.Fatal("expected LaunchInstance to fail when all jobs are canceled, got nil")
+	}
+	if created {
+		t.Fatal("provider create ran for an empty launch")
+	}
+
+	launch, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatalf("get launch: %v", err)
+	}
+	if launch.Status != db.LaunchStatusCancelled {
+		t.Fatalf("launch status = %s, want %s", launch.Status, db.LaunchStatusCancelled)
+	}
+
+	// Verify job remains canceled and was not claimed
+	afterJob, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job after: %v", err)
+	}
+	if afterJob.Status != db.StatusCanceled {
+		t.Fatalf("job status = %s, want %s", afterJob.Status, db.StatusCanceled)
+	}
+}

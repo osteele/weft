@@ -18,6 +18,9 @@ var ErrJobNotFound = errors.New("job not found")
 // assigned to an active launch (launching/running/grace/completed).
 var ErrJobAlreadyClaimed = errors.New("job already claimed by another launch")
 
+// ErrJobCanceled is returned by SetJobLaunchID when the job has been canceled or killed.
+var ErrJobCanceled = errors.New("job is canceled")
+
 // IsDatabaseLocked reports whether err is a SQLite SQLITE_BUSY error.
 func IsDatabaseLocked(err error) bool {
 	var sqliteErr *sqlite.Error
