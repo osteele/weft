@@ -73,20 +73,23 @@ func buildJobDetailView(database *sql.DB, jobID int64, statusHints bool) (jobDet
 	return jobDetailView{JobID: statusView.JobID, Status: statusView, Info: infoView}, nil
 }
 
-func buildJobStatusPresentation(database *sql.DB, jobID int64, statusHints bool) (jobPresentationView, error) {
-	job, err := db.GetJobByID(database, jobID)
-	if err != nil {
-		return jobPresentationView{}, fmt.Errorf("get job %s: %w", ids.FormatJobID(jobID), err)
+func hydrateJobsForStatusPresentation(database *sql.DB, jobs []*db.Job, opts ...QueueBlockedReasonOptions) error {
+	if len(jobs) == 0 {
+		return nil
 	}
-	if job == nil {
-		return jobPresentationView{}, fmt.Errorf("job %s not found", ids.FormatJobID(jobID))
+	if err := db.PopulateEdgeSubmissionProvenance(database, jobs); err != nil {
+		return err
 	}
-	if err := db.PopulateEdgeSubmissionProvenance(database, []*db.Job{job}); err != nil {
-		return jobPresentationView{}, err
+	if len(opts) > 0 {
+		hydrateQueueBlockedReasonsWithOptions(jobs, opts[0])
+	} else {
+		hydrateQueueBlockedReasons(jobs)
 	}
-	hydrateQueueBlockedReasons([]*db.Job{job})
-	applyAttemptOutcomeOverrides(database, []*db.Job{job})
+	applyAttemptOutcomeOverrides(database, jobs)
+	return nil
+}
 
+func buildJobStatusPresentationFromHydratedJob(database *sql.DB, job *db.Job, statusHints bool) (jobPresentationView, error) {
 	formattedID := ids.FormatJobID(job.ID)
 	var statusBuf bytes.Buffer
 	provenance, err := loadAttemptDisplayProvenance(database, job)
@@ -95,6 +98,20 @@ func buildJobStatusPresentation(database *sql.DB, jobID int64, statusHints bool)
 	}
 	printJobStatusWithProvenance(&statusBuf, database, job, statusHints, provenance)
 	return newJobPresentationView(job, formattedID, statusBuf.String()), nil
+}
+
+func buildJobStatusPresentation(database *sql.DB, jobID int64, statusHints bool) (jobPresentationView, error) {
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		return jobPresentationView{}, fmt.Errorf("get job %s: %w", ids.FormatJobID(jobID), err)
+	}
+	if job == nil {
+		return jobPresentationView{}, fmt.Errorf("job %s not found", ids.FormatJobID(jobID))
+	}
+	if err := hydrateJobsForStatusPresentation(database, []*db.Job{job}); err != nil {
+		return jobPresentationView{}, err
+	}
+	return buildJobStatusPresentationFromHydratedJob(database, job, statusHints)
 }
 
 func buildJobInfoPresentation(database *sql.DB, jobID int64) (jobPresentationView, error) {
@@ -108,7 +125,6 @@ func buildJobInfoPresentation(database *sql.DB, jobID int64) (jobPresentationVie
 	if err := db.PopulateEdgeSubmissionProvenance(database, []*db.Job{job}); err != nil {
 		return jobPresentationView{}, err
 	}
-	hydrateQueueBlockedReasons([]*db.Job{job})
 	formattedID := ids.FormatJobID(job.ID)
 	var infoBuf, infoErr bytes.Buffer
 	if err := renderJobInfoFromLedger(&infoBuf, &infoErr, database, job); err != nil {

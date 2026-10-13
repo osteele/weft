@@ -17,6 +17,8 @@ import (
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/instanceintent"
 	"github.com/osteele/weft/internal/ops"
+	"github.com/osteele/weft/internal/queueblock"
+	"github.com/osteele/weft/internal/queuerunner"
 	"github.com/osteele/weft/internal/ssh"
 	"github.com/spf13/cobra"
 )
@@ -899,7 +901,11 @@ func TestRunStatusShowsBlockedReasonFromQueueState(t *testing.T) {
 	}
 
 	restoreStatusFlags(t)
-	statusNoSync = true
+	origSyncJob := syncJobForDisplayFunc
+	syncJobForDisplayFunc = func(_ *sql.DB, _ *db.Job, _ ops.SyncOptions) (ops.SyncResult, error) {
+		return ops.SyncResult{}, nil
+	}
+	t.Cleanup(func() { syncJobForDisplayFunc = origSyncJob })
 
 	reason := "gpu gate: no GPU matching class ampere+"
 	cleanupSSH := ssh.SetRunner(func(_ string, _ string) (string, string, error) {
@@ -977,7 +983,11 @@ func TestRunStatusHidesMissingPayloadDetailWithoutReportingBug(t *testing.T) {
 	}
 
 	restoreStatusFlags(t)
-	statusNoSync = true
+	origSyncJob := syncJobForDisplayFunc
+	syncJobForDisplayFunc = func(_ *sql.DB, _ *db.Job, _ ops.SyncOptions) (ops.SyncResult, error) {
+		return ops.SyncResult{}, nil
+	}
+	t.Cleanup(func() { syncJobForDisplayFunc = origSyncJob })
 
 	rawReason := "missing queue payload: open /Users/agent/.cache/weft/queue/job-42.json: no such file or directory"
 	cleanupSSH := ssh.SetRunner(func(_ string, _ string) (string, string, error) {
@@ -1587,5 +1597,118 @@ func TestInstanceStatusReportsRecordedMachine(t *testing.T) {
 		if !strings.Contains(out, tc.want) {
 			t.Fatalf("instance info for machine %q missing %q:\n%s", tc.machineID, tc.want, out)
 		}
+	}
+}
+
+// wb214: batched status --no-sync skips queue-block host probes, batches probes
+// once per host when syncing, and uses the --fast timeout.
+func TestRunStatusNoSyncSkipsQueueBlockProbe(t *testing.T) {
+	database := db.SetupTestDB(t)
+	job1, err := db.RecordQueuedWithGPU(database, "studio", "/tmp", "echo hi", "job 1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2, err := db.RecordQueuedWithGPU(database, "studio", "/tmp", "echo hi", "job 2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restoreStatusFlags(t)
+	statusNoSync = true
+
+	probed := false
+	restoreFetch := queueblock.SetFetchStatusForTesting(func(host string, timeout time.Duration) (*queuerunner.StatusInfo, error) {
+		probed = true
+		return &queuerunner.StatusInfo{}, nil
+	})
+	t.Cleanup(restoreFetch)
+
+	captureStdout(t, func() {
+		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(job1), fmt.Sprint(job2)}); err != nil {
+			t.Fatalf("runStatus: %v", err)
+		}
+	})
+
+	if probed {
+		t.Fatal("expected status --no-sync to skip queue-block host probes entirely")
+	}
+}
+
+func TestRunStatusBatchedQueuedJobsProbesHostOnce(t *testing.T) {
+	database := db.SetupTestDB(t)
+	job1, err := db.RecordQueuedWithGPU(database, "studio", "/tmp", "echo hi", "job 1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2, err := db.RecordQueuedWithGPU(database, "studio", "/tmp", "echo hi", "job 2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job3, err := db.RecordQueuedWithGPU(database, "cool30", "/tmp", "echo hi", "job 3", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restoreStatusFlags(t)
+	statusNoSync = false
+
+	// Suppress targetedSyncJobs by stubbing syncJobForDisplayFunc
+	origSyncJob := syncJobForDisplayFunc
+	syncJobForDisplayFunc = func(_ *sql.DB, _ *db.Job, _ ops.SyncOptions) (ops.SyncResult, error) {
+		return ops.SyncResult{}, nil
+	}
+	t.Cleanup(func() { syncJobForDisplayFunc = origSyncJob })
+
+	var probedHosts []string
+	restoreFetch := queueblock.SetFetchStatusForTesting(func(host string, timeout time.Duration) (*queuerunner.StatusInfo, error) {
+		probedHosts = append(probedHosts, host)
+		return &queuerunner.StatusInfo{}, nil
+	})
+	t.Cleanup(restoreFetch)
+
+	captureStdout(t, func() {
+		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(job1), fmt.Sprint(job2), fmt.Sprint(job3)}); err != nil {
+			t.Fatalf("runStatus: %v", err)
+		}
+	})
+
+	// "studio" should be probed exactly once, and "cool30" once, despite 2 jobs on studio.
+	if len(probedHosts) != 2 {
+		t.Fatalf("expected 2 host probes (1 per host), got %d: %v", len(probedHosts), probedHosts)
+	}
+}
+
+func TestRunStatusFastUsesFastTimeoutForQueueBlock(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueuedWithGPU(database, "studio", "/tmp", "echo hi", "job 1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restoreStatusFlags(t)
+	statusNoSync = false
+	statusFast = true
+
+	origSyncJob := syncJobForDisplayFunc
+	syncJobForDisplayFunc = func(_ *sql.DB, _ *db.Job, _ ops.SyncOptions) (ops.SyncResult, error) {
+		return ops.SyncResult{}, nil
+	}
+	t.Cleanup(func() { syncJobForDisplayFunc = origSyncJob })
+
+	var gotTimeout time.Duration
+	restoreFetch := queueblock.SetFetchStatusForTesting(func(host string, timeout time.Duration) (*queuerunner.StatusInfo, error) {
+		gotTimeout = timeout
+		return &queuerunner.StatusInfo{}, nil
+	})
+	t.Cleanup(restoreFetch)
+
+	captureStdout(t, func() {
+		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+			t.Fatalf("runStatus: %v", err)
+		}
+	})
+
+	if gotTimeout != FastSyncTimeout {
+		t.Fatalf("queue-block probe timeout = %v, want FastSyncTimeout (%v)", gotTimeout, FastSyncTimeout)
 	}
 }

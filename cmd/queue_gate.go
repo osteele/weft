@@ -167,12 +167,41 @@ func producerWaitDetailLabel(prefix string, wait queueblock.ProducerWait) string
 	return prefix + " blocker"
 }
 
-func hydrateQueueBlockedReasons(jobs []*db.Job) {
-	queueblock.Apply(jobs, queueblock.Fetch(jobs, queueBlockedReasonTimeout))
+// QueueBlockedReasonOptions tunes queue blocked-reason observation.
+type QueueBlockedReasonOptions struct {
+	NoSync  bool
+	Timeout time.Duration
+}
+
+func currentQueueBlockedReasonOptions() QueueBlockedReasonOptions {
+	sshTimeout, _ := statusHostSyncBounds()
+	return QueueBlockedReasonOptions{
+		NoSync:  statusNoSync,
+		Timeout: sshTimeout,
+	}
+}
+
+func hydrateQueueBlockedReasonsWithOptions(jobs []*db.Job, opts QueueBlockedReasonOptions) {
+	if len(jobs) == 0 {
+		return
+	}
+	if !opts.NoSync {
+		timeout := opts.Timeout
+		if timeout <= 0 {
+			timeout = queueBlockedReasonTimeout
+		}
+		queueblock.Apply(jobs, queueblock.Fetch(jobs, timeout))
+	} else {
+		queueblock.Apply(jobs, nil)
+	}
 	database, err := db.OpenForReading()
 	if err != nil {
 		return
 	}
 	defer database.Close()
 	orchestration.HydrateUnplacedBlockedReasons(database, jobs)
+}
+
+func hydrateQueueBlockedReasons(jobs []*db.Job) {
+	hydrateQueueBlockedReasonsWithOptions(jobs, currentQueueBlockedReasonOptions())
 }

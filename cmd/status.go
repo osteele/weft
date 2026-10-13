@@ -256,47 +256,22 @@ func runJobStatus(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	waitRequests := make([]jobStatusRequest, 0, len(jobIDs))
-	views := make([]jobPresentationView, 0, len(jobIDs))
-	waitInputInvalid := false
-	singleJob := len(jobIDs) == 1 && !statusWait
-	printed := 0
-	for _, jobID := range jobIDs {
-		job, err := db.GetJobByID(database, jobID)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Job %s: %v\n", ids.FormatJobID(jobID), err)
-			if singleJob {
-				os.Exit(ExitNotFound)
-			}
-			if statusWait {
-				waitInputInvalid = true
-			}
-			continue
-		}
-
-		if statusWait {
-			waitRequests = append(waitRequests, jobStatusRequest{ID: jobID, Job: job})
-			continue
-		}
-
-		view, err := buildJobStatusPresentation(database, jobID, singleJob)
-		if err != nil {
-			return err
-		}
-		views = append(views, view)
-		if statusJSON {
-			continue
-		}
-		if printed > 0 {
-			fmt.Fprintln(cmd.OutOrStdout(), "---")
-		}
-		printed++
-		if err := renderJobPresentation(cmd.OutOrStdout(), cmd.ErrOrStderr(), view); err != nil {
-			return err
-		}
-	}
-
 	if statusWait {
+		waitRequests := make([]jobStatusRequest, 0, len(jobIDs))
+		waitInputInvalid := false
+		for _, jobID := range jobIDs {
+			job, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Job %s: %v\n", ids.FormatJobID(jobID), err)
+				waitInputInvalid = true
+				continue
+			}
+			if job == nil {
+				waitInputInvalid = true
+				continue
+			}
+			waitRequests = append(waitRequests, jobStatusRequest{ID: jobID, Job: job})
+		}
 		if len(waitRequests) == 0 {
 			return fmt.Errorf("no valid job IDs to wait for")
 		}
@@ -316,6 +291,47 @@ func runJobStatus(cmd *cobra.Command, args []string) error {
 			os.Exit(ExitSuccess)
 		} else {
 			os.Exit(ExitFailed)
+		}
+	}
+
+	singleJob := len(jobIDs) == 1
+	jobs := make([]*db.Job, 0, len(jobIDs))
+	for _, jobID := range jobIDs {
+		job, err := db.GetJobByID(database, jobID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Job %s: %v\n", ids.FormatJobID(jobID), err)
+			if singleJob {
+				os.Exit(ExitNotFound)
+			}
+			continue
+		}
+		if job == nil {
+			return fmt.Errorf("job %s not found", ids.FormatJobID(jobID))
+		}
+		jobs = append(jobs, job)
+	}
+
+	if err := hydrateJobsForStatusPresentation(database, jobs); err != nil {
+		return err
+	}
+
+	views := make([]jobPresentationView, 0, len(jobs))
+	printed := 0
+	for _, job := range jobs {
+		view, err := buildJobStatusPresentationFromHydratedJob(database, job, singleJob)
+		if err != nil {
+			return err
+		}
+		views = append(views, view)
+		if statusJSON {
+			continue
+		}
+		if printed > 0 {
+			fmt.Fprintln(cmd.OutOrStdout(), "---")
+		}
+		printed++
+		if err := renderJobPresentation(cmd.OutOrStdout(), cmd.ErrOrStderr(), view); err != nil {
+			return err
 		}
 	}
 	if statusJSON {
