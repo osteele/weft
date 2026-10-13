@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -973,14 +974,56 @@ func TestBuildSearchFilter_CPUCores(t *testing.T) {
 	}
 }
 
-func TestBuildSearchFilter_HostRAM(t *testing.T) {
-	// cpu_ram is reported in MB, so 32 GB -> cpu_ram>=32768.
-	filter, _ := buildSearchFilter(OfferConstraints{MinHostRAMGB: 32})
-	if !strings.Contains(filter, "cpu_ram>=32768") {
-		t.Errorf("filter %q missing cpu_ram>=32768", filter)
-	}
-	if got, _ := buildSearchFilter(OfferConstraints{}); strings.Contains(got, "cpu_ram") {
-		t.Errorf("filter %q should not constrain cpu_ram when MinHostRAMGB is 0", got)
+func TestSearchOffersFiltersHostRAMInCLIUnits(t *testing.T) {
+	// The CLI scales decimal-GB queries by 1000; Weft's RAM floors use GiB.
+	const script = `#!/bin/sh
+minimum=0
+for argument in "$@"; do
+    for term in $argument; do
+        case "$term" in cpu_ram\>=*) minimum=${term#cpu_ram>=};; esac
+    done
+done
+awk -v minimum="$minimum" 'BEGIN {
+    count = split("101:16384 102:31930 103:26624 104:26623 105:16000", records, " ")
+    printf "["
+    separator = ""
+    for (i = 1; i <= count; i++) {
+        split(records[i], offer, ":")
+        if (offer[2] >= minimum * 1000) {
+            printf "%s{\"id\":%s,\"gpu_name\":\"GTX 1080\",\"num_gpus\":1,\"gpu_ram\":8192,\"cpu_ram\":%s,\"dph_total\":0.10}", separator, offer[1], offer[2]
+            separator = ","
+        }
+    }
+    printf "]\n"
+}'
+`
+	for _, test := range []struct {
+		name      string
+		minimumGB int
+		wantIDs   []int
+	}{
+		{name: "unconstrained", wantIDs: []int{101, 102, 103, 104, 105}},
+		{name: "exact lower boundary", minimumGB: 16, wantIDs: []int{101, 102, 103, 104}},
+		{name: "usable larger host and exact binary floor", minimumGB: 26, wantIDs: []int{102, 103}},
+		{name: "above usable capacity", minimumGB: 32},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stub := filepath.Join(t.TempDir(), "vastai")
+			writeExecutableStub(t, stub, script)
+			client := &Client{CLIPath: stub}
+			offers, err := client.SearchOffers(OfferConstraints{MinHostRAMGB: test.minimumGB})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotIDs := make([]int, len(offers))
+			for i, offer := range offers {
+				gotIDs[i] = offer.ID
+			}
+			slices.Sort(gotIDs)
+			if !slices.Equal(gotIDs, test.wantIDs) {
+				t.Fatalf("eligible offer IDs = %v, want %v", gotIDs, test.wantIDs)
+			}
+		})
 	}
 }
 

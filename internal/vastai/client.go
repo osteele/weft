@@ -839,8 +839,8 @@ func buildSearchFilter(c OfferConstraints) (string, func([]Offer) []Offer) {
 		parts = append(parts, fmt.Sprintf("cpu_cores_effective>=%d", c.MinCPUCoresEffective))
 	}
 	if c.MinHostRAMGB > 0 {
-		// cpu_ram is reported in MB.
-		parts = append(parts, fmt.Sprintf("cpu_ram>=%d", c.MinHostRAMGB*1024))
+		// Weft's floor uses GiB; the CLI scales GB query values by 1000.
+		parts = append(parts, fmt.Sprintf("cpu_ram>=%g", float64(c.MinHostRAMGB)*1024/1000))
 	}
 	if c.MinReliability > 0 {
 		parts = append(parts, fmt.Sprintf("reliability>=%g", c.MinReliability))

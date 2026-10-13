@@ -187,6 +187,15 @@ ceiling use the same ceiling normalization as rental placement. An
 agent-assigned device with no memory floor does not acquire an extra 20 GB
 reservation.
 
+Host RAM uses `--cpu-mem N`, with 2 GiB of workload headroom added to a
+positive reservation. `--cpu-mem-strict` uses the requested floor directly.
+Host RAM does not apply the GPU hardware-ceiling normalization; a nominal
+capacity can exceed the host's reported usable memory.
+
+Vast's CLI scales host-RAM query operands by 1000, while Weft's memory floors
+use GiB. An effective 26 GiB floor produces `cpu_ram>=26.624`, preserving the
+26,624 MiB provider threshold.
+
 Use `--gpus N` when the job needs multiple GPUs visible on the same host or
 rental instance. The count is an exact single-host shape: `--gpus 4` searches
 for one target with four GPUs, not four separate one-GPU targets. On rentals,
