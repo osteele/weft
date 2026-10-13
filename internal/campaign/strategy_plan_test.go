@@ -1012,7 +1012,7 @@ func TestRankGroupOffersForPlanning_UsesPredictorDurationsToAvoidH200(t *testing
 		Group: InstanceGroup{
 			GPUClass:    "NVIDIA",
 			GPUMemGB:    8,
-			MaxGPUMemGB: 12,
+			MaxGPUMemGB: 24,
 			Jobs: []*db.Job{
 				{ID: 548, Project: "head-type-ontology", Command: "uv run python scripts/head_count_regularization_sweep.py --device cuda --head-counts 24"},
 				{ID: 549, Project: "head-type-ontology", Command: "uv run python scripts/head_count_regularization_sweep.py --device cuda --head-counts 48"},
@@ -1462,7 +1462,7 @@ func TestRankGroupOffersWithPredictor_RealWorkloadShapesAvoidOversizedH200Across
 			Group: InstanceGroup{
 				GPUClass:    "NVIDIA",
 				GPUMemGB:    8,
-				MaxGPUMemGB: 12,
+				MaxGPUMemGB: 24,
 				Jobs: []*db.Job{
 					{ID: 548, Project: "head-type-ontology", Command: "uv run python scripts/head_count_regularization_sweep.py --device cuda --head-counts 24"},
 					{ID: 549, Project: "head-type-ontology", Command: "uv run python scripts/head_count_regularization_sweep.py --device cuda --head-counts 48"},

@@ -12,15 +12,13 @@ var loadPredictorConfig = config.Load
 const defaultGPUMemHeadroomGB = 2
 
 func resolveEffectiveGPUMemWithConfig(cfg *config.Config, explicit *int, gpu string, gpuClass string, strict bool, host string, project string, command string, oomFloorGB int) (*int, bool) {
-	floor, _, predicted := resolveEffectiveGPUMemAndCeiling(cfg, explicit, gpu, gpuClass, strict, host, project, command, oomFloorGB)
+	floor, _, predicted := resolveEffectiveGPUMemAndCeiling(cfg, explicit, nil, gpu, gpuClass, strict, host, project, command, oomFloorGB)
 	return floor, predicted
 }
 
-// resolveEffectiveGPUMemAndCeiling returns the GPU memory floor and whether the
-// floor was predicted. The second return value is legacy compatibility metadata;
-// new submissions do not derive a maximum GPU memory requirement from predictor
-// telemetry.
-func resolveEffectiveGPUMemAndCeiling(cfg *config.Config, explicit *int, gpu string, gpuClass string, strict bool, host string, project string, command string, oomFloorGB int) (floor *int, ceiling *int, predicted bool) {
+// resolveEffectiveGPUMemAndCeiling returns the GPU memory floor, upper bound
+// ceiling, and whether the floor was predicted.
+func resolveEffectiveGPUMemAndCeiling(cfg *config.Config, explicit *int, explicitMax *int, gpu string, gpuClass string, strict bool, host string, project string, command string, oomFloorGB int) (floor *int, ceiling *int, predicted bool) {
 	pcfg := predictor.Config{}
 	if cfg != nil {
 		pcfg = buildPredictorConfig(cfg)
@@ -35,15 +33,33 @@ func resolveEffectiveGPUMemAndCeiling(cfg *config.Config, explicit *int, gpu str
 	if !ok {
 		classCeilingGB, _ = gpucatalog.MaxHardwareMemGB(gpu)
 	}
+
+	_, skuMemGB := gpucatalog.SplitTrailingMemorySuffix(gpuClass)
+	if skuMemGB == 0 && gpu != "" {
+		_, skuMemGB = gpucatalog.SplitTrailingMemorySuffix(gpu)
+	}
+	if skuMemGB > 0 && explicit == nil {
+		explicit = &skuMemGB
+	}
+
 	floor, _, predicted = predictor.ResolveGPUMem(pcfg, explicit, needsGPU, host, project, gpuClass, command, defaultGPUMemGB, oomFloorGB, classCeilingGB)
 	if floor != nil {
-		effective := applyGPUMemHeadroom(*floor, explicit != nil, strict, false, gpuClass)
+		effective := applyGPUMemHeadroom(*floor, explicit != nil, strict || skuMemGB > 0, false, gpuClass)
 		if effective != *floor {
 			floor = &effective
 			predicted = false
 		}
 	}
-	return floor, nil, predicted
+
+	if explicitMax != nil && *explicitMax > 0 {
+		ceiling = explicitMax
+	} else if skuMemGB > 0 {
+		ceiling = &skuMemGB
+	} else if strict && floor != nil {
+		ceiling = floor
+	}
+
+	return floor, ceiling, predicted
 }
 
 func resolveEffectiveGPUMem(explicit *int, gpu string, gpuClass string, host string, project string, command string) (*int, bool) {

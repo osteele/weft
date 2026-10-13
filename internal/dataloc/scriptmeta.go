@@ -18,6 +18,7 @@ type ScriptMeta struct {
 	GPUClass      string // GPU class/generation
 	GPUCount      int    // Exact number of GPUs requested on one host
 	GPUMemGB      int    // Requested GPU memory in GB (headroom may be applied by CLI)
+	GPUMemMaxGB   *int   // Requested GPU memory upper bound in GB (nil = no ceiling)
 	GPUMemStrict  *bool  // Exact gpu-mem matching (no headroom), when explicitly set
 	Interconnect  string // Requested intra-host interconnect; see placement.InterconnectValues
 	Platform      string // Required workload OS/architecture
@@ -113,6 +114,9 @@ func ParseScriptMeta(content string) (*ScriptMeta, error) {
 			}
 			meta.GPUCount = parsePositiveInt(firstPresent(wt, "gpus", "gpu-count", "gpu_count"))
 			meta.GPUMemGB = parseGPUMem(wt.Get("gpu-mem"))
+			if v := parseGPUMem(firstPresent(wt, "gpu-mem-max", "gpu_mem_max")); v > 0 {
+				meta.GPUMemMaxGB = &v
+			}
 			if v, ok := wt.Get("gpu-mem-strict").(bool); ok {
 				meta.GPUMemStrict = &v
 			}

@@ -410,3 +410,33 @@ func hasVersionRequirement(c Constraints, axis compat.Axis) bool {
 		return req.Axis == axis
 	})
 }
+
+func TestEvaluateEligibility_GPUMemMaxGB(t *testing.T) {
+	target80 := TargetSpec{
+		Name: "host-80gb",
+		Devices: []TargetDevice{
+			{Name: "NVIDIA A100-SXM4-80GB", Class: "a100-sxm4", MemoryGB: 80, Family: "nvidia", Count: 1},
+		},
+		GPUInventoryKnown: true,
+	}
+	target40 := TargetSpec{
+		Name: "host-40gb",
+		Devices: []TargetDevice{
+			{Name: "NVIDIA A100-SXM4-40GB", Class: "a100-sxm4", MemoryGB: 40, Family: "nvidia", Count: 1},
+		},
+		GPUInventoryKnown: true,
+	}
+
+	c40Max := Constraints{
+		GPUClass:    "a100-sxm4",
+		GPUMemGB:    40,
+		GPUMemMaxGB: 40,
+	}
+
+	if got := EvaluateEligibility(c40Max, target80); got.Eligible {
+		t.Errorf("EvaluateEligibility(target80) = eligible, want rejected by GPUMemMaxGB")
+	}
+	if got := EvaluateEligibility(c40Max, target40); !got.Eligible {
+		t.Errorf("EvaluateEligibility(target40) = ineligible (%v), want eligible", got.Messages())
+	}
+}

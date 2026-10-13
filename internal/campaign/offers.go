@@ -471,9 +471,7 @@ func offerConstraintsForGroup(group InstanceGroup, minReliability float64) cloud
 		Interconnect:     strings.TrimSpace(group.Interconnect),
 		Platform:         group.Platform,
 		RunpodCloudType:  strings.TrimSpace(group.RunpodCloudType),
-		// Legacy GPU memory upper metadata is intentionally not passed to search.
-		// Offer selection relies on cost/runtime scoring after the hard
-		// minimum compatibility filters.
+		MaxGPUMemGB:      group.MaxGPUMemGB,
 	}
 	c.MinCPUCoresEffective = effectiveCPUCoresFloor(group.CPUCores, group.HasComputeIntensiveJob())
 	c.MinHostRAMGB = group.CPUMemGB
@@ -860,15 +858,15 @@ func filterOffersBySKUMemory(offers []cloud.Offer, group InstanceGroup) (kept []
 	return kept, removed, requestedGB
 }
 
-// filterOffersByVRAMReq applies a defensive local VRAM minimum filter.
+// filterOffersByVRAMReq applies defensive local VRAM bounds filtering.
 // We still rely on provider-side filtering, but this guards against provider
-// inconsistencies. Legacy GPU memory upper metadata is not enforced here.
+// inconsistencies and enforces GPU memory upper bounds.
 func filterOffersByVRAMReq(offers []cloud.Offer, group InstanceGroup) ([]cloud.Offer, int) {
 	if len(offers) == 0 {
 		return offers, 0
 	}
 
-	constraints := placement.Constraints{GPUMemGB: group.GPUMemGB}
+	constraints := placement.Constraints{GPUMemGB: group.GPUMemGB, GPUMemMaxGB: group.MaxGPUMemGB}
 	filtered := make([]cloud.Offer, 0, len(offers))
 	removed := 0
 	for _, o := range offers {

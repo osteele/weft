@@ -246,6 +246,7 @@ var (
 	editGPUClass        string
 	editPlatform        string
 	editGPUMem          int
+	editGPUMemMax       int
 	editMinSurvival     float64
 	editMaxHourlyRate   string
 	editMaxSpend        string
@@ -520,7 +521,7 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 
 	if queueDraft {
 		gpu := extractGPUFromEnvVars(queueEnvVars)
-		gpuMemGB, gpuMemMaxGB, _ := resolveEffectiveGPUMemAndCeiling(cfg, nil, gpu, "", false, host, projectName, command, 0)
+		gpuMemGB, gpuMemMaxGB, _ := resolveEffectiveGPUMemAndCeiling(cfg, nil, nil, gpu, "", false, host, projectName, command, 0)
 		depSpec := encodeQueueDependencies(deps)
 		jobID, err := db.RecordDraftJob(database, host, workingDir, command, queueDescription, gpu, depSpec)
 		if err != nil {
@@ -1311,6 +1312,7 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 	tagsChanged := cmd.Flags().Changed("tag") || cmd.Flags().Changed("remove-tag") || editClearTags
 	gpuClassChanged := cmd.Flags().Changed("gpu-class")
 	gpuMemChanged := cmd.Flags().Changed("gpu-mem")
+	gpuMemMaxChanged := cmd.Flags().Changed("gpu-mem-max")
 	platformChanged := cmd.Flags().Changed("platform")
 	if platformChanged {
 		editPlatform, err = compat.NormalizePlatform(editPlatform)
@@ -1324,7 +1326,7 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 	inputsChanged := cmd.Flags().Changed("input") || editClearInputs
 	needsChanged := cmd.Flags().Changed("needs") || editClearNeeds
 	fieldChanged := cmd.Flags().Changed("message") || cmd.Flags().Changed("project") || cmd.Flags().Changed("command") ||
-		cmd.Flags().Changed("directory") || envChanged || dependsChanged || queueEditClearDeps || statusChanged || gpuClassChanged || gpuMemChanged || rentalPolicyChanged || wallTimeChanged || providerChanged || runpodCloudTypeChanged || inputsChanged || needsChanged ||
+		cmd.Flags().Changed("directory") || envChanged || dependsChanged || queueEditClearDeps || statusChanged || gpuClassChanged || gpuMemChanged || gpuMemMaxChanged || rentalPolicyChanged || wallTimeChanged || providerChanged || runpodCloudTypeChanged || inputsChanged || needsChanged ||
 		tagsChanged || platformChanged
 	if !fieldChanged {
 		return usageErrorf("no changes specified; use metadata, dependency, resource, rental-policy, or status flags")
@@ -1744,6 +1746,24 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 			updates = append(updates, "GPU memory cleared")
 		} else {
 			updates = append(updates, fmt.Sprintf("GPU memory: %d GB", *gpuMem))
+		}
+	}
+	if gpuMemMaxChanged {
+		var gpuMemMax *int
+		if editGPUMemMax > 0 {
+			gpuMemMax = &editGPUMemMax
+		}
+		if err := db.SetJobGPUMemMaxGB(database, jobID, gpuMemMax); err != nil {
+			return fmt.Errorf("update GPU memory ceiling: %w", err)
+		}
+		job.GPUMemMaxGB = gpuMemMax
+		if err := setJobCLIGPUMemMaxOverride(database, job, gpuMemMax); err != nil {
+			return fmt.Errorf("update GPU memory ceiling override: %w", err)
+		}
+		if gpuMemMax == nil {
+			updates = append(updates, "GPU memory ceiling cleared")
+		} else {
+			updates = append(updates, fmt.Sprintf("GPU memory ceiling: %d GB", *gpuMemMax))
 		}
 	}
 	if rentalPolicyChanged {
@@ -2203,6 +2223,7 @@ func addEditFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&editGPUClass, "gpu-class", "", "GPU class or generation (e.g., a100, ampere, ampere+); '+' means that generation or newer")
 	cmd.Flags().StringVar(&editPlatform, "platform", "", "Required workload OS/architecture (empty clears)")
 	cmd.Flags().IntVar(&editGPUMem, "gpu-mem", 0, "GPU memory reservation in GB per device (0 clears)")
+	cmd.Flags().IntVar(&editGPUMemMax, "gpu-mem-max", 0, "Maximum GPU memory in GB per device (0 clears)")
 	cmd.Flags().Float64Var(&editMinSurvival, "min-survival", 0.4, "Minimum Weft learned end-to-end survival probability (0-1; 0 disables; distinct from provider reliability)")
 	cmd.Flags().StringVar(&editMaxHourlyRate, "max-hourly-rate", "", "Maximum rental offer rate in USD per hour; 0 clears")
 	cmd.Flags().StringVar(&editMaxSpend, "max-spend", "", "Maximum total rental spend in USD; 0 clears")

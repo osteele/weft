@@ -322,7 +322,7 @@ func EvaluateEligibility(c Constraints, t TargetSpec) Verdict {
 		return fail(ReasonGPUClass, "no GPUs", 0, 0)
 	}
 
-	matching, classMatched, memMatched, maxMatched, minMatched, sawUnknownMax := matchingDeviceCount(t, c)
+	matching, classMatched, memMatched, memMaxMatched, maxMatched, minMatched, sawUnknownMax := matchingDeviceCount(t, c)
 	required := requiredGPUCount(c)
 	if matching < required {
 		if matching > 0 {
@@ -335,6 +335,8 @@ func EvaluateEligibility(c Constraints, t TargetSpec) Verdict {
 			return fail(ReasonGPUClass, fmt.Sprintf("no %s GPU", c.GPUClass), 0, required)
 		case c.GPUMemGB > 0 && !memMatched:
 			return fail(ReasonGPUMemory, fmt.Sprintf("no GPU with >=%dGB", c.GPUMemGB), 0, required)
+		case c.GPUMemMaxGB > 0 && !memMaxMatched:
+			return fail(ReasonGPUMemory, fmt.Sprintf("no GPU with <=%dGB", c.GPUMemMaxGB), 0, required)
 		case c.MaxComputeCap != "" && !maxMatched:
 			if sawUnknownMax {
 				return fail(ReasonComputeCapMax, fmt.Sprintf("GPU compute capability unknown; excluded under max cap %s", c.MaxComputeCap), 0, required)
@@ -520,7 +522,7 @@ func candidateDeviceSignals(t TargetSpec, c Constraints) []string {
 	return signals
 }
 
-func matchingDeviceCount(t TargetSpec, c Constraints) (matching int, classMatched bool, memMatched bool, maxMatched bool, minMatched bool, sawUnknownMax bool) {
+func matchingDeviceCount(t TargetSpec, c Constraints) (matching int, classMatched bool, memMatched bool, memMaxMatched bool, maxMatched bool, minMatched bool, sawUnknownMax bool) {
 	gc := ParseGPUConstraint(c.GPUClass)
 	for _, d := range t.Devices {
 		if c.GPUClass != "" && d.matchesGPUConstraint(gc) {
@@ -528,6 +530,9 @@ func matchingDeviceCount(t TargetSpec, c Constraints) (matching int, classMatche
 		}
 		if c.GPUMemGB > 0 && d.MemoryGB >= c.GPUMemGB {
 			memMatched = true
+		}
+		if c.GPUMemMaxGB > 0 && d.MemoryGB <= c.GPUMemMaxGB {
+			memMaxMatched = true
 		}
 		// Compute-capability bounds are CUDA architecture bounds (wb207):
 		// for a job requesting Apple GPUs, an Apple device in confirmed
@@ -552,7 +557,7 @@ func matchingDeviceCount(t TargetSpec, c Constraints) (matching int, classMatche
 			matching += deviceCount(d)
 		}
 	}
-	return matching, classMatched, memMatched, maxMatched, minMatched, sawUnknownMax
+	return matching, classMatched, memMatched, memMaxMatched, maxMatched, minMatched, sawUnknownMax
 }
 
 func appleDeviceExemptFromArchBounds(d TargetDevice, gc GPUConstraint, inventoryKnown bool) bool {
@@ -564,6 +569,9 @@ func deviceSatisfiesPerDeviceConstraints(d TargetDevice, gc GPUConstraint, c Con
 		return false
 	}
 	if c.GPUMemGB > 0 && d.MemoryGB < c.GPUMemGB {
+		return false
+	}
+	if c.GPUMemMaxGB > 0 && d.MemoryGB > c.GPUMemMaxGB {
 		return false
 	}
 	// Compute-capability bounds are CUDA architecture bounds. For a job

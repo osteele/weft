@@ -278,7 +278,7 @@ func queueJob(database *sql.DB, opts queueJobOptions) (*queueJobResult, error) {
 		cliOverrides.Platform = platform
 	}
 	cfg, _ := loadPredictorConfig()
-	gpuMemGB, gpuMemMaxGB, _ := resolveEffectiveGPUMemAndCeiling(cfg, opts.GPUMemGB, gpu, opts.GPUClass, opts.GPUMemStrict, opts.Host, opts.Project, opts.Command, 0)
+	gpuMemGB, gpuMemMaxGB, _ := resolveEffectiveGPUMemAndCeiling(cfg, opts.GPUMemGB, opts.GPUMemMaxGB, gpu, opts.GPUClass, opts.GPUMemStrict, opts.Host, opts.Project, opts.Command, 0)
 	if opts.GPUMemMaxGB != nil {
 		gpuMemMaxGB = opts.GPUMemMaxGB
 	}
@@ -286,9 +286,14 @@ func queueJob(database *sql.DB, opts queueJobOptions) (*queueJobResult, error) {
 	if gpuMemGB != nil {
 		gpuMem = *gpuMemGB
 	}
+	gpuMemMax := 0
+	if gpuMemMaxGB != nil {
+		gpuMemMax = *gpuMemMaxGB
+	}
 	resolvedConstraints, err := placement.ResolveConstraints(placement.ConstraintSource{
 		GPUClass:     opts.GPUClass,
 		GPUMemGB:     gpuMem,
+		GPUMemMaxGB:  gpuMemMax,
 		CPUCores:     cpuCores,
 		CPUMemGB:     cpuMemGB,
 		Interconnect: interconnect,

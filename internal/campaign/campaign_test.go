@@ -2053,8 +2053,8 @@ func TestSplitToParallel_MultiJobGroup(t *testing.T) {
 	if result[0].GPUMemGB != 20 {
 		t.Errorf("first group GPUMemGB = %d, want 20", result[0].GPUMemGB)
 	}
-	if result[0].MaxGPUMemGB != 0 {
-		t.Errorf("first group MaxGPUMemGB = %d, want 0", result[0].MaxGPUMemGB)
+	if result[0].MaxGPUMemGB != 24 {
+		t.Errorf("first group MaxGPUMemGB = %d, want 24", result[0].MaxGPUMemGB)
 	}
 	if result[0].MaxComputeCap != "9.0" {
 		t.Errorf("first group MaxComputeCap = %q, want 9.0", result[0].MaxComputeCap)

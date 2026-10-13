@@ -71,7 +71,7 @@ type InstanceGroup struct {
 	Interconnect      string   // Requested intra-host interconnect; see placement.InterconnectValues
 	Platform          string   // Required execution OS/architecture; empty permits any known target
 	AuthorizedTargets []string // Authenticated execution-target grant for edge jobs; empty for hub-local jobs
-	MaxGPUMemGB       int      // Legacy metadata retained for old rows; not used for placement
+	MaxGPUMemGB       int      // Upper bound on GPU memory in GB; 0 = no upper bound
 	DiskGB            int      // Estimated disk space needed (0 = use default)
 	// JobDiskGB holds per-job disk floors so SplitToParallel can size each
 	// single-job candidate; EstimateGroupDisks fills it for multi-job groups.
@@ -140,6 +140,7 @@ type jobPlacementIntent struct {
 	RunpodCloudType   string
 	NumGPUs           int
 	GPUMemGB          int
+	GPUMemMaxGB       int
 	CPUCores          int
 	CPUMemGB          int
 	Interconnect      string
@@ -158,12 +159,17 @@ func placementIntentForJob(job *db.Job) jobPlacementIntent {
 	if job.GPUMemGB != nil {
 		mem = *job.GPUMemGB
 	}
+	maxMem := 0
+	if job.GPUMemMaxGB != nil {
+		maxMem = *job.GPUMemMaxGB
+	}
 	return jobPlacementIntent{
 		GPUClass:          strings.TrimSpace(job.GPUClass),
 		Provider:          provider,
 		RunpodCloudType:   job.RequestedRunpodCloudType(),
 		NumGPUs:           job.RequestedGPUCount(),
 		GPUMemGB:          mem,
+		GPUMemMaxGB:       maxMem,
 		CPUCores:          job.RequestedCPUCores(),
 		CPUMemGB:          job.RequestedCPUMemGB(),
 		Interconnect:      strings.TrimSpace(job.RequestedInterconnect()),
@@ -181,6 +187,7 @@ func (intent jobPlacementIntent) newGroup(job *db.Job) InstanceGroup {
 		RunpodCloudType:   intent.RunpodCloudType,
 		NumGPUs:           intent.NumGPUs,
 		GPUMemGB:          intent.GPUMemGB,
+		MaxGPUMemGB:       intent.GPUMemMaxGB,
 		CPUCores:          intent.CPUCores,
 		CPUMemGB:          intent.CPUMemGB,
 		Interconnect:      intent.Interconnect,
@@ -214,6 +221,9 @@ func (intent jobPlacementIntent) matchesGroup(g InstanceGroup) bool {
 		return false
 	}
 	if !equalTargetSetsFold(g.AuthorizedTargets, intent.AuthorizedTargets) {
+		return false
+	}
+	if g.MaxGPUMemGB != intent.GPUMemMaxGB {
 		return false
 	}
 	if vramTierOf(g.GPUMemGB) != vramTierOf(intent.GPUMemGB) {
@@ -688,6 +698,9 @@ func MergeCompatibleGroupsWithDisk(groups []InstanceGroup, estimator func(Instan
 			if merged[i].Platform != g.Platform {
 				continue
 			}
+			if merged[i].MaxGPUMemGB != g.MaxGPUMemGB {
+				continue
+			}
 			if vramTierOf(merged[i].GPUMemGB) != vramTierOf(g.GPUMemGB) {
 				continue
 			}
@@ -776,7 +789,6 @@ func SplitToParallel(groups []InstanceGroup) []InstanceGroup {
 	for _, g := range groups {
 		if len(g.Jobs) <= 1 {
 			split := cloneInstanceGroupWithJobs(g, g.Jobs)
-			split.MaxGPUMemGB = 0
 			result = append(result, split)
 			continue
 		}
@@ -785,12 +797,18 @@ func SplitToParallel(groups []InstanceGroup) []InstanceGroup {
 			if job.GPUMemGB != nil {
 				mem = *job.GPUMemGB
 			}
+			maxMem := 0
+			if job.GPUMemMaxGB != nil {
+				maxMem = *job.GPUMemMaxGB
+			} else {
+				maxMem = g.MaxGPUMemGB
+			}
 			split := cloneInstanceGroupWithJobs(g, []*db.Job{job})
 			split.GPUMemGB = mem
 			if disk, ok := g.JobDiskGB[job.ID]; ok && disk > 0 {
 				split.DiskGB = disk
 			}
-			split.MaxGPUMemGB = 0
+			split.MaxGPUMemGB = maxMem
 			split.MaxComputeCap = groupMaxComputeCap(nil, []*db.Job{job})
 			split.MinComputeCap = groupMinComputeCap([]*db.Job{job})
 			result = append(result, split)
@@ -813,7 +831,6 @@ func PackSingleGPUJobs(groups []InstanceGroup, estimator func(InstanceGroup) int
 		if groupCanUseGPUSlots(g) {
 			packed.NumGPUs = len(g.Jobs)
 			packed.SlotGPUs = true
-			packed.MaxGPUMemGB = 0
 			if estimator != nil {
 				packed.DiskGB = estimator(packed)
 			}

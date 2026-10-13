@@ -125,6 +125,7 @@ var (
 	runAffinity                 []string
 	runGPUCount                 int
 	runGPUMem                   int
+	runGPUMemMax                int
 	runGPUMemStrict             bool
 	runInterconnect             string
 	runPlatform                 string
@@ -576,6 +577,7 @@ func init() {
 	runCmd.Flags().StringVar(&runGPU, "gpu", "", "GPU constraint: class, generation, or family (e.g., a100, ampere+, nvidia); append >=NGB for memory (e.g., nvidia>=24GB)")
 	runCmd.Flags().IntVar(&runGPUCount, "gpus", 0, "Exact number of GPUs to expose on one host or rental instance")
 	runCmd.Flags().IntVar(&runGPUMem, "gpu-mem", 0, "GPU memory reservation in GB per device (default: 20 when GPU is used)")
+	runCmd.Flags().IntVar(&runGPUMemMax, "gpu-mem-max", 0, "Maximum GPU memory in GB per device (rejects instances with more VRAM)")
 	runCmd.Flags().BoolVar(&runGPUMemStrict, "gpu-mem-strict", false, "Use exact gpu-mem matching without default safety headroom")
 	runCmd.Flags().StringVar(&runInterconnect, "interconnect", "", "Multi-GPU interconnect requirement: any, pcie, nvlink (present), or nvlink-uniform (every GPU pair)")
 	runCmd.Flags().StringVar(&runPlatform, "platform", "", "Required workload OS/architecture (e.g. linux/amd64 or darwin/arm64)")
@@ -824,6 +826,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 		if runGPUMem == 0 && fromJob.GPUMemGB != nil {
 			runGPUMem = *fromJob.GPUMemGB
 		}
+		if runGPUMemMax == 0 && fromJob.GPUMemMaxGB != nil {
+			runGPUMemMax = *fromJob.GPUMemMaxGB
+		}
 		if runInterconnect == "" {
 			runInterconnect = fromJob.RequestedInterconnect()
 		}
@@ -1028,6 +1033,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 		mem := runGPUMem
 		cliOverrides.GPUMemGB = &mem
 	}
+	if runGPUMemMax != 0 {
+		memMax := runGPUMemMax
+		cliOverrides.GPUMemMaxGB = &memMax
+	}
 	if cmd.Flags().Changed("gpu-mem-strict") {
 		s := runGPUMemStrict
 		cliOverrides.GPUMemStrict = &s
@@ -1097,6 +1106,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 		if runGPUMem == 0 && meta.GPUMemGB > 0 {
 			runGPUMem = meta.GPUMemGB
 			applied = append(applied, fmt.Sprintf("gpu-mem=%dGB", meta.GPUMemGB))
+		}
+		if !cmd.Flags().Changed("gpu-mem-max") && runGPUMemMax == 0 && meta.GPUMemMaxGB != nil && *meta.GPUMemMaxGB > 0 {
+			runGPUMemMax = *meta.GPUMemMaxGB
+			applied = append(applied, fmt.Sprintf("gpu-mem-max=%dGB", *meta.GPUMemMaxGB))
 		}
 		if !cmd.Flags().Changed("gpu-mem-strict") && meta.GPUMemStrict != nil {
 			runGPUMemStrict = *meta.GPUMemStrict
@@ -1391,6 +1404,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if err := validateGPUSKUMemory(runGPUClass); err != nil {
 		return err
 	}
+	if runGPUMemMax > 0 && runGPUMem > 0 && runGPUMemMax < runGPUMem {
+		return fmt.Errorf("--gpu-mem-max (%dGB) cannot be less than --gpu-mem (%dGB)", runGPUMemMax, runGPUMem)
+	}
 
 	// --input participates in placement, while --needs drives staging.
 	runNeeds = appendNamedAssetInputNeeds(runInputs, runNeeds)
@@ -1468,7 +1484,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if !predictorNeeded {
 		gpuMemCfg = nil // Skip predictor shell-out; use explicit value or fallback.
 	}
-	resolvedGPUMemGB, resolvedGPUMemMaxGB, _ := resolveEffectiveGPUMemAndCeiling(gpuMemCfg, intPtrOrNil(runGPUMem), gpu, gpuClass, runGPUMemStrict || gpuMemHardwareFloor, host, projectName, command, oomFloor)
+	resolvedGPUMemGB, resolvedGPUMemMaxGB, _ := resolveEffectiveGPUMemAndCeiling(gpuMemCfg, intPtrOrNil(runGPUMem), intPtrOrNil(runGPUMemMax), gpu, gpuClass, runGPUMemStrict || gpuMemHardwareFloor, host, projectName, command, oomFloor)
 	diskMeta := buildDiskMetadata(runDiskGB, runDiskMaxGB, runRuntimeDiskGB)
 
 	// Placement scoring (used for auto-placement and dry-run)
@@ -1476,11 +1492,16 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if resolvedGPUMemGB != nil {
 		gpuMemGB = *resolvedGPUMemGB
 	}
+	gpuMemMaxGB := 0
+	if resolvedGPUMemMaxGB != nil {
+		gpuMemMaxGB = *resolvedGPUMemMaxGB
+	}
 	resolvedConstraints, err := placement.ResolveConstraints(placement.ConstraintSource{
 		GPUClass:             gpuClass,
 		Provider:             requestedProvider,
 		NumGPUs:              runGPUCount,
 		GPUMemGB:             gpuMemGB,
+		GPUMemMaxGB:          gpuMemMaxGB,
 		CPUCores:             runCPUCores,
 		CPUMemGB:             db.EffectiveCPUMemGB(runCPUMem, runCPUMemStrict),
 		Interconnect:         runInterconnect,

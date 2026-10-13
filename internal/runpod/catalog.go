@@ -57,7 +57,7 @@ func offersFromCatalog(gpus []catalogGPU, constraints cloud.OfferConstraints) ([
 		} else {
 			price, maximum, supported = gpu.Price.Community, gpu.MaxCount.Community, gpu.Community
 		}
-		if !supported || maximum < count || price <= 0 || gpu.Memory < constraints.MinGPUMemGB || reliability < constraints.MinReliability {
+		if !supported || maximum < count || price <= 0 || gpu.Memory < constraints.MinGPUMemGB || (constraints.MaxGPUMemGB > 0 && gpu.Memory > constraints.MaxGPUMemGB) || reliability < constraints.MinReliability {
 			continue
 		}
 		// NONE is not purchasable, and absent/unknown availability is not evidence of stock.

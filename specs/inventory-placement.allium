@@ -822,6 +822,10 @@ value Constraints {
                                 -- submit time (cmd/run.go
                                 -- resolveEffectiveGPUMemAndCeiling), before
                                 -- Constraints are built.
+    gpu_mem_max_gb: Integer?    -- max GPU memory per device. Rejects devices
+                                -- exceeding this memory ceiling. Resolved at
+                                -- submit time from --gpu-mem-max, exact SKU
+                                -- memory suffix, or strict mode.
     max_compute_cap: String?    -- upper bound on CUDA compute capability in
                                 -- canonical major.minor form (e.g. sm_90 is
                                 -- "9.0", sm_120 is "12.0"); inferred from the
@@ -1137,6 +1141,8 @@ rule EvaluateEligibility {
     -- 3. GPU memory.
     if c.gpu_mem_gb != null:
         requires: target.devices.any(g => g.memory_gb >= c.gpu_mem_gb)
+    if c.gpu_mem_max_gb != null:
+        requires: target.devices.any(g => g.memory_gb <= c.gpu_mem_max_gb)
 
     -- 3a. GPU count. The host must physically hold at least the requested
     --     number of devices that INDIVIDUALLY satisfy the per-device

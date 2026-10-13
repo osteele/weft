@@ -51,6 +51,7 @@ var (
 	restartPlatform      string
 	restartProvider      string
 	restartGPUMem        int
+	restartGPUMemMax     int
 	restartDiskGB        int
 	restartDiskMaxGB     int
 	restartRuntimeDiskGB int
@@ -73,10 +74,12 @@ type restartOverrides struct {
 	Platform            *string
 	Provider            *string
 	GPUMemGB            *int
+	GPUMemMaxGB         *int
 	GPUMemStrict        bool
 	GPUMemHardwareFloor bool
 	HasAny              bool
 	HasGPUMem           bool
+	HasGPUMemMax        bool
 	HasGPUMemStrict     bool
 	HasProvider         bool
 	HasDisk             bool
@@ -213,6 +216,7 @@ func addRestartFlags(command *cobra.Command) {
 	command.Flags().StringVar(&restartPlatform, "platform", "", "Required workload OS/architecture override (empty clears)")
 	command.Flags().StringVar(&restartProvider, "provider", "", "Cloud provider override for rental placement (vastai or runpod)")
 	command.Flags().IntVar(&restartGPUMem, "gpu-mem", 0, "GPU memory reservation override in GB per device (0 clears)")
+	command.Flags().IntVar(&restartGPUMemMax, "gpu-mem-max", 0, "Maximum GPU memory override in GB per device (0 clears)")
 	command.Flags().IntVar(&restartDiskGB, "disk", 0, "Rental instance disk floor override in GB (0 clears)")
 	command.Flags().IntVar(&restartRuntimeDiskGB, "runtime-disk", 0, "Extra rental scratch/cache disk headroom override in GB (0 clears)")
 	command.Flags().IntVar(&restartDiskMaxGB, "disk-max", 0, "Cap the estimated rental disk at this many GB, lowering it below the estimate if needed (0 clears)")
@@ -270,6 +274,7 @@ func parseRestartOverrides(cmd *cobra.Command) (restartOverrides, error) {
 	gpuValue := restartGPU
 	gpuClassValue := restartGPUClass
 	hasGPUMem := cmd.Flags().Changed("gpu-mem")
+	hasGPUMemMax := cmd.Flags().Changed("gpu-mem-max")
 	hasGPUMemStrict := cmd.Flags().Changed("gpu-mem-strict")
 	hasProvider := cmd.Flags().Changed("provider")
 	hasDisk := cmd.Flags().Changed("disk")
@@ -277,6 +282,7 @@ func parseRestartOverrides(cmd *cobra.Command) (restartOverrides, error) {
 	hasDiskMax := cmd.Flags().Changed("disk-max")
 	hasMinSurvival := cmd.Flags().Changed("min-survival")
 	out.HasGPUMem = hasGPUMem
+	out.HasGPUMemMax = hasGPUMemMax
 	out.HasGPUMemStrict = hasGPUMemStrict
 	out.GPUMemStrict = restartGPUMemStrict
 	out.HasProvider = hasProvider
@@ -323,6 +329,14 @@ func parseRestartOverrides(cmd *cobra.Command) (restartOverrides, error) {
 			out.GPUMemGB = nil
 		}
 	}
+	if hasGPUMemMax {
+		mem := restartGPUMemMax
+		if mem > 0 {
+			out.GPUMemMaxGB = &mem
+		} else {
+			out.GPUMemMaxGB = nil
+		}
+	}
 	if hasProvider {
 		normalizedProvider, providerErr := normalizeProviderFlag(restartProvider)
 		if providerErr != nil {
@@ -350,7 +364,7 @@ func parseRestartOverrides(cmd *cobra.Command) (restartOverrides, error) {
 	}
 	out.GPU = gpuValue
 	out.GPUClass = gpuClassValue
-	out.HasAny = out.Platform != nil || out.GPU != "" || out.GPUClass != "" || hasGPUMem || hasGPUMemStrict || hasProvider || hasDisk || hasRuntimeDisk || hasMinSurvival
+	out.HasAny = out.Platform != nil || out.GPU != "" || out.GPUClass != "" || hasGPUMem || hasGPUMemMax || hasGPUMemStrict || hasProvider || hasDisk || hasRuntimeDisk || hasMinSurvival
 	return out, nil
 }
 
@@ -432,6 +446,20 @@ func applyRestartOverrides(database restartExecer, job *db.Job, overrides restar
 			updates = append(updates, "gpu-mem: cleared")
 		} else {
 			updates = append(updates, fmt.Sprintf("gpu-mem: %d GB", *overrides.GPUMemGB))
+		}
+	}
+	if overrides.HasGPUMemMax {
+		if err := db.SetJobGPUMemMaxGB(database, job.ID, overrides.GPUMemMaxGB); err != nil {
+			return nil, fmt.Errorf("update gpu-mem-max: %w", err)
+		}
+		job.GPUMemMaxGB = overrides.GPUMemMaxGB
+		if err := setJobCLIGPUMemMaxOverride(database, job, overrides.GPUMemMaxGB); err != nil {
+			return nil, fmt.Errorf("update gpu-mem-max override: %w", err)
+		}
+		if overrides.GPUMemMaxGB == nil {
+			updates = append(updates, "gpu-mem-max: cleared")
+		} else {
+			updates = append(updates, fmt.Sprintf("gpu-mem-max: %d GB", *overrides.GPUMemMaxGB))
 		}
 	}
 	if overrides.HasGPUMemStrict && !overrides.HasGPUMem {

@@ -19,6 +19,7 @@ var (
 	describeGPU        string
 	describeGPUs       string
 	describeGPUMem     int
+	describeGPUMemMax  int
 	describeCPU        int
 	describeCPUCores   int
 	describeCPUMem     int
@@ -62,6 +63,7 @@ func init() {
 	describeCmd.Flags().IntVar(&describeCPUReserve, "cpu-reserve", 0, "Set per-job CPU reservation in cores, normalized on the destination host (0 clears)")
 	describeCmd.Flags().StringVar(&describeGPUs, "gpus", "", "Set GPUs (CUDA_VISIBLE_DEVICES)")
 	describeCmd.Flags().IntVar(&describeGPUMem, "gpu-mem", 0, "Set GPU memory reservation in GB per device")
+	describeCmd.Flags().IntVar(&describeGPUMemMax, "gpu-mem-max", 0, "Set maximum GPU memory in GB per device (0 clears)")
 	describeCmd.Flags().StringVar(&describeGPU, "gpu", "", "Set GPU: device index, class, or class>=NGB (e.g., 1, a100, nvidia>=24GB)")
 	describeCmd.Flags().StringVar(&describeGPUClass, "gpu-class", "", "GPU class or generation (e.g., a100, ampere, ampere+); '+' means that generation or newer")
 	describeCmd.Flags().StringVar(&describeProvider, "provider", "", "Cloud provider preference for rental placement (vastai or runpod)")
@@ -123,6 +125,7 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 	}
 
 	hasGPUMem := cmd.Flags().Changed("gpu-mem")
+	hasGPUMemMax := cmd.Flags().Changed("gpu-mem-max")
 	hasCPU := cmd.Flags().Changed("cpu")
 	hasCPUCores := cmd.Flags().Changed("cpu-cores")
 	hasCPUMem := cmd.Flags().Changed("cpu-mem")
@@ -133,7 +136,7 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 	// Check if trying to update command/directory/gpu/allotments on a job that
 	// may already have run.
 	effectiveStatus := job.EffectiveStatus()
-	if (describeProject != "" || describeCommand != "" || describeDirectory != "" || gpuValue != "" || hasGPUClass || hasGPUMem || hasCPU || hasCPUCores || hasCPUMem || hasCPUReserve || hasProvider) && effectiveStatus != db.StatusQueued && effectiveStatus != db.StatusDraft {
+	if (describeProject != "" || describeCommand != "" || describeDirectory != "" || gpuValue != "" || hasGPUClass || hasGPUMem || hasGPUMemMax || hasCPU || hasCPUCores || hasCPUMem || hasCPUReserve || hasProvider) && effectiveStatus != db.StatusQueued && effectiveStatus != db.StatusDraft {
 		return fmt.Errorf("can only update command/directory/project/gpu/allotments on queued or draft jobs (job %s has status: %s)", ids.FormatJobID(jobID), effectiveStatus)
 	}
 
@@ -254,6 +257,26 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if hasGPUMemMax {
+		mem := describeGPUMemMax
+		var memPtr *int
+		if mem > 0 {
+			memPtr = &mem
+		}
+		if err := db.SetJobGPUMemMaxGB(database, jobID, memPtr); err != nil {
+			return fmt.Errorf("update GPU memory ceiling: %w", err)
+		}
+		job.GPUMemMaxGB = memPtr
+		if err := setJobCLIGPUMemMaxOverride(database, job, memPtr); err != nil {
+			return fmt.Errorf("update GPU memory ceiling override: %w", err)
+		}
+		if memPtr != nil {
+			updates = append(updates, fmt.Sprintf("gpu-mem-max: %d GB", mem))
+		} else {
+			updates = append(updates, "gpu-mem-max: cleared")
+		}
+	}
+
 	// Update CPU allotment if provided.
 	if hasCPU {
 		cpu := describeCPU
@@ -336,7 +359,7 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 	}
 
 	needsRemoteUpdate := effectiveStatus == db.StatusQueued && job.Host != "" &&
-		(hasDescription || cmd.Flags().Changed("project") || describeCommand != "" || describeDirectory != "" || gpuValue != "" || hasGPUClass || hasGPUMem || hasCPU || hasCPUCores || hasCPUMem || hasCPUReserve)
+		(hasDescription || cmd.Flags().Changed("project") || describeCommand != "" || describeDirectory != "" || gpuValue != "" || hasGPUClass || hasGPUMem || hasGPUMemMax || hasCPU || hasCPUCores || hasCPUMem || hasCPUReserve)
 	if needsRemoteUpdate {
 		result, err := ops.RequestQueueUpdate(database, job, ops.DefaultOptions())
 		if err != nil {

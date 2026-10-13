@@ -58,3 +58,40 @@ func TestResolveEffectiveGPUMemWithConfig_ExplicitHeadroomAndStrict(t *testing.T
 		t.Fatalf("floor = %v, want 8", floor)
 	}
 }
+
+func TestResolveEffectiveGPUMemAndCeiling_ExactSKUAndCeilings(t *testing.T) {
+	cfg := &config.Config{}
+
+	// Exact SKU suffix in class: a100-sxm4-40gb sets both floor and ceiling to 40 without headroom
+	floor, ceiling, predicted := resolveEffectiveGPUMemAndCeiling(cfg, nil, nil, "", "a100-sxm4-40gb", false, "", "", "", 0)
+	if predicted {
+		t.Errorf("predicted = true, want false")
+	}
+	if floor == nil || *floor != 40 {
+		t.Errorf("floor = %v, want 40", floor)
+	}
+	if ceiling == nil || *ceiling != 40 {
+		t.Errorf("ceiling = %v, want 40", ceiling)
+	}
+
+	// Strict mode sets ceiling equal to floor
+	explicit := 24
+	floor, ceiling, _ = resolveEffectiveGPUMemAndCeiling(cfg, &explicit, nil, "", "nvidia", true, "", "", "", 0)
+	if floor == nil || *floor != 24 {
+		t.Errorf("floor = %v, want 24", floor)
+	}
+	if ceiling == nil || *ceiling != 24 {
+		t.Errorf("ceiling = %v, want 24", ceiling)
+	}
+
+	// Explicit max sets ceiling
+	explicitSmall := 8
+	explicitMax := 48
+	floor, ceiling, _ = resolveEffectiveGPUMemAndCeiling(cfg, &explicitSmall, &explicitMax, "", "nvidia", false, "", "", "", 0)
+	if floor == nil || *floor != 10 {
+		t.Errorf("floor = %v, want 10", *floor)
+	}
+	if ceiling == nil || *ceiling != 48 {
+		t.Errorf("ceiling = %v, want 48", *ceiling)
+	}
+}

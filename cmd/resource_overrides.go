@@ -38,6 +38,10 @@ func cloneCLIResourceOverrides(source *db.CLIResourceOverrides) *db.CLIResourceO
 		v := *source.GPUMemGB
 		clone.GPUMemGB = &v
 	}
+	if source.GPUMemMaxGB != nil {
+		v := *source.GPUMemMaxGB
+		clone.GPUMemMaxGB = &v
+	}
 	if source.GPUMemStrict != nil {
 		v := *source.GPUMemStrict
 		clone.GPUMemStrict = &v
@@ -119,6 +123,12 @@ func setJobCLIGPUMemOverride(database restartExecer, job *db.Job, gpuMemGB *int)
 		// headroom again on every later retry.
 		strict := true
 		snap.GPUMemStrict = &strict
+	})
+}
+
+func setJobCLIGPUMemMaxOverride(database restartExecer, job *db.Job, gpuMemMaxGB *int) error {
+	return updateJobCLIResourceOverrides(database, job, func(snap *db.CLIResourceOverrides) {
+		snap.GPUMemMaxGB = cloneGPUMemPtr(gpuMemMaxGB)
 	})
 }
 

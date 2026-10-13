@@ -66,7 +66,7 @@ type Job struct {
 	CPUReserveCores      *int   // Per-job CPU reservation in absolute cores; normalized to percent on the host that runs the job (nil/0 = none)
 	SetupPolicy          string // "": auto-detect target-project setup, "none": the job owns its environment; detected setup never runs
 	GPUMemGB             *int   // GPU memory reservation in GB per device (nil = use default)
-	GPUMemMaxGB          *int   // Legacy GPU memory upper metadata; ignored by placement
+	GPUMemMaxGB          *int   // GPU memory upper bound in GB; nil = no ceiling
 	MaxComputeCap        string // CUDA compute-capability cap: "" = unresolved, placement.MaxComputeCapAny = unbounded, "X.Y" = numeric
 	Metadata             *JobMetadata
 	EnvVars              []string
@@ -416,6 +416,7 @@ type CLIResourceOverrides struct {
 	GPUClass           string   `json:"gpu_class,omitempty"`
 	GPUCount           *int     `json:"gpu_count,omitempty"`
 	GPUMemGB           *int     `json:"gpu_mem_gb,omitempty"`
+	GPUMemMaxGB        *int     `json:"gpu_mem_max_gb,omitempty"`
 	GPUMemStrict       *bool    `json:"gpu_mem_strict,omitempty"`
 	Interconnect       string   `json:"interconnect,omitempty"`
 	Platform           string   `json:"platform,omitempty"`
@@ -2843,7 +2844,7 @@ func SetJobGPUMemGB(db dbExecer, jobID int64, gpuMemGB *int) error {
 	return setJobNullableInt(db, jobID, "gpu_mem_gb", gpuMemGB)
 }
 
-// SetJobGPUMemMaxGB updates legacy GPU memory upper metadata in GB (nil clears it).
+// SetJobGPUMemMaxGB updates GPU memory upper metadata in GB (nil clears it).
 func SetJobGPUMemMaxGB(db dbExecer, jobID int64, gpuMemMaxGB *int) error {
 	return setJobNullableInt(db, jobID, "gpu_mem_max_gb", gpuMemMaxGB)
 }

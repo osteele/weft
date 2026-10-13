@@ -161,6 +161,22 @@ func TestCatalogOffersExactL4AndStock(t *testing.T) {
 	}
 }
 
+func TestCatalogOffersMaxGPUMemGB(t *testing.T) {
+	gpu40 := catalogGPU{ID: "a100-40", Name: "A100 40GB", Memory: 40, Community: true, Availability: "HIGH"}
+	gpu40.Price.Community = 1.5
+	gpu40.MaxCount.Community = 1
+	gpu80 := catalogGPU{ID: "a100-80", Name: "A100 80GB", Memory: 80, Community: true, Availability: "HIGH"}
+	gpu80.Price.Community = 2.0
+	gpu80.MaxCount.Community = 1
+	offers, err := offersFromCatalog([]catalogGPU{gpu40, gpu80}, cloud.OfferConstraints{MaxGPUMemGB: 40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offers) != 1 || offers[0].ProviderID != "a100-40" {
+		t.Fatalf("offers = %+v, want only a100-40", offers)
+	}
+}
+
 func TestCatalogAvailabilityAndPrices(t *testing.T) {
 	for _, tc := range []struct {
 		availability string

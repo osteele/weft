@@ -64,6 +64,7 @@ type Constraints struct {
 	Provider             string   `enforce:"provider"`     // Requested rental provider (e.g., "vastai", "runpod"); empty = any
 	NumGPUs              int      `enforce:"num_gpus"`     // Exact number of GPUs requested on one host/rental (0/1 = one)
 	GPUMemGB             int      `enforce:"gpu_memory"`   // Minimum GPU memory in GB; 0 = no minimum
+	GPUMemMaxGB          int      `enforce:"-"`            // Upper bound on GPU memory in GB; 0 = no upper bound
 	CPUCores             int      `enforce:"cpu_cores"`    // Minimum effective CPU cores/vCPUs
 	CPUMemGB             int      `enforce:"host_ram"`     // Minimum host/system RAM in GB (effective, headroom applied); 0 = no minimum
 	Interconnect         string   `enforce:"interconnect"` // Requested intra-host interconnect; see InterconnectValues
@@ -146,6 +147,7 @@ type ConstraintSource struct {
 	Provider               string
 	NumGPUs                int
 	GPUMemGB               int
+	GPUMemMaxGB            int
 	CPUCores               int
 	CPUMemGB               int
 	Interconnect           string
@@ -185,6 +187,7 @@ func resolveConstraints(src ConstraintSource, failOnRuntimeFloorError bool) (Res
 		Provider:             src.Provider,
 		NumGPUs:              src.NumGPUs,
 		GPUMemGB:             src.GPUMemGB,
+		GPUMemMaxGB:          src.GPUMemMaxGB,
 		CPUCores:             src.CPUCores,
 		CPUMemGB:             src.CPUMemGB,
 		Interconnect:         src.Interconnect,
@@ -220,6 +223,9 @@ func resolveConstraints(src ConstraintSource, failOnRuntimeFloorError bool) (Res
 		if c.CPUMemGB == 0 && meta.CPUMemGB > 0 {
 			strict := meta.CPUMemStrict != nil && *meta.CPUMemStrict
 			c.CPUMemGB = db.EffectiveCPUMemGB(meta.CPUMemGB, strict)
+		}
+		if c.GPUMemMaxGB == 0 && meta.GPUMemMaxGB != nil && *meta.GPUMemMaxGB > 0 {
+			c.GPUMemMaxGB = *meta.GPUMemMaxGB
 		}
 		if strings.TrimSpace(c.Interconnect) == "" && strings.TrimSpace(meta.Interconnect) != "" {
 			// Script metadata reaches placement without passing the CLI's
@@ -312,6 +318,9 @@ func ConstraintSourceFromJob(j *db.Job) ConstraintSource {
 	}
 	if j.GPUMemGB != nil {
 		src.GPUMemGB = *j.GPUMemGB
+	}
+	if j.GPUMemMaxGB != nil {
+		src.GPUMemMaxGB = *j.GPUMemMaxGB
 	}
 	if j.Metadata != nil && j.Metadata.Agent != nil {
 		src.RequiredCapabilities = slices.Clone(j.Metadata.Agent.RequiredCapabilities)
@@ -533,7 +542,7 @@ func InterconnectSatisfied(req string, deviceSignals []string, nvlinkBandwidth *
 
 // NeedsGPU returns true if the constraints require GPU resources.
 func (c Constraints) NeedsGPU() bool {
-	return c.GPUClass != "" || c.GPUMemGB > 0 || c.NumGPUs > 1
+	return c.GPUClass != "" || c.GPUMemGB > 0 || c.GPUMemMaxGB > 0 || c.NumGPUs > 1
 }
 
 // HasGPURuntimeBounds reports whether the constraints carry any GPU-runtime
