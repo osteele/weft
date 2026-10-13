@@ -487,6 +487,9 @@ func resolveArtifactNeedsPlacement(database *sql.DB, needs []string, host string
 	resolvedHost := strings.TrimSpace(host)
 	seenJobs := make(map[int64]bool)
 	out := make([]string, 0, len(needs))
+	r2Client := buildArtifactR2Client()
+	resolutionCache := make(map[int64]jobArtifactResolution)
+	jobCache := make(map[int64]*db.Job)
 
 	for _, spec := range needs {
 		parsed, err := runner.ParseNeedsSpec(spec)
@@ -501,15 +504,19 @@ func resolveArtifactNeedsPlacement(database *sql.DB, needs []string, host string
 			continue
 		}
 
-		job, err := db.GetJobByID(database, parsed.Version)
-		if err != nil {
-			return "", nil, fmt.Errorf("lookup artifact producer job %s: %w", ids.FormatJobID(parsed.Version), err)
-		}
+		job := jobCache[parsed.Version]
 		if job == nil {
-			return "", nil, fmt.Errorf("artifact producer job %s not found", ids.FormatJobID(parsed.Version))
+			job, err = db.GetJobByID(database, parsed.Version)
+			if err != nil {
+				return "", nil, fmt.Errorf("lookup artifact producer job %s: %w", ids.FormatJobID(parsed.Version), err)
+			}
+			if job == nil {
+				return "", nil, fmt.Errorf("artifact producer job %s not found", ids.FormatJobID(parsed.Version))
+			}
+			jobCache[parsed.Version] = job
 		}
 
-		if err := validateNeedsPath(spec, parsed.Path, job, database); err != nil {
+		if err := validateNeedsPath(spec, parsed.Path, job, database, r2Client, resolutionCache); err != nil {
 			return "", nil, err
 		}
 
@@ -541,29 +548,70 @@ func resolveArtifactNeedsPlacement(database *sql.DB, needs []string, host string
 //
 // It uses the best information available about the producer:
 //   - If the producer has completed, the path must match one of its actually
-//     recorded output artifacts.
+//     recorded output artifacts (from local cache, host pointers, or cloud
+//     storage via resolveJobArtifacts).
+//   - When cloud artifacts cannot be listed (unconfigured R2 or listing failure)
+//     for a completed rental job, it falls back to the declared/conventional
+//     check rather than treating the local database record as exhaustive
+//     (absence of evidence is not evidence of absence).
 //   - Otherwise the path must match a declared --produces path or fall under
 //     one of the producer's conventional output directories (output/, outputs/,
 //     or custom dirs from .weft.toml).
 //
 // A producer that declared neither --produces nor any output directory (legacy
 // jobs predating the output-dirs column) accepts any path.
-func validateNeedsPath(spec, needsPath string, producer *db.Job, database *sql.DB) error {
+func validateNeedsPath(spec, needsPath string, producer *db.Job, database *sql.DB, r2Client cloudOutputStore, resolutionCache map[int64]jobArtifactResolution) error {
 	want := normalizeNeedsPath(needsPath)
 
 	if producer.Status == db.StatusCompleted {
-		arts, err := db.ListArtifactsByJob(database, producer.ID)
-		if err != nil {
-			return fmt.Errorf("look up recorded outputs for producer job %s: %w", ids.FormatJobID(producer.ID), err)
-		}
-		if len(arts) > 0 {
-			recorded := make([]string, 0, len(arts))
-			for _, a := range arts {
-				got := normalizeNeedsPath(a.Path)
-				if got == want {
-					return nil
+		var (
+			resolution jobArtifactResolution
+			err        error
+		)
+		if resolutionCache != nil {
+			var ok bool
+			resolution, ok = resolutionCache[producer.ID]
+			if !ok {
+				resolution, err = resolveJobArtifacts(database, r2Client, producer)
+				if err != nil {
+					return fmt.Errorf("look up recorded outputs for producer job %s: %w", ids.FormatJobID(producer.ID), err)
 				}
-				if got != "" {
+				resolutionCache[producer.ID] = resolution
+			}
+		} else {
+			resolution, err = resolveJobArtifacts(database, r2Client, producer)
+			if err != nil {
+				return fmt.Errorf("look up recorded outputs for producer job %s: %w", ids.FormatJobID(producer.ID), err)
+			}
+		}
+
+		for _, row := range resolution.rows {
+			if artifactRowMatchesNeeds(row, needsPath, want) {
+				return nil
+			}
+		}
+
+		if resolution.r2ListErr != nil || (r2Client == nil && producer.IsRentalJob()) {
+			if needsPathDeclaredOrConventional(producer, want) {
+				return nil
+			}
+			return fmt.Errorf(
+				"--needs %q: producer job %s declares --produces %v and writes outputs to %v, none of which cover %q (typo? add the path to --produces, or correct the --needs path)",
+				spec, ids.FormatJobID(producer.ID), producer.Produces, producer.OutputDirs, needsPath,
+			)
+		}
+
+		if len(resolution.rows) > 0 {
+			recorded := make([]string, 0, len(resolution.rows))
+			seenRecorded := make(map[string]bool)
+			for _, r := range resolution.rows {
+				p := r.DisplayPath
+				if p == "" {
+					p = r.RelPath
+				}
+				got := normalizeNeedsPath(p)
+				if got != "" && !seenRecorded[got] {
+					seenRecorded[got] = true
 					recorded = append(recorded, got)
 				}
 			}
@@ -583,6 +631,20 @@ func validateNeedsPath(spec, needsPath string, producer *db.Job, database *sql.D
 		"--needs %q: producer job %s declares --produces %v and writes outputs to %v, none of which cover %q (typo? add the path to --produces, or correct the --needs path)",
 		spec, ids.FormatJobID(producer.ID), producer.Produces, producer.OutputDirs, needsPath,
 	)
+}
+
+func artifactRowMatchesNeeds(row resolvedArtifact, needsPath, want string) bool {
+	if normalizeNeedsPath(row.DisplayPath) == want || normalizeNeedsPath(row.RelPath) == want {
+		return true
+	}
+	if canonicalArtifactRelPath(normalizeNeedsPath(row.DisplayPath)) == canonicalArtifactRelPath(want) ||
+		canonicalArtifactRelPath(normalizeNeedsPath(row.RelPath)) == canonicalArtifactRelPath(want) {
+		return true
+	}
+	if row.Name != "" && (row.Name == needsPath || normalizeNeedsPath(row.Name) == want) {
+		return true
+	}
+	return false
 }
 
 // needsPathDeclaredOrConventional reports whether want (a normalized path)

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
+	"github.com/osteele/weft/internal/r2"
+	"github.com/osteele/weft/internal/r2keys"
 )
 
 func TestQueueJob_PersistsGPUMemMaxGB(t *testing.T) {
@@ -304,6 +307,165 @@ func TestResolveArtifactNeedsPlacement(t *testing.T) {
 			t.Fatalf("resolveArtifactNeedsPlacement: %v", err)
 		}
 	})
+
+	t.Run("accept listed cloud artifacts for completed rental producer (wb213)", func(t *testing.T) {
+		database, job := setupLaunchArtifactJobWithDB(t)
+		if err := db.SetJobOutputDirs(database, job.ID, []string{"output/"}); err != nil {
+			t.Fatalf("SetJobOutputDirs: %v", err)
+		}
+		completeJob(t, database, job.ID)
+
+		// Record only small files in local database, mimicking completed rental job.
+		if err := db.UpsertArtifact(database, db.Artifact{
+			JobID:      job.ID,
+			Name:       "status.json",
+			Path:       "output/exp202/seed123/run-20261012T130645-12291/status.json",
+			StoredPath: fmt.Sprintf("%d/output/status.json", job.ID),
+		}); err != nil {
+			t.Fatalf("UpsertArtifact status.json: %v", err)
+		}
+		if err := db.UpsertArtifact(database, db.Artifact{
+			JobID:      job.ID,
+			Name:       "results.json",
+			Path:       "output/exp202/seed123/run-20261012T130645-12291/results.json",
+			StoredPath: fmt.Sprintf("%d/output/results.json", job.ID),
+		}); err != nil {
+			t.Fatalf("UpsertArtifact results.json: %v", err)
+		}
+
+		cloudRelPath := "output/exp202/seed123/run-20261012T130645-12291/blimp_pairs.json"
+		r2Key := r2keys.JobAttemptOutputsPrefix(job.ID, *job.LatestRunID) + cloudRelPath
+		store := &fakeCloudArtifactStore{
+			objects: map[string][]byte{
+				r2Key: []byte(`{"pairs": 42}`),
+			},
+		}
+
+		oldBuild := buildArtifactR2Client
+		buildArtifactR2Client = func() cloudOutputStore { return store }
+		t.Cleanup(func() { buildArtifactR2Client = oldBuild })
+
+		// Should accept cloud artifact listed in R2
+		_, needs, err := resolveArtifactNeedsPlacement(database, []string{
+			fmt.Sprintf("%s:%d", cloudRelPath, job.ID),
+		}, "")
+		if err != nil {
+			t.Fatalf("resolveArtifactNeedsPlacement failed for listed cloud artifact: %v", err)
+		}
+		if len(needs) != 1 {
+			t.Fatalf("needs = %v, want 1 entry", needs)
+		}
+
+		// Should reject unlisted file when R2 listing succeeded
+		_, _, err = resolveArtifactNeedsPlacement(database, []string{
+			fmt.Sprintf("output/exp202/seed123/run-20261012T130645-12291/nonexistent.json:%d", job.ID),
+		}, "")
+		if err == nil {
+			t.Fatal("expected error for nonexistent file not in R2 or local cache")
+		}
+	})
+
+	t.Run("fall back to conventional check for completed rental producer when R2 is unavailable (wb213)", func(t *testing.T) {
+		database, job := setupLaunchArtifactJobWithDB(t)
+		if err := db.SetJobOutputDirs(database, job.ID, []string{"output/"}); err != nil {
+			t.Fatalf("SetJobOutputDirs: %v", err)
+		}
+		completeJob(t, database, job.ID)
+
+		// Record only status.json locally
+		if err := db.UpsertArtifact(database, db.Artifact{
+			JobID:      job.ID,
+			Name:       "status.json",
+			Path:       "output/status.json",
+			StoredPath: fmt.Sprintf("%d/output/status.json", job.ID),
+		}); err != nil {
+			t.Fatalf("UpsertArtifact status.json: %v", err)
+		}
+
+		oldBuild := buildArtifactR2Client
+		buildArtifactR2Client = func() cloudOutputStore { return nil }
+		t.Cleanup(func() { buildArtifactR2Client = oldBuild })
+
+		// Path under conventional output/ should be accepted (absence of evidence is not evidence of absence)
+		_, _, err := resolveArtifactNeedsPlacement(database, []string{
+			fmt.Sprintf("output/model.pt:%d", job.ID),
+		}, "")
+		if err != nil {
+			t.Fatalf("expected fallback to accept conventional path when R2 is unavailable, got: %v", err)
+		}
+
+		// Path outside conventional dirs should still be rejected
+		_, _, err = resolveArtifactNeedsPlacement(database, []string{
+			fmt.Sprintf("external/model.pt:%d", job.ID),
+		}, "")
+		if err == nil {
+			t.Fatal("expected error for path outside declared and conventional outputs")
+		}
+	})
+
+	t.Run("caches R2 artifact resolution across batch of needs (wb213)", func(t *testing.T) {
+		database, job := setupLaunchArtifactJobWithDB(t)
+		if err := db.SetJobOutputDirs(database, job.ID, []string{"output/"}); err != nil {
+			t.Fatalf("SetJobOutputDirs: %v", err)
+		}
+		completeJob(t, database, job.ID)
+
+		cloudRelPath1 := "output/file1.json"
+		cloudRelPath2 := "output/file2.json"
+		r2Key1 := r2keys.JobAttemptOutputsPrefix(job.ID, *job.LatestRunID) + cloudRelPath1
+		r2Key2 := r2keys.JobAttemptOutputsPrefix(job.ID, *job.LatestRunID) + cloudRelPath2
+
+		store := &countingNeedsCloudStore{
+			fakeCloudArtifactStore: &fakeCloudArtifactStore{
+				objects: map[string][]byte{
+					r2Key1: []byte(`1`),
+					r2Key2: []byte(`2`),
+				},
+			},
+		}
+
+		oldBuild := buildArtifactR2Client
+		buildArtifactR2Client = func() cloudOutputStore { return store }
+		t.Cleanup(func() { buildArtifactR2Client = oldBuild })
+
+		_, needs, err := resolveArtifactNeedsPlacement(database, []string{
+			fmt.Sprintf("%s:%d", cloudRelPath1, job.ID),
+			fmt.Sprintf("%s:%d", cloudRelPath2, job.ID),
+		}, "")
+		if err != nil {
+			t.Fatalf("resolveArtifactNeedsPlacement: %v", err)
+		}
+		if len(needs) != 2 {
+			t.Fatalf("needs = %v, want 2 entries", needs)
+		}
+
+		initialCount := store.listCalls
+		if initialCount == 0 {
+			t.Fatal("expected ListObjects to be called")
+		}
+
+		store.listCalls = 0
+		_, _, err = resolveArtifactNeedsPlacement(database, []string{
+			fmt.Sprintf("%s:%d", cloudRelPath1, job.ID),
+		}, "")
+		if err != nil {
+			t.Fatalf("resolveArtifactNeedsPlacement single: %v", err)
+		}
+		singleCount := store.listCalls
+		if initialCount != singleCount {
+			t.Fatalf("batch of 2 needs made %d list calls, single need made %d list calls; expected resolution to be cached per job", initialCount, singleCount)
+		}
+	})
+}
+
+type countingNeedsCloudStore struct {
+	*fakeCloudArtifactStore
+	listCalls int
+}
+
+func (s *countingNeedsCloudStore) ListObjects(ctx context.Context, prefix string) ([]r2.ObjectInfo, error) {
+	s.listCalls++
+	return s.fakeCloudArtifactStore.ListObjects(ctx, prefix)
 }
 
 // completeJob transitions a queued job through running to completed.
