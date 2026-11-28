@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"time"
@@ -32,40 +33,38 @@ type ProviderStatusTransition struct {
 // is the latency the watchdog governs.
 //
 // If newStatus is "running", provider_running_at is set (first-write-wins).
-func RecordProviderStatus(database *sql.DB, cloudInstanceID int64, observedAt time.Time, oldStatus, newStatus string) error {
-	// An empty oldStatus means the *caller* holds no previous status, which is
-	// not the same as the launch having none. Reconcilers are constructed per
-	// poll in several paths (cmd/status.go builds one inside a 3s ticker), so
-	// a caller with fresh memory reports "" on every tick. Fall back to the
-	// table, which outlives any one observer: it yields the real predecessor
-	// across an observer restart, and suppresses the repeats that would
-	// otherwise accumulate a row per tick and make a launch's first
-	// observation look hours late.
-	if oldStatus == "" {
-		prior, err := lastRecordedProviderStatus(database, cloudInstanceID)
+// History and the first-running timestamp commit atomically. Storage retries
+// respect the caller's context and a five-second write limit.
+func RecordProviderStatus(ctx context.Context, database *sql.DB, cloudInstanceID int64, observedAt time.Time, oldStatus, newStatus string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return retryWriteTxOnDatabaseLocked(ctx, database, "record provider status", func(tx *sql.Tx) error {
+		// Stored history owns deduplication across observers and transaction
+		// retries. The caller's predecessor applies only before history exists.
+		previous := oldStatus
+		prior, err := lastRecordedProviderStatus(ctx, tx, cloudInstanceID)
 		if err != nil {
 			return err
 		}
-		if prior != nil && *prior == newStatus {
-			if newStatus == "running" {
-				_ = SetLaunchProviderRunningAt(database, cloudInstanceID, observedAt)
-			}
-			return nil
-		}
 		if prior != nil {
-			oldStatus = *prior
+			previous = *prior
 		}
-	}
-	if _, err := database.Exec(
-		`INSERT INTO provider_status_transitions (launch_id, observed_at, old_status, new_status) VALUES (?, ?, ?, ?)`,
-		cloudInstanceID, observedAt.Unix(), oldStatus, newStatus,
-	); err != nil {
+		if prior == nil || *prior != newStatus {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO provider_status_transitions (launch_id, observed_at, old_status, new_status) VALUES (?, ?, ?, ?)`,
+				cloudInstanceID, observedAt.Unix(), previous, newStatus,
+			); err != nil {
+				return err
+			}
+		}
+		if newStatus == "running" {
+			_, err = tx.ExecContext(ctx, `UPDATE launches SET provider_running_at = COALESCE(provider_running_at, ?) WHERE id = ?`, observedAt.Unix(), cloudInstanceID)
+		}
 		return err
-	}
-	if newStatus == "running" {
-		_ = SetLaunchProviderRunningAt(database, cloudInstanceID, observedAt)
-	}
-	return nil
+	})
 }
 
 // LaunchPausedSeconds returns the total number of seconds the launch's
@@ -155,9 +154,9 @@ func GetProviderStatusTransitions(database *sql.DB, cloudInstanceID int64) ([]Pr
 // never "the read failed" — an error is returned as an error, so a caller
 // cannot mistake a failed lookup for a first observation and write a spurious
 // one.
-func lastRecordedProviderStatus(database *sql.DB, launchID int64) (*string, error) {
+func lastRecordedProviderStatus(ctx context.Context, tx *sql.Tx, launchID int64) (*string, error) {
 	var status sql.NullString
-	err := database.QueryRow(
+	err := tx.QueryRowContext(ctx,
 		`SELECT new_status FROM provider_status_transitions WHERE launch_id = ? ORDER BY observed_at DESC, id DESC LIMIT 1`,
 		launchID,
 	).Scan(&status)

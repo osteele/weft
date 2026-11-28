@@ -1,10 +1,10 @@
 package cmd
 
 import (
+	"database/sql"
 	"strings"
 
 	"github.com/osteele/weft/internal/db"
-	"github.com/osteele/weft/internal/logcache"
 	"github.com/osteele/weft/internal/remediation"
 )
 
@@ -13,12 +13,12 @@ import (
 // pipeline (benchmark / processed / no-retry failures) still surface a
 // pattern. The resolution itself is remediation.ResolveDisplayDiagnosis,
 // shared with the diagnosis shadow worker. See specs/job-lifecycle.allium.
-func ResolveJobDiagnosis(job *db.Job) *remediation.ErrorDiagnosis {
+func ResolveJobDiagnosis(database *sql.DB, job *db.Job) *remediation.ErrorDiagnosis {
 	if job == nil {
 		return nil
 	}
 	return remediation.ResolveDisplayDiagnosis(job, func() (string, error) {
-		return logcache.Read(job.ID)
+		return readLogicalJobLog(database, job)
 	})
 }
 

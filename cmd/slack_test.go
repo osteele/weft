@@ -10,7 +10,7 @@ import (
 
 func TestRunSlackTestRequiresWebhook(t *testing.T) {
 	var posted bool
-	err := runSlackTest(&bytes.Buffer{}, "", func() string { return "" }, func(string) error {
+	err := runSlackTest(&bytes.Buffer{}, "", func() (string, error) { return "", nil }, func(string) error {
 		posted = true
 		return nil
 	})
@@ -28,7 +28,7 @@ func TestRunSlackTestRequiresWebhook(t *testing.T) {
 func TestRunSlackTestSendsCustomMessage(t *testing.T) {
 	var out bytes.Buffer
 	var got string
-	err := runSlackTest(&out, "hello slack", func() string { return "https://hooks.slack.example/test" }, func(message string) error {
+	err := runSlackTest(&out, "hello slack", func() (string, error) { return "https://hooks.slack.example/test", nil }, func(message string) error {
 		got = message
 		return nil
 	})
@@ -45,7 +45,7 @@ func TestRunSlackTestSendsCustomMessage(t *testing.T) {
 
 func TestRunSlackTestSurfacesPostFailure(t *testing.T) {
 	postErr := errors.New("slack webhook returned 403")
-	err := runSlackTest(&bytes.Buffer{}, "", func() string { return "https://hooks.slack.example/test" }, func(string) error {
+	err := runSlackTest(&bytes.Buffer{}, "", func() (string, error) { return "https://hooks.slack.example/test", nil }, func(string) error {
 		return postErr
 	})
 	if err == nil {
@@ -53,6 +53,17 @@ func TestRunSlackTestSurfacesPostFailure(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "send Slack test message") || !strings.Contains(err.Error(), postErr.Error()) {
 		t.Fatalf("error = %q, want wrapped post failure", err)
+	}
+}
+
+func TestRunSlackTestSurfacesWebhookLookupFailure(t *testing.T) {
+	lookupErr := errors.New("legacy config SLACK_WEBHOOK: secret \"slack_webhook\": not found")
+	err := runSlackTest(&bytes.Buffer{}, "", func() (string, error) { return "", lookupErr }, func(string) error {
+		t.Fatal("posted despite a broken webhook lookup")
+		return nil
+	})
+	if !errors.Is(err, lookupErr) {
+		t.Fatalf("err = %v, want the wrapped lookup error", err)
 	}
 }
 

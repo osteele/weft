@@ -682,6 +682,31 @@ func formatResourceRequest(job *db.Job) string {
 	return strings.Join(parts, " ")
 }
 
+// formatDiagnosisSearchAsk renders the search the planner actually ran (from
+// the structured diagnosis) in the same vocabulary as formatResourceRequest:
+// GPU class, per-GPU memory floor, then the GPU count and pinned provider.
+// Empty fields are omitted; ×N appears only when the search asked for more
+// than one GPU. Empty string means the search carried nothing renderable.
+func formatDiagnosisSearchAsk(s *blockreason.DiagnosisSearch) string {
+	if s == nil {
+		return ""
+	}
+	var parts []string
+	if class := strings.TrimSpace(s.GPUClass); class != "" {
+		parts = append(parts, class)
+	}
+	if s.VRAMGBMin > 0 {
+		parts = append(parts, fmt.Sprintf("≥%dGB", s.VRAMGBMin))
+	}
+	if s.NumGPUs > 1 {
+		parts = append(parts, fmt.Sprintf("×%d", s.NumGPUs))
+	}
+	if provider := strings.TrimSpace(s.Provider); provider != "" {
+		parts = append(parts, provider)
+	}
+	return strings.Join(parts, " ")
+}
+
 func firstNonZeroTimestamp(xs ...int64) int64 {
 	for _, x := range xs {
 		if x > 0 {
@@ -720,7 +745,7 @@ func renderSectionSummary(title string, jobs []*db.Job, width int) []string {
 		"Section: " + title,
 		pluralize(len(jobs), "job", "jobs"),
 	}
-	if projects := sectionTally(jobs, campaign.JobProjectLabel); projects != "" {
+	if projects := sectionTally(jobs, displayProjectName); projects != "" {
 		parts = append(parts, projects)
 	}
 	if targets := sectionTally(jobs, sectionTargetLabel); targets != "" {

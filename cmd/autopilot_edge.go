@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 
 	"github.com/osteele/weft/internal/edgeview"
 	"github.com/spf13/cobra"
@@ -37,7 +36,7 @@ func runAutopilotStatusEdge(cmd *cobra.Command, args []string, em *edgeMirrorRun
 		return fmt.Errorf("decode hub view section %s: %w", edgeview.SectionAutopilot, err)
 	}
 	if autopilotStatusQuiet {
-		os.Exit(autopilotStateExitCode(view))
+		exitCLI(autopilotStateExitCode(view))
 	}
 	if autopilotStatusJSON {
 		view.Source = &prov

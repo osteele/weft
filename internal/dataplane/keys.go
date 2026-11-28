@@ -145,6 +145,12 @@ func JobAttemptRawTelemetry(jobID, runID int64) string {
 	return fmt.Sprintf("%s/telemetry/resource.jsonl", JobRunPrefix(jobID, runID))
 }
 
+// JobAttemptRawHostTelemetry is the immutable attempt-scoped key for the
+// complete host-observation stream.
+func JobAttemptRawHostTelemetry(jobID, runID int64) string {
+	return fmt.Sprintf("jobs/%d/runs/%d/raw-host-telemetry.jsonl", jobID, runID)
+}
+
 // JobAttemptLegacyResultTimeseries returns the old results-bundle timeseries
 // key kept only for fallback reads of objects produced before raw retention.
 func JobAttemptLegacyResultTimeseries(jobID, runID int64) string {

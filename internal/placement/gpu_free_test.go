@@ -154,7 +154,7 @@ func TestScoreHosts_FreeGPUCapacity_RejectsHostWithAllMatchingGPUsReserved(t *te
 		}
 	}
 
-	scores := scoreTestHosts(database, Constraints{GPUClass: "a100"})
+	scores := scoreTestHosts(t, database, Constraints{GPUClass: "a100"})
 	alpha := findScore(scores, "host-alpha")
 	if alpha.Eligible {
 		t.Fatalf("host-alpha should be ineligible with both A100s reserved; reasons: %v", alpha.Reasons)
@@ -182,7 +182,7 @@ func TestScoreHosts_FreeGPUCapacity_AllowsHostWithEnoughFreeGPUs(t *testing.T) {
 		t.Fatalf("SetJobMetadata: %v", err)
 	}
 
-	scores := scoreTestHosts(database, Constraints{GPUClass: "a100"})
+	scores := scoreTestHosts(t, database, Constraints{GPUClass: "a100"})
 	alpha := findScore(scores, "host-alpha")
 	if !alpha.Eligible {
 		t.Fatalf("host-alpha should be eligible with one free A100; reasons: %v", alpha.Reasons)
@@ -210,7 +210,7 @@ func TestScoreHosts_FreeGPUCapacity_MultiGPURejectedWhenFreeBelowRequested(t *te
 		t.Fatalf("SetJobMetadata: %v", err)
 	}
 
-	scores := scoreTestHosts(database, Constraints{GPUClass: "a100", NumGPUs: 2})
+	scores := scoreTestHosts(t, database, Constraints{GPUClass: "a100", NumGPUs: 2})
 	alpha := findScore(scores, "host-alpha")
 	if alpha.Eligible {
 		t.Fatalf("host-alpha should be ineligible for 2xA100 with one reserved; reasons: %v", alpha.Reasons)
@@ -235,7 +235,7 @@ func TestScoreHosts_FreeGPUCapacity_QueuedReservationConvertsWithoutDoubleCount(
 	host := hostAlpha(t)
 	c := Constraints{GPUClass: "a100"}
 
-	active, err := dbpkg.ListActiveJobs(database, "host-alpha")
+	active, err := dbpkg.ListActiveJobs(t.Context(), database, "host-alpha")
 	if err != nil {
 		t.Fatalf("ListActiveJobs: %v", err)
 	}
@@ -254,7 +254,7 @@ func TestScoreHosts_FreeGPUCapacity_QueuedReservationConvertsWithoutDoubleCount(
 		t.Fatalf("SetJobMetadata: %v", err)
 	}
 
-	active, err = dbpkg.ListActiveJobs(database, "host-alpha")
+	active, err = dbpkg.ListActiveJobs(t.Context(), database, "host-alpha")
 	if err != nil {
 		t.Fatalf("ListActiveJobs: %v", err)
 	}
@@ -281,7 +281,7 @@ func TestScoreHosts_FreeGPUCapacity_TerminalJobsReleaseReservation(t *testing.T)
 		t.Fatalf("RecordCompletionByID: %v", err)
 	}
 
-	scores := scoreTestHosts(database, Constraints{GPUClass: "a100", NumGPUs: 2})
+	scores := scoreTestHosts(t, database, Constraints{GPUClass: "a100", NumGPUs: 2})
 	alpha := findScore(scores, "host-alpha")
 	if !alpha.Eligible {
 		t.Fatalf("host-alpha should be eligible after job completed; reasons: %v", alpha.Reasons)
@@ -290,23 +290,12 @@ func TestScoreHosts_FreeGPUCapacity_TerminalJobsReleaseReservation(t *testing.T)
 
 func TestScoreHosts_FreeGPUCapacity_NoActiveJobsBehavesAsBefore(t *testing.T) {
 	database := dbpkg.SetupTestDB(t)
-	scores := scoreTestHosts(database, Constraints{GPUClass: "a100", NumGPUs: 2})
+	scores := scoreTestHosts(t, database, Constraints{GPUClass: "a100", NumGPUs: 2})
 	alpha := findScore(scores, "host-alpha")
 	if !alpha.Eligible {
 		t.Fatalf("host-alpha should be eligible with no active jobs; reasons: %v", alpha.Reasons)
 	}
 	if hasReasonContaining(alpha.Reasons, "gpu availability") {
 		t.Fatalf("no availability reason expected without reservations, got %v", alpha.Reasons)
-	}
-}
-
-func TestScoreHosts_FreeGPUCapacity_MissingJobsSchemaDegradesOpen(t *testing.T) {
-	// The minimal placement test DB has no jobs schema; the availability
-	// query fails and the gate must degrade to "all matching GPUs free".
-	database := setupTestDB(t)
-	scores := scoreTestHosts(database, Constraints{GPUClass: "a100"})
-	alpha := findScore(scores, "host-alpha")
-	if !alpha.Eligible {
-		t.Fatalf("host-alpha should stay eligible when active-job data is unavailable; reasons: %v", alpha.Reasons)
 	}
 }

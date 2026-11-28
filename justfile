@@ -17,7 +17,7 @@ build:
             echo "Starting background agent prewarm via installed weft (log: ${PREWARM_LOG})..."
             (
                 printf '[%s] prewarm start (%s)\n' "$(date -u +%FT%TZ)" "${label}"
-                if weft build-agents --targets linux-amd64 --from-source; then
+                if weft build-agents --targets darwin-arm64,linux-amd64 --from-source; then
                     printf '[%s] prewarm ok (%s)\n' "$(date -u +%FT%TZ)" "${label}"
                 else
                     status=$?
@@ -60,13 +60,14 @@ install:
         if command -v weft >/dev/null 2>&1; then
             PREWARM_LOG="${HOME}/.cache/weft/agent-prewarm.log"
             mkdir -p "$(dirname "${PREWARM_LOG}")"
-            # Starts before go install to overlap work with install. The
-            # recipe waits for it before exit so chained commands see a quiet
-            # build cache and no old weft child process.
+            # Starts before the local build so agent compilation overlaps it.
+            # The recipe waits for it before its own build-agents step, which
+            # then reuses the prewarmed content-addressed agents instead of
+            # contending for the same build lock.
             echo "Starting background agent prewarm via installed weft (log: ${PREWARM_LOG})..."
             (
                 printf '[%s] prewarm start (%s)\n' "$(date -u +%FT%TZ)" "${label}"
-                if weft build-agents --targets linux-amd64 --from-source; then
+                if weft build-agents --targets darwin-arm64,linux-amd64 --from-source; then
                     printf '[%s] prewarm ok (%s)\n' "$(date -u +%FT%TZ)" "${label}"
                 else
                     status=$?
@@ -82,6 +83,7 @@ install:
         if [ -n "${prewarm_pid}" ]; then
             echo "Waiting for background agent prewarm..."
             wait "${prewarm_pid}" || true
+            prewarm_pid=""
         fi
     }
     cleanup() {
@@ -92,27 +94,37 @@ install:
     trap cleanup EXIT
     echo "Scheduling predictor schema check (non-blocking)..."
     (go run . retrain --if-schema-changed >/dev/null 2>&1 || true) &
+    start_agent_prewarm "install"
     echo "Building local ./weft..."
     go build -o weft .
     echo "Installing weft..."
-    start_agent_prewarm "install"
-    go install .
+    wait_agent_prewarm
     GOBIN_DIR="$(go env GOBIN)"
     if [ -z "${GOBIN_DIR}" ]; then
         GOPATH_VALUE="$(go env GOPATH)"
         GOBIN_DIR="${GOPATH_VALUE%%:*}/bin"
     fi
-    # A dev-build CLI whose agent cannot be built (and is not already cached)
-    # cannot deploy agents; warn-and-continue would leave an install that
-    # looks complete but is not, so the recipe fails instead. The background
-    # prewarm above stays best-effort.
-    if ! "${GOBIN_DIR}/weft" build-agents --targets linux-amd64 --from-source --record-installed-identity; then
-        echo "error: agent build and identity recording failed; the install is incomplete" >&2
-        exit 1
+    if [ "$(uname -s)" = "Darwin" ]; then
+        ./weft build-agents --targets darwin-arm64,linux-amd64 --from-source --record-installed-identity
+        GOBIN="${GOBIN_DIR}" ./weft release install --binary ./weft
+    else
+        # Other platforms retain the single-path Go installation.
+        go install .
+        "${GOBIN_DIR}/weft" build-agents --targets darwin-arm64,linux-amd64 --from-source --record-installed-identity
+    fi
+    if ! "${GOBIN_DIR}/weft" build-agents --targets linux-amd64 --upload; then
+        echo "warning: installed weft is ready, but the linux-amd64 agent was not uploaded; rentals will upload lazily" >&2
     fi
     if [ -f "${HOME}/Library/LaunchAgents/com.osteele.weft.daemon.plist" ]; then
         echo "Updating daemon service and transitioning to installed binary..."
-        weft daemon install
+        "${GOBIN_DIR}/weft" daemon install
+    fi
+    if command -v agent-host-sync >/dev/null 2>&1; then
+        if ! agent-host-sync releases gc --tool weft; then
+            echo "warning: agent-host-sync release garbage collection failed; installed weft is ready" >&2
+        fi
+    else
+        echo "warning: agent-host-sync is unavailable; installed weft is ready but release garbage collection was skipped" >&2
     fi
     WEFT_DOCS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/weft/docs"
     mkdir -p "${WEFT_DOCS_DIR}"
@@ -205,6 +217,17 @@ test-race-orchestration:
 regen-schema-golden:
     WEFT_UPDATE_SCHEMA_GOLDEN=1 cgo-test ./internal/db -run TestSchemaMatchesGolden -count=1 -v
 
+# Hold an idle read-only dashboard to its CPU cap (about 90 s). The
+# dashboard runs in an isolated weft home, starts its own daemon, and is
+# measured while unrelated jobs change twice a second.
+check-tui-idle:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin_dir="$(mktemp -d)"
+    trap 'rm -rf "$bin_dir"' EXIT
+    go build -o "$bin_dir/weft" .
+    WEFT_TUI_IDLE_BINARY="$bin_dir/weft" go test ./internal/tuiidle -run TestReadOnlyDashboardIdleCPU -count=1 -v -timeout 5m
+
 # Run integration tests (requires .env with SSH_TEST_HOST)
 # Note: SLURM tests skipped due to SLURM scheduler issues on test server
 test-integration:
@@ -236,6 +259,7 @@ test-runner-integration:
     go test -v ./internal/runner/... -run "Integration" -timeout 120s
 
 # Format code
+[positional-arguments]
 format *args:
 	#!/usr/bin/env bash
 	set -euo pipefail
@@ -295,11 +319,11 @@ build-agents:
     #!/usr/bin/env bash
     set -euo pipefail
     if command -v weft >/dev/null 2>&1; then
-        if weft build-agents --targets linux-amd64 --from-source; then
+        if weft build-agents --targets darwin-arm64,linux-amd64 --from-source; then
             exit 0
         fi
     fi
-    go run . build-agents --targets linux-amd64 --from-source
+    go run . build-agents --targets darwin-arm64,linux-amd64 --from-source
 
 # Build agent binary for a target (default: current platform)
 build-agent target="local":
@@ -374,7 +398,7 @@ remote-build:
 # Deploy agent binary to a remote host (default: WEFT_DEPLOY_HOST from .env)
 # Delegates to the CLI so host ssh_user/identity config and queue-runner
 # lifecycle handling stay in one place.
-deploy-agent host="":
+deploy host="":
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -f .env ]; then
@@ -385,7 +409,7 @@ deploy-agent host="":
         HOST="${WEFT_DEPLOY_HOST:-}"
     fi
     if [ -z "$HOST" ]; then
-        echo "Usage: just deploy-agent <host>"
+        echo "Usage: just deploy <host>"
         echo "Or set WEFT_DEPLOY_HOST in .env"
         exit 1
     fi

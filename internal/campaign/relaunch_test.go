@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strconv"
@@ -9,13 +10,17 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
-	"github.com/osteele/weft/internal/retrypolicy"
 )
 
-func TestDefaultMaxCloudAttemptsUsesSharedPlacementBudget(t *testing.T) {
-	if got, want := DefaultMaxCloudAttempts, retrypolicy.MaxPlacementAttempts(); got != want {
-		t.Fatalf("DefaultMaxCloudAttempts = %d, want %d", got, want)
+func TestExcludeReplanOffersPreservesRankOrderAndDropsExcludedKeys(t *testing.T) {
+	x := cloud.Offer{Provider: cloud.ProviderRunpod, ProviderID: "X"}
+	y := cloud.Offer{Provider: cloud.ProviderRunpod, ProviderID: "Y"}
+	ranked := []GroupOffer{{Offer: &x}, {Offer: &y}}
+	got := excludeReplanOffers(ranked, map[string]struct{}{x.Key(): {}})
+	if len(got) != 1 || got[0].Offer == nil || got[0].Offer.Key() != y.Key() {
+		t.Fatalf("filtered ranked offers = %+v, want Y after X is excluded", got)
 	}
 }
 
@@ -33,7 +38,7 @@ func TestRelaunchOrphanedJobsSkipsUnsatisfiedAfterDependency(t *testing.T) {
 		t.Fatalf("SetJobDepSpec consumer: %v", err)
 	}
 
-	result, err := RelaunchOrphanedJobs(RelaunchConfig{
+	result, err := RelaunchOrphanedJobs(context.Background(), RelaunchConfig{
 		Database:             database,
 		IncludeFreshUnplaced: true,
 	})
@@ -111,7 +116,7 @@ func TestRecordRelaunchAssetStageEvent(t *testing.T) {
 		Phase: "checking local agent cache",
 	})
 
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{Kind: db.EventRelaunchAssetStage})
+	events, err := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{Kind: db.EventRelaunchAssetStage})
 	if err != nil {
 		t.Fatalf("ListLifecycleEvents: %v", err)
 	}
@@ -249,28 +254,6 @@ func TestLaunchElapsedAndSpendCents(t *testing.T) {
 	_, cents = launchElapsedAndSpendCents(ci, time.Now())
 	if cents != 77 {
 		t.Fatalf("actual spend should win, got %d", cents)
-	}
-}
-
-func TestResolveHedgeProbeLaunchTargetUsesProbeOfferProvider(t *testing.T) {
-	vastClient := &cloud.MockClient{ProviderVal: cloud.ProviderVastai}
-	runpodClient := &cloud.MockClient{ProviderVal: cloud.ProviderRunpod}
-	cfg := RelaunchConfig{
-		Clients: []cloud.Client{vastClient, runpodClient},
-		CreateOptsForProvider: func(provider cloud.Provider) (cloud.CreateOpts, error) {
-			return cloud.CreateOpts{Image: string(provider) + "-image"}, nil
-		},
-	}
-
-	client, createOpts, err := resolveHedgeProbeLaunchTarget(cfg, cloud.Offer{Provider: cloud.ProviderRunpod})
-	if err != nil {
-		t.Fatalf("resolveHedgeProbeLaunchTarget: %v", err)
-	}
-	if client != runpodClient {
-		t.Fatalf("client provider = %s, want %s", client.Provider(), cloud.ProviderRunpod)
-	}
-	if createOpts.Image != "runpod-image" {
-		t.Fatalf("create opts image = %q, want runpod-image", createOpts.Image)
 	}
 }
 
@@ -621,7 +604,7 @@ func TestRelaunchOrphanedJobs_NoopPassWritesNoSummary(t *testing.T) {
 	database := setupTestDB(t)
 	defer database.Close()
 
-	if _, err := RelaunchOrphanedJobs(RelaunchConfig{Database: database}); err != nil {
+	if _, err := RelaunchOrphanedJobs(context.Background(), RelaunchConfig{Database: database}); err != nil {
 		t.Fatalf("relaunch: %v", err)
 	}
 	if got := countLifecycleEvents(t, database, db.EventRelaunchPassSummary); got != 0 {
@@ -663,7 +646,7 @@ func TestRelaunchOrphanedJobs_ActivePassWritesSummary(t *testing.T) {
 		t.Fatalf("update attempts: %v", err)
 	}
 
-	result, err := RelaunchOrphanedJobs(RelaunchConfig{Database: database})
+	result, err := RelaunchOrphanedJobs(context.Background(), RelaunchConfig{Database: database})
 	if err != nil {
 		t.Fatalf("relaunch: %v", err)
 	}
@@ -691,10 +674,10 @@ func TestRelaunchEligibleEventsIdentifyEachJob(t *testing.T) {
 		want[jobID] = true
 	}
 
-	if _, err := RelaunchOrphanedJobs(RelaunchConfig{Database: database, IncludeFreshUnplaced: true}); err != nil {
+	if _, err := RelaunchOrphanedJobs(context.Background(), RelaunchConfig{Database: database, IncludeFreshUnplaced: true}); err != nil {
 		t.Fatalf("relaunch: %v", err)
 	}
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{Kind: db.EventRelaunchEligible})
+	events, err := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{Kind: db.EventRelaunchEligible})
 	if err != nil {
 		t.Fatalf("list eligible events: %v", err)
 	}
@@ -712,5 +695,267 @@ func TestRelaunchEligibleEventsIdentifyEachJob(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("missing eligible events for jobs %v", want)
+	}
+}
+
+func TestHedgeSpeculativeOrderRotatesEqualPriorityJobs(t *testing.T) {
+	jobs := []*db.Job{
+		{ID: 30, Priority: 2},
+		{ID: 10, Priority: 2},
+		{ID: 20, Priority: 2},
+		{ID: 40, Priority: 1},
+	}
+	firstBySlot := make(map[int64]int)
+	for slot := range 3 {
+		var first int64
+		for _, job := range jobs {
+			if job.Priority == 2 && hedgeSpeculativeOrder(job.ID, jobs, slot) == 0 {
+				first = job.ID
+				break
+			}
+		}
+		if first == 0 {
+			t.Fatalf("slot %d has no first equal-priority job", slot)
+		}
+		if previous, ok := firstBySlot[first]; ok {
+			t.Fatalf("slots %d and %d both start job %d", previous, slot, first)
+		}
+		firstBySlot[first] = slot
+		if got := hedgeSpeculativeOrder(40, jobs, slot); got != 0 {
+			t.Fatalf("lower-priority job order = %d, want 0", got)
+		}
+	}
+	if len(firstBySlot) != 3 {
+		t.Fatalf("distinct first jobs = %d, want 3", len(firstBySlot))
+	}
+}
+
+func TestHedgedJobDoesNotSpendFreshHedgeReservationOnAutomaticRetry(t *testing.T) {
+	database := db.SetupTestDB(t)
+	defer database.Close()
+	launchIDs := make([]int64, 2)
+	for i := range launchIDs {
+		launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusLaunching, Provider: "vastai"})
+		if err != nil {
+			t.Fatalf("create launch %d: %v", i, err)
+		}
+		launchIDs[i] = launchID
+	}
+	cohortID := launchIDs[0]
+	if err := db.RegisterHedgeCohort(database, cohortID, launchIDs, 2, time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("register cohort: %v", err)
+	}
+	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp", "echo retry", "retry", "nvidia")
+	if err != nil {
+		t.Fatalf("queue job: %v", err)
+	}
+	if _, err := db.CreateHedgeAttempt(database, jobID, launchIDs[0], cohortID); err != nil {
+		t.Fatalf("create historical hedge attempt: %v", err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job == nil {
+		t.Fatalf("load job: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE launches SET status = ?, termination_reason = ? WHERE id IN (?, ?)`,
+		db.LaunchStatusFailed, "infra_failure", launchIDs[0], launchIDs[1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ResetJobsOnTerminalLaunches(database); err != nil {
+		t.Fatal(err)
+	}
+	result, err := RelaunchOrphanedJobs(context.Background(), RelaunchConfig{Database: database, IncludeFreshUnplaced: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.InstanceIDs) != 0 || result.JobReasons[jobID] == "" {
+		t.Fatalf("exhausted hedge cohort reached ordinary replacement admission: %+v", result)
+	}
+	var attempts int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM hedge_attempts WHERE cohort_id = ?`, cohortID).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 {
+		t.Fatalf("automatic retry refilled the reserved cohort: %d attempts", attempts)
+	}
+}
+
+func TestHedgeOffersDoNotAssignIntraGroupStrictDescendants(t *testing.T) {
+	database := db.SetupTestDB(t)
+	defer database.Close()
+	producer := &db.Job{ID: 10, Tags: []string{"hedge-safe"}}
+	consumer := &db.Job{ID: 20, DepSpec: "10", Tags: []string{"hedge-safe"}}
+	group := InstanceGroup{Jobs: []*db.Job{producer, consumer}}
+	if hedgeGroupCanBeHedged(database, group) {
+		t.Fatal("group with an intra-group strict dependency remained eligible for speculative attempts")
+	}
+	offers, deadline := hedgeOffersForGroup(context.Background(), database, &config.Config{}, group, cloud.Offer{}, nil, nil, "", 0, nil, nil)
+	if len(offers) != 0 || !deadline.IsZero() {
+		t.Fatalf("intra-group strict dependency received hedge attempts: offers=%v deadline=%v", offers, deadline)
+	}
+}
+
+func TestRetryTimeAuthorizationPreservesSpendAndExpiresOnSuccessor(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp/project", "echo original", "retry", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CreateAttempt(database, jobID, "", nil, db.StatusQueued); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job.LatestRunID == nil {
+		t.Fatalf("queued attempt: %v", err)
+	}
+	budget := RetryBudget{FirstTimeLimit: 45 * time.Minute, FirstCostCents: 100, NextTimeLimit: 30 * time.Minute, NextCostCents: 25}
+	if err := db.AuthorizeRetryTime(database, jobID, *job.LatestRunID, "operator decision"); err != nil {
+		t.Fatal(err)
+	}
+	for _, count := range []int{1, 2} {
+		effective, err := retryBudgetForQueuedAttempt(database, job, budget, count)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exceeded, reason := exceedsRetryBudget(effective, count, time.Hour, 0); exceeded {
+			t.Fatalf("authorized time still blocked: %s", reason)
+		}
+		spend := budget.FirstCostCents
+		if count > 1 {
+			spend = budget.NextCostCents
+		}
+		if exceeded, _ := exceedsRetryBudget(effective, count, time.Hour, spend); !exceeded {
+			t.Fatal("time authorization waived the spend gate")
+		}
+	}
+	if _, err := db.CreateAttempt(database, jobID, "", nil, db.StatusQueued); err != nil {
+		t.Fatal(err)
+	}
+	effective, err := retryBudgetForQueuedAttempt(database, job, budget, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exceeded, _ := exceedsRetryBudget(effective, 1, time.Hour, 0); !exceeded {
+		t.Fatal("stale queued snapshot retained retry-time authorization after successor")
+	}
+}
+
+func TestRelaunchRetryTimeAuthorizationStillWaitsForStrictProducer(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+	producerID, err := db.RecordJobStarting(database, "host-alpha", "/tmp/producer", "echo producer", "producer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp/consumer", "echo consumer", "consumer", "nvidia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobLaunchID(database, jobID, launchID); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().Add(-3 * time.Hour).Unix()
+	if _, err := database.Exec(`UPDATE job_attempts SET start_time = ?, end_time = ?, status = 'failed', cloud_outcome = 'failed' WHERE job_id = ? AND launch_id = ?`, start, start+3600, jobID, launchID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLaunchStatus(database, launchID, db.LaunchStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	attemptID, err := db.CreateAttempt(database, jobID, "", nil, db.StatusQueued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobDepSpec(database, jobID, strconv.FormatInt(producerID, 10)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := RelaunchConfig{
+		Database: database, ScopeJobIDs: []int64{jobID}, IncludeFreshUnplaced: true,
+		RetryBudget: &RetryBudget{FirstTimeLimit: 45 * time.Minute, FirstCostCents: 10000},
+	}
+	before, err := RelaunchOrphanedJobs(context.Background(), cfg)
+	if err != nil || before.BudgetSkip != 1 {
+		t.Fatalf("historical time gate: result=%+v err=%v", before, err)
+	}
+	if err := db.AuthorizeRetryTime(database, jobID, attemptID, "operator decision"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := RelaunchOrphanedJobs(context.Background(), cfg)
+	if err != nil || after.BudgetSkip != 0 || len(after.InstanceIDs) != 0 {
+		t.Fatalf("authorized time gate: result=%+v err=%v", after, err)
+	}
+	if reason := after.JobReasons[jobID]; !strings.Contains(reason, "waiting for") || !strings.Contains(reason, "to succeed") {
+		t.Fatalf("authorization bypassed strict producer dependency: %q", reason)
+	}
+}
+
+func TestRetryTimeAdmissionCannotHedgeOrClaimAfterQueuedAttemptChanges(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp/project", "echo scientific-command", "retry", "rtx3090")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CreateAttempt(database, jobID, "", nil, db.StatusQueued); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddJobTag(database, jobID, "hedge-safe"); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job.LatestRunID == nil {
+		t.Fatalf("queued attempt: job=%v err=%v", job, err)
+	}
+	attemptID := *job.LatestRunID
+	group := InstanceGroup{GPUClass: "rtx3090", Jobs: []*db.Job{job}}
+	primary := cloud.Offer{Provider: cloud.ProviderVastai, ProviderID: "primary", MachineID: "machine-a", GPUName: "RTX_3090", NumGPUs: 1, GPUMemGB: 24, CostPerHour: .01, Reliability: .99, DLPerf: 100}
+	secondary := primary
+	secondary.ProviderID, secondary.MachineID = "secondary", "machine-b"
+	client := hedgeOfferSearchFixture{offers: []cloud.Offer{secondary}}
+	cfg := &config.Config{}
+	cfg.Campaign.Hedge.Enabled = true
+	cfg.Campaign.Hedge.Count = 2
+	offers, deadline := hedgeOffersForGroup(context.Background(), database, cfg, group, primary, []cloud.Client{client}, nil, "cheap", 0, nil, nil)
+	if len(offers) != 2 || !deadline.After(time.Now()) {
+		t.Fatalf("ordinary eligible group cannot hedge: offers=%v deadline=%v", offers, deadline)
+	}
+	if err := db.AuthorizeRetryTime(database, jobID, attemptID, "operator decision"); err != nil {
+		t.Fatal(err)
+	}
+	budget, err := retryBudgetForQueuedAttempt(database, job, RetryBudget{FirstTimeLimit: 45 * time.Minute}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exceeded, reason := exceedsRetryBudget(budget, 1, time.Hour, 0); exceeded {
+		t.Fatalf("authorization did not admit the original queued attempt: %s", reason)
+	}
+	expectedAttempts := map[int64]int64{jobID: attemptID}
+	successorID, err := db.CreateAttempt(database, jobID, "", nil, db.StatusQueued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offers, deadline = hedgeOffersForGroup(context.Background(), database, cfg, group, primary, []cloud.Client{client}, nil, "cheap", 0, nil, expectedAttempts)
+	if len(offers) != 0 || !deadline.IsZero() {
+		t.Fatalf("single-attempt admission escaped into hedge reservations after successor: offers=%v deadline=%v", offers, deadline)
+	}
+	launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusPlanned, Provider: "vastai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := claimJobForLaunchWithOpts(database, jobID, launchID, false, expectedAttempts[jobID]); err == nil {
+		t.Fatal("ordinary launch claimed a successor using stale retry-time admission")
+	}
+	var attempts int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id = ?`, jobID).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 2 || current.LatestRunID == nil || *current.LatestRunID != successorID || current.LaunchID != nil {
+		t.Fatalf("stale admission changed placement or attempts: count=%d latest=%v launch=%v", attempts, current.LatestRunID, current.LaunchID)
 	}
 }

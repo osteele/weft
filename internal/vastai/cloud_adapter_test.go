@@ -1,6 +1,7 @@
 package vastai
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +33,24 @@ esac
 exit 0
 `
 	writeExecutableStub(t, path, script)
+}
+
+func TestCloudAdapterRAMCapacityDoesNotRoundUp(t *testing.T) {
+	for _, tc := range []struct {
+		ramMB float64
+		want  int
+	}{
+		{ramMB: 0, want: 0},
+		{ramMB: 32767, want: 31},
+		{ramMB: 32768, want: 32},
+	} {
+		if got := offerToCloud(Offer{CPURAMMB: tc.ramMB}).RAMGB; got != tc.want {
+			t.Errorf("offer RAM %g MB -> %d GB, want %d", tc.ramMB, got, tc.want)
+		}
+		if got := instanceToCloud(&Instance{CPURAMMB: tc.ramMB}).RAMGB; got != tc.want {
+			t.Errorf("instance RAM %g MB -> %d GB, want %d", tc.ramMB, got, tc.want)
+		}
+	}
 }
 
 func TestCloudClientSearchOffersMapsDatacenterDriver(t *testing.T) {
@@ -124,6 +143,33 @@ func TestSelfDestructCmdUsesUserKeyWhenContainerKeyUnset(t *testing.T) {
 	}
 }
 
+// Without a rental key the command must use only the instance-injected
+// credential: no fallback request and no key assignment in the command text.
+func TestSelfDestructCmdWithoutRentalKeyUsesOnlyContainerKey(t *testing.T) {
+	t.Parallel()
+	cmd := runSelfDestructCommand(t, "")
+	if strings.Contains(cmd, "WEFT_VAST_API_KEY=''") || strings.HasPrefix(cmd, "WEFT_VAST_API_KEY=") {
+		t.Fatalf("command assigns a fallback key with none supplied:\n%s", cmd)
+	}
+	if n := strings.Count(cmd, `_d "https://`); n != 1 {
+		t.Fatalf("command makes %d delete attempts, want only the container-key one:\n%s", n, cmd)
+	}
+	_, stderr, err := runSelfDestruct(t, "", map[string]string{
+		"CONTAINER_API_KEY": "user-key",
+		"CONTAINER_ID":      "12345",
+	})
+	if err != nil {
+		t.Fatalf("expected container-key path to succeed; err=%v stderr=%s", err, stderr)
+	}
+	_, stderr, err = runSelfDestruct(t, "", map[string]string{
+		"CONTAINER_API_KEY": "rejected",
+		"CONTAINER_ID":      "12345",
+	})
+	if err == nil {
+		t.Fatalf("expected failure when the container key is rejected and no rental key exists; stderr=%s", stderr)
+	}
+}
+
 // When both keys are rejected, the helper must record HTTP=<code> and url=...
 // to stderr so termination-intent.json LastError distinguishes 401/403/404/5xx.
 func TestSelfDestructCmdEmitsHTTPDiagnostic(t *testing.T) {
@@ -188,5 +234,20 @@ func TestSelfDestructCmdUsesContainerKeyOverride(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("expected container-key path to succeed; err=%v stderr=%s", err, stderr)
+	}
+}
+func TestCloudAdapterPreservesAllocatedInstanceWithError(t *testing.T) {
+	wantErr := errors.New("create response was unsuccessful")
+	client := NewCloudClient(&MockClient{
+		CreateInstanceFunc: func(int, CreateOpts) (*Instance, error) {
+			return &Instance{ID: 9001}, wantErr
+		},
+	})
+	inst, err := client.CreateInstance("123", cloud.CreateOpts{Image: "ubuntu"})
+	if inst == nil || inst.ProviderID != "9001" {
+		t.Fatalf("instance = %+v; want provider instance 9001", inst)
+	}
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("error = %v; want original error", err)
 	}
 }

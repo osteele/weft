@@ -1,6 +1,7 @@
 package placement
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
@@ -24,16 +25,45 @@ type PrefilterCallbacks struct {
 	OnPlaced   func(jobID int64, host string)
 }
 
-func PrefilterOnPrem(database *sql.DB, jobs []*db.Job, cfg *config.Config, callbacks PrefilterCallbacks) []*db.Job {
+func PrefilterOnPrem(ctx context.Context, database *sql.DB, jobs []*db.Job, cfg *config.Config, callbacks PrefilterCallbacks) []*db.Job {
+	if ctx.Err() != nil {
+		return jobs
+	}
+	needsOnPrem := false
+	for _, job := range jobs {
+		if !db.HasRentalTag(job.Tags) {
+			needsOnPrem = true
+			break
+		}
+	}
+	if !needsOnPrem {
+		return jobs
+	}
+
 	hosts, err := loadInventoryHosts()
 	if err != nil || len(hosts) == 0 {
-		return prefilterOnPremIndividually(database, jobs, cfg, callbacks)
+		return prefilterOnPremIndividually(ctx, database, jobs, cfg, callbacks)
 	}
 
 	hostNames := make([]string, 0, len(hosts))
 	for _, host := range hosts {
 		hostNames = append(hostNames, host.Name)
 	}
+	hostNames = FilterUncordonedHostNames(ctx, database, hostNames)
+	if len(hostNames) == 0 {
+		return jobs
+	}
+	activeHosts := make(map[string]struct{}, len(hostNames))
+	for _, name := range hostNames {
+		activeHosts[name] = struct{}{}
+	}
+	filteredHosts := hosts[:0]
+	for _, host := range hosts {
+		if _, ok := activeHosts[host.Name]; ok {
+			filteredHosts = append(filteredHosts, host)
+		}
+	}
+	hosts = filteredHosts
 	if callbacks.OnPhase != nil {
 		callbacks.OnPhase(fmt.Sprintf("Collecting on-prem metrics for %d host(s)...", len(hosts)))
 	}
@@ -46,10 +76,13 @@ func PrefilterOnPrem(database *sql.DB, jobs []*db.Job, cfg *config.Config, callb
 		if callbacks.OnProgress != nil {
 			callbacks.OnProgress(i+1, total)
 		}
-		host, ok := SelectHostFromSnapshot(database, hosts, liveMetrics, job, cfg, predictors[job.ID])
+		host, ok := SelectHostFromSnapshot(ctx, database, hosts, liveMetrics, job, cfg, predictors[job.ID])
 		if !ok {
 			remaining = append(remaining, job)
 			continue
+		}
+		if ctx.Err() != nil {
+			return append(remaining, jobs[i:]...)
 		}
 		assigned, err := db.AssignJobHost(database, job.ID, host)
 		if err != nil || !assigned {
@@ -64,7 +97,7 @@ func PrefilterOnPrem(database *sql.DB, jobs []*db.Job, cfg *config.Config, callb
 	return remaining
 }
 
-func prefilterOnPremIndividually(database *sql.DB, jobs []*db.Job, cfg *config.Config, callbacks PrefilterCallbacks) []*db.Job {
+func prefilterOnPremIndividually(ctx context.Context, database *sql.DB, jobs []*db.Job, cfg *config.Config, callbacks PrefilterCallbacks) []*db.Job {
 	var remaining []*db.Job
 	total := len(jobs)
 	for i, job := range jobs {
@@ -73,7 +106,7 @@ func prefilterOnPremIndividually(database *sql.DB, jobs []*db.Job, cfg *config.C
 		}
 		constraints := ConstraintsFromJob(job)
 		predict := BuildJobPredictorFromConfig(cfg, constraints)
-		plan, err := Evaluate(EvaluateRequest{
+		plan, err := Evaluate(ctx, EvaluateRequest{
 			Constraints: constraints,
 			Predictor:   predict,
 			Sources:     []CandidateSource{&OnPremSource{}},
@@ -84,6 +117,9 @@ func prefilterOnPremIndividually(database *sql.DB, jobs []*db.Job, cfg *config.C
 			continue
 		}
 		host := plan.Cheap.OnPrem.Host
+		if ctx.Err() != nil {
+			return append(remaining, jobs[i:]...)
+		}
 		assigned, err := db.AssignJobHost(database, job.ID, host)
 		if err != nil || !assigned {
 			remaining = append(remaining, job)
@@ -97,8 +133,8 @@ func prefilterOnPremIndividually(database *sql.DB, jobs []*db.Job, cfg *config.C
 	return remaining
 }
 
-func SelectHostFromSnapshot(database *sql.DB, hosts []inventory.HostSpec, liveMetrics map[string]*HostMetrics, job *db.Job, cfg *config.Config, predict JobPredictor) (string, bool) {
-	if job == nil {
+func SelectHostFromSnapshot(ctx context.Context, database *sql.DB, hosts []inventory.HostSpec, liveMetrics map[string]*HostMetrics, job *db.Job, cfg *config.Config, predict JobPredictor) (string, bool) {
+	if ctx.Err() != nil || job == nil {
 		return "", false
 	}
 	constraints := ConstraintsFromJob(job)
@@ -110,7 +146,7 @@ func SelectHostFromSnapshot(database *sql.DB, hosts []inventory.HostSpec, liveMe
 		predict = buildJobPredictorFromConfig(cfg, constraints)
 	}
 	reachableHosts := FilterReachableHosts(hosts, liveMetrics)
-	if host, ok := FirstEligibleHost(database, reachableHosts, constraints, liveMetrics, predict); ok {
+	if host, ok := FirstEligibleHost(ctx, database, reachableHosts, constraints, liveMetrics, predict); ok {
 		return host, true
 	}
 	return "", false
@@ -245,11 +281,14 @@ func FilterReachableHosts(hosts []inventory.HostSpec, liveMetrics map[string]*Ho
 	return reachable
 }
 
-func FirstEligibleHost(database *sql.DB, hosts []inventory.HostSpec, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor) (string, bool) {
-	if len(hosts) == 0 {
+func FirstEligibleHost(ctx context.Context, database *sql.DB, hosts []inventory.HostSpec, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor) (string, bool) {
+	if ctx.Err() != nil || len(hosts) == 0 {
 		return "", false
 	}
-	scores := scoreOnPremHosts(database, hosts, constraints, metrics, predict)
+	scores, err := scoreOnPremHosts(ctx, database, hosts, constraints, metrics, predict)
+	if err != nil {
+		return "", false
+	}
 	for _, score := range scores {
 		if score.Eligible {
 			return score.Host, true

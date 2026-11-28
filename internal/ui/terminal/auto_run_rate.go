@@ -303,7 +303,7 @@ func renderAutoBudgetPanel(s autoBudgetState) []string {
 	switch s.Phase {
 	case autoBudgetPhaseMenu:
 		return []string{
-			"── Auto-pilot budget ──",
+			"── Autopilot budget ──",
 			fmt.Sprintf("  h   Hourly target  %s", formatAutoRunRateTarget(s.HourlyCents)),
 			"  H   Clear hourly target",
 			fmt.Sprintf("  d   Daily cap      %s", formatAutoDailyCap(s.DailyCents)),
@@ -323,7 +323,7 @@ func renderAutoBudgetPanel(s autoBudgetState) []string {
 			msg = "Updated"
 		}
 		return []string{
-			"── Auto-pilot budget ──",
+			"── Autopilot budget ──",
 			"  " + msg + ".",
 			"  Enter / Esc: return",
 		}

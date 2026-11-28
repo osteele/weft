@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,9 +13,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
@@ -24,14 +27,18 @@ import (
 	"github.com/osteele/weft/internal/runner"
 )
 
+const setupPrewarmLogDir = "weft-setup-prewarm"
+
 // jobSequenceConfig holds parameters for runJobSequence.
 type jobSequenceConfig struct {
 	R2Bucket            string
 	InstanceID          int64
+	GPUProbe            *compat.GPUProbe
 	PhaseKey            string
 	LogDir              string
 	DiskPath            string
 	MaxTime             time.Duration // 0 = no limit
+	SetupTimeout        time.Duration // optional override for setup-phase budget
 	StartTime           time.Time     // for time budget accounting
 	OnPhase             func(string)  // update current phase string (for heartbeat)
 	SkipWorkdirDeletion bool          // disable background workdir cleanup (for debugging)
@@ -70,9 +77,11 @@ type jobSequenceConfig struct {
 // been restarted after a container pause (the typical preemption symptom on
 // Vast.ai interruptible instances).
 func agentRentalEnv(cfg jobSequenceConfig) []string {
+	instanceID := strconv.FormatInt(cfg.InstanceID, 10)
 	env := []string{
 		"WEFT_TARGET_KIND=rental",
-		fmt.Sprintf("WEFT_LAUNCH_ID=%d", cfg.InstanceID),
+		"WEFT_INSTANCE_ID=" + instanceID,
+		"WEFT_LAUNCH_ID=" + instanceID,
 	}
 	if cfg.Provider != "" {
 		env = append(env, "WEFT_PROVIDER="+cfg.Provider)
@@ -86,7 +95,19 @@ func agentRentalEnv(cfg jobSequenceConfig) []string {
 	return env
 }
 
+// appendAgentJobEnv appends the job's own environment and then the
+// attempt-environment guard (attemptEnvironmentEnv), which must stay last so
+// no earlier assignment can point this attempt's mutable environments outside
+// its exact-attempt tree. Setup prewarm and the command share this env.
 func appendAgentJobEnv(env []string, job cloud.AgentJob) []string {
+	env = appendAgentJobDeclaredEnv(env, job)
+	if job.SpendGrant != nil && job.SpendGrant.CapMicros != nil && validateJobSpend(job) == nil {
+		env = append(env, "WEFT_JOB_SPEND_PROTOCOL=1")
+	}
+	return append(env, attemptEnvironmentEnv(job, env)...)
+}
+
+func appendAgentJobDeclaredEnv(env []string, job cloud.AgentJob) []string {
 	if job.RestagedOutputs {
 		env = append(env, "WEFT_RESTAGED=1")
 	}
@@ -106,7 +127,7 @@ func outputWindowStartForJob(job cloud.AgentJob, startUnix int64) int64 {
 
 func hasDeclaredHFInput(inputs []string) bool {
 	for _, input := range inputs {
-		if strings.HasPrefix(input, "hf:") || strings.HasPrefix(input, "hf-dataset:") {
+		if strings.HasPrefix(input, "hf:") || strings.HasPrefix(input, "hf-dataset:") || strings.HasPrefix(input, "hf-file:") {
 			return true
 		}
 	}
@@ -146,6 +167,9 @@ func pickWatchdogTimeouts(costPerHourCents int) (gpuIdle, stdoutSilence time.Dur
 }
 
 func pickSetupTimeout(cfg jobSequenceConfig) time.Duration {
+	if cfg.SetupTimeout > 0 {
+		return cfg.SetupTimeout
+	}
 	if cfg.Provider != "" || cfg.CostPerHourCents > 0 {
 		return 60 * time.Minute
 	}
@@ -167,7 +191,11 @@ type setupPrewarmResult struct {
 	failureReason string
 	// infraFailure marks prewarm work owned by weft (HF input staging) that
 	// failed before the user command started and should terminate the rental
-	// as retryable infrastructure.
+	// as retryable infrastructure. Exception: a declared HF input that
+	// cannot be had anywhere (gated/private/missing repo, see
+	// db.FailureReasonInputUnavailable) is the job's fault — infraFailure is
+	// false, the job fails with input_unavailable, and the rental is not
+	// terminated as infrastructure.
 	infraFailure bool
 	// exitInfo carries the underlying RunSetupCommand exit info when the
 	// prewarm failed. Specifically used downstream to distinguish setup-
@@ -191,15 +219,18 @@ const hfPrewarmMaxAttempts = 3
 const hfPrewarmStallTimeout = 10 * time.Minute
 
 var (
-	runSetupCommand       = runner.RunSetupCommandWithStallTimeout
-	hfPrewarmBackoffFunc  = hfPrewarmBackoff
-	probeCacheSizesForEnv = runner.ProbeCacheSizesForEnv
+	cloudAgentStagingTimeout = inventory.DefaultStagingTimeout
+	runSetupCommand          = runner.RunSetupCommandWithProgress
+	hfPrewarmBackoffFunc     = hfPrewarmBackoff
+	probeCacheSizesForEnv    = runner.ProbeCacheSizesForEnv
 )
 
 type setupPrewarm struct {
 	jobID   int64
 	runID   int64
 	workDir string
+	ctx     context.Context
+	cancel  context.CancelFunc
 	done    chan setupPrewarmResult
 }
 
@@ -241,10 +272,13 @@ func (m *setupPrewarmManager) startNext(currentIndex int, jobs []cloud.AgentJob,
 			m.mu.Unlock()
 			return
 		}
+		ctx, cancel := context.WithCancel(context.Background())
 		pw := &setupPrewarm{
 			jobID:   next.ID,
 			runID:   next.RunID,
 			workDir: nextDir,
+			ctx:     ctx,
+			cancel:  cancel,
 			done:    make(chan setupPrewarmResult, 1),
 		}
 		m.active = pw
@@ -257,13 +291,16 @@ func (m *setupPrewarmManager) startNext(currentIndex int, jobs []cloud.AgentJob,
 }
 
 func setupPrewarmEligible(currentDir string, job cloud.AgentJob, nextDir string) bool {
+	if (job.SpendGrant != nil && job.SpendGrant.CapMicros != nil) || (job.MaxSpendCents != nil && *job.MaxSpendCents > 0) {
+		return false
+	}
 	if job.WallTimeSeconds > 0 {
 		return false
 	}
 	if nextDir == "" || nextDir == currentDir {
 		return false
 	}
-	if len(job.CloudAfter) > 0 || db.HasBenchmarkTag(job.Tags) {
+	if db.HasBenchmarkTag(job.Tags) {
 		return false
 	}
 	if len(hfInputAssets(job.Inputs)) > 0 {
@@ -341,9 +378,6 @@ func jobDependencyGraph(jobs []cloud.AgentJob) (map[int64][]int64, map[int64]int
 		indegree[consumerID]++
 	}
 	for _, job := range jobs {
-		for _, ref := range job.CloudAfter {
-			addEdge(ref.JobID, job.ID)
-		}
 		for _, spec := range job.Needs {
 			parsed, err := runner.ParseNeedsSpec(spec)
 			if err == nil && !parsed.IsAsset() {
@@ -357,6 +391,9 @@ func jobDependencyGraph(jobs []cloud.AgentJob) (map[int64][]int64, map[int64]int
 func setupOrderLess(a, b cloud.AgentJob, originalIndex map[int64]int) bool {
 	if a.Priority != b.Priority {
 		return a.Priority > b.Priority
+	}
+	if isHedgeAttempt(a) && isHedgeAttempt(b) && a.SpeculativeOrder != b.SpeculativeOrder {
+		return a.SpeculativeOrder < b.SpeculativeOrder
 	}
 	if aw, bw := setupWeight(a), setupWeight(b); aw != bw {
 		return aw < bw
@@ -398,10 +435,8 @@ func setupWeight(job cloud.AgentJob) int {
 }
 
 func (m *setupPrewarmManager) run(pw *setupPrewarm, job cloud.AgentJob, cfg jobSequenceConfig) {
-	result := runSetupPrewarm(job, cfg, pw.workDir, true, time.Time{})
-	pw.done <- result
-	close(pw.done)
-
+	defer pw.cancel()
+	result := runSetupPrewarmWithSpend(pw.ctx, job, cfg, pw.workDir, true, nil)
 	key := setupPrewarmKey(job)
 	m.mu.Lock()
 	m.results[key] = result
@@ -409,6 +444,8 @@ func (m *setupPrewarmManager) run(pw *setupPrewarm, job cloud.AgentJob, cfg jobS
 		m.active = nil
 	}
 	m.mu.Unlock()
+	pw.done <- result
+	close(pw.done)
 	if result.err != nil {
 		oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithDetailf("setup prewarm failed: %v", result.err))
 	} else {
@@ -416,18 +453,28 @@ func (m *setupPrewarmManager) run(pw *setupPrewarm, job cloud.AgentJob, cfg jobS
 	}
 }
 
-func runSetupPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir string, includeSetup bool, wallStartedAt time.Time) setupPrewarmResult {
-	jobMounts := expandedSourceMountsForJob(job)
-	if err := ensureSourceFreshMounts(cfg.R2Bucket, jobMounts); err != nil {
+func runSetupPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir string, includeSetup bool, _ time.Time) setupPrewarmResult {
+	return runSetupPrewarmWithSpend(context.Background(), job, cfg, workDir, includeSetup, nil)
+}
+
+func runSetupPrewarmWithSpend(ctx context.Context, job cloud.AgentJob, cfg jobSequenceConfig, workDir string, includeSetup bool, spendDeadline func() time.Time) setupPrewarmResult {
+	// Setup prewarm mutates the attempt just like command execution, so it
+	// acquires the same source or source-free scratch-directory lifetime.
+	doneUsingSource, err := admitCloudJobMounts(job, cfg.R2Bucket)
+	if err != nil {
 		return setupPrewarmResult{
 			err:           fmt.Errorf("source recovery failed: %w", err),
 			failureReason: sourceRecoveryFailureReason(err),
 			infraFailure:  true,
 		}
 	}
-	doneUsingSource := activeSourceWorkdirs.beginMounts(job.ID, jobMounts)
-	defer doneUsingSource()
-	logDir := filepath.Join(os.TempDir(), "weft-setup-prewarm", fmt.Sprintf("%d-%d", job.ID, job.RunID))
+	releaseSource := true
+	defer func() {
+		if releaseSource {
+			doneUsingSource()
+		}
+	}()
+	logDir := filepath.Join(os.TempDir(), setupPrewarmLogDir, fmt.Sprintf("%d-%d", job.ID, job.RunID))
 	_ = os.RemoveAll(logDir)
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		return setupPrewarmResult{err: err}
@@ -449,8 +496,11 @@ func runSetupPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir string, 
 	explicitAssets, bestEffortAssets := splitHFInputAssets(job.Inputs, job.BestEffortInputs)
 	if len(explicitAssets) > 0 {
 		didWork = true
-		result := runHFDownloadPrewarm(job, cfg, workDir, env, explicitAssets, paths, wallStartedAt)
+		result := runHFDownloadPrewarm(ctx, job, cfg, workDir, env, explicitAssets, paths, time.Time{}, spendDeadline)
 		if !result.ok {
+			if errors.Is(result.err, runner.ErrPhysicalStopUnknown) {
+				releaseSource = false
+			}
 			return result
 		}
 		hfDownloadedBytes += result.hfDownloadedBytes
@@ -458,8 +508,11 @@ func runSetupPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir string, 
 	}
 	if len(bestEffortAssets) > 0 {
 		didWork = true
-		result := runHFDownloadPrewarm(job, cfg, workDir, env, bestEffortAssets, paths, wallStartedAt)
-		if result.failureReason == db.FailureReasonWallTimeout {
+		result := runHFDownloadPrewarm(ctx, job, cfg, workDir, env, bestEffortAssets, paths, time.Time{}, spendDeadline)
+		if result.failureReason == db.FailureReasonWallTimeout || result.failureReason == db.FailureReasonJobSpendCap || errors.Is(result.err, runner.ErrPhysicalStopUnknown) || ctx.Err() != nil {
+			if errors.Is(result.err, runner.ErrPhysicalStopUnknown) {
+				releaseSource = false
+			}
 			return result
 		}
 		if !result.ok {
@@ -489,11 +542,21 @@ func runSetupPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir string, 
 		}
 	}
 	didWork = true
-	timeout, wallLimited, expired := prewarmPhaseTimeout(job, cfg, wallStartedAt)
+	// HF input downloads above are staging; environment setup starts the
+	// attempt wall-time budget.
+	setupWallStartedAt := time.Now()
+	timeout, wallLimited, expired := prewarmPhaseTimeout(job, cfg, setupWallStartedAt)
 	if expired {
 		return wallTimeoutPrewarmResult(paths.Log, "before environment setup")
 	}
-	ei, err := runSetupCommand(setupCmd, job.ID, workDir, env, paths, timeout, 0)
+	ei, err := runSetupCommand(ctx, setupCmd, job.ID, workDir, env, paths, timeout, 0, nil, spendDeadline, job.Command)
+	if errors.Is(err, runner.ErrPhysicalStopUnknown) {
+		releaseSource = false
+		return setupPrewarmResult{err: err, exitInfo: ei, didWork: true, logPath: paths.Log}
+	}
+	if spendDeadline != nil && !spendDeadline().IsZero() && !time.Now().Before(spendDeadline()) {
+		return setupPrewarmResult{err: fmt.Errorf("job attributed rental spend reached its funded deadline"), exitInfo: runner.ExitInfo{ExitCode: 124}, didWork: true, logPath: paths.Log, failureReason: db.FailureReasonJobSpendCap}
+	}
 	if err != nil {
 		if wallLimited && ei.ExitCode == 124 {
 			return wallTimeoutPrewarmResult(paths.Log, "during environment setup")
@@ -522,7 +585,7 @@ func runSetupPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir string, 
 func prewarmPhaseTimeout(job cloud.AgentJob, cfg jobSequenceConfig, wallStartedAt time.Time) (timeout time.Duration, wallLimited, expired bool) {
 	timeout = pickSetupTimeout(cfg)
 	if job.WallTimeSeconds <= 0 || wallStartedAt.IsZero() {
-		return timeout, false, false
+		return timeout, wallLimited, false
 	}
 	remaining := time.Duration(job.WallTimeSeconds)*time.Second - time.Since(wallStartedAt)
 	if remaining <= 0 {
@@ -531,7 +594,7 @@ func prewarmPhaseTimeout(job cloud.AgentJob, cfg jobSequenceConfig, wallStartedA
 	if timeout <= 0 || remaining < timeout {
 		return remaining, true, false
 	}
-	return timeout, false, false
+	return timeout, wallLimited, false
 }
 
 func wallTimeoutPrewarmResult(logPath, stage string) setupPrewarmResult {
@@ -547,7 +610,21 @@ func wallTimeoutPrewarmResult(logPath, stage string) setupPrewarmResult {
 	}
 }
 
-func runHFDownloadPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir string, baseEnv []string, assets []dataloc.DataAsset, paths runner.JobPaths, wallStartedAt time.Time) setupPrewarmResult {
+func interruptedPrewarm(ctx context.Context, logPath string) setupPrewarmResult {
+	cause := context.Cause(ctx)
+	exitCode, reason := 143, ""
+	if errors.Is(cause, context.DeadlineExceeded) || errors.Is(cause, runner.ErrJobSpendAllowanceExpired) {
+		exitCode = 124
+	}
+	if errors.Is(cause, runner.ErrJobSpendAllowanceExpired) {
+		reason = db.FailureReasonJobSpendCap
+	}
+	return setupPrewarmResult{err: cause, exitInfo: runner.ExitInfo{ExitCode: exitCode}, didWork: true, logPath: logPath, failureReason: reason}
+}
+
+func runHFDownloadPrewarm(ctx context.Context, job cloud.AgentJob, cfg jobSequenceConfig, workDir string, baseEnv []string, assets []dataloc.DataAsset, paths runner.JobPaths, wallStartedAt time.Time, spendDeadline func() time.Time) setupPrewarmResult {
+	ctx, finishFunding := runner.WithPhaseLimits(ctx, 0, spendDeadline)
+	defer finishFunding()
 	script := hfDownloadScript(assets)
 	disableXet := false
 	var last setupPrewarmResult
@@ -555,6 +632,9 @@ func runHFDownloadPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir str
 	preBytes := probeCacheSizesForEnv(initialEnv).HFBytes
 	startedAt := time.Now()
 	for attempt := 1; attempt <= hfPrewarmMaxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return interruptedPrewarm(ctx, paths.Log)
+		}
 		timeout, wallLimited, expired := prewarmPhaseTimeout(job, cfg, wallStartedAt)
 		if expired {
 			return wallTimeoutPrewarmResult(paths.Log, "before input prewarm")
@@ -565,7 +645,20 @@ func runHFDownloadPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir str
 		}
 		appendPrewarmStatus(paths.Log, fmt.Sprintf("weft: HF prewarm attempt %d/%d%s\n",
 			attempt, hfPrewarmMaxAttempts, hfPrewarmXetSuffix(disableXet)))
-		ei, err := runSetupCommand(script, job.ID, workDir, env, paths, timeout, hfPrewarmStallTimeout)
+		// Cache bytes count as progress: hf download logs only per finished
+		// file, so a slow multi-gigabyte file is silent past the stall bound
+		// while it downloads (wb188).
+		progress := func() int64 { return runner.HFDownloadProgressBytes(env) }
+		ei, err := runSetupCommand(ctx, script, job.ID, workDir, env, paths, timeout, hfPrewarmStallTimeout, progress, nil, job.Command)
+		if errors.Is(err, runner.ErrPhysicalStopUnknown) {
+			return setupPrewarmResult{err: err, exitInfo: ei, didWork: true, logPath: paths.Log}
+		}
+		if ctx.Err() != nil {
+			return interruptedPrewarm(ctx, paths.Log)
+		}
+		if spendDeadline != nil && !spendDeadline().IsZero() && !time.Now().Before(spendDeadline()) {
+			return setupPrewarmResult{err: fmt.Errorf("job attributed rental spend reached its funded deadline"), exitInfo: runner.ExitInfo{ExitCode: 124}, didWork: true, logPath: paths.Log, failureReason: db.FailureReasonJobSpendCap}
+		}
 		if wallLimited && ei.ExitCode == 124 {
 			return wallTimeoutPrewarmResult(paths.Log, "during input prewarm")
 		}
@@ -580,7 +673,8 @@ func runHFDownloadPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir str
 				hfDownloadedBytes: downloaded, hfDownloadDuration: time.Since(startedAt),
 			}
 		}
-		failureReason, infra := db.ClassifyInfraFailure(db.PhasePrewarmDownload, ei.ExitCode, "")
+		tail := prewarmLogTail(paths.Log)
+		failureReason, infra := db.ClassifyInfraFailure(db.PhasePrewarmDownload, ei.ExitCode, tail)
 		last = setupPrewarmResult{
 			didWork:       true,
 			logPath:       paths.Log,
@@ -588,7 +682,7 @@ func runHFDownloadPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir str
 			err:           fmt.Errorf("hf prewarm failed exit %d: %w", ei.ExitCode, err),
 			failureReason: failureReason,
 			infraFailure:  infra,
-			logTail:       prewarmLogTail(paths.Log),
+			logTail:       tail,
 		}
 		if attempt == hfPrewarmMaxAttempts {
 			break
@@ -607,7 +701,13 @@ func runHFDownloadPrewarm(job cloud.AgentJob, cfg jobSequenceConfig, workDir str
 				appendPrewarmStatus(paths.Log, "weft: HF prewarm retry disabling xet after stalled xet transfer\n")
 			}
 		}
-		time.Sleep(hfPrewarmBackoffFunc(attempt))
+		backoff := time.NewTimer(hfPrewarmBackoffFunc(attempt))
+		select {
+		case <-ctx.Done():
+			backoff.Stop()
+			return interruptedPrewarm(ctx, paths.Log)
+		case <-backoff.C:
+		}
 	}
 	return last
 }
@@ -710,7 +810,8 @@ func hfInputAssets(inputs []string) []dataloc.DataAsset {
 		if !ok {
 			continue
 		}
-		if asset.Kind == dataloc.AssetHFModel || asset.Kind == dataloc.AssetHFDataset {
+		switch asset.Kind {
+		case dataloc.AssetHFModel, dataloc.AssetHFDataset, dataloc.AssetHFFile:
 			assets = append(assets, asset)
 		}
 	}
@@ -736,38 +837,59 @@ func hfDownloadScript(assets []dataloc.DataAsset) string {
 	var b strings.Builder
 	b.WriteString("set -euo pipefail\n")
 	b.WriteString("export PATH=\"$HOME/.local/bin:$HOME/bin:${PATH}\"\n")
-	b.WriteString("ensure_hf_download_tool() {\n")
-	b.WriteString("  if command -v hf >/dev/null 2>&1 || command -v huggingface-cli >/dev/null 2>&1; then return 0; fi\n")
-	b.WriteString("  if command -v uv >/dev/null 2>&1; then uv tool install 'huggingface-hub[hf_xet]' >/dev/null; elif command -v python3 >/dev/null 2>&1; then python3 -m pip install --quiet 'huggingface-hub[hf_xet]'; else echo 'no uv or python3 available to install huggingface-hub' >&2; return 127; fi\n")
-	b.WriteString("}\n")
-	b.WriteString("hf_download() {\n")
-	b.WriteString("  _repo_type=\"$1\"; _repo_id=\"$2\"\n")
-	// Skip native-checkpoint dirs (e.g. Meta llama original/consolidated.*.pth)
-	// for model repos; transformers/vLLM never load them.
-	b.WriteString("  set -- --repo-type \"$_repo_type\"\n")
-	b.WriteString("  if [ \"$_repo_type\" = model ]; then set -- \"$@\" --exclude 'original/*'; fi\n")
-	b.WriteString("  if command -v hf >/dev/null 2>&1; then hf download \"$@\" \"$_repo_id\" 2>&1; elif command -v huggingface-cli >/dev/null 2>&1; then huggingface-cli download \"$@\" \"$_repo_id\" 2>&1; elif [ \"$_repo_type\" = model ]; then python3 -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(repo_id=sys.argv[1], repo_type=sys.argv[2], ignore_patterns=[\"original/*\"])' \"$_repo_id\" \"$_repo_type\"; else python3 -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(repo_id=sys.argv[1], repo_type=sys.argv[2])' \"$_repo_id\" \"$_repo_type\"; fi\n")
-	b.WriteString("}\n")
-	// hf_validate_token pings /whoami once when HF_TOKEN is set. huggingface-hub
-	// v1.x surfaces 401/403 on token-bearing requests as a misleading "not
-	// found" error per model; this gives an honest single diagnostic and drops
-	// a bad token so anonymous downloads of public models can still succeed.
-	b.WriteString("hf_validate_token() {\n")
-	b.WriteString("  if [ -z \"${HF_TOKEN:-}\" ]; then return 0; fi\n")
-	b.WriteString("  export HF_DEBUG=1\n")
-	b.WriteString("  local _ok=0\n")
-	b.WriteString("  if command -v hf >/dev/null 2>&1; then if hf auth whoami >/dev/null 2>&1; then _ok=1; fi; elif command -v huggingface-cli >/dev/null 2>&1; then if huggingface-cli whoami >/dev/null 2>&1; then _ok=1; fi; else return 0; fi\n")
-	b.WriteString("  if [ \"$_ok\" -ne 1 ]; then echo 'weft: HF_TOKEN is set but rejected by the Hub — check expiry/scope. Unsetting HF_TOKEN and retrying anonymously.' >&2; unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HUB_TOKEN; fi\n")
-	b.WriteString("}\n")
+	// Shared layer: install/verify and download are the same definitions the
+	// cloud bootstrap runs (wb307) — an installed tool must be reachable from
+	// whatever interpreter performs the download.
+	b.WriteString(dataloc.HFDownloadSetupShellFunc())
+	b.WriteString(dataloc.HFDownloadShellFunc())
 	b.WriteString("ensure_hf_download_tool\n")
 	b.WriteString("hf_validate_token\n")
+	var fileAssets, repoAssets []dataloc.DataAsset
 	for _, asset := range assets {
+		if asset.Kind == dataloc.AssetHFFile {
+			fileAssets = append(fileAssets, asset)
+		} else {
+			repoAssets = append(repoAssets, asset)
+		}
+	}
+	// Validate before staging anything: a malformed exact-file ref (which
+	// submission validation rejects) must fail the prewarm before any
+	// download work, not after a partial stage.
+	for _, asset := range fileAssets {
+		if _, err := dataloc.ParseHFFileRef(asset.ID); err != nil {
+			message := fmt.Sprintf("weft: invalid exact-file HF input %s: %v", asset.Ref(), err)
+			b.WriteString(fmt.Sprintf("printf '%%s\\n' %s >&2\n", dataloc.ShellQuoteSingle(message)))
+			b.WriteString("exit 78\n")
+			return b.String()
+		}
+	}
+	for _, asset := range repoAssets {
 		repoType := "model"
 		if asset.Kind == dataloc.AssetHFDataset {
 			repoType = "dataset"
 		}
 		b.WriteString(fmt.Sprintf("echo 'Downloading HF %s: %s'\n", repoType, asset.ID))
 		b.WriteString(fmt.Sprintf("hf_download %s %s\n", shellQuoteLocal(repoType), shellQuoteLocal(asset.ID)))
+	}
+	if len(fileAssets) > 0 {
+		// Exact pinned files: hf_hub_download stages only the requested
+		// filename at the pinned revision — never a repository snapshot.
+		b.WriteString(dataloc.HFFileDownloadShellFunc())
+	}
+	for _, asset := range fileAssets {
+		ref, err := dataloc.ParseHFFileRef(asset.ID)
+		if err != nil {
+			// Unreachable: validated above. Keep the loud failure for
+			// safety rather than staging the wrong thing.
+			message := fmt.Sprintf("weft: invalid exact-file HF input %s: %v", asset.Ref(), err)
+			b.WriteString(fmt.Sprintf("printf '%%s\\n' %s >&2\n", dataloc.ShellQuoteSingle(message)))
+			b.WriteString("exit 78\n")
+			continue
+		}
+		b.WriteString(fmt.Sprintf("echo 'Downloading HF file: %s'\n", ref.ID()))
+		b.WriteString(fmt.Sprintf("_staged=$(hf_file_download %s %s %s) || exit $?\n",
+			shellQuoteLocal(ref.RepoID), shellQuoteLocal(ref.Path), shellQuoteLocal(ref.Revision)))
+		b.WriteString("echo \"staged: $_staged\"\n")
 	}
 	b.WriteString(`find "${HF_HOME:-/root/.cache/huggingface}" -type l ! -exec test -e {} \; -delete 2>/dev/null || true` + "\n")
 	return b.String()
@@ -777,7 +899,7 @@ func shellQuoteLocal(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
-func (m *setupPrewarmManager) waitFor(job cloud.AgentJob) setupPrewarmResult {
+func (m *setupPrewarmManager) waitFor(ctx context.Context, job cloud.AgentJob) setupPrewarmResult {
 	if m == nil {
 		return setupPrewarmResult{}
 	}
@@ -796,7 +918,13 @@ func (m *setupPrewarmManager) waitFor(job cloud.AgentJob) setupPrewarmResult {
 	done := active.done
 	m.mu.Unlock()
 
-	result := <-done
+	var result setupPrewarmResult
+	select {
+	case result = <-done:
+	case <-ctx.Done():
+		active.cancel()
+		result = <-done
+	}
 	m.mu.Lock()
 	delete(m.results, key)
 	m.mu.Unlock()
@@ -805,21 +933,109 @@ func (m *setupPrewarmManager) waitFor(job cloud.AgentJob) setupPrewarmResult {
 
 // jobSequenceResult holds the outcome of running a sequence of jobs.
 type jobSequenceResult struct {
-	FailedJobs         []int64
-	AnyFailed          bool
-	AnyInfraFailed     bool
-	AnyCanceled        bool
-	StartedJobCount    int
-	CompletionManifest *runner.InstanceCompletionManifest
+	FailedJobs           []int64
+	AnyFailed            bool
+	AnyInfraFailed       bool
+	AnyCanceled          bool
+	CheckpointControlled bool
+	StartedJobCount      int
+	CompletionManifest   *runner.InstanceCompletionManifest
+}
+
+func isCheckpointControlledJob(job cloud.AgentJob) bool {
+	return job.AllocationCheckpoint != nil || job.CheckpointAdmission != nil || job.CheckpointRequirement != nil
+}
+
+// A checkpoint-bearing manifest must be a singleton before any work starts.
+// Record each member, rather than returning an unaccounted sequence outcome.
+func refuseMixedCheckpointSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig, result *jobSequenceResult) bool {
+	if len(jobs) <= 1 {
+		return false
+	}
+	for _, job := range jobs {
+		if !isCheckpointControlledJob(job) {
+			continue
+		}
+		fmt.Fprintln(os.Stderr, "allocation checkpoint requires a single-job sequence; no commands admitted")
+		result.CheckpointControlled = true
+		result.AnyFailed, result.AnyInfraFailed = true, true
+		for _, member := range jobs {
+			recordEarlyJobFailure(cfg, member, db.FailureReasonError, 1, nil)
+			result.FailedJobs = append(result.FailedJobs, member.ID)
+		}
+		return true
+	}
+	return false
+}
+
+// Checkpoint producers and mains are only admitted in the original singleton
+// manifest; a poller handoff must not introduce them into an existing sequence.
+func refuseLateCheckpointJobs(jobs []cloud.AgentJob, cfg jobSequenceConfig, result *jobSequenceResult) []cloud.AgentJob {
+	admitted := jobs[:0]
+	for _, job := range jobs {
+		if !isCheckpointControlledJob(job) {
+			admitted = append(admitted, job)
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "refuse late checkpoint-controlled job %d; no command admitted\n", job.ID)
+		recordEarlyJobFailure(cfg, job, db.FailureReasonError, 1, nil)
+		result.AnyFailed, result.AnyInfraFailed = true, true
+		result.FailedJobs = append(result.FailedJobs, job.ID)
+	}
+	return admitted
 }
 
 // runJobSequence runs a slice of agent jobs. Slotted non-benchmark manifests
 // run concurrently; other groups run sequentially, overlapping post-job uploads
 // with the next job's execution. Benchmark jobs act as a barrier — all
 // background work must finish before a benchmark job starts.
-func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceResult {
-	var result jobSequenceResult
+func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) (result jobSequenceResult) {
+	var retainedCheckpointManifest *runner.InstanceCompletionManifest
+	if refuseMixedCheckpointSequence(jobs, cfg, &result) {
+		return result
+	}
+	for _, job := range jobs {
+		if job.CheckpointRequirement != nil && job.CheckpointAdmission == nil {
+			fmt.Fprintln(os.Stderr, "checkpoint-bound main has no exact admission; no command admitted")
+			result.CheckpointControlled, result.AnyFailed, result.AnyInfraFailed = true, true, true
+			return result
+		}
+		if job.AllocationCheckpoint == nil && job.CheckpointAdmission == nil {
+			continue
+		}
+		result.CheckpointControlled = true
+		cfg.DisableJobPolling = true
+		if job.AllocationCheckpoint == nil {
+			continue
+		}
+		if err := validateCheckpointProducer(job, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "refuse allocation checkpoint producer: %v\n", err)
+			recordEarlyJobFailure(cfg, job, db.FailureReasonError, 1, nil)
+			result.AnyFailed, result.AnyInfraFailed = true, true
+			return result
+		}
+		retained, err := recoverAllocationCheckpoint(job, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "allocation checkpoint recovery: %v\n", err)
+			result.AnyFailed, result.AnyInfraFailed = true, true
+			return result
+		}
+		if retained != nil {
+			retainedCheckpointManifest = collectCompletionManifest(cfg.LogDir, jobs)
+			jobs, err = awaitAllocationCheckpoint(*retained, retained.GPUUUIDs, cfg)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "allocation checkpoint recovery wait: %v\n", err)
+				result.AnyFailed, result.AnyInfraFailed = true, true
+			}
+			if len(jobs) == 0 {
+				result.CompletionManifest = retainedCheckpointManifest
+				return result
+			}
+		}
+		break
+	}
 	remaining := make([]cloud.AgentJob, 0, len(jobs))
+	var preloopUnsafe []cloud.AgentJob
 	for _, job := range jobs {
 		requested, err := consumeJobKillRequest(cfg.R2Bucket, cfg.InstanceID, job.ID)
 		if err != nil {
@@ -831,15 +1047,36 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			fmt.Printf("--- Job %d killed before start; skipping ---\n", job.ID)
 			oplog.LogJob(oplog.OpJobKill, job.ID, "", oplog.WithDetail("kill request observed before start"))
 			result.AnyCanceled = true
+			if err := admitJobSpend(&job); err == nil {
+				safe := true
+				if job.SpendGrant != nil {
+					spendJournalMu.Lock()
+					previous, readErr := readSpendState(spendStatePath(job.ID, job.RunID))
+					spendJournalMu.Unlock()
+					safe = readErr == nil && previous.StartedUnixNano == 0
+				}
+				if safe {
+					recordEarlyJobFailure(cfg, job, "", 125, nil)
+				} else {
+					appendFailureDiagnostic(cfg.LogDir, job.ID, "canceled attempt has earlier metered work without physical finality; reservation retained")
+					preloopUnsafe = append(preloopUnsafe, job)
+					result.AnyFailed, result.AnyInfraFailed = true, true
+				}
+			} else {
+				fmt.Fprintf(os.Stderr, "cannot establish pre-start spend admission: %v\n", err)
+				appendFailureDiagnostic(cfg.LogDir, job.ID, "canceled attempt spend admission is unknown; source and reservation retained")
+				preloopUnsafe = append(preloopUnsafe, job)
+				result.AnyFailed, result.AnyInfraFailed = true, true
+			}
 			continue
 		}
 		remaining = append(remaining, job)
 	}
 	jobs = remaining
-	if len(jobs) == 0 {
+	if len(jobs) == 0 && len(preloopUnsafe) == 0 {
 		return result
 	}
-	if canRunSlottedJobsConcurrently(jobs) {
+	if len(preloopUnsafe) == 0 && canRunSlottedJobsConcurrently(jobs) {
 		slotted := runSlottedJobSequence(jobs, cfg)
 		mergeJobSequenceResult(&result, slotted, nil)
 		return result
@@ -851,7 +1088,7 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 	// request, terminate now as infra_failure instead of discovering the
 	// shortfall at the runner's gpu_count_preflight after prewarm spend. The
 	// runner check remains as the final availability guard.
-	if checkGPUCount(cfg.R2Bucket, cfg.InstanceID, maxRequestedGPUCount(jobs), cfg.SelfDestructCmd) {
+	if len(jobs) > 0 && checkGPUCount(cfg.R2Bucket, cfg.InstanceID, maxRequestedGPUCount(jobs), cfg.SelfDestructCmd) {
 		result.AnyFailed = true
 		result.AnyInfraFailed = true
 		return result
@@ -860,6 +1097,9 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 	bgm := cfg.BGWorkManager
 	ownsBGWork := bgm == nil
 	if bgm == nil {
+		// Rental construction: descriptors exist per instance scope, but the
+		// retention policy is off — retained custody and parked descriptors
+		// would die at self-destruction while consumers wait on pending.
 		bgm = newBGWorkManagerForScope(
 			jobs,
 			cfg.SkipWorkdirDeletion,
@@ -867,27 +1107,72 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			cfg.PublicationQueueCapacity,
 			cfg.PublicationState,
 			fmt.Sprintf("instance-%d", cfg.InstanceID),
+			false,
 		)
 		bgm.maxRetainedBytes = cfg.PublicationMaxRetained
 	} else {
 		bgm.RegisterNewJobs(jobs)
 	}
+	fenceUnknownSpend := func(uncertain cloud.AgentJob) {
+		root := attemptTreeRoot(uncertain)
+		if root == "" {
+			root = runner.ExpandTilde(uncertain.Dir)
+		}
+		bgm.FencePhysicalAttempt(uncertain.ID, root)
+	}
+	for _, uncertain := range preloopUnsafe {
+		fenceUnknownSpend(uncertain)
+	}
 	setupPrewarms := newSetupPrewarmManager()
+	stopPrewarms := sync.OnceFunc(func() {
+		stopCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for _, preparedJob := range jobs {
+			prewarm := setupPrewarms.waitFor(stopCtx, preparedJob)
+			if errors.Is(prewarm.err, runner.ErrPhysicalStopUnknown) {
+				fenceUnknownSpend(preparedJob)
+				result.AnyFailed, result.AnyInfraFailed = true, true
+				result.FailedJobs = append(result.FailedJobs, preparedJob.ID)
+				appendFailureDiagnostic(cfg.LogDir, preparedJob.ID, "background prewarm stop unproven; source retained")
+			}
+		}
+		bgm.WithholdUnsafeManifest(result.CompletionManifest)
+	})
+	defer stopPrewarms()
 	gpuWarmedUp := false
 	canceledAttempts := map[int64]struct{}{}
+	var canceledAttemptsMu sync.RWMutex
+	isAttemptCanceled := func(runID int64) bool {
+		canceledAttemptsMu.RLock()
+		defer canceledAttemptsMu.RUnlock()
+		_, canceled := canceledAttempts[runID]
+		return canceled
+	}
+	var cancelDrainMu sync.Mutex
 	var lastPostJobID int64
 
-	drainCancels := func() {
-		canceled, err := drainGraceCancelAttemptRequests(cfg.R2Bucket, cfg.InstanceID)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "drain cancel-attempts: %v\n", err)
+	drainCancels := func(ctx context.Context, observed func(int64)) {
+		if ctx.Err() != nil {
 			return
 		}
-		for id := range canceled {
+		cancelDrainMu.Lock()
+		defer cancelDrainMu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		_, err := drainGraceCancelAttemptRequests(ctx, cfg.R2Bucket, cfg.InstanceID, func(id int64) {
+			canceledAttemptsMu.Lock()
 			canceledAttempts[id] = struct{}{}
+			canceledAttemptsMu.Unlock()
+			if observed != nil {
+				observed(id)
+			}
+		})
+		if err != nil && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "drain cancel-attempts: %v\n", err)
 		}
 	}
-	drainCancels()
+	drainCancels(context.Background(), nil)
 
 	// Drain incoming jobs requests while jobs execute, not just between them:
 	// the ack is what lets the controller confirm a pending move and cancel
@@ -895,16 +1180,110 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 	var newJobsPoller *jobRequestPoller
 	if !cfg.DisableJobPolling {
 		newJobsPoller = startJobRequestPoller(cfg.R2Bucket, cfg.InstanceID)
-		defer newJobsPoller.Stop()
+	}
+	defer func() {
+		if newJobsPoller != nil {
+			newJobsPoller.Stop()
+		}
+	}()
+
+	// admitLateJobs is the sequence's final admission boundary. It runs only
+	// when every queued job has been handled (a deliberate early stop —
+	// admission refusal, spent budget, infra outcome — leaves the loop with
+	// break and admits nothing). It stops the poller so no background drain
+	// can accept work behind the sequence's back and drains once more.
+	// There is no whole-instance publication barrier here: every late
+	// rental attempt gets its own exact-attempt tree, so no in-flight
+	// publication fence can be replaced by its sources (a request that would
+	// replace a still-fenced directory is deferred, never lost), and the
+	// per-job admission gates below (WaitForUploadsInWorkdir,
+	// WaitForJobPublication) still cover each attempt's own tree and the
+	// job-scoped manifest and logs. Workdirs are still intact and the
+	// source registry still describes them, because cleanup runs strictly
+	// after this boundary admits nothing and after the end-of-sequence
+	// barrier. The success handoff and teardown sweep also inspect later
+	// requests; without a receiver decision the controller keeps their
+	// claims and admission outcomes unknown.
+	drainedPhaseFor := int64(0)
+	admitLateJobs := func() bool {
+		if newJobsPoller == nil {
+			return false
+		}
+		newJobsPoller.Stop()
+		var late []cloud.AgentJob
+		if cfg.MaxTime > 0 && time.Since(cfg.StartTime) >= cfg.MaxTime {
+			// The budget is spent: admit nothing new. Jobs a background
+			// drain already acknowledged are still returned so they are
+			// accounted for by the budget check instead of vanishing.
+			late = newJobsPoller.TakePending()
+		} else {
+			late = newJobsPoller.Take(func(phase string) {
+				setSequencePhase(cfg, phase, currentJobIDFromPhase(phase))
+			})
+		}
+		late = refuseLateCheckpointJobs(late, cfg, &result)
+		if len(late) == 0 {
+			return false
+		}
+		fmt.Printf("Picked up %d new job(s) at the final admission boundary\n", len(late))
+		bgm.RegisterNewJobs(late)
+		jobs = append(jobs, late...)
+		newJobsPoller = startJobRequestPoller(cfg.R2Bucket, cfg.InstanceID)
+		return true
 	}
 
-	for i := 0; i < len(jobs); i++ {
+	for i := 0; i < len(jobs) || admitLateJobs(); i++ {
 		job := jobs[i]
-		drainCancels()
-		if _, canceled := canceledAttempts[job.RunID]; canceled {
+		if err := validateJobSpend(job); err != nil {
+			if job.MaxSpendCents != nil && *job.MaxSpendCents > 0 {
+				fenceUnknownSpend(job)
+			}
+			appendFailureDiagnostic(cfg.LogDir, job.ID, err.Error())
+			result.AnyFailed = true
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+			continue
+		}
+		if err := admitJobSpend(&job); err != nil {
+			if job.SpendGrant != nil && job.SpendGrant.CapMicros != nil {
+				fenceUnknownSpend(job)
+			}
+			appendFailureDiagnostic(cfg.LogDir, job.ID, err.Error())
+			result.AnyFailed = true
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+			continue // Unknown accounting must not fabricate a refund.
+		}
+		if job.SpendGrant != nil {
+			spendJournalMu.Lock()
+			previous, previousErr := readSpendState(spendStatePath(job.ID, job.RunID))
+			spendJournalMu.Unlock()
+			if previousErr != nil || previous.StartedUnixNano != 0 {
+				root := attemptTreeRoot(job)
+				if root == "" {
+					root = runner.ExpandTilde(job.Dir)
+				}
+				bgm.FencePhysicalAttempt(job.ID, root)
+				appendFailureDiagnostic(cfg.LogDir, job.ID, "previous metered attempt has no proven physical finality; reservation retained")
+				result.AnyFailed, result.AnyInfraFailed = true, true
+				result.FailedJobs = append(result.FailedJobs, job.ID)
+				continue
+			}
+		}
+		drainCancels(context.Background(), nil)
+		if isAttemptCanceled(job.RunID) {
+			canceledCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+			prewarm := setupPrewarms.waitFor(canceledCtx, job)
+			if errors.Is(prewarm.err, runner.ErrPhysicalStopUnknown) {
+				bgm.FencePhysicalAttempt(job.ID, attemptTreeRoot(job))
+				result.AnyFailed, result.AnyInfraFailed = true, true
+				result.FailedJobs = append(result.FailedJobs, job.ID)
+				appendFailureDiagnostic(cfg.LogDir, job.ID, "canceled prewarm physical stop unproven; source retained")
+				continue
+			}
 			fmt.Printf("--- Job %d (run %d) canceled by orchestrator; skipping ---\n", job.ID, job.RunID)
 			oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithDetailf("attempt %d canceled by orchestrator", job.RunID))
 			result.AnyCanceled = true
+			recordEarlyJobFailure(cfg, job, "", 125, nil)
 			continue
 		}
 		requested, err := consumeJobKillRequest(cfg.R2Bucket, cfg.InstanceID, job.ID)
@@ -914,7 +1293,39 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			fmt.Printf("--- Job %d killed before start; skipping ---\n", job.ID)
 			oplog.LogJob(oplog.OpJobKill, job.ID, "", oplog.WithDetail("kill request observed before start"))
 			result.AnyCanceled = true
+			recordEarlyJobFailure(cfg, job, "", 125, nil)
 			continue
+		}
+		clearHedgeJobRetained(job.ID)
+		if isHedgeAttempt(job) {
+			trackHedgeJobAttempt(job.ID, job.AttemptID)
+		} else if job.RunID > 0 {
+			markOrdinaryJobRetained(job.ID, job.RunID)
+		}
+		// A hedged manifest is not sufficient authorization to duplicate an
+		// arbitrary command. The explicit tag is the user's duplicate-execution
+		// declaration; reject an unsafe manifest before staging or setup.
+		if isHedgeAttempt(job) && !agentJobHasTag(job.Tags, "hedge-safe") {
+			reason := "speculative execution requires the hedge-safe tag"
+			appendFailureDiagnostic(cfg.LogDir, job.ID, reason)
+			recordEarlyJobFailure(cfg, job, db.FailureReasonError, 1, nil)
+			result.AnyFailed = true
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+			continue
+		}
+		if isHedgeAttempt(job) {
+			if _, err := validHedgePublicationGrant(context.Background(), cfg.R2Bucket, job, time.Now()); err != nil {
+				if err := validHedgeExecutionGrant(cfg.R2Bucket, job, time.Now()); err != nil {
+					fmt.Fprintf(os.Stderr, "speculative job %d is not authorized to execute: %v\n", job.ID, err)
+					// Missing/expired grants fail closed; don't infer authority
+					// from an R2 lookup failure.
+					result.AnyCanceled = true
+					recordEarlyJobFailure(cfg, job, "", 125, nil)
+					continue
+				}
+			} else {
+				markHedgeJobRetained(job.ID, job.AttemptID)
+			}
 		}
 
 		// Benchmark barrier: wait for all background uploads/deletions
@@ -926,8 +1337,34 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 		}
 
 		// See rule SharedWorkdirUploadBarrierBeforeNextJob in
-		// specs/job-lifecycle.allium.
-		bgm.WaitForUploadsInWorkdir(runner.ExpandTilde(job.Dir))
+		// specs/job-lifecycle.allium. A refusal is bounded: unresolved
+		// publication custody fences the directory until an operator repairs
+		// it, so this job must not start and the sequence stops rather than
+		// walking every remaining job into the same fence. The refusal and
+		// the preserved evidence are reported through the existing early
+		// infra-failure lifecycle. Rental attempts run in exact-attempt
+		// trees, so an earlier physical attempt of this same job does not
+		// share the workdir fence; the same-job publication gate keeps this
+		// attempt from replacing the job-scoped manifest and logs while that
+		// attempt's publication still reads them.
+		admitErr := bgm.WaitForUploadsInWorkdir(runner.ExpandTilde(job.Dir))
+		if admitErr == nil {
+			admitErr = bgm.WaitForJobPublication(job.ID)
+		}
+		if err := admitErr; err != nil {
+			reason, infra := publicationCustodyAdmissionFailure(err)
+			fmt.Fprintf(os.Stderr, "post-job publication refused workdir admission for job %d: %v\n", job.ID, err)
+			oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithDetail(reason), oplog.WithError(err))
+			result.AnyFailed = true
+			if infra {
+				result.AnyInfraFailed = true
+			}
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+			appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("workdir admission refused: %v", err))
+			recordEarlyJobFailure(cfg, job, reason, 1, nil)
+			setSequencePhase(cfg, "ready_for_next_job", job.ID)
+			break
+		}
 
 		// GPU warmup (opt-in via config): prime system-level CUDA caches
 		// before the first benchmark job to avoid cold-start bias.
@@ -941,6 +1378,7 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			remaining := cfg.MaxTime - time.Since(cfg.StartTime)
 			if remaining <= 0 {
 				fmt.Println("Instance time budget exhausted, skipping remaining jobs")
+				setSequencePhase(cfg, "ready_for_next_job", job.ID)
 				break
 			}
 		}
@@ -948,45 +1386,74 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 		fmt.Printf("--- Job %d ---\n", job.ID)
 		oplog.LogJob(oplog.OpJobStart, job.ID, "", oplog.WithDetailf("cmd=%s", job.Command))
 
-		// Cloud-after gate: if a same-instance producer this job depends on
-		// has failed, skip the consumer with a clear reason.
-		if skip, reason := checkCloudAfter(cfg.R2Bucket, job, result.FailedJobs); skip {
-			fmt.Fprintf(os.Stderr, "job %d skipped: %s\n", job.ID, reason)
-			oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithDetail(reason))
-			result.AnyFailed = true
-			result.FailedJobs = append(result.FailedJobs, job.ID)
-
-			appendFailureDiagnostic(cfg.LogDir, job.ID, reason)
-			recordEarlyJobFailure(cfg, job, db.FailureReasonCloudAfterFailed, 1)
-			continue
-		}
+		// Report the staging phase at the start of per-job work, before
+		// source recovery and artifact staging, so the heartbeat and the
+		// on-instance supervisor name this job as pre-command throughout —
+		// not the previous job's upload phase
+		// (campaign-lifecycle.allium § PreCommandStall,
+		// § RentalSelfSupervision). Both supervisors have phase timing before
+		// .started, even after a previous job has run. The durable money
+		// anchor below includes HF prewarm independently of job wall time.
+		setSequencePhase(cfg, fmt.Sprintf("staging:%d", job.ID), job.ID)
 
 		workDir := job.Dir
 		expandedWorkDir := runner.ExpandTilde(workDir)
-		// Every source root the job reads must be held, not just its working
-		// directory: a job with uv path deps has sibling mounts, and a source
-		// update to one of those while the job runs is the same hazard.
-		jobMounts := expandedSourceMountsForJob(job)
-		// Recover every source root before any per-job staging or command work.
-		if err := ensureSourceFreshMounts(cfg.R2Bucket, jobMounts); err != nil {
-			reason := sourceRecoveryFailureReason(err)
-			fmt.Fprintf(os.Stderr, "source recovery failed for job %d: %v\n", job.ID, err)
-			oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithDetail(reason), oplog.WithError(err))
+		if bgm.PhysicalJobUnsafe(job.ID) || bgm.PhysicalWorkdirUnsafe(expandedWorkDir) || (attemptTreeRoot(job) != "" && bgm.PhysicalWorkdirUnsafe(attemptTreeRoot(job))) {
+			appendFailureDiagnostic(cfg.LogDir, job.ID, "workdir refused: earlier attempt has no proven physical stop")
+			result.AnyFailed, result.AnyInfraFailed = true, true
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+			setSequencePhase(cfg, "ready_for_next_job", job.ID)
+			continue
+		}
+		if err := runner.ResetStagedInputIdentities(expandedWorkDir); err != nil {
+			reason := db.FailureReasonArtifactStageFailed
+			fmt.Fprintf(os.Stderr, "cannot reset staged input identities for job %d: %v\n", job.ID, err)
+			result.AnyFailed = true
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+			recordEarlyJobFailure(cfg, job, reason, 1, nil)
+			setSequencePhase(cfg, "ready_for_next_job", job.ID)
+			continue
+		}
+		// Verify every mount's pinned source and admit this job against each
+		// root in one gate-serialized pass. The same positive admission creates
+		// the source receipt carried by the native completion capture.
+		doneUsingSource, sourceExecution, sourceErr := admitCloudJobSource(job, cfg.R2Bucket)
+		if sourceErr != nil {
+			reason := sourceRecoveryFailureReason(sourceErr)
+			fmt.Fprintf(os.Stderr, "source recovery failed for job %d: %v\n", job.ID, sourceErr)
+			oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithDetail(reason), oplog.WithError(sourceErr))
 			result.AnyFailed = true
 			result.AnyInfraFailed = true
 			result.FailedJobs = append(result.FailedJobs, job.ID)
-			appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("source recovery failed: %v", err))
-			recordEarlyJobFailure(cfg, job, reason, 1)
+			appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("source recovery failed: %v", sourceErr))
+			recordEarlyJobFailure(cfg, job, reason, 1, nil)
+			// The job is abandoned before its command runs; leave a
+			// non-stall phase so the on-instance supervisor does not
+			// measure staging:<job> (a stall phase) across the failure
+			// and whatever phase follows this sequence.
+			setSequencePhase(cfg, "ready_for_next_job", job.ID)
 			continue
 		}
-		doneUsingSource := activeSourceWorkdirs.beginMounts(job.ID, jobMounts)
-		payloadDir, stageErr := stageCloudPayloads(cfg.R2Bucket, &job)
+		// The rental sequence has no cancellation scope for pre-command
+		// staging, so transfers run under an explicit Background parent:
+		// rclone's idle I/O policy ends a stalled transfer, and the
+		// on-instance supervisor's staging threshold remains the backstop.
+		stageStartedAt := time.Now()
+		stageCtx, cancelStage := context.WithTimeout(context.Background(), cloudAgentStagingTimeout)
+		payloadDir, stageErr := stageCloudPayloads(stageCtx, cfg.R2Bucket, &job)
 		if stageErr == nil && payloadDir != "" {
 			job.Env = append(job.Env, "WEFT_PAYLOAD_DIR="+payloadDir)
 		}
 		if stageErr == nil {
-			stageErr = stageCloudNeeds(cfg.R2Bucket, job.ID, workDir, job.CloudNeeds)
+			stageErr = stageCloudNeeds(stageCtx, cfg.R2Bucket, job.ID, workDir, job.CloudNeeds)
 		}
+		stageDeadlineExceeded := errors.Is(stageCtx.Err(), context.DeadlineExceeded)
+		cancelStage()
+		stageDuration := time.Since(stageStartedAt)
+		if stageDeadlineExceeded && stageErr != nil {
+			stageErr = fmt.Errorf("input staging exceeded %s: %w", cloudAgentStagingTimeout, context.DeadlineExceeded)
+		}
+		oplog.LogJob("job.inputs_staged", job.ID, "", oplog.WithDetailf("staged_for=%s", stageDuration.Round(time.Millisecond)), oplog.WithDuration(stageDuration))
 		if stageErr != nil {
 			fmt.Fprintf(os.Stderr, "cloud artifact staging failed for job %d: %v\n", job.ID, stageErr)
 			oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithError(stageErr))
@@ -997,11 +1464,20 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			// Mark job complete with failure even when command did not start.
 			exitCode := 1
 			failureReason, infra := db.ClassifyInfraFailure(db.PhaseCloudArtifactStaging, exitCode, stageErr.Error())
+			if stageDeadlineExceeded {
+				failureReason = db.FailureReasonStagingTimeout
+				infra = true
+			}
 			if failureReason == "" {
 				failureReason = db.FailureReasonArtifactStageFailed
 			}
 			appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("cloud artifact staging failed: %v", stageErr))
-			recordEarlyJobFailure(cfg, job, failureReason, exitCode)
+			recordEarlyJobFailure(cfg, job, failureReason, exitCode, sourceExecution)
+			// The job is abandoned before its command runs; leave a
+			// non-stall phase so the on-instance supervisor does not
+			// measure staging:<job> (a stall phase) across the failure
+			// and whatever phase follows this sequence.
+			setSequencePhase(cfg, "ready_for_next_job", job.ID)
 			if infra && cfg.SelfDestructCmd != "" && !cfg.ConcurrentSlot {
 				terminateInstanceWithReason(
 					cfg.R2Bucket, cfg.InstanceID, cfg.SelfDestructCmd,
@@ -1014,15 +1490,80 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			continue
 		}
 
+		// Declared HF input is outside job wall-time but inside rental money.
+		// Start the durable exact-attempt meter before any HF work.
+		// Exact-attempt setup+run allocation begins here, not at rental launch
+		// or while waiting behind another logical job.
+		if err := beginJobSpend(&job, time.Now()); err != nil {
+			appendFailureDiagnostic(cfg.LogDir, job.ID, err.Error())
+			// An invalid/replayed meter is unknown, not a refundable zero.
+			doneUsingSource()
+			result.AnyFailed = true
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+			continue
+		}
+		if jobSpendExpired(job, time.Now()) {
+			recordEarlyJobFailure(cfg, job, db.FailureReasonJobSpendCap, 124, sourceExecution)
+			doneUsingSource()
+			result.AnyFailed = true
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+			continue
+		}
+		var fundedDeadline atomic.Int64
+		fundedDeadline.Store(job.SpendDeadline)
+		stopSpendRenewals := startJobSpendRenewals(cfg.R2Bucket, job, &fundedDeadline)
 		// Write .started marker to R2
 		attemptStartedAt := time.Now()
 		attemptStartUnix := attemptStartedAt.Unix()
-		r2Put(cfg.R2Bucket, r2keys.JobAttemptStarted(job.ID, job.RunID), fmt.Sprintf("%d", attemptStartUnix))
+		// The started/setup wall phase is published after HF staging; the
+		// immutable rental money meter above has already charged HF.
+		// Report setup:<job> immediately after the .started marker so the
+		// setup clocks of both adjudicators start at the same anchor: the
+		// reconciler's pre-command rules measure from .started, and the
+		// learned setup-stall thresholds were fitted on the post-.started
+		// window (campaign-lifecycle.allium § PreCommandStall,
+		// § RentalSelfSupervision).
 		outputWindowStartUnix := outputWindowStartForJob(job, attemptStartUnix)
 		result.StartedJobCount++
 		paths := runner.NewJobPaths(cfg.LogDir, job.ID)
-		stopTimeseriesUploader := startTimeseriesUploader(cfg.R2Bucket, job.ID, job.RunID, paths.Timeseries)
-		stopTelemetryUploader := startTelemetryUploader(cfg.R2Bucket, job.ID, job.RunID, paths.Telemetry)
+		diagCtx, cancelDiagnostics := context.WithCancel(context.Background())
+		stopTimeseriesUploader := startTimeseriesUploader(diagCtx, cfg.R2Bucket, job.ID, job.RunID, paths.Timeseries)
+		stopTelemetryUploader := startTelemetryUploader(diagCtx, cfg.R2Bucket, job.ID, job.RunID, paths.Telemetry)
+		stopHostTelemetryUploader := startHostTelemetryUploader(diagCtx, cfg.R2Bucket, job.ID, job.RunID, paths.HostTelemetry)
+		cancellationJob := job
+		pollAttemptCancellation := func(ctx context.Context, observed func()) bool {
+			if ctx.Err() != nil || isAttemptCanceled(cancellationJob.RunID) {
+				return true
+			}
+			drainCancels(ctx, func(runID int64) {
+				if runID == cancellationJob.RunID {
+					observed()
+				}
+			})
+			canceled := isAttemptCanceled(cancellationJob.RunID)
+			if isHedgeAttempt(cancellationJob) && !canceled {
+				if locallyRetainedAttempt(cancellationJob.AttemptID) {
+					return false
+				}
+				if _, err := validHedgePublicationGrant(ctx, cfg.R2Bucket, cancellationJob, time.Now()); err == nil {
+					markHedgeJobRetained(cancellationJob.ID, cancellationJob.AttemptID)
+					return false
+				}
+				if cancellationJob.SpeculativeDeadlineUnix > 0 && time.Now().Unix() >= cancellationJob.SpeculativeDeadlineUnix {
+					return true
+				}
+			}
+			return canceled
+		}
+		execCtx, stopAttemptCancellation := watchAttemptCancellation(context.Background(), pollAttemptCancellation)
+		stopLiveFiles := func() {
+			stopAttemptCancellation()
+			stopTimeseriesUploader()
+			stopTelemetryUploader()
+			stopHostTelemetryUploader()
+			_ = r2DeleteContext(diagCtx, cfg.R2Bucket, r2keys.JobAttemptLiveTimeseries(job.ID, job.RunID))
+			_ = r2DeleteContext(diagCtx, cfg.R2Bucket, r2keys.JobAttemptLiveTelemetry(job.ID, job.RunID))
+		}
 
 		// Compute per-job max time from remaining budget
 		var jobMaxTime time.Duration
@@ -1031,13 +1572,62 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 		}
 
 		jobCfg := singleJobConfigForAgentJob(job, cfg, workDir, jobMaxTime)
-		prewarm := setupPrewarms.waitFor(job)
-		if !prewarm.ok && prewarm.err == nil && len(hfInputAssets(job.Inputs)) > 0 {
-			prewarm = runSetupPrewarm(job, cfg, expandedWorkDir, false, attemptStartedAt)
+		if job.SpendGrant != nil && job.SpendGrant.CapMicros != nil {
+			jobCfg.SpendDeadline = func() time.Time { return time.Unix(0, fundedDeadline.Load()) }
 		}
-		jobCfg.WallStartedAt = attemptStartedAt
+		jobCfg.SourceExecution = sourceExecution
+		var checkpointUUIDs []string
+		if job.AllocationCheckpoint != nil || job.CheckpointAdmission != nil {
+			jobCfg.EnvironmentOverrides = append(jobCfg.EnvironmentOverrides, "WEFT_ALLOCATION_CHECKPOINT_PROTOCOL=1")
+			if job.CheckpointAdmission != nil {
+				jobCfg.EnvironmentOverrides = append(jobCfg.EnvironmentOverrides, "WEFT_ALLOCATION_CHECKPOINT_ADMITTED=1")
+			}
+			jobCfg.BeforeGPUCommandStart = func(devices []string) error {
+				var observeErr error
+				checkpointUUIDs, observeErr = verifyCheckpointCommandAdmission(job, cfg, devices)
+				return observeErr
+			}
+		}
+		prewarm := setupPrewarms.waitFor(execCtx, job)
+		if !prewarm.ok && prewarm.err == nil && len(hfInputAssets(job.Inputs)) > 0 {
+			// HF is excluded from wall-time, not from rental spend.
+			prewarm = runSetupPrewarmWithSpend(execCtx, job, cfg, expandedWorkDir, false, jobCfg.SpendDeadline)
+		}
+		if errors.Is(prewarm.err, runner.ErrPhysicalStopUnknown) {
+			unsafeRoot := attemptTreeRoot(job)
+			if unsafeRoot == "" {
+				unsafeRoot = expandedWorkDir
+			}
+			bgm.FencePhysicalAttempt(job.ID, unsafeRoot)
+			result.AnyFailed, result.AnyInfraFailed = true, true
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+			stopSpendRenewals()
+			finishJobDiagnostics(cancelDiagnostics, stopLiveFiles)
+			appendFailureDiagnostic(cfg.LogDir, job.ID, "physical stop unproven; spend and source retained")
+			continue
+		}
+		job.SpendDeadline = fundedDeadline.Load()
+		prewarm = spendPrewarmResult(job, prewarm)
+		// The attempt wall clock starts after artifact/payload staging and HF
+		// input prewarm; the rental money anchor remains the earlier journal.
+		wallStartedAt := time.Now()
+		attemptStartUnix = wallStartedAt.Unix()
+		outputWindowStartUnix = outputWindowStartForJob(job, attemptStartUnix)
+		if execCtx.Err() != nil || isAttemptCanceled(job.RunID) {
+			stopSpendRenewals()
+			finishJobDiagnostics(cancelDiagnostics, stopLiveFiles)
+			doneUsingSource()
+			recordEarlyJobFailure(cfg, job, "", 125, sourceExecution)
+			result.AnyCanceled = true
+			continue
+		}
+		r2PutForAgent(cfg.R2Bucket, r2keys.JobAttemptStarted(job.ID, job.RunID), fmt.Sprintf("%d", attemptStartUnix))
+		setSequencePhase(cfg, fmt.Sprintf("setup:%d", job.ID), job.ID)
+		jobCfg.WallStartedAt = wallStartedAt
 		if prewarm.ok {
-			jobCfg.SetupPrewarmed = prewarm.setupRan
+			// Shared setup prewarming may have run outside this attempt's wall
+			// interval. Wall-bounded jobs must run setup again under the budget.
+			jobCfg.SetupPrewarmed = prewarm.setupRan && job.WallTimeSeconds <= 0
 			jobCfg.HFPrewarmDownloadedBytes = prewarm.hfDownloadedBytes
 			jobCfg.HFPrewarmDuration = prewarm.hfDownloadDuration
 			if prewarm.didWork {
@@ -1048,66 +1638,66 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithError(prewarm.err))
 			result.AnyFailed = true
 			result.FailedJobs = append(result.FailedJobs, job.ID)
-			stopTimeseriesUploader()
-			stopTelemetryUploader()
-			r2Delete(cfg.R2Bucket, r2keys.JobAttemptLiveTimeseries(job.ID, job.RunID))
-			r2Delete(cfg.R2Bucket, r2keys.JobAttemptLiveTelemetry(job.ID, job.RunID))
-			prewarmExitCode := recordPrewarmFailure(cfg, job, prewarm)
+			stopSpendRenewals()
+			prewarmExitCode := recordPrewarmFailure(cfg, job, prewarm, sourceExecution)
+			if spendErr := requireFinalSpendReceipt(job); spendErr != nil {
+				bgm.WithholdJobCompletion(job.ID)
+				appendFailureDiagnostic(cfg.LogDir, job.ID, spendErr.Error())
+				doneUsingSource()
+				finishJobDiagnostics(cancelDiagnostics, stopLiveFiles)
+				result.AnyInfraFailed = true
+				continue
+			}
 			doneUsingSource()
 
-			// Setup/HF prewarm failures at this boundary happen before the
-			// user command starts. Timeouts and declared-HF input staging
-			// failures are infrastructure-side: terminate the rental so the
-			// reconciler resets affected jobs to queued and autopilot places
-			// them on a fresh instance. See specs/job-lifecycle.allium.
-			if prewarmShouldTerminateAsInfra(prewarm) && cfg.SelfDestructCmd != "" && !cfg.ConcurrentSlot {
-				slog.Warn("prewarm infrastructure failure: terminating instance as infra_failure",
-					"component", "agent",
-					"job_id", job.ID,
-					"instance_id", cfg.InstanceID,
-					"error", prewarm.err)
-				terminateInstanceWithReason(
-					cfg.R2Bucket, cfg.InstanceID, cfg.SelfDestructCmd,
-					fmt.Sprintf("prewarm_infra_failure:%d", job.ID),
-					job.ID,
-					db.TerminationReasonInfraFailure,
-					prewarm.err.Error(),
-				)
-			}
-
-			// Schedule the same post-job background work the normal path
-			// uses so the prewarm log (now under LogDir for this job)
-			// reaches R2. Without this the prewarm traceback dies with
-			// the instance — see r2upload.Drain for the upload gate.
-			uploadOpslog(cfg.R2Bucket, cfg.InstanceID, cfg.LogDir)
+			// Preserve best-effort diagnostics after execution evidence, under
+			// the same aggregate deadline as every per-job live uploader.
+			finishJobDiagnostics(cancelDiagnostics, func() {
+				uploadOpslogContext(diagCtx, cfg.R2Bucket, cfg.InstanceID, cfg.LogDir)
+				stopLiveFiles()
+			})
 			uploadStartedUnix := time.Now().Unix()
 			logSnapshot, snapErr := snapshotLogDir(cfg.LogDir, job.ID, job.RunID)
 			if snapErr != nil {
 				fmt.Fprintf(os.Stderr, "snapshot log dir for prewarm-failed job %d: %v\n", job.ID, snapErr)
 			}
 			uploadingPhase := fmt.Sprintf("uploading:%d", job.ID)
-			bgm.StartPostJobWork(postJobWork{
+			retainedAttemptID := job.AttemptID
+			if retainedAttemptID <= 0 {
+				retainedAttemptID = job.RunID
+			}
+			bgm.StartPostJobWork(context.Background(), postJobWork{
 				r2Bucket:              cfg.R2Bucket,
 				instanceID:            cfg.InstanceID,
 				jobID:                 job.ID,
 				runID:                 job.RunID,
 				exitCode:              prewarmExitCode,
+				retainedAttemptID:     retainedAttemptID,
 				workDir:               expandedWorkDir,
+				attemptRoot:           attemptTreeRoot(job),
 				logSnapshot:           logSnapshot,
 				diskPath:              cfg.DiskPath,
 				phase:                 uploadingPhase,
 				uploadStartedUnix:     uploadStartedUnix,
 				outputWindowStartUnix: outputWindowStartUnix,
 				outputDirs:            job.OutputDirs,
+				declaredOutputRefs:    runner.DeclaredOutputRefs(job.Outputs, job.Produces),
 			})
 			setSequencePhase(cfg, uploadingPhase, job.ID)
 			lastPostJobID = job.ID
-			if i < len(jobs)-1 {
+			if prewarmShouldTerminateAsInfra(prewarm) {
+				// Leave teardown to the caller after the publication barrier.
+				// Destroying here would discard this attempt's prewarm log.
+				result.AnyInfraFailed = true
+				break
+			}
+			if i < len(jobs)-1 && !bgm.HasPhysicalFences() {
 				cleanLogDir(cfg.LogDir)
 				oplog.Init(filepath.Join(cfg.LogDir, agentOpslogFile), 0)
 			}
 			continue
 		}
+		jobCfg.OnSetupFailure = rentalSetupFailureHandler(cfg.R2Bucket, cfg.InstanceID, job.ID, job.RunID, newJobsPoller)
 		originalOnPhase := jobCfg.OnPhase
 		jobCfg.OnPhase = func(phase string) {
 			if originalOnPhase != nil {
@@ -1117,33 +1707,119 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 				setupPrewarms.startNext(i, jobs, cfg, workDir)
 			}
 		}
-
-		ei, err := runJobWithProgress(cfg.R2Bucket, job.ID, job.RunID, cfg.InstanceID, cfg.LogDir, jobCfg, outputWindowStartUnix)
-		doneUsingSource()
+		jobCfg.BeforeCommandStart = func() error {
+			if cfg.InstanceID > 0 {
+				if err := rentalAdmissionFailure(cfg.R2Bucket, cfg.InstanceID); err != nil {
+					return err
+				}
+			}
+			if pollAttemptCancellation(execCtx, func() {}) {
+				return errHedgeAttemptCanceled
+			}
+			if isHedgeAttempt(job) {
+				if locallyRetainedAttempt(job.AttemptID) {
+					return nil
+				}
+				if _, err := validHedgePublicationGrant(context.Background(), cfg.R2Bucket, job, time.Now()); err == nil {
+					markHedgeJobRetained(job.ID, job.AttemptID)
+					return nil
+				}
+				return validHedgeExecutionGrant(cfg.R2Bucket, job, time.Now())
+			}
+			return nil
+		}
+		var executionStartedAt time.Time
+		jobCfg.OnCommandStarted = func() {
+			if isHedgeAttempt(job) {
+				executionStartedAt = time.Now()
+				if err := putHedgeExecutionStarted(cfg.R2Bucket, job, executionStartedAt); err != nil {
+					fmt.Fprintf(os.Stderr, "publish hedge execution evidence for attempt %d: %v\n", job.AttemptID, err)
+				}
+				trackHedgeJobAttempt(job.ID, job.AttemptID)
+			} else {
+				attemptID := job.RunID
+				if attemptID <= 0 {
+					attemptID = job.AttemptID
+				}
+				markOrdinaryJobRetained(job.ID, attemptID)
+			}
+		}
+		if isHedgeAttempt(job) {
+			jobCfg.OnCommandObservedLive = func() {
+				if executionStartedAt.IsZero() {
+					return
+				}
+				if err := putHedgeExecutionObservedLive(cfg.R2Bucket, job, executionStartedAt, time.Now()); err != nil {
+					fmt.Fprintf(os.Stderr, "refresh hedge execution liveness for attempt %d: %v\n", job.AttemptID, err)
+				}
+			}
+		}
+		ei, err, stopJobDiagnostics := runJobWithProgress(execCtx, diagCtx, cfg.R2Bucket, job.ID, job.RunID, cfg.InstanceID, cfg.LogDir, jobCfg, outputWindowStartUnix)
+		stopSpendRenewals()
+		if errors.Is(err, runner.ErrPhysicalStopUnknown) {
+			unsafeRoot := attemptTreeRoot(job)
+			if unsafeRoot == "" {
+				unsafeRoot = expandedWorkDir
+			}
+			bgm.FencePhysicalAttempt(job.ID, unsafeRoot)
+			appendFailureDiagnostic(cfg.LogDir, job.ID, "physical stop unproven; spend and source retained")
+			result.AnyFailed, result.AnyInfraFailed = true, true
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+			finishJobDiagnostics(cancelDiagnostics, func() { stopJobDiagnostics(); stopLiveFiles() })
+			// No final receipt, completion marker, or workdir cleanup: physical
+			// descendants may still run and the reservation stays held.
+			continue
+		}
+		completion, completionErr := runner.ReadCompletionRecord(runner.NewJobPaths(cfg.LogDir, job.ID))
+		semanticFailed := completionErr == nil && completion.WorkerResult.Failed()
+		canceledByOrchestrator := pollAttemptCancellation(execCtx, func() {})
+		// Keep the existing source-reader hold through checkpoint freezing;
+		// successful publication may otherwise remove the exact-attempt tree.
+		var releaseCheckpointArtifact func()
+		if job.AllocationCheckpoint != nil {
+			releaseCheckpointArtifact = doneUsingSource
+			defer func() {
+				if releaseCheckpointArtifact != nil {
+					releaseCheckpointArtifact()
+				}
+			}()
+		} else {
+			doneUsingSource()
+		}
 		if job.UsesGPU {
 			gpuWarmedUp = true
 		}
-		if err != nil {
+		switch {
+		case canceledByOrchestrator || errors.Is(err, errHedgeAttemptCanceled):
+			fmt.Printf("--- Job %d (run %d) canceled by orchestrator ---\n", job.ID, job.RunID)
+			result.AnyCanceled = true
+		case err != nil:
 			fmt.Fprintf(os.Stderr, "run-job %d failed: %v\n", job.ID, err)
 			oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithError(err))
 			result.AnyFailed = true
 			result.FailedJobs = append(result.FailedJobs, job.ID)
-		} else if ei.ExitCode != 0 {
+		case ei.ExitCode != 0:
 			fmt.Printf("Job %d failed (exit %d)\n", job.ID, ei.ExitCode)
 			oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithDetailf("exit=%d", ei.ExitCode))
 			result.AnyFailed = true
 			result.FailedJobs = append(result.FailedJobs, job.ID)
-		} else {
+		case semanticFailed:
+			fmt.Printf("Job %d worker outcome failed (exit %d): %s\n", job.ID, ei.ExitCode, completion.WorkerResult.Status)
+			oplog.LogJob(oplog.OpJobFail, job.ID, "", oplog.WithDetailf("worker_status=%s", completion.WorkerResult.Status))
+			result.AnyFailed = true
+			result.FailedJobs = append(result.FailedJobs, job.ID)
+		default:
 			fmt.Printf("Job %d completed successfully\n", job.ID)
 			oplog.LogJob(oplog.OpJobComplete, job.ID, "", oplog.WithDetail("exit=0"))
 		}
-
 		// Compute the exit code that will be written to .complete and used in
 		// any fallback completion record. err != nil from runJobWithProgress
 		// means the runner returned early without finishing normally — treat
 		// as exit=1 if it didn't already give us a non-zero code.
 		exitCode := ei.ExitCode
-		if err != nil && exitCode == 0 {
+		if (canceledByOrchestrator || errors.Is(err, errHedgeAttemptCanceled)) && completionErr != nil {
+			exitCode = 125
+		} else if err != nil && exitCode == 0 {
 			exitCode = 1
 		}
 
@@ -1152,18 +1828,53 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 		// "why" reaches local sync (and the DB) instead of being silently
 		// dropped. Without this, a runner-level start failure produces an
 		// instance whose status reads "exit 1" with nothing else.
-		ensureFailureArtifacts(cfg.LogDir, job.ID, ei, err)
+		if canceledByOrchestrator || errors.Is(err, errHedgeAttemptCanceled) {
+			if completionErr != nil {
+				recordEarlyJobFailure(cfg, job, "", 125, sourceExecution)
+			}
+		} else {
+			ensureFailureArtifacts(cfg.LogDir, job.ID, job.RunID, ei, err)
+		}
 		if jobFailureReasonIsInfra(cfg.LogDir, job.ID) {
 			result.AnyInfraFailed = true
 		}
+		failureReason := runner.ReadFailureReasonFile(paths.FailureReason)
+		retireRental := failureReason == db.FailureReasonInfraGPUOccupied ||
+			failureReason == db.FailureReasonInfraTorchEnvironmentTimeout
 
+		if job.SpendGrant != nil {
+			if spendErr := finalizeSpendState(job.ID, job.RunID, time.Now()); spendErr != nil {
+				appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("spend finality withheld: %v", spendErr))
+				result.AnyFailed, result.AnyInfraFailed = true, true
+				result.FailedJobs = append(result.FailedJobs, job.ID)
+				bgm.WithholdJobCompletion(job.ID)
+				finishJobDiagnostics(cancelDiagnostics, func() { stopJobDiagnostics(); stopLiveFiles() })
+				continue
+			}
+			if spendErr := requireFinalSpendReceipt(job); spendErr != nil {
+				appendFailureDiagnostic(cfg.LogDir, job.ID, spendErr.Error())
+				result.AnyFailed, result.AnyInfraFailed = true, true
+				result.FailedJobs = append(result.FailedJobs, job.ID)
+				bgm.WithholdJobCompletion(job.ID)
+				finishJobDiagnostics(cancelDiagnostics, func() { stopJobDiagnostics(); stopLiveFiles() })
+				continue
+			}
+		}
 		// Write .complete marker synchronously so local sync sees
 		// this job as finished before the next job's .started marker.
-		// writeJobAttemptComplete uploads the opslog first so a
-		// self-destruct that races the post-job work still leaves the
-		// agent's diagnostic trail (which captures the stderr message
-		// from runJobWithProgress) in R2.
-		_ = writeJobAttemptComplete(cfg.R2Bucket, cfg.InstanceID, cfg.LogDir, job.ID, job.RunID, exitCode)
+		// The marker is formed from the runner's captured completion
+		// evidence and written with a single bounded R2 PUT: it never
+		// waits on the optional live-log/opslog/telemetry uploaders, so a
+		// stalled diagnostic transfer cannot hide a finished execution or
+		// extend paid retention (wb236).
+		_ = writeJobAttemptComplete(cfg.R2Bucket, cfg.LogDir, job.ID, job.RunID, exitCode)
+		// Cancel stalled diagnostic transfers at one aggregate deadline,
+		// then join their workers before publication may reuse the workdir.
+		// Required publication below has an independent, fail-closed scope.
+		finishJobDiagnostics(cancelDiagnostics, func() {
+			stopJobDiagnostics()
+			stopLiveFiles()
+		})
 
 		// === Synchronous post-job work ===
 		cleanupPhase := fmt.Sprintf("post_job_cleanup:%d", job.ID)
@@ -1174,14 +1885,7 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			fmt.Fprintf(os.Stderr, "patch phase timing for job %d: upload start: %v\n", job.ID, err)
 		}
 
-		// Stop per-job live uploaders before next job starts its own
-		stopTimeseriesUploader()
-		stopTelemetryUploader()
-		r2Delete(cfg.R2Bucket, r2keys.JobAttemptLiveTimeseries(job.ID, job.RunID))
-		r2Delete(cfg.R2Bucket, r2keys.JobAttemptLiveTelemetry(job.ID, job.RunID))
-
 		promoteUVManifest(cfg.R2Bucket, cfg.LogDir)
-		uploadOpslog(cfg.R2Bucket, cfg.InstanceID, cfg.LogDir)
 
 		// Snapshot log dir so background uploads can read from it
 		// while the live log dir is cleaned for the next job
@@ -1190,7 +1894,7 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 			fmt.Fprintf(os.Stderr, "snapshot log dir for job %d: %v\n", job.ID, snapErr)
 		}
 
-		if i < len(jobs)-1 {
+		if i < len(jobs)-1 && !retireRental && !bgm.HasPhysicalFences() {
 			cleanLogDir(cfg.LogDir)
 			oplog.Init(filepath.Join(cfg.LogDir, agentOpslogFile), 0)
 		}
@@ -1198,24 +1902,77 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 		// Update phase so TUI shows "uploading" during background uploads
 		uploadingPhase := fmt.Sprintf("uploading:%d", job.ID)
 
-		// === Background post-job work (uploads + workdir cleanup) ===
-		bgm.StartPostJobWork(postJobWork{
+		retainedAttemptID := job.AttemptID
+		if retainedAttemptID <= 0 {
+			retainedAttemptID = job.RunID
+		}
+		if isHedgeAttempt(job) {
+			if _, err := validHedgePublicationGrant(context.Background(), cfg.R2Bucket, job, time.Now()); err == nil {
+				markHedgeJobRetained(job.ID, retainedAttemptID)
+			}
+		}
+		bgm.StartPostJobWork(context.Background(), postJobWork{
 			r2Bucket:              cfg.R2Bucket,
 			instanceID:            cfg.InstanceID,
 			jobID:                 job.ID,
 			runID:                 job.RunID,
 			exitCode:              exitCode,
+			retainedAttemptID:     retainedAttemptID,
 			workDir:               runner.ExpandTilde(workDir),
+			attemptRoot:           attemptTreeRoot(job),
 			logSnapshot:           logSnapshot,
 			diskPath:              cfg.DiskPath,
 			phase:                 uploadingPhase,
 			outputWindowStartUnix: outputWindowStartUnix,
 			outputDirs:            job.OutputDirs,
+			declaredOutputRefs:    runner.DeclaredOutputRefs(job.Outputs, job.Produces),
 			uploadStartedUnix:     uploadStartedUnix,
 		})
 
 		setSequencePhase(cfg, uploadingPhase, job.ID)
 		lastPostJobID = job.ID
+		if retireRental {
+			// Publish the positive evidence, then leave the sequence. The
+			// infra outcome skips warm grace/reuse; later jobs remain unrun.
+			break
+		}
+		if job.AllocationCheckpoint != nil {
+			if result.AnyFailed || result.AnyCanceled {
+				break
+			}
+			bgm.Barrier()
+			published := false
+			for _, summary := range bgm.CompletionSummaries() {
+				if summary.JobID == job.ID && summary.ExitCode == 0 && summary.UploadStatus == "ok" {
+					published = true
+				}
+			}
+			if !published {
+				fmt.Fprintln(os.Stderr, "producer publication is not verified; no allocation checkpoint admitted")
+				result.AnyFailed, result.AnyInfraFailed = true, true
+				break
+			}
+			checkpoint, checkpointErr := freezeAllocationCheckpoint(job, cfg, workDir, checkpointUUIDs)
+			if checkpointErr != nil {
+				fmt.Fprintf(os.Stderr, "freeze allocation checkpoint: %v\n", checkpointErr)
+				result.AnyFailed, result.AnyInfraFailed = true, true
+				break
+			}
+			releaseCheckpointArtifact()
+			releaseCheckpointArtifact = nil
+			fmt.Printf("Allocation checkpoint %s held until %s; artifact sha256=%s\n", checkpoint.ID, time.Unix(checkpoint.ExpiresAtUnix, 0).UTC().Format(time.RFC3339), checkpoint.ArtifactSHA256)
+			continuation, checkpointErr := awaitAllocationCheckpoint(*checkpoint, checkpoint.GPUUUIDs, cfg)
+			if checkpointErr != nil {
+				fmt.Fprintf(os.Stderr, "allocation checkpoint wait: %v\n", checkpointErr)
+				result.AnyFailed, result.AnyInfraFailed = true, true
+				break
+			}
+			if len(continuation) == 0 {
+				break
+			}
+			bgm.RegisterNewJobs(continuation)
+			jobs = append(jobs, continuation...)
+		}
 
 		// Merge jobs accepted since the last merge (mid-job drains plus one
 		// final synchronous drain) into the sequence.
@@ -1226,6 +1983,10 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 		if newJobs := newJobsPoller.Take(func(phase string) {
 			setSequencePhase(cfg, phase, currentJobIDFromPhase(phase))
 		}); len(newJobs) > 0 {
+			newJobs = refuseLateCheckpointJobs(newJobs, cfg, &result)
+			if len(newJobs) == 0 {
+				continue
+			}
 			fmt.Printf("Picked up %d new job(s) from R2\n", len(newJobs))
 			bgm.RegisterNewJobs(newJobs)
 			jobs = append(jobs, newJobs...)
@@ -1233,18 +1994,24 @@ func runJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequenceRes
 	}
 
 	// Wait for remaining background work, then clean up workdirs.
-	// Cleanup is intentionally deferred to here (after the new-job pickup
-	// loop has exited and the poller is stopped) to avoid racing a source
-	// extract against workdir deletion.
+	// Cleanup is intentionally deferred to here (after the final admission
+	// boundary admitted nothing and the poller is stopped) to avoid racing a
+	// source extract against workdir deletion.
 	if newJobsPoller != nil {
 		newJobsPoller.Stop()
+		if pending := newJobsPoller.TakePending(); len(pending) > 0 {
+			bgm.RegisterNewJobs(pending)
+			jobs = append(jobs, pending...)
+		}
 	}
+	stopPrewarms()
 	if ownsBGWork {
 		bgm.Barrier()
-		if lastPostJobID > 0 {
+		if lastPostJobID > 0 && drainedPhaseFor != lastPostJobID {
 			setSequencePhase(cfg, fmt.Sprintf("post_job_uploads_drained:%d", lastPostJobID), lastPostJobID)
 		}
-		result.CompletionManifest = collectCompletionManifest(cfg.LogDir, jobs, bgm.CompletionSummaries()...)
+		result.CompletionManifest = mergeCompletionManifests(retainedCheckpointManifest, collectCompletionManifest(cfg.LogDir, jobs, bgm.CompletionSummaries()...))
+		bgm.WithholdUnsafeManifest(result.CompletionManifest)
 		bgm.CleanupWorkdirs()
 		bgm.Close()
 	}
@@ -1256,10 +2023,6 @@ func canRunSlottedJobsConcurrently(jobs []cloud.AgentJob) bool {
 		return false
 	}
 	seen := map[string]bool{}
-	jobIDs := make(map[int64]bool, len(jobs))
-	for _, job := range jobs {
-		jobIDs[job.ID] = true
-	}
 	for _, job := range jobs {
 		if !job.SlotGPU {
 			return false
@@ -1284,11 +2047,6 @@ func canRunSlottedJobsConcurrently(jobs []cloud.AgentJob) bool {
 			return false
 		}
 		seen[gpu] = true
-		for _, ref := range job.CloudAfter {
-			if jobIDs[ref.JobID] {
-				return false
-			}
-		}
 	}
 	return true
 }
@@ -1316,6 +2074,9 @@ func runSlottedJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequ
 	bgm := cfg.BGWorkManager
 	ownsBGWork := bgm == nil
 	if bgm == nil {
+		// Rental construction (see runJobSequence): the retention policy is
+		// off, so failed passes stay terminal instead of parking bytes that
+		// die with the instance.
 		bgm = newBGWorkManagerForScope(
 			jobs,
 			cfg.SkipWorkdirDeletion,
@@ -1323,6 +2084,7 @@ func runSlottedJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequ
 			cfg.PublicationQueueCapacity,
 			cfg.PublicationState,
 			fmt.Sprintf("instance-%d", cfg.InstanceID),
+			false,
 		)
 		bgm.maxRetainedBytes = cfg.PublicationMaxRetained
 	}
@@ -1347,25 +2109,45 @@ func runSlottedJobSequence(jobs []cloud.AgentJob, cfg jobSequenceConfig) jobSequ
 	for range jobs {
 		r := (<-ch).result
 		mergeJobSequenceResult(&result, r, nil)
+		if r.AnyInfraFailed && newJobsPoller != nil {
+			// Slots disable their own pollers; the outer poller is the only
+			// admission loop and must be joined as soon as retirement is known.
+			newJobsPoller.Stop()
+		}
 	}
 	if newJobsPoller != nil {
-		newJobs := newJobsPoller.Take(func(phase string) {
-			setSequencePhase(cfg, phase, currentJobIDFromPhase(phase))
-		})
+		// Stop before the final take: a background drain completing between
+		// Take and Stop would acknowledge jobs that nobody runs.
 		newJobsPoller.Stop()
+		var newJobs []cloud.AgentJob
+		if result.AnyInfraFailed {
+			// A slot may have retired this rental (for example, a torch
+			// environment deadline). Do not admit anything else: TakePending
+			// preserves acknowledged jobs for the completion manifest without
+			// starting them or writing execution evidence.
+			newJobs = newJobsPoller.TakePending()
+		} else {
+			newJobs = newJobsPoller.Take(func(phase string) {
+				setSequencePhase(cfg, phase, currentJobIDFromPhase(phase))
+			})
+		}
 		newJobsPoller = nil
 		if len(newJobs) > 0 {
-			fmt.Printf("Picked up %d new job(s) after slotted jobs drained\n", len(newJobs))
-			followupCfg := cfg
-			followupCfg.BGWorkManager = bgm
-			followup := runJobSequence(newJobs, followupCfg)
-			mergeJobSequenceResult(&result, followup, nil)
+			bgm.RegisterNewJobs(newJobs)
 			jobs = append(jobs, newJobs...)
+			if !result.AnyInfraFailed {
+				fmt.Printf("Picked up %d new job(s) after slotted jobs drained\n", len(newJobs))
+				followupCfg := cfg
+				followupCfg.BGWorkManager = bgm
+				followup := runJobSequence(newJobs, followupCfg)
+				mergeJobSequenceResult(&result, followup, nil)
+			}
 		}
 	}
 	bgm.Barrier()
 	sort.Slice(result.FailedJobs, func(i, j int) bool { return result.FailedJobs[i] < result.FailedJobs[j] })
 	result.CompletionManifest = collectCompletionManifest(cfg.LogDir, jobs, bgm.CompletionSummaries()...)
+	bgm.WithholdUnsafeManifest(result.CompletionManifest)
 	bgm.CleanupWorkdirs()
 	if ownsBGWork {
 		bgm.Close()
@@ -1381,26 +2163,6 @@ func mergeJobSequenceResult(dst *jobSequenceResult, src jobSequenceResult, summa
 	dst.StartedJobCount += src.StartedJobCount
 	if summaries != nil && src.CompletionManifest != nil {
 		*summaries = append(*summaries, src.CompletionManifest.Jobs...)
-	}
-}
-
-func cleanupSlottedWorkdirs(jobs []cloud.AgentJob, skip bool) {
-	if skip {
-		return
-	}
-	seen := map[string]bool{}
-	for _, job := range jobs {
-		if !job.SlotGPU {
-			continue
-		}
-		dir := runner.ExpandTilde(job.Dir)
-		if dir == "" || seen[dir] {
-			continue
-		}
-		seen[dir] = true
-		if err := os.RemoveAll(dir); err != nil {
-			slog.Warn("delete slotted workdir", "component", "agent", "job_id", job.ID, "path", dir, "error", err)
-		}
 	}
 }
 
@@ -1428,14 +2190,27 @@ func setSequencePhase(cfg jobSequenceConfig, phase string, jobID int64) {
 // for a job whose setup prewarm failed. It returns the exit code it recorded
 // so callers (e.g. the background-upload repair path) reuse the same value
 // instead of clobbering it.
-func recordPrewarmFailure(cfg jobSequenceConfig, job cloud.AgentJob, prewarm setupPrewarmResult) int {
+func recordPrewarmFailure(cfg jobSequenceConfig, job cloud.AgentJob, prewarm setupPrewarmResult, sourceExecution *runner.SourceExecutionMetadata) int {
+	if job.SpendGrant != nil {
+		spendJournalMu.Lock()
+		_, proofErr := readSpendState(spendStatePath(job.ID, job.RunID))
+		spendJournalMu.Unlock()
+		if proofErr != nil {
+			appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("prewarm spend proof missing: %v", proofErr))
+			return prewarmFailureExitCode(prewarm)
+		}
+		if err := finalizeSpendState(job.ID, job.RunID, time.Now()); err != nil {
+			appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("prewarm spend finality withheld: %v", err))
+			return prewarmFailureExitCode(prewarm)
+		}
+	}
 	paths := runner.NewJobPaths(cfg.LogDir, job.ID)
 	_ = os.MkdirAll(cfg.LogDir, 0o755)
 	if err := runner.ArchiveExistingFiles(cfg.LogDir, job.ID); err != nil {
 		slog.Warn("archive prior artifacts before prewarm-failure write", "component", "agent", "job_id", job.ID, "error", err)
 	}
 	now := time.Now().Unix()
-	_ = runner.WriteMetaFile(paths, job.ID, job.Dir, job.Command, "", now, "", nil)
+	_ = runner.WriteMetaFile(paths, job.ID, job.RunID, job.Dir, job.Command, "", now, "", sourceExecution)
 	_ = runner.WriteLogHeader(paths, job.ID, job.Dir, job.Command, "")
 	if prewarm.logPath != "" {
 		appendPrewarmLogForFailure(paths.Log, prewarm.logPath)
@@ -1451,18 +2226,18 @@ func recordPrewarmFailure(cfg jobSequenceConfig, job cloud.AgentJob, prewarm set
 	ei.ExitCode = prewarmFailureExitCode(prewarm)
 	_ = runner.WriteStatusFile(paths, ei)
 	_ = runner.WriteFailureReasonFile(paths, reason)
-	_ = runner.WriteCompletionRecord(paths, ei, runner.RunningJobState{}, "", reason, now, now, nil)
+	_ = runner.WriteCompletionRecord(paths, ei, runner.RunningJobState{RunID: job.RunID}, "", reason, now, now, nil, nil)
 	_ = runner.WritePhasesFile(paths, runner.PhaseTiming{
 		WrapperStart: now,
 		SetupStart:   now,
 		SetupEnd:     now,
 	})
-	_ = writeJobAttemptComplete(cfg.R2Bucket, cfg.InstanceID, cfg.LogDir, job.ID, job.RunID, ei.ExitCode)
+	_ = writeJobAttemptComplete(cfg.R2Bucket, cfg.LogDir, job.ID, job.RunID, ei.ExitCode)
 	return ei.ExitCode
 }
 
 func prewarmShouldTerminateAsInfra(prewarm setupPrewarmResult) bool {
-	if prewarm.failureReason == db.FailureReasonWallTimeout {
+	if prewarm.failureReason == db.FailureReasonWallTimeout || prewarm.failureReason == db.FailureReasonJobSpendCap {
 		return false
 	}
 	if prewarm.infraFailure {
@@ -1484,7 +2259,20 @@ func prewarmFailureExitCode(prewarm setupPrewarmResult) int {
 	return prewarm.exitInfo.ExitCode
 }
 
-func recordEarlyJobFailure(cfg jobSequenceConfig, job cloud.AgentJob, reason string, exitCode int) {
+func recordEarlyJobFailure(cfg jobSequenceConfig, job cloud.AgentJob, reason string, exitCode int, sourceExecution *runner.SourceExecutionMetadata) {
+	if job.SpendGrant != nil {
+		spendJournalMu.Lock()
+		_, proofErr := readSpendState(spendStatePath(job.ID, job.RunID))
+		spendJournalMu.Unlock()
+		if proofErr != nil {
+			appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("spend proof missing: %v", proofErr))
+			return
+		}
+		if err := finalizeSpendState(job.ID, job.RunID, time.Now()); err != nil {
+			appendFailureDiagnostic(cfg.LogDir, job.ID, fmt.Sprintf("spend finality withheld: %v", err))
+			return
+		}
+	}
 	if exitCode == 0 {
 		exitCode = 1
 	}
@@ -1492,9 +2280,14 @@ func recordEarlyJobFailure(cfg jobSequenceConfig, job cloud.AgentJob, reason str
 	paths := runner.NewJobPaths(cfg.LogDir, job.ID)
 	_ = os.MkdirAll(cfg.LogDir, 0o755)
 	_ = runner.WriteStatusFile(paths, ei)
-	_ = runner.WriteFailureReasonFile(paths, reason)
+	if reason != "" {
+		_ = runner.WriteFailureReasonFile(paths, reason)
+	}
 	now := time.Now().Unix()
-	_ = runner.WriteCompletionRecord(paths, ei, runner.RunningJobState{}, "", reason, now, now, nil)
+	if sourceExecution != nil {
+		_ = runner.WriteMetaFile(paths, job.ID, job.RunID, job.Dir, job.Command, "", now, "", sourceExecution)
+	}
+	_ = runner.WriteCompletionRecord(paths, ei, runner.RunningJobState{RunID: job.RunID}, "", reason, now, now, nil, nil)
 
 	if cfg.R2Bucket != "" {
 		upload := uploadJobResultsForAgent(cfg.R2Bucket, job.ID, job.RunID, cfg.LogDir)
@@ -1502,11 +2295,28 @@ func recordEarlyJobFailure(cfg jobSequenceConfig, job cloud.AgentJob, reason str
 			fmt.Fprintf(os.Stderr, "upload results for failed job %d: %s %s\n", job.ID, upload.Status, upload.Error)
 		}
 	}
-	_ = writeJobAttemptComplete(cfg.R2Bucket, cfg.InstanceID, cfg.LogDir, job.ID, job.RunID, exitCode)
+	_ = writeJobAttemptComplete(cfg.R2Bucket, cfg.LogDir, job.ID, job.RunID, exitCode)
+	attemptID := job.AttemptID
+	if attemptID <= 0 {
+		attemptID = job.RunID
+	}
+	clearHedgeRetainedAttemptMarker(attemptID)
+	clearHedgeJobRetained(job.ID)
 }
 
 func sourceRecoveryFailureReason(_ error) string {
 	return db.FailureReasonSourceRestoreFailed
+}
+
+// publicationCustodyAdmissionFailure classifies a bounded workdir admission
+// refusal as a weft-owned pre-command infrastructure failure: the user
+// command never started, and the fence is repairable on a fresh instance.
+func publicationCustodyAdmissionFailure(err error) (string, bool) {
+	reason, infra := db.ClassifyInfraFailure(db.PhaseCloudArtifactStaging, 1, err.Error())
+	if reason == "" {
+		reason = db.FailureReasonArtifactStageFailed
+	}
+	return reason, infra
 }
 
 func appendFailureDiagnostic(logDir string, jobID int64, detail string) {
@@ -1542,6 +2352,67 @@ func appendPrewarmLogForFailure(jobLog, prewarmLog string) {
 	_, _ = f.WriteString("=== END PREWARM LOG ===\n")
 }
 
+// admitCloudJobMounts holds the directories a command or setup prewarm uses.
+// A source-free exact-attempt payload declares no roots or manifest: its
+// scratch directory has an ordinary lifetime hold, not a fabricated source pin.
+func admitCloudJobMounts(job cloud.AgentJob, bucket string) (func(), error) {
+	if job.SourceManifestSHA256 == "" && job.SourceRootCount == 0 && len(job.SourceMounts) == 0 && attemptTreeRoot(job) != "" {
+		activeSourceWorkdirs.mu.Lock()
+		if _, registered := sources.lookupSource(job.Dir); !registered {
+			if err := os.MkdirAll(job.Dir, 0o755); err != nil {
+				activeSourceWorkdirs.mu.Unlock()
+				return nil, fmt.Errorf("create source-free attempt directory: %w", err)
+			}
+			release := activeSourceWorkdirs.trackLocked(job.ID, filepath.Clean(job.Dir))
+			activeSourceWorkdirs.mu.Unlock()
+			return release, nil
+		}
+		activeSourceWorkdirs.mu.Unlock()
+	}
+	return admitVerifiedSourceMounts(bucket, job.ID, expandedSourceMountsForJob(job))
+}
+
+// admitCloudJobSource holds every admitted root and converts that positive
+// admission into the existing native source receipt. Submitted manifest fields
+// alone never produce evidence: older manifests without them remain legacy.
+func admitCloudJobSource(job cloud.AgentJob, bucket string) (func(), *runner.SourceExecutionMetadata, error) {
+	release, err := admitCloudJobMounts(job, bucket)
+	if err != nil {
+		return nil, nil, err
+	}
+	if job.SourceManifestSHA256 == "" {
+		return release, nil, nil
+	}
+	if err := sourceManifestRootSetError(job); err != nil {
+		release()
+		return nil, nil, err
+	}
+	return release, &runner.SourceExecutionMetadata{
+		DispatchMode:     "pinned_cloud_manifest",
+		IdentityKind:     db.SourceIdentityManifestV2,
+		DispatchedSHA256: job.SourceManifestSHA256,
+		VerifiedSHA256:   job.SourceManifestSHA256,
+		Verification:     db.SourceVerificationVerified,
+		VerifiedAt:       time.Now().Unix(),
+		AgentVersion:     version,
+		RootCount:        job.SourceRootCount,
+	}, nil
+}
+
+// sourceManifestRootSetError reports a payload whose submitted source
+// manifest identity contradicts the root set it mounts. Receiver admission
+// (admitAttemptLayout) refuses it before any extraction; admitCloudJobSource
+// re-checks it before the receipt is issued.
+func sourceManifestRootSetError(job cloud.AgentJob) error {
+	if job.SourceManifestSHA256 == "" {
+		return nil
+	}
+	if len(job.SourceMounts) == 0 || job.SourceRootCount != len(job.SourceMounts) {
+		return fmt.Errorf("source manifest identity does not match its admitted root set")
+	}
+	return nil
+}
+
 func singleJobConfigForAgentJob(job cloud.AgentJob, cfg jobSequenceConfig, workDir string, jobMaxTime time.Duration) runner.SingleJobConfig {
 	gpuIdle, stdoutSilence := pickWatchdogTimeouts(cfg.CostPerHourCents)
 	// A job-declared timeout overrides the cost-tier pick; a declared zero
@@ -1556,20 +2427,24 @@ func singleJobConfigForAgentJob(job cloud.AgentJob, cfg jobSequenceConfig, workD
 	}
 	setupTimeout := pickSetupTimeout(cfg)
 	env := agentRentalEnv(cfg)
-	env = appendAgentJobEnv(env, job)
+	env = appendAgentJobDeclaredEnv(env, job)
 	var gpuMem *int
 	if job.GPUMemGB > 0 {
 		v := job.GPUMemGB
 		gpuMem = &v
 	}
 	jobCfg := runner.SingleJobConfig{
-		JobID: job.ID,
+		GPUProbe: cfg.GPUProbe,
+		JobID:    job.ID,
 		Job: opsqueue.CommandJob{
+			RunID:           job.RunID,
 			Cmd:             job.Command,
+			SetupPolicy:     job.SetupPolicy,
 			Tags:            append([]string(nil), job.Tags...),
 			GPU:             job.GPU,
 			GPUClass:        job.GPUClass,
 			GPUCount:        job.GPUCount,
+			GPUCapacityGB:   &job.GPUCapacityGB,
 			GPUMem:          gpuMem,
 			Interconnect:    job.Interconnect,
 			Platform:        job.Platform,
@@ -1581,14 +2456,25 @@ func singleJobConfigForAgentJob(job cloud.AgentJob, cfg jobSequenceConfig, workD
 			Needs:           append([]string(nil), job.Needs...),
 			Env:             env,
 		},
+		EnvironmentOverrides: attemptEnvironmentEnv(job, env),
 		LogDir:               cfg.LogDir,
 		WorkingDir:           workDir,
 		MaxTime:              jobMaxTime,
+		RentalLifetimeBudget: cfg.MaxTime > 0 && jobMaxTime > 0,
 		WallTime:             time.Duration(job.WallTimeSeconds) * time.Second,
 		SetupTimeout:         setupTimeout,
 		GPUIdleTimeout:       gpuIdle,
 		StdoutSilenceTimeout: stdoutSilence,
 		OnPhase:              phaseCallback(cfg.R2Bucket, cfg.PhaseKey, job.ID, cfg.OnPhase),
+		// Live benchmark idle-gate evidence rides the same phase surfaces as
+		// the phase callback, attributed to this job's physical attempt.
+		OnBenchmarkGate: gatePhaseCallback(cfg.R2Bucket, cfg.PhaseKey, job.ID, job.RunID, cfg.OnPhase),
+	}
+	if job.SpendGrant != nil && job.SpendGrant.CapMicros != nil && validateJobSpend(job) == nil {
+		jobCfg.EnvironmentOverrides = append(jobCfg.EnvironmentOverrides, "WEFT_JOB_SPEND_PROTOCOL=1")
+	}
+	if cfg.Provider != "" || cfg.CostPerHourCents > 0 {
+		jobCfg.BenchmarkAdmitBudget = runner.RentalBenchmarkAdmitBudget
 	}
 	if strings.TrimSpace(job.GPU) != "" {
 		devices := strings.Split(job.GPU, ",")
@@ -1841,7 +2727,7 @@ func snapshotLogDirMatching(logDir string, jobID, runID int64, include func(stri
 // failures that didn't reach the normal completion path) so local sync
 // has something to ingest into job_attempts.failure_reason instead of
 // surfacing only "exit 1" with no diagnosis.
-func ensureFailureArtifacts(logDir string, jobID int64, ei runner.ExitInfo, runErr error) {
+func ensureFailureArtifacts(logDir string, jobID, runID int64, ei runner.ExitInfo, runErr error) {
 	if runErr == nil && ei.ExitCode == 0 {
 		return
 	}
@@ -1866,7 +2752,7 @@ func ensureFailureArtifacts(logDir string, jobID int64, ei runner.ExitInfo, runE
 			exitCode = 1
 		}
 		now := time.Now().Unix()
-		_ = runner.WriteCompletionRecord(paths, runner.ExitInfo{ExitCode: exitCode}, runner.RunningJobState{}, "", reason, now, now, nil)
+		_ = runner.WriteCompletionRecord(paths, runner.ExitInfo{ExitCode: exitCode}, runner.RunningJobState{RunID: runID}, "", reason, now, now, nil, nil)
 	}
 }
 
@@ -1888,81 +2774,4 @@ func runGPUWarmup(r2Bucket, phaseKey string, nextJobID int64, onPhase func(strin
 	} else {
 		fmt.Printf("GPU warmup completed in %s\n", time.Since(start).Round(time.Millisecond))
 	}
-}
-
-// checkCloudAfter returns (skip=true, reason) when a CloudAfter-referenced
-// producer has not confirmably completed successfully.
-//
-// A producer observed to fail within this same agent session (present in
-// failedJobs) is treated as failed without an extra round trip. Otherwise,
-// completion is verified positively via the producer's R2 completion marker
-// (r2keys.JobAttemptComplete, written by both the success and failure paths
-// in runJobSequence) rather than inferred from absence in failedJobs.
-//
-// The old "absence of evidence" check treated "producer not observed to
-// fail" as "satisfied" -- but that's indistinguishable from "producer was
-// assigned to this same launch but never actually got dispatched" (still
-// queued in the DB) or "producer's attempt was canceled by the
-// orchestrator". Both looked like "completed in a prior session" from this
-// agent's point of view. wj4663/wj4665 incident: the declared producer sat
-// queued on the same launch_id as the consumer, and the consumer ran anyway
-// because it was never observed to fail. Requiring a completion marker
-// closes that gap while still treating genuinely prior-session completions
-// (e.g. before a grace-wake) as satisfied, since those write the marker too.
-//
-// AllowFailure refs skip the failure check but still require a completion
-// marker to exist -- an unmarked producer means "unknown", not "failure is
-// fine".
-func checkCloudAfter(bucket string, job cloud.AgentJob, failedJobs []int64) (bool, string) {
-	if len(job.CloudAfter) == 0 {
-		return false, ""
-	}
-	failed := make(map[int64]bool, len(failedJobs))
-	for _, id := range failedJobs {
-		failed[id] = true
-	}
-	for _, ref := range job.CloudAfter {
-		if failed[ref.JobID] {
-			if ref.AllowFailure {
-				continue
-			}
-			return true, fmt.Sprintf("cloud_after_failed: producer job %d failed on this instance", ref.JobID)
-		}
-		exitCode, ok, err := producerCompletionExitCode(bucket, ref.JobID, ref.RunID)
-		if err != nil {
-			// R2 unreachable or an unparseable marker: don't wedge the
-			// whole sequence on a transient issue we can't resolve here.
-			fmt.Fprintf(os.Stderr, "cloud_after completion check for producer %d: %v\n", ref.JobID, err)
-			continue
-		}
-		if !ok {
-			// AllowFailure tolerates any *terminal* outcome (mirrors
-			// --after-any in dependencySatisfied, cmd/instance_launch.go) --
-			// it does not tolerate "unknown", so this still gates.
-			return true, fmt.Sprintf("cloud_after_incomplete: producer job %d run %d has not completed", ref.JobID, ref.RunID)
-		}
-		if exitCode != 0 && !ref.AllowFailure {
-			return true, fmt.Sprintf("cloud_after_failed: producer job %d failed (exit %d)", ref.JobID, exitCode)
-		}
-	}
-	return false, ""
-}
-
-// producerCompletionExitCode reads the R2 completion marker for a specific
-// job attempt. ok=false means no marker exists yet (attempt not started, not
-// yet finished, or never dispatched) -- distinct from an error, which means
-// the check itself could not be completed.
-func producerCompletionExitCode(bucket string, jobID, runID int64) (exitCode int, ok bool, err error) {
-	content, err := graceR2Get(bucket, r2keys.JobAttemptComplete(jobID, runID))
-	if err != nil {
-		return 0, false, err
-	}
-	if content == "" {
-		return 0, false, nil
-	}
-	code, convErr := strconv.Atoi(content)
-	if convErr != nil {
-		return 0, false, fmt.Errorf("parse completion marker for job %d run %d: %q: %w", jobID, runID, content, convErr)
-	}
-	return code, true, nil
 }

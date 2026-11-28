@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/osteele/weft/internal/inventoryqueue"
@@ -43,37 +44,71 @@ func startInventoryQueueR2(bucket, host, queueDir, agentVersion string) func() {
 		delete:       r2Delete,
 	}
 	stop := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(inventoryQueuePollInterval)
-		defer ticker.Stop()
-		for {
-			if err := bridge.runOnce(); err != nil {
-				fmt.Fprintf(os.Stderr, "inventory R2 queue: %v\n", err)
-			}
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
-	return func() { close(stop) }
+	var stopOnce sync.Once
+	done := bridge.startLoops(stop, inventoryQueuePollInterval, func(source string, err error) {
+		fmt.Fprintf(os.Stderr, "inventory R2 %s: %v\n", source, err)
+	})
+	return func() {
+		stopOnce.Do(func() { close(stop) })
+		<-done
+	}
 }
 
-func (b *inventoryQueueR2Bridge) runOnce() error {
-	var failures []string
-	if err := b.publishState(); err != nil {
-		failures = append(failures, "publish state: "+err.Error())
+// startLoops gives state publication and inbox consumption independent
+// schedules. Each source has one worker (never one goroutine per request); a
+// blocked or failing inbox operation cannot delay state freshness, and a state
+// failure cannot prevent inbox progress. Both workers stop at their next
+// scheduling boundary when stop is closed.
+func (b *inventoryQueueR2Bridge) startLoops(stop <-chan struct{}, interval time.Duration, report func(string, error)) <-chan struct{} {
+	var workers sync.WaitGroup
+	done := make(chan struct{})
+	for _, source := range []struct {
+		name string
+		run  func() error
+	}{
+		{name: "state publication", run: b.publishState},
+		{name: "inbox", run: b.consumeInbox},
+	} {
+		source := source
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := source.run(); err != nil {
+					report(source.name, err)
+				}
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
 	}
+	go func() {
+		workers.Wait()
+		close(done)
+	}()
+	return done
+}
+
+func (b *inventoryQueueR2Bridge) consumeInbox() error {
 	prefix, err := inventoryqueue.InboxPrefix(b.host)
 	if err != nil {
 		return err
 	}
 	names, err := b.list(b.bucket, prefix)
 	if err != nil {
-		failures = append(failures, "list inbox: "+err.Error())
-		return fmt.Errorf("inventory queue R2 operations: %s", strings.Join(failures, "; "))
+		return fmt.Errorf("list inbox: %w", err)
 	}
+	var failures []string
 	for _, name := range names {
 		if !strings.HasSuffix(name, ".json") {
 			continue
@@ -84,7 +119,7 @@ func (b *inventoryQueueR2Bridge) runOnce() error {
 		}
 	}
 	if len(failures) > 0 {
-		return fmt.Errorf("inventory queue R2 operations: %s", strings.Join(failures, "; "))
+		return fmt.Errorf("%s", strings.Join(failures, "; "))
 	}
 	return nil
 }
@@ -149,6 +184,9 @@ func (b *inventoryQueueR2Bridge) processRequest(key string) error {
 	if err := b.delete(b.bucket, key); err != nil {
 		return fmt.Errorf("delete request: %w", err)
 	}
+	if err := b.delete(b.bucket, ackKey); err != nil {
+		return fmt.Errorf("delete ack: %w", err)
+	}
 	return nil
 }
 
@@ -169,7 +207,16 @@ func (b *inventoryQueueR2Bridge) publishState() error {
 		}
 		running.StatusFile = statusFileObservation(logDir, jobID, running.RunID)
 		running.Process = processObservation(logDir, jobID)
+		running.Runtime = bridgeRuntimeObservation(logDir, jobID, running.RunID)
 		state.Running[idText] = running
+	}
+	for idText, finished := range state.Finished {
+		jobID, err := strconv.ParseInt(idText, 10, 64)
+		if err != nil {
+			continue
+		}
+		finished.Runtime = bridgeRuntimeObservation(logDir, jobID, finished.RunID)
+		state.Finished[idText] = finished
 	}
 	state.PendingPayloads, state.PendingPayloadInventoryComplete, state.PendingPayloadInventoryError =
 		observePendingPayloadInventory(filepath.Dir(b.stateFile))
@@ -186,6 +233,37 @@ func (b *inventoryQueueR2Bridge) publishState() error {
 		return err
 	}
 	return b.put(b.bucket, key, string(encoded))
+}
+
+// bridgeRuntimeObservation reads the worker's own runtime evidence (the
+// hostname the worker recorded for itself and its setup clock) from the
+// attempt's .meta sidecar for embedding in the published runner state. The
+// sidecar must name this exact job and physical run before any evidence is
+// accepted, so a stale sidecar can never attest a newer attempt. A missing
+// sidecar, a legacy record without host or clock evidence, or a malformed
+// record publishes no block at all: absence stays unknown and is never
+// replaced by the requested placement or a runner-side clock.
+func bridgeRuntimeObservation(logDir string, jobID, runID int64) *opsqueue.RunnerJobRuntime {
+	if runID <= 0 {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(logDir, fmt.Sprintf("%d.meta", jobID)))
+	if err != nil {
+		return nil
+	}
+	observed, err := readRuntimeMetaObservation(data, jobID, runID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: runtime sidecar for job %d run %d: %v\n", jobID, runID, err)
+		return nil
+	}
+	if observed == nil {
+		return nil
+	}
+	return &opsqueue.RunnerJobRuntime{
+		SchemaVersion: observed.SchemaVersion,
+		Host:          observed.Host,
+		StartTime:     observed.StartTime,
+	}
 }
 
 func observePendingPayloadInventory(queueDir string) (map[string]opsqueue.RunnerPayloadState, bool, string) {
@@ -230,9 +308,7 @@ func observePendingPayloadInventory(queueDir string) (map[string]opsqueue.Runner
 			payloads[idText] = observation
 			continue
 		}
-		observation.Observation = opsqueue.ObservationPresent
-		observation.RunID = job.RunID
-		payloads[idText] = observation
+		payloads[idText] = opsqueue.ObserveQueuedPayload(&job)
 	}
 	return payloads, true, ""
 }

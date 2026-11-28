@@ -69,3 +69,24 @@ func fetchJobUploadFailureMarker(ctx context.Context, r2Client *r2.Client, jobID
 	}
 	return r2upload.FailureMarker{}, false
 }
+
+// fetchInstanceUploadFailures attributes markers only to attempts on this
+// instance. A legacy job-wide key needs matching embedded identity as well.
+func fetchInstanceUploadFailures(ctx context.Context, database *sql.DB, client *r2.Client, instanceID int64, jobs []*db.Job) (map[int64]r2upload.FailureMarker, error) {
+	facts, err := db.GetLaunchAttemptFacts(database, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	failures := make(map[int64]r2upload.FailureMarker)
+	for _, job := range jobs {
+		fact, exists := facts[job.ID]
+		if !exists {
+			continue
+		}
+		marker, ok := fetchJobUploadFailureMarker(ctx, client, job.ID, fact.AttemptID)
+		if ok && marker.JobID == job.ID && marker.RunID == fact.AttemptID {
+			failures[job.ID] = marker
+		}
+	}
+	return failures, nil
+}

@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/osteele/weft/internal/config"
+	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventoryqueue"
 	"github.com/osteele/weft/internal/opsqueue"
@@ -100,8 +104,22 @@ func setupR2QueueNeeds(t *testing.T) (*sql.DB, *fakeInventoryQueueStore, func([]
 
 func recordR2NeedsConsumer(t *testing.T, database *sql.DB, needs []string) *db.Job {
 	t.Helper()
+	return recordNeedsConsumerWithPin(t, database, needs, "host-alpha")
+}
+
+// recordPinnedSSHNeedsConsumer records a consumer on the default SSH
+// transport whose submit-time source closure is pinned — the wj16867 shape:
+// the agent materializes the closure into a per-job runtime root instead of
+// the host's shared tree.
+func recordPinnedSSHNeedsConsumer(t *testing.T, database *sql.DB, needs []string) *db.Job {
+	t.Helper()
+	return recordNeedsConsumerWithPin(t, database, needs, "host-alpha")
+}
+
+func recordNeedsConsumerWithPin(t *testing.T, database *sql.DB, needs []string, host string) *db.Job {
+	t.Helper()
 	id, err := RecordQueuedJob(database, QueueJobParams{
-		Host: "host-alpha", WorkingDir: "/tmp/consumer", Command: "cat outputs/result.bin", Needs: needs,
+		Host: host, WorkingDir: "/tmp/consumer", Command: "cat outputs/result.bin", Needs: needs,
 		Metadata: &db.JobMetadata{Source: &db.JobSourceMetadata{Pin: &db.JobSourcePinMetadata{
 			Hash:  strings.Repeat("a", 64),
 			Roots: []db.JobSourcePinRootMetadata{{MountBasename: "consumer", Hash: strings.Repeat("b", 64), R2Key: "sources/root.tar.gz"}},
@@ -118,6 +136,75 @@ func recordR2NeedsConsumer(t *testing.T, database *sql.DB, needs []string) *db.J
 		t.Fatal(err)
 	}
 	return job
+}
+
+func TestQueueJobToRemoteRequiresPinnedHFReadiness(t *testing.T) {
+	for _, available := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached=%t", available), func(t *testing.T) {
+			database, store, _ := setupR2QueueNeeds(t)
+			job := recordR2NeedsConsumer(t, database, nil)
+			const revision = "cccccccccccccccccccccccccccccccccccccccc"
+			const assetID = "org/model@" + revision + "/config.json"
+			const cachePath = "/fixture/hub/models--org--model/snapshots/" + revision + "/config.json"
+			job.Inputs = []string{"hf-file:" + assetID}
+			mockQueueSourceSync(t, "")
+			mockSSHFunc(t, func(host, command string) (string, string, int) {
+				if host != job.Host {
+					t.Fatalf("unexpected input-preparation host %q", host)
+				}
+				switch {
+				case strings.Contains(command, `print("ABSENT -")`):
+					if available {
+						return "PRESENT 42 " + cachePath + "\n", "", 0
+					}
+					return "ABSENT -\n", "", 0
+				case strings.Contains(command, "df -Pk"):
+					return "20971520\n", "", 0
+				case strings.Contains(command, "nohup") && strings.Contains(command, "cmd.sh"):
+					return "OK\n", "", 0
+				case strings.Contains(command, `if [ -f "$D/status" ]`):
+					return "STATUS=1\n---STDERR---\nrequired pinned download unavailable\n", "", 0
+				default:
+					return "", "", 0
+				}
+			})
+			t.Cleanup(dataloc.SetDetachedPollIntervalForTest(time.Millisecond))
+
+			err := QueueJobToRemote(database, job, time.Second)
+			if available && err != nil {
+				t.Fatal(err)
+			}
+			if !available && err == nil {
+				t.Fatal("required pinned HF input is absent and acquisition failed, but the job was admitted")
+			}
+			var queued *opsqueue.CommandJob
+			for _, raw := range store.objects {
+				var request inventoryqueue.Request
+				if err := json.Unmarshal(raw, &request); err != nil {
+					t.Fatal(err)
+				}
+				if request.Command.Job != nil && request.Command.Job.ID == job.ID {
+					queued = request.Command.Job
+				}
+			}
+			if !available {
+				if queued != nil {
+					t.Fatalf("missing required HF input reached the executable queue: %+v", queued)
+				}
+				return
+			}
+			if queued == nil || queued.SourceManifest == nil || queued.SourceManifest.SHA256 != job.Metadata.Source.Pin.Hash {
+				t.Fatalf("ready input did not retain the original executable source pin: %+v", queued)
+			}
+			entries, err := dataloc.FindAssetHosts(context.Background(), database, dataloc.DataAsset{Kind: dataloc.AssetHFFile, ID: assetID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Host != job.Host || entries[0].Path != cachePath || entries[0].SizeBytes != 42 {
+				t.Fatalf("admitted job lacks exact pinned-file readiness on its destination: %+v", entries)
+			}
+		})
+	}
 }
 
 func TestQueueDispatchRecordsCurrentAttemptReceipt(t *testing.T) {
@@ -139,7 +226,29 @@ func TestQueueDispatchRecordsCurrentAttemptReceipt(t *testing.T) {
 			}
 			var err error
 			if tc.update {
-				err = applyQueueUpdate(database, job, nil, "", time.Second)
+				manifest, _, fixtureErr := pinnedQueueSourceManifest(job)
+				if fixtureErr != nil {
+					t.Fatal(fixtureErr)
+				}
+				receiver := opsqueue.NewAddCommand(opsqueue.QueueEntry{
+					JobID: job.ID, RunID: *job.LatestRunID, Command: job.Command, SourceManifest: manifest,
+				}).Job
+				stateKey, fixtureErr := inventoryqueue.StateKey(job.Host)
+				if fixtureErr != nil {
+					t.Fatal(fixtureErr)
+				}
+				data, fixtureErr := json.Marshal(inventoryqueue.State{
+					Version: inventoryqueue.Version, Host: job.Host, UpdatedAt: time.Now(),
+					Runner: opsqueue.RunnerState{
+						QueueProtocolVersion: opsqueue.QueueProtocolVersion, QueuedUpdateAcknowledgmentVersion: opsqueue.QueueUpdateAcknowledgmentVersionV1, UpdatedAt: time.Now().Unix(), AgentVersion: "fixture-receiver",
+						PendingPayloads: map[string]opsqueue.RunnerPayloadState{fmt.Sprint(job.ID): opsqueue.ObserveQueuedPayload(receiver)},
+					},
+				})
+				if fixtureErr != nil {
+					t.Fatal(fixtureErr)
+				}
+				store.objects[stateKey] = data
+				err = applyQueueUpdate(database, job, time.Second, 1)
 			} else {
 				err = QueueJobToRemote(database, job, time.Second)
 			}
@@ -154,7 +263,7 @@ func TestQueueDispatchRecordsCurrentAttemptReceipt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			receipt, err := db.LatestLifecycleEvent(database, db.LifecycleEventFilter{
+			receipt, err := db.LatestLifecycleEvent(context.Background(), database, db.LifecycleEventFilter{
 				JobID: job.ID, KindPrefix: db.EventQueueDispatchOK, Since: time.Unix(db.DispatchRunFloor(job), 0),
 			})
 			if err != nil {
@@ -244,44 +353,80 @@ func r2QueueAdds(t *testing.T, store *fakeInventoryQueueStore) []opsqueue.Comman
 	return jobs
 }
 
-func TestR2QueueArtifactNeeds(t *testing.T) {
-	for _, kind := range []string{"producer", "inventory-producer", "named", "mixed"} {
-		t.Run(kind, func(t *testing.T) {
+func TestEnsureQueuedJobsOnRemotePublicationFailureDoesNotBlockIndependentJob(t *testing.T) {
+	database, store, _ := setupR2QueueNeeds(t)
+	spec, key, _ := recordNeedProducerWithoutPublication(t, database, "")
+	// Raw bytes do not replace the missing attempt-owned publication report.
+	store.objects[key] = []byte("unattested producer output")
+	blocked := recordR2NeedsConsumer(t, database, []string{spec})
+	independent := recordR2NeedsConsumer(t, database, nil)
+	mockQueueSourceSync(t, "")
+
+	ensured, _, err := ensureQueuedJobsOnRemote(context.Background(), database, independent.Host, time.Second, time.Second, slog.Default())
+	if err == nil {
+		t.Fatal("missing producer publication was not reported")
+	}
+	adds := r2QueueAdds(t, store)
+	if ensured != 1 || len(adds) != 1 || adds[0].ID != independent.ID {
+		t.Fatalf("one blocked dependency prevented independent dispatch or weakened publication authority: ensured=%d queue=%+v error=%v", ensured, adds, err)
+	}
+	unsynced, err := db.ListUnsyncedQueuedJobs(context.Background(), database, independent.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unsynced) != 1 || unsynced[0].ID != blocked.ID {
+		t.Fatalf("dispatch bookkeeping lost the blocked job or retained the dispatched one: %+v", unsynced)
+	}
+}
+
+func TestR2QueueProducerNeedRequiresUniqueReadyBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		secondState  string
+		keySuffix    string
+		unbound      bool
+		wantConflict bool
+	}{
+		{name: "repeated ready payload", secondState: db.PublicationStateReady},
+		{name: "different payloads", secondState: db.PublicationStateReady, keySuffix: ".other", wantConflict: true},
+		{name: "conflicting readiness", secondState: db.PublicationStatePending, wantConflict: true},
+		{name: "unbound declarations", secondState: db.PublicationStateReady, unbound: true, wantConflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			database, store, _ := setupR2QueueNeeds(t)
-			var specs []string
-			var want []opsqueue.ArtifactNeed
-			if kind != "named" {
-				host := ""
-				if kind == "inventory-producer" {
-					host = "host-beta"
-				}
-				spec, key := recordNeedProducer(t, database, host)
-				specs = append(specs, spec)
-				want = append(want, opsqueue.ArtifactNeed{Spec: spec, Path: "outputs/result.bin", R2Key: key})
-			}
-			if kind == "named" || kind == "mixed" {
-				if err := db.UpsertNamedAsset(database, db.NamedAsset{Name: "trace", ContentHash: "trace-hash", ContentType: "directory", TargetPath: "data/trace"}); err != nil {
-					t.Fatal(err)
-				}
-				specs = append(specs, "asset:trace")
-				want = append(want, opsqueue.ArtifactNeed{Spec: "asset:trace", Path: "data/trace", R2Key: "assets/trace-hash", ContentType: "directory"})
-			}
-			job := recordR2NeedsConsumer(t, database, specs)
-			if err := AppendJobToQueue(database, job, time.Second); err != nil {
+			spec, key, runID := recordNeedProducerWithoutPublication(t, database, "")
+			var producerID int64
+			if _, err := fmt.Sscanf(spec, "outputs/result.bin:%d", &producerID); err != nil {
 				t.Fatal(err)
 			}
-			// Edits must not erase the staging metadata that initial dispatch sent.
-			if err := applyQueueUpdate(database, job, nil, job.DepSpec, time.Second); err != nil {
+			firstKey, secondKey := key, key+tc.keySuffix
+			if tc.unbound {
+				firstKey, secondKey = "", ""
+			}
+			now := time.Now().Unix()
+			if _, err := db.UpsertAttemptPublicationState(database, &db.AttemptPublicationState{
+				AttemptID: runID, JobID: producerID, Sequence: 1, ObservedAt: now,
+				ExecutionState: db.PublicationExecutionComplete, RequiredArtifactsState: db.PublicationStateReady, DrainState: db.PublicationStateReady,
+				Artifacts: []db.AttemptPublicationArtifact{
+					{Name: "first", Path: "outputs/result.bin", State: db.PublicationStateReady, PayloadKey: firstKey},
+					{Name: "second", Path: "./outputs/result.bin", State: tc.secondState, PayloadKey: secondKey},
+				},
+			}); err != nil {
 				t.Fatal(err)
 			}
+			store.objects[key] = []byte("published producer bytes")
+			job := recordR2NeedsConsumer(t, database, []string{spec})
+			err := AppendJobToQueue(database, job, time.Second)
 			adds := r2QueueAdds(t, store)
-			if len(adds) != 2 {
-				t.Fatalf("queue publications = %d, want initial add and update", len(adds))
-			}
-			for _, sent := range adds {
-				if !reflect.DeepEqual(sent.ArtifactNeeds, want) {
-					t.Fatalf("artifact needs = %+v, want %+v", sent.ArtifactNeeds, want)
+			if tc.wantConflict {
+				if err == nil || len(adds) != 0 {
+					t.Fatalf("conflicting publication admitted: error=%v queue=%+v", err, adds)
 				}
+				return
+			}
+			want := []opsqueue.ArtifactNeed{{Spec: spec, Path: "outputs/result.bin", R2Key: key}}
+			if err != nil || len(adds) != 1 || !reflect.DeepEqual(adds[0].ArtifactNeeds, want) {
+				t.Fatalf("ready repeated payload admission: error=%v queue=%+v, want needs=%+v", err, adds, want)
 			}
 		})
 	}
@@ -331,9 +476,9 @@ func TestR2QueueUnreadableRunnerStateIsUnknownNotMissingCapability(t *testing.T)
 	job := recordR2NeedsConsumer(t, database, []string{"asset:trace"})
 	previousSourceSync := queueSourceSync
 	t.Cleanup(func() { queueSourceSync = previousSourceSync })
-	queueSourceSync = func(*db.Job, time.Duration) (string, error) { return "", nil }
+	queueSourceSync = func(_ *sql.DB, _ *db.Job, _ time.Duration) (string, error) { return "", nil }
 
-	if _, _, err := ensureQueuedJobsOnRemote(database, job.Host, time.Second, time.Second, slog.Default()); err != nil {
+	if _, _, err := ensureQueuedJobsOnRemote(context.Background(), database, job.Host, time.Second, time.Second, slog.Default()); err != nil {
 		t.Fatalf("ensureQueuedJobsOnRemote: %v", err)
 	}
 
@@ -546,12 +691,12 @@ func TestR2QueueProducerDispatchWaitsForAttemptPublication(t *testing.T) {
 			// Source transfer is independent of artifact resolution.
 			oldSource := queueSourceSync
 			t.Cleanup(func() { queueSourceSync = oldSource })
-			queueSourceSync = func(*db.Job, time.Duration) (string, error) { return "", nil }
+			queueSourceSync = func(_ *sql.DB, _ *db.Job, _ time.Duration) (string, error) { return "", nil }
 			dispatch := func() error {
 				if route == "reconcile" {
 					return applyQueueToRemote(database, job, time.Second)
 				}
-				_, _, err := ensureQueuedJobsOnRemote(database, job.Host, time.Second, time.Second, slog.Default())
+				_, _, err := ensureQueuedJobsOnRemote(context.Background(), database, job.Host, time.Second, time.Second, slog.Default())
 				return err
 			}
 
@@ -593,6 +738,11 @@ func TestR2QueueProducerDispatchWaitsForAttemptPublication(t *testing.T) {
 	}
 }
 
+// A legacy shared-tree SSH consumer — no source pin, no R2 source key —
+// keeps marker-based canonical staging: the bytes land in the shared working
+// dir before append, the entry carries no structured ArtifactNeeds, and
+// missing producer bytes still block the append. This is the unchanged
+// counterpart to the source-isolated delivery tests below.
 func TestSSHProducerNeedsStillStageBeforeQueueAppend(t *testing.T) {
 	database, _, _ := setupR2QueueNeeds(t)
 	loadQueueConfig = func() (*config.Config, error) { return &config.Config{}, nil }
@@ -612,12 +762,12 @@ func TestSSHProducerNeedsStillStageBeforeQueueAppend(t *testing.T) {
 	oldProbe := probeRemoteNeedsStateFunc
 	t.Cleanup(func() { probeRemoteNeedsStateFunc = oldProbe })
 	staged := false
-	probeRemoteNeedsStateFunc = func(_ string, needs []pendingNeed, _ time.Duration) (map[string]remoteNeedState, error) {
-		state := make(map[string]remoteNeedState)
+	probeRemoteNeedsStateFunc = func(_ string, needs []pendingNeed, _ time.Duration) (map[needStateKey]remoteNeedState, error) {
+		state := make(map[needStateKey]remoteNeedState)
 		for _, need := range needs {
-			state[need.markerName] = remoteNeedState{markerExists: staged, fileSize: -1, stagingSize: -1}
+			state[need.stateKey()] = remoteNeedState{markerExists: staged, fileSize: -1, stagingSize: -1}
 			if staged {
-				state[need.markerName] = remoteNeedState{markerExists: true, fileSize: 8, stagingSize: -1}
+				state[need.stateKey()] = remoteNeedState{markerExists: true, fileSize: 8, stagingSize: -1}
 			}
 		}
 		return state, nil
@@ -635,11 +785,253 @@ func TestSSHProducerNeedsStillStageBeforeQueueAppend(t *testing.T) {
 		t.Fatal("SSH consumer appended before staging")
 	}
 	staged = true
+	r2resolve.ObjectExistsFunc = func(context.Context, r2resolve.Store, string) (bool, error) { return true, nil }
 	if err := applyQueueToRemote(database, job, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if sent == nil || !reflect.DeepEqual(sent.Needs, []string{spec}) || len(sent.ArtifactNeeds) != 0 {
 		t.Fatalf("SSH consumer did not retain marker-based staging: %+v", sent)
+	}
+}
+
+// sshProducerNeedsRunnerStateJSON models an SSH runner whose agent
+// understands structured artifact needs including producer artifacts.
+const sshProducerNeedsRunnerStateJSON = `{"agent_version":"test-agent","queue_protocol_version":1,"updated_at":1700000000,"pending":[],"current":null,"capabilities":["artifact-need-v1"],"artifact_need_version":2}`
+
+// A submit-time-pinned SSH consumer executes from a per-job closure the agent
+// materializes; no canonical satisfied marker is visible to that runtime. Its
+// declared producer need must therefore resolve into a structured
+// ArtifactNeed carrying the exact attempt-scoped key, so the agent stages the
+// published bytes into the runtime root before the command — the wj16867
+// shape, which previously dispatched with the need silently dropped and
+// failed on its first read of the missing input.
+func TestSSHPinnedProducerNeedDispatchesStructuredArtifactNeed(t *testing.T) {
+	database, store, _ := setupR2QueueNeeds(t)
+	loadQueueConfig = func() (*config.Config, error) { return &config.Config{}, nil }
+	spec, key := recordNeedProducer(t, database, "")
+	job := recordPinnedSSHNeedsConsumer(t, database, []string{spec})
+	mockQueueSourceSync(t, "")
+
+	var sent *opsqueue.CommandJob
+	appendQueueCommandSSH = func(_ string, command opsqueue.QueueCommand, _ opsqueue.AppendCommandOptions) error {
+		sent = command.Job
+		return nil
+	}
+	// Canonical shared-tree pre-staging is not part of pinned delivery, and a
+	// failing canonical probe must not gate agent-side materialization.
+	oldProbe := probeRemoteNeedsStateFunc
+	t.Cleanup(func() { probeRemoteNeedsStateFunc = oldProbe })
+	probeRemoteNeedsStateFunc = func(_ string, needs []pendingNeed, _ time.Duration) (map[needStateKey]remoteNeedState, error) {
+		t.Errorf("pinned dispatch staged canonical needs %+v", needs)
+		return nil, errors.New("canonical probe unavailable")
+	}
+	mockSSHFunc(t, func(string, string) (string, string, int) {
+		return sshProducerNeedsRunnerStateJSON + "\n", "", 0
+	})
+
+	if err := applyQueueToRemote(database, job, time.Second); err != nil {
+		t.Fatalf("dispatch with ready publication: %v", err)
+	}
+	if sent == nil {
+		t.Fatal("pinned consumer was not appended")
+	}
+	if sent.SourceManifest == nil {
+		t.Fatalf("pinned entry lost its source closure: %+v", sent)
+	}
+	want := []opsqueue.ArtifactNeed{{Spec: spec, Path: "outputs/result.bin", R2Key: key}}
+	if !reflect.DeepEqual(sent.ArtifactNeeds, want) {
+		t.Fatalf("pinned entry artifact needs = %+v, want %+v", sent.ArtifactNeeds, want)
+	}
+	if !reflect.DeepEqual(sent.Needs, []string{spec}) {
+		t.Fatalf("pinned entry dropped the declared need: %+v", sent.Needs)
+	}
+	if adds := r2QueueAdds(t, store); len(adds) != 0 {
+		t.Fatalf("SSH transport published to the R2 inbox: %+v", adds)
+	}
+}
+
+// The pinned runtime cannot fall back to a shared-tree marker, so an
+// unavailable producer publication must refuse dispatch exactly as it does
+// for R2-pull hosts: nothing is appended and the job keeps waiting on the
+// controller instead of executing without its input.
+func TestSSHPinnedProducerDispatchWaitsForAttemptPublication(t *testing.T) {
+	database, _, _ := setupR2QueueNeeds(t)
+	loadQueueConfig = func() (*config.Config, error) { return &config.Config{}, nil }
+	spec, key, runID := recordNeedProducerWithoutPublication(t, database, "")
+	job := recordPinnedSSHNeedsConsumer(t, database, []string{spec})
+	mockQueueSourceSync(t, "")
+
+	var sent *opsqueue.CommandJob
+	appendQueueCommandSSH = func(_ string, command opsqueue.QueueCommand, _ opsqueue.AppendCommandOptions) error {
+		sent = command.Job
+		return nil
+	}
+	oldProbe := probeRemoteNeedsStateFunc
+	t.Cleanup(func() { probeRemoteNeedsStateFunc = oldProbe })
+	probeRemoteNeedsStateFunc = func(_ string, needs []pendingNeed, _ time.Duration) (map[needStateKey]remoteNeedState, error) {
+		return nil, errors.New("canonical probe unavailable")
+	}
+	mockSSHFunc(t, func(string, string) (string, string, int) {
+		return sshProducerNeedsRunnerStateJSON + "\n", "", 0
+	})
+
+	err := applyQueueToRemote(database, job, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "publication unavailable") ||
+		!strings.Contains(err.Error(), "outputs/result.bin") {
+		t.Fatalf("want producer-specific unavailable-publication error, got %v", err)
+	}
+	if sent != nil {
+		t.Fatalf("unpublished producer appended a pinned entry: %+v", sent)
+	}
+
+	publishNeedProducer(t, database, spec, key, runID)
+	if err := applyQueueToRemote(database, job, time.Second); err != nil {
+		t.Fatalf("dispatch after attempt publication: %v", err)
+	}
+	if sent == nil || len(sent.ArtifactNeeds) != 1 || sent.ArtifactNeeds[0].R2Key != key {
+		t.Fatalf("published producer attempt did not dispatch exact key: %+v", sent)
+	}
+}
+
+// collectPendingNeeds historically dropped inventory producers for every SSH
+// consumer on the co-location assumption that the producer's runner writes
+// the shared-tree marker. A source-isolated runtime never sees that marker,
+// so a pinned SSH consumer must still receive the portable inventory-produced
+// input as a structured need. The legacy shared-tree contract is unchanged.
+func TestSSHPinnedConsumerKeepsInventoryProducerNeedPortable(t *testing.T) {
+	database, _, _ := setupR2QueueNeeds(t)
+	loadQueueConfig = func() (*config.Config, error) { return &config.Config{}, nil }
+	// Producer assigned to another inventory host: the marker lands there,
+	// never on the consumer's host.
+	spec, key := recordNeedProducer(t, database, "host-beta")
+	job := recordPinnedSSHNeedsConsumer(t, database, []string{spec})
+
+	needs, err := resolveR2QueueNeeds(database, job, defaultR2Client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []opsqueue.ArtifactNeed{{Spec: spec, Path: "outputs/result.bin", R2Key: key}}
+	if !reflect.DeepEqual(needs, want) {
+		t.Fatalf("pinned consumer resolved needs = %+v, want %+v", needs, want)
+	}
+
+	legacyID, err := db.RecordQueued(database, "host-alpha", "/tmp/consumer", "cat outputs/result.bin", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobNeeds(database, legacyID, []string{spec}); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := db.GetJobByID(database, legacyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := collectPendingNeeds(database, legacy, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("shared-tree consumer no longer relies on producer co-location: %+v", pending)
+	}
+}
+
+func TestPinnedUnclassifiedSlurmConsumerRequiresCanonicalNeeds(t *testing.T) {
+	database, _, _ := setupR2QueueNeeds(t)
+	cfg := &config.Config{Hosts: map[string]config.HostConfig{
+		"host-alpha": {Backend: db.BackendSlurm},
+	}}
+	loadQueueConfig = func() (*config.Config, error) { return cfg, nil }
+	spec, _ := recordNeedProducer(t, database, "")
+	job := recordPinnedSSHNeedsConsumer(t, database, []string{spec})
+	if err := db.SetJobBackend(database, job.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	job.Backend = ""
+	probeErr := errors.New("canonical needs unavailable")
+	oldProbe := probeRemoteNeedsStateFunc
+	t.Cleanup(func() { probeRemoteNeedsStateFunc = oldProbe })
+	probeRemoteNeedsStateFunc = func(string, []pendingNeed, time.Duration) (map[needStateKey]remoteNeedState, error) {
+		return nil, probeErr
+	}
+
+	failed := stageArtifactNeedsForHost(database, "host-alpha", cfg.HostBackend("host-alpha"), []*db.Job{job}, time.Second, defaultR2Client, nil)
+	if !errors.Is(failed[job.ID], probeErr) {
+		t.Fatalf("Slurm consumer remained dispatchable without its canonical needs: %v", failed[job.ID])
+	}
+}
+
+// A canonical staging failure blocks shared-tree consumers, not pinned
+// queue-runner consumers whose needs are materialized inside their runtime.
+func TestStageArtifactNeedsForHostSkipsSourceIsolatedJobs(t *testing.T) {
+	database, _, _ := setupR2QueueNeeds(t)
+	loadQueueConfig = func() (*config.Config, error) { return &config.Config{}, nil }
+	pinnedSpec, _ := recordNeedProducer(t, database, "")
+	legacySpec, _ := recordNeedProducer(t, database, "")
+	pinned := recordPinnedSSHNeedsConsumer(t, database, []string{pinnedSpec})
+	legacyID, err := db.RecordQueued(database, "host-alpha", "/tmp/legacy", "cat outputs/result.bin", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobNeeds(database, legacyID, []string{legacySpec}); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := db.GetJobByID(database, legacyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldProbe := probeRemoteNeedsStateFunc
+	t.Cleanup(func() { probeRemoteNeedsStateFunc = oldProbe })
+	probeErr := errors.New("canonical probe unavailable")
+	probeRemoteNeedsStateFunc = func(_ string, _ []pendingNeed, _ time.Duration) (map[needStateKey]remoteNeedState, error) {
+		return nil, probeErr
+	}
+	failed := stageArtifactNeedsForHost(database, "host-alpha", db.BackendQueueRunner, []*db.Job{pinned, legacy}, time.Second, defaultR2Client, nil)
+	if _, blocked := failed[pinned.ID]; blocked {
+		t.Fatalf("canonical probe failure gated the source-isolated job: %+v", failed)
+	}
+	if !errors.Is(failed[legacy.ID], probeErr) {
+		t.Fatalf("shared-tree job lost its staging failure: %v", failed[legacy.ID])
+	}
+}
+
+// A queue entry rebuilt outside admission (describe edit, deferred update,
+// requeue) must re-resolve the structured needs admission accepted — also for
+// pinned SSH jobs, whose runtime is agent-materialized, so a dropped need
+// cannot be substituted by a shared-tree marker. Payload parity is covered by
+// TestQueueEntryForJobRebuildsStagedInputs; this is the producer-need half.
+func TestQueueEntryForJobKeepsProducerNeedsForPinnedSSHJob(t *testing.T) {
+	database, _, _ := setupR2QueueNeeds(t)
+	loadQueueConfig = func() (*config.Config, error) { return &config.Config{}, nil }
+	spec, key := recordNeedProducer(t, database, "")
+	job := recordPinnedSSHNeedsConsumer(t, database, []string{spec})
+
+	entry, err := queueEntryForJob(database, job, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []opsqueue.ArtifactNeed{{Spec: spec, Path: "outputs/result.bin", R2Key: key}}
+	if !reflect.DeepEqual(entry.ArtifactNeeds, want) {
+		t.Fatalf("rebuilt entry artifact needs = %+v, want %+v", entry.ArtifactNeeds, want)
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "outputs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "outputs", "result.bin"), []byte("published input"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(staged string) ([]byte, error) {
+		command := exec.Command("sh", "-c", entry.Command)
+		command.Dir = dir
+		command.Env = append(os.Environ(), "WEFT_ARTIFACT_NEEDS_STAGED="+staged)
+		return command.CombinedOutput()
+	}
+	if output, err := run("0"); err == nil {
+		t.Fatalf("unstaged consumer command executed: %q", output)
+	}
+	if output, err := run("1"); err != nil || string(output) != "published input" {
+		t.Fatalf("staged consumer could not read the published input: output=%q error=%v", output, err)
 	}
 }
 
@@ -815,6 +1207,35 @@ func TestR2QueueUndeclaredDirectoryWaitsForDrainAndRefreshes(t *testing.T) {
 			}
 			if len(adds) != 1 || !reflect.DeepEqual(adds[0].ArtifactNeeds, want) {
 				t.Fatalf("drained directory queue needs = %+v, want %+v", adds, want)
+			}
+		})
+	}
+}
+
+func TestR2QueueCompletedProducerSnapshotCannotAuthorizeDispatch(t *testing.T) {
+	for _, drain := range []string{db.PublicationStateFailed, db.PublicationStatePending, db.PublicationStateUnknown} {
+		t.Run(drain, func(t *testing.T) {
+			database, store, _ := setupR2QueueNeeds(t)
+			spec, key, runID := recordNeedProducerWithoutPublication(t, database, "")
+			var producerID int64
+			if _, err := fmt.Sscanf(spec, "outputs/result.bin:%d", &producerID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.UpsertAttemptPublicationState(database, &db.AttemptPublicationState{
+				AttemptID: runID, JobID: producerID, Sequence: 1, ObservedAt: 1,
+				ExecutionState:         db.PublicationExecutionComplete,
+				RequiredArtifactsState: db.PublicationStateFailed, DrainState: drain,
+				Artifacts: []db.AttemptPublicationArtifact{{Name: "unrelated", Path: "outputs/other", State: db.PublicationStateFailed}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			stubAttemptPublicationReport(t, producerID, runID, []byte(fmt.Sprintf(
+				`{"sequence":1,"observed_at_unix":1,"facets":{"execution_state":"complete","required_artifacts_state":"failed","drain_state":%q}}`, drain)))
+			store.objects[key] = []byte("periodic mid-run snapshot")
+			job := recordR2NeedsConsumer(t, database, []string{spec})
+			err := AppendJobToQueue(database, job, time.Second)
+			if err == nil || errors.Is(err, r2resolve.ErrArtifactMissing) || len(r2QueueAdds(t, store)) != 0 {
+				t.Fatalf("periodic snapshot bypassed final-publication dispatch fence: %v", err)
 			}
 		})
 	}

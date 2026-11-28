@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ func TestEstimateCosts_NoPredictions(t *testing.T) {
 		},
 	}
 
-	estimates := EstimateCosts(nil, groupOffers, nil, nil, nil, nil, nil)
+	estimates := EstimateCosts(t.Context(), nil, groupOffers, nil, nil, nil, nil, nil)
 
 	if len(estimates) != 1 {
 		t.Fatalf("expected 1 estimate, got %d", len(estimates))
@@ -56,7 +57,7 @@ func TestEstimateCosts_SlottedGroupUsesMaxRuntime(t *testing.T) {
 		},
 	}
 
-	estimates := EstimateCosts(nil, groupOffers, nil, nil, nil, nil, nil)
+	estimates := EstimateCosts(t.Context(), nil, groupOffers, nil, nil, nil, nil, nil)
 	got := estimates[0].Breakdown.Run.Mean
 	if got != estimate.DefaultJobDuration.Mean {
 		t.Fatalf("slotted Run.Mean = %v, want one default duration %v", got, estimate.DefaultJobDuration.Mean)
@@ -95,7 +96,7 @@ func TestEstimateCosts_NilOffer(t *testing.T) {
 		},
 	}
 
-	estimates := EstimateCosts(nil, groupOffers, nil, nil, nil, nil, nil)
+	estimates := EstimateCosts(t.Context(), nil, groupOffers, nil, nil, nil, nil, nil)
 	if estimates[0].TotalCost != 0 {
 		t.Errorf("nil offer should have 0 cost, got %f", estimates[0].TotalCost)
 	}
@@ -120,7 +121,7 @@ func TestEstimateCostsCountsNamedAssetBytes(t *testing.T) {
 		Offer: &cloud.Offer{GPUName: "A100 PCIE", GPUMemGB: 80, CostPerHour: 1.50, DownloadBandwidth: 1000},
 	}}
 
-	estimates := EstimateCosts(database, groupOffers, nil, nil, nil, nil, nil)
+	estimates := EstimateCosts(t.Context(), database, groupOffers, nil, nil, nil, nil, nil)
 	if got := estimates[0].DownloadBytes; got < 40_000_000_000 {
 		t.Fatalf("DownloadBytes = %d, want named asset bytes counted", got)
 	}
@@ -146,7 +147,7 @@ func TestEstimateReuseGroup_NoPredictionsDoesNotScaleByDLPerf(t *testing.T) {
 		},
 	}
 
-	est, ok := EstimateReuseGroup(nil, group, cap, nil, nil)
+	est, ok := EstimateReuseGroup(t.Context(), nil, group, cap, nil, nil)
 	if !ok {
 		t.Fatal("expected reuse estimate")
 	}
@@ -201,7 +202,7 @@ func TestEstimateReuseGroup_ShrinksLowConfidenceUnknownRuntime(t *testing.T) {
 		},
 	}
 
-	est, ok := EstimateReuseGroup(nil, group, cap, &predictor.Config{ProjectPath: "/tmp/job-estimator"}, nil)
+	est, ok := EstimateReuseGroup(t.Context(), nil, group, cap, &predictor.Config{ProjectPath: "/tmp/job-estimator"}, nil)
 	if !ok {
 		t.Fatal("expected reuse estimate")
 	}
@@ -248,7 +249,7 @@ func TestEstimateReuseGroup_RejectsEstimatorInfeasibleReuse(t *testing.T) {
 		},
 	}
 
-	if _, ok := EstimateReuseGroup(nil, group, cap, &predictor.Config{ProjectPath: "/tmp/job-estimator"}, nil); ok {
+	if _, ok := EstimateReuseGroup(t.Context(), nil, group, cap, &predictor.Config{ProjectPath: "/tmp/job-estimator"}, nil); ok {
 		t.Fatal("expected estimator-infeasible reuse to be rejected")
 	}
 }
@@ -339,6 +340,49 @@ func TestFormatEstDuration(t *testing.T) {
 		}
 		if tt.wantExclude != "" && strings.Contains(got, tt.wantExclude) {
 			t.Errorf("FormatEstDuration(%v, %v) = %q, should not contain %q", tt.dur, tt.hasPrediction, got, tt.wantExclude)
+		}
+	}
+}
+
+func TestEstimateCostsBlockedOffersDoNotWaitForDatabaseCapacity(t *testing.T) {
+	database := db.SetupTestDB(t)
+	database.SetMaxOpenConns(1)
+	held, err := database.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	groups := []GroupOffer{
+		{Group: InstanceGroup{GPUClass: "H100", Jobs: []*db.Job{{ID: 1}}}},
+		{Group: InstanceGroup{GPUClass: "A100", Jobs: []*db.Job{{ID: 2}}}},
+	}
+	completed := make(chan []CostEstimate, 1)
+	go func() {
+		completed <- EstimateCosts(t.Context(), database, groups, nil, nil, nil, nil, nil)
+	}()
+	var estimates []CostEstimate
+	select {
+	case estimates = <-completed:
+	case <-time.After(5 * time.Second):
+		// Release the real capacity fence and join before failing.
+		held.Close()
+		select {
+		case <-completed:
+		case <-time.After(5 * time.Second):
+			t.Error("estimation did not stop after database capacity was restored")
+		}
+		t.Fatal("blocked offers waited for unrelated database capacity")
+	}
+	if len(estimates) != len(groups) {
+		t.Fatalf("lost blocked groups: got %d, want %d", len(estimates), len(groups))
+	}
+	for i, estimate := range estimates {
+		if estimate.Group.GPUClass != groups[i].Group.GPUClass || estimate.Offer.Offer != nil {
+			t.Fatalf("blocked group %d was reordered or acquired an offer: %+v", i, estimate)
+		}
+		if estimate.TotalCost != 0 || estimate.TotalTime != 0 || estimate.CampaignEffect != nil {
+			t.Fatalf("blocked group %d acquired an executable estimate: %+v", i, estimate)
 		}
 	}
 }

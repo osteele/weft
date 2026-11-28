@@ -58,3 +58,57 @@ func TestResolveEffectiveGPUMemWithConfig_ExplicitHeadroomAndStrict(t *testing.T
 		t.Fatalf("floor = %v, want 8", floor)
 	}
 }
+
+func TestResolveEffectiveGPUMemAndCeiling_ExactSKUAndCeilings(t *testing.T) {
+	cfg := &config.Config{}
+
+	// Exact SKU suffix in class: a100-sxm4-40gb sets both floor and ceiling to 40 without headroom
+	floor, ceiling, predicted := resolveEffectiveGPUMemAndCeiling(cfg, nil, nil, "", "a100-sxm4-40gb", false, false, "", "", "", 0)
+	if predicted {
+		t.Errorf("predicted = true, want false")
+	}
+	if floor == nil || *floor != 40 {
+		t.Errorf("floor = %v, want 40", floor)
+	}
+	if ceiling == nil || *ceiling != 40 {
+		t.Errorf("ceiling = %v, want 40", ceiling)
+	}
+
+	// Strict mode sets ceiling equal to floor
+	explicit := 24
+	floor, ceiling, _ = resolveEffectiveGPUMemAndCeiling(cfg, &explicit, nil, "", "nvidia", true, false, "", "", "", 0)
+	if floor == nil || *floor != 24 {
+		t.Errorf("floor = %v, want 24", floor)
+	}
+	if ceiling == nil || *ceiling != 24 {
+		t.Errorf("ceiling = %v, want 24", ceiling)
+	}
+
+	// A combined --gpu nvidia>=24GB selector suppresses headroom but is a
+	// minimum only; larger NVIDIA devices remain eligible.
+	floor, ceiling, _ = resolveEffectiveGPUMemAndCeiling(cfg, &explicit, nil, "", "nvidia", false, true, "", "", "", 0)
+	if floor == nil || *floor != 24 {
+		t.Errorf("hardware floor = %v, want 24", floor)
+	}
+	if ceiling != nil {
+		t.Errorf("hardware floor ceiling = %v, want nil", *ceiling)
+	}
+
+	// An explicit maximum takes precedence over the hardware floor.
+	hardwareFloorMax := 48
+	floor, ceiling, _ = resolveEffectiveGPUMemAndCeiling(cfg, &explicit, &hardwareFloorMax, "", "nvidia", false, true, "", "", "", 0)
+	if ceiling == nil || *ceiling != 48 {
+		t.Errorf("hardware floor with explicit max ceiling = %v, want 48", ceiling)
+	}
+
+	// Explicit max sets ceiling
+	explicitSmall := 8
+	explicitMax := 48
+	floor, ceiling, _ = resolveEffectiveGPUMemAndCeiling(cfg, &explicitSmall, &explicitMax, "", "nvidia", false, false, "", "", "", 0)
+	if floor == nil || *floor != 10 {
+		t.Errorf("floor = %v, want 10", *floor)
+	}
+	if ceiling == nil || *ceiling != 48 {
+		t.Errorf("ceiling = %v, want 48", *ceiling)
+	}
+}

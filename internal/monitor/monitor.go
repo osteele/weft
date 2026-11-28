@@ -74,6 +74,7 @@ const (
 // JobLogResult holds the result of a periodic log fetch.
 type JobLogResult struct {
 	JobID     int64
+	RunID     int64
 	Content   string
 	Stderr    string
 	Err       error
@@ -450,10 +451,15 @@ func (m *Monitor) fetchWatchedJobLog() {
 		}
 	}
 
+	runID := int64(0)
+	if job.LatestRunID != nil {
+		runID = *job.LatestRunID
+	}
 	m.emit(Event{
 		Type: EventJobLogFetched,
 		JobLog: &JobLogResult{
 			JobID:     job.ID,
+			RunID:     runID,
 			Content:   stdout,
 			Stderr:    stderr,
 			Err:       err,
@@ -833,7 +839,7 @@ func (m *Monitor) performBackgroundSync(forceAll bool) SyncResult {
 		if db.IsLaunchHost(host) {
 			continue
 		}
-		jobs, err := db.ListActiveJobs(m.db, host)
+		jobs, err := db.ListActiveJobs(context.Background(), m.db, host)
 		if err != nil {
 			slog.Warn("failed to list active jobs", "component", "monitor", "host", host, "error", err)
 			continue
@@ -933,7 +939,7 @@ func (m *Monitor) performBackgroundSync(forceAll bool) SyncResult {
 			}
 		}
 		if queueRunnerCount > 0 {
-			started, err := ensureQueueRunnerStarted(host)
+			started, err := hostsyncapp.EnsureQueueRunnerStartedQuietWithDatabase(m.db, host)
 			if err != nil {
 				if !ssh.IsConnectionError(err.Error()) {
 					result.QueueRunnerErrors = append(result.QueueRunnerErrors, fmt.Sprintf("%s: %v", host, err))
@@ -971,13 +977,6 @@ func (m *Monitor) performBackgroundSync(forceAll bool) SyncResult {
 	}
 
 	return result
-}
-
-// ensureQueueRunnerStarted checks if queue runner is running and starts it if not.
-// Uses the quiet variant so agent build progress goes to the TUI status line
-// rather than bleeding onto stderr (which corrupts the dashboard).
-func ensureQueueRunnerStarted(host string) (bool, error) {
-	return hostsyncapp.EnsureQueueRunnerStartedQuiet(host)
 }
 
 // killTombstonedJob kills a job that was tombstoned locally but may still be running remotely.

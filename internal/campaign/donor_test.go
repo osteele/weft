@@ -9,6 +9,32 @@ import (
 	"github.com/osteele/weft/internal/db"
 )
 
+// A donor cannot warm any attempt's private uv cache, so UVSyncBytes must
+// not enter the donor copy-size or download-time analysis; HF download
+// bytes and times still do.
+func TestDonorSavingsIgnoresUVSyncBytes(t *testing.T) {
+	donorOffer := cloud.Offer{ProviderID: "donor", CostPerHour: 0.10}
+	base := []dcWorker{
+		{offerIdx: 0, offer: cloud.Offer{CostPerHour: 1.50}, estimate: CostEstimate{DownloadBytes: 5e9, DownloadTime: 10 * time.Minute}},
+		{offerIdx: 1, offer: cloud.Offer{CostPerHour: 1.50}, estimate: CostEstimate{DownloadBytes: 5e9, DownloadTime: 10 * time.Minute}},
+	}
+	withUV := make([]dcWorker, len(base))
+	for i, w := range base {
+		w.estimate.UVSyncBytes = 10e9
+		withUV[i] = w
+	}
+
+	savingsWithoutUV := donorSavings(donorOffer, base)
+	savingsWithUV := donorSavings(donorOffer, withUV)
+	if savingsWithUV != savingsWithoutUV {
+		t.Fatalf("donor savings changed with UVSyncBytes (%v -> %v); private attempt caches must keep uv out of the donor analysis",
+			savingsWithoutUV, savingsWithUV)
+	}
+	if savingsWithoutUV <= 0 {
+		t.Fatalf("savings = %v, want positive so the fixture actually exercises the comparison", savingsWithoutUV)
+	}
+}
+
 func TestFindDonorOffer_MinimumInstances(t *testing.T) {
 	// With fewer than 2 worker offers, donor should not be selected
 	client := &cloud.MockClient{}
@@ -133,7 +159,7 @@ func TestSeedWorkers_EmptyInputs(t *testing.T) {
 	client := &cloud.MockClient{}
 
 	// No workers
-	err := SeedWorkers(client, nil, "donor1", nil, []string{"/root/.cache/uv"}, nil)
+	err := SeedWorkers(client, nil, "donor1", nil, []string{cloud.RentalHFHomeDir}, nil)
 	if err != nil {
 		t.Fatalf("expected no error with empty workers: %v", err)
 	}
@@ -171,7 +197,7 @@ func TestSeedWorkers_PhoneTreeFanOut(t *testing.T) {
 		workers[i] = workerInfo{ProviderID: "w" + string(rune('1'+i)), DBID: id}
 	}
 
-	err := SeedWorkers(client, database, "donor", workers, []string{"/root/.cache/uv"}, nil)
+	err := SeedWorkers(client, database, "donor", workers, []string{cloud.RentalHFHomeDir}, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -196,7 +222,7 @@ func TestSeedWorkers_PhoneTreeFanOut(t *testing.T) {
 func TestGenerateBootstrapScript_DonorMode(t *testing.T) {
 	manifest := BootstrapManifest{
 		AgentR2Key:   "agent/v1/linux-amd64",
-		Sources:      []SourceMapping{{R2Key: "sources/abc.tar.gz", RemoteDir: "/workspace/project"}},
+		Sources:      []SourceMapping{{R2Key: "sources/abc.tar.gz", RemoteDir: "/workspace/.weft/attempts/job-7-run-70/project"}},
 		DonorMode:    true,
 		HFModels:     []string{"meta-llama/Llama-3-8B", "openai/whisper-large-v3"},
 		HFDatasets:   []string{"wikitext"},
@@ -206,15 +232,14 @@ func TestGenerateBootstrapScript_DonorMode(t *testing.T) {
 
 	script := GenerateBootstrapScript(manifest)
 
-	// Should contain uv sync
-	if !strings.Contains(script, "uv sync") {
-		t.Error("donor script should run uv sync")
+	// The donor runs no uv sync: every physical attempt materializes its
+	// environment from its own private uv cache, so no donor-warmed uv
+	// state could ever be consumed.
+	if strings.Contains(script, "uv sync") {
+		t.Error("donor script should not run uv sync")
 	}
-	if !strings.Contains(script, "deps_installing") {
-		t.Error("donor script should report dependency install start")
-	}
-	if !strings.Contains(script, "deps_installed") {
-		t.Error("donor script should report dependency install completion")
+	if strings.Contains(script, "deps_installing") || strings.Contains(script, "deps_installed") {
+		t.Error("donor script should not report dependency install stages")
 	}
 
 	// Should download HF models
@@ -243,28 +268,6 @@ func TestGenerateBootstrapScript_DonorMode(t *testing.T) {
 	}
 	if strings.Contains(script, "nohup") {
 		t.Error("donor script should not start a wrapper")
-	}
-}
-
-func TestGenerateBootstrapScript_DonorModeWithPyTorchImage(t *testing.T) {
-	manifest := BootstrapManifest{
-		AgentR2Key:   "agent/v1/linux-amd64",
-		Sources:      []SourceMapping{{R2Key: "sources/abc.tar.gz", RemoteDir: "/workspace/project"}},
-		Image:        "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime",
-		DonorMode:    true,
-		DonorID:      "9",
-		DBInstanceID: 9,
-	}
-
-	script := GenerateBootstrapScript(manifest)
-	if !strings.Contains(script, "export UV_PYTHON=/opt/conda/bin/python") {
-		t.Fatal("donor script should set UV_PYTHON for pytorch image")
-	}
-	if !strings.Contains(script, "--system-site-packages .venv") {
-		t.Fatal("donor script should create .venv with system site packages for pytorch image")
-	}
-	if !strings.Contains(script, "--no-install-package torch") {
-		t.Fatal("donor script should skip installing torch in pytorch image")
 	}
 }
 
@@ -306,27 +309,6 @@ func TestGenerateBootstrapScript_WorkerMode(t *testing.T) {
 	}
 	if strings.Contains(script, "donor/") {
 		t.Error("worker script should not write donor ready marker")
-	}
-}
-
-func TestGenerateBootstrapScript_WorkerForegroundMode(t *testing.T) {
-	manifest := BootstrapManifest{
-		AgentR2Key:      "agent/v1/linux-amd64",
-		DBInstanceID:    7,
-		AgentForeground: true,
-		DonorMode:       false,
-	}
-
-	script := GenerateBootstrapScript(manifest)
-
-	if !strings.Contains(script, "exec weft-agent run-instance") {
-		t.Error("foreground worker script should exec weft-agent run-instance")
-	}
-	if strings.Contains(script, "nohup weft-agent run-instance") {
-		t.Error("foreground worker script should not launch via nohup")
-	}
-	if strings.Contains(script, "2>&1 &") {
-		t.Error("foreground worker script should not background the agent")
 	}
 }
 

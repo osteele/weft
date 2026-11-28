@@ -3,14 +3,144 @@ package ops
 import (
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/osteele/weft/internal/db"
-	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/session"
 )
+
+func TestRequestStatusActivatesHostBoundDraft(t *testing.T) {
+	database := db.SetupTestDB(t)
+	mockSSHForReconcile(t)
+
+	jobID, err := db.RecordDraftJob(database, "host-alpha", t.TempDir(), "true", "draft activation", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := RequestStatus(database, job, db.StatusQueued, TimeoutFast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Success || result.Deferred {
+		t.Fatalf("activation did not resolve: %+v", result)
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != db.StatusQueued || updated.PendingStatus != nil {
+		t.Fatalf("activated job: status=%s pending=%v", updated.Status, updated.PendingStatus)
+	}
+	drafts, err := db.ListDraftJobsPendingSync(database, "host-alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, draft := range drafts {
+		if draft.ID == jobID {
+			t.Fatal("activated job is eligible for remote draft cleanup")
+		}
+	}
+	if _, err := SyncAndReconcile(database, updated, ReconcileOptions{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != db.StatusQueued {
+		t.Fatalf("status after another sync = %s, want queued", updated.Status)
+	}
+}
+
+func TestRequestStatusStartsHostBoundDraft(t *testing.T) {
+	database := db.SetupTestDB(t)
+	mockSSHForReconcile(t)
+	jobID, err := db.RecordDraftJob(database, "host-alpha", t.TempDir(), "true", "draft start", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := RequestStatus(database, job, db.StatusRunning, TimeoutFast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Success || result.Deferred {
+		t.Fatalf("start did not resolve: %+v", result)
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != db.StatusRunning || updated.PendingStatus != nil {
+		t.Fatalf("started draft: status=%s pending=%v", updated.Status, updated.PendingStatus)
+	}
+}
+
+func TestDeferredDraftActivationSurvivesDraftCleanup(t *testing.T) {
+	database := db.SetupTestDB(t)
+	mockSSHForReconcile(t)
+	queueSourceSync = func(_ *sql.DB, job *db.Job, timeout time.Duration) (string, error) {
+		return "", errors.New("connection error: Connection closed by remote host")
+	}
+	jobID, err := db.RecordDraftJob(database, "host-alpha", t.TempDir(), "true", "deferred activation", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := RequestStatus(database, job, db.StatusQueued, TimeoutFast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Success || !result.Deferred {
+		t.Fatalf("expected deferred activation: %+v", result)
+	}
+
+	// A later monitor pass can reach the host.
+	mockSSHForReconcile(t)
+	restore := setQueueRemoteClientForTesting(mockQueueRemote{
+		quickStatus: quickStatus{State: queueStateQueued},
+	})
+	t.Cleanup(restore)
+	drafts, err := db.ListDraftJobsPendingSync(database, "host-alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, draft := range drafts {
+		if _, err := SyncDraftJob(database, draft, SyncOptions{Timeout: time.Second}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.PendingStatus == nil || *updated.PendingStatus != db.StatusQueued {
+		t.Fatalf("draft cleanup lost queued intent: pending=%v", updated.PendingStatus)
+	}
+	if _, err := SyncAndReconcile(database, updated, ReconcileOptions{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != db.StatusQueued || updated.PendingStatus != nil {
+		t.Fatalf("deferred activation did not resolve: status=%s pending=%v", updated.Status, updated.PendingStatus)
+	}
+}
 
 func TestApplyPauseToRemote_CreatesMarkerFile(t *testing.T) {
 	database := db.SetupTestDB(t)
@@ -54,52 +184,6 @@ func TestApplyPauseToRemote_CreatesMarkerFile(t *testing.T) {
 	}
 	if !killCalled {
 		t.Error("expected kill -STOP command to be called")
-	}
-}
-
-func TestApplyQueueToRemoteStagesNeedsBeforeAppend(t *testing.T) {
-	database := db.SetupTestDB(t)
-
-	jobID, err := db.RecordQueued(database, "queue-host", "/tmp", "echo", "queue job")
-	if err != nil {
-		t.Fatalf("record queued job: %v", err)
-	}
-	job, err := db.GetJobByID(database, jobID)
-	if err != nil {
-		t.Fatalf("get job: %v", err)
-	}
-
-	var calls []string
-	prevSourceSync := queueSourceSync
-	queueSourceSync = func(job *db.Job, timeout time.Duration) (string, error) {
-		calls = append(calls, "source")
-		return "source-sha", nil
-	}
-	prevStager := queueNeedsStager
-	queueNeedsStager = func(database *sql.DB, host string, jobs []*db.Job, timeout time.Duration, getR2Client func() (*r2.Client, error)) map[int64]error {
-		calls = append(calls, "stage")
-		return nil
-	}
-	prevAppender := queueAppender
-	queueAppender = func(_ *sql.DB, job *db.Job, timeout time.Duration, sourceSHA256, sourceR2Key string) error {
-		calls = append(calls, "append")
-		if sourceSHA256 != "source-sha" {
-			t.Fatalf("source sha = %q, want source-sha", sourceSHA256)
-		}
-		return nil
-	}
-	defer func() {
-		queueSourceSync = prevSourceSync
-		queueNeedsStager = prevStager
-		queueAppender = prevAppender
-	}()
-
-	if err := applyQueueToRemote(database, job, time.Second); err != nil {
-		t.Fatalf("applyQueueToRemote: %v", err)
-	}
-	want := []string{"source", "stage", "append"}
-	if strings.Join(calls, ",") != strings.Join(want, ",") {
-		t.Fatalf("calls = %v, want %v", calls, want)
 	}
 }
 
@@ -214,6 +298,81 @@ func TestApplyResumeToRemote_SlurmNotSupported(t *testing.T) {
 	}
 	if err != nil && !errors.Is(err, ErrResumeNotSupported) {
 		t.Errorf("expected ErrResumeNotSupported, got: %v", err)
+	}
+}
+
+func TestSubmitSlurmJob_HoldsPinnedJobWhileCordoned(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "test-host", "", "true", "pinned slurm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobBackend(database, jobID, db.BackendSlurm); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobCLIResourceOverrides(database, jobID, &db.CLIResourceOverrides{Host: "test-host"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetInventoryExecutionTargetCordoned(database, "test-host", true, "planned reboot"); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshCalls := 0
+	mockSSHFunc(t, func(host, command string) (string, string, int) {
+		sshCalls++
+		return "12345\n", "", 0
+	})
+
+	_, _, err = submitSlurmJob(database, job, time.Second)
+	if !errors.Is(err, ErrPinnedHostDispatchHeld) {
+		t.Fatalf("submitSlurmJob error = %v, want pinned dispatch hold", err)
+	}
+	if sshCalls != 0 {
+		t.Fatalf("Slurm submit made %d SSH calls while cordoned, want none", sshCalls)
+	}
+}
+
+func TestRequestStatusDefersCordonedPinnedSlurmQueueIntent(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "test-host", "", "true", "pinned slurm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobBackend(database, jobID, db.BackendSlurm); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobCLIResourceOverrides(database, jobID, &db.CLIResourceOverrides{Host: "test-host"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetInventoryExecutionTargetCordoned(database, "test-host", true, "planned reboot"); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := RequestStatus(database, job, db.StatusQueued, TimeoutFast)
+	if err != nil {
+		t.Fatalf("RequestStatus: %v", err)
+	}
+	if !result.Success || !result.Deferred || !strings.Contains(result.Message, "dispatch pending") {
+		t.Fatalf("RequestStatus result = %+v, want deferred dispatch", result)
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.PendingStatus == nil || *updated.PendingStatus != db.StatusQueued {
+		t.Fatalf("pending status = %v, want queued intent preserved", updated.PendingStatus)
+	}
+	if !slices.ContainsFunc(updated.PlacementReasons, func(reason string) bool {
+		return strings.Contains(reason, "cordoned")
+	}) {
+		t.Fatalf("placement reasons = %q, missing cordon blocker", updated.PlacementReasons)
 	}
 }
 
@@ -399,5 +558,51 @@ func TestSignalJobProcess_PIDFallbackSignalsProcessGroup(t *testing.T) {
 	// Verify the command signals the process group (negative PGID)
 	if !strings.Contains(capturedCmd, "kill -STOP -$pgid") {
 		t.Errorf("expected command to signal process group with -$pgid, got: %s", capturedCmd)
+	}
+}
+func TestReconcileClearsTerminalIntentOnFinishedAttempt(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", "/tmp", "true", "terminal intent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CloseAttempt(database, jobID, db.StatusFailed, nil, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, db.StatusCanceled, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetPendingStatus(database, jobID, db.StatusCanceled); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := Reconcile(database, job, db.StatusCanceled, ReconcileOptions{})
+	if err != nil {
+		t.Fatalf("reconcile terminal intent: %v", err)
+	}
+	if result.Action != "update_db" {
+		t.Fatalf("reconcile action = %q, want update_db", result.Action)
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.PendingStatus != nil {
+		t.Fatalf("pending status remains after terminal reconciliation: %v", *updated.PendingStatus)
+	}
+	pending, err := db.ListJobsPendingReconciliation(t.Context(), database, "host-alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pendingJob := range pending {
+		if pendingJob.ID == jobID {
+			t.Fatal("cleared canceled job remains eligible for another host-sync probe")
+		}
+	}
+	if updated.Status != db.StatusCanceled {
+		t.Fatalf("job status = %q, want canceled", updated.Status)
 	}
 }

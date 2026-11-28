@@ -232,7 +232,7 @@ func TestBuildSnapshot_LoadsLiveJobProgress(t *testing.T) {
 		t.Fatalf("UpsertLaunchLiveState: %v", err)
 	}
 
-	snap, err := BuildSnapshot(database, SnapshotOptions{})
+	snap, err := BuildSnapshot(t.Context(), database, SnapshotOptions{})
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -327,7 +327,7 @@ func TestBuildSnapshotExcludesProcessedJobs(t *testing.T) {
 		t.Fatalf("tag processed: %v", err)
 	}
 
-	snap, err := BuildSnapshot(database, SnapshotOptions{})
+	snap, err := BuildSnapshot(t.Context(), database, SnapshotOptions{})
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}

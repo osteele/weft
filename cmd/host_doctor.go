@@ -5,8 +5,10 @@ import (
 	"io"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/osteele/weft/internal/agentenv"
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ssh"
 	"github.com/spf13/cobra"
 )
@@ -22,10 +24,22 @@ that weft gives the agent, so hidden package-manager paths are visible.`,
 }
 
 func runHostDoctor(cmd *cobra.Command, args []string) error {
-	return runHostDoctorWithRunner(cmd.OutOrStdout(), args[0], ssh.Run)
+	var state *db.HostAgentState
+	if database, err := db.OpenForReading(); err == nil {
+		defer database.Close()
+		state, _ = db.GetHostAgentState(cmd.Context(), database, args[0])
+	}
+	return runHostDoctorWithRunnerAndState(cmd.OutOrStdout(), args[0], ssh.Run, state)
 }
 
 func runHostDoctorWithRunner(w io.Writer, host string, run ssh.RunnerFunc) error {
+	return runHostDoctorWithRunnerAndState(w, host, run, nil)
+}
+
+func runHostDoctorWithRunnerAndState(w io.Writer, host string, run ssh.RunnerFunc, state *db.HostAgentState) error {
+	fmt.Fprintf(w, "Host: %s\n\n", host)
+	writeHostDoctorAgentDeployFailure(w, state, time.Now())
+
 	rawOut, rawErr, err := run(host, hostDoctorProbeCommand(false))
 	if err != nil {
 		return fmt.Errorf("probe raw SSH environment: %w\n%s", err, rawErr)
@@ -35,13 +49,35 @@ func runHostDoctorWithRunner(w io.Writer, host string, run ssh.RunnerFunc) error
 		return fmt.Errorf("probe agent environment: %w\n%s", err, agentErr)
 	}
 
-	fmt.Fprintf(w, "Host: %s\n\n", host)
 	fmt.Fprintln(w, "Raw SSH environment:")
 	writeDoctorProbe(w, rawOut)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Weft agent environment:")
 	writeDoctorProbe(w, agentOut)
 	return nil
+}
+
+func writeHostDoctorAgentDeployFailure(w io.Writer, state *db.HostAgentState, now time.Time) {
+	if state == nil || state.DeployLastError == "" {
+		return
+	}
+	fmt.Fprintln(w, "Agent deployment:")
+	fmt.Fprintf(w, "  latest failure\t%s\n", state.DeployLastError)
+	if state.DeployTargetVersion != "" {
+		fmt.Fprintf(w, "  target\t%s\n", state.DeployTargetVersion)
+	}
+	if state.DeployAttempts > 0 {
+		fmt.Fprintf(w, "  attempts\t%d\n", state.DeployAttempts)
+	}
+	if state.DeployNextRetryAt > 0 {
+		next := time.Unix(state.DeployNextRetryAt, 0)
+		if next.After(now) {
+			fmt.Fprintf(w, "  next retry\tin %s\n", formatAgentObservationAge(next.Sub(now)))
+		} else {
+			fmt.Fprintln(w, "  next retry\tdue")
+		}
+	}
+	fmt.Fprintln(w)
 }
 
 func hostDoctorProbeCommand(agentPath bool) string {

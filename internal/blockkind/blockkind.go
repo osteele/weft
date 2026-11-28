@@ -1,6 +1,9 @@
 package blockkind
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 type Kind string
 
@@ -124,4 +127,40 @@ func isIncompleteProducerWait(reason string) bool {
 	return strings.HasSuffix(reason, "(queued)") ||
 		strings.HasSuffix(reason, "(running)") ||
 		strings.HasSuffix(reason, "(starting)")
+}
+
+// IsJobDependencyReason recognizes the job-ordering reason protocol. Recorded
+// dependency observations need a fresh dependency check before they can act as
+// current blockers; artifact-publication waits are a separate protocol.
+func IsJobDependencyReason(reason string) bool {
+	reason = strings.TrimSpace(reason)
+	reason = strings.TrimSpace(strings.TrimPrefix(reason, "new-instance retry blocked:"))
+	wait, isWait := strings.CutPrefix(reason, "waiting for ")
+	if !isWait {
+		var ok bool
+		wait, ok = strings.CutPrefix(reason, "dependency ")
+		if !ok {
+			return false
+		}
+	}
+	label, detail, ok := strings.Cut(wait, " ")
+	if !ok || !strings.HasPrefix(label, "wj") {
+		return false
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(label, "wj"), 10, 64)
+	if err != nil || id <= 0 {
+		return false
+	}
+	if !isWait {
+		return detail == "not found" ||
+			strings.HasPrefix(detail, "status unknown: ") ||
+			strings.HasSuffix(detail, "; re-queue or switch to --after-any")
+	}
+	for _, prefix := range []string{"to succeed (status: ", "to finish (status: "} {
+		if status, ok := strings.CutPrefix(detail, prefix); ok {
+			return strings.HasSuffix(status, ")") && len(status) > 1 &&
+				!strings.ContainsAny(strings.TrimSuffix(status, ")"), "() \t\r\n")
+		}
+	}
+	return false
 }

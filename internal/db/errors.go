@@ -2,8 +2,11 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +20,14 @@ var ErrJobNotFound = errors.New("job not found")
 // ErrJobAlreadyClaimed is returned by SetJobLaunchID when the job is already
 // assigned to an active launch (launching/running/grace/completed).
 var ErrJobAlreadyClaimed = errors.New("job already claimed by another launch")
+
+// ErrJobCanceled is returned by SetJobLaunchID when the job has been canceled or killed.
+var ErrJobCanceled = errors.New("job is canceled")
+
+// ErrSubmitterSessionConflict is returned by AttachJobSubmitterSessionContext
+// when a job already carries a different non-empty submitter session. Routing
+// attachment only fills a missing identity; it never reassigns one.
+var ErrSubmitterSessionConflict = errors.New("already has a different submitter session")
 
 // IsDatabaseLocked reports whether err is a SQLite SQLITE_BUSY error.
 func IsDatabaseLocked(err error) bool {
@@ -101,6 +112,79 @@ func RetryOnDatabaseLockedValue[T any](ctx context.Context, op string, fn func()
 		return zero, err
 	}
 	return out, nil
+}
+
+// retryWriteTxOnDatabaseLocked commits fn in a write transaction on one pinned
+// pool connection, retrying SQLITE_BUSY until fn commits, fails otherwise, or
+// ctx ends. modernc's SQLite busy handler can outlive context cancellation,
+// including in BeginTx, so it is disabled on the pinned connection while
+// RetryOnDatabaseLocked waits; the original busy_timeout is restored on that
+// same connection before it returns to the pool. fn may run more than once and
+// must derive its writes from what it reads inside the transaction.
+func retryWriteTxOnDatabaseLocked(ctx context.Context, database *sql.DB, op string, fn func(*sql.Tx) error) (err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Acquiring a new pool connection runs SQLite initialization, which can
+	// itself contend with a writer before the transaction begins.
+	conn, err := RetryOnDatabaseLockedValue(ctx, op+" connection", func() (*sql.Conn, error) {
+		return database.Conn(ctx)
+	})
+	if err != nil {
+		return fmt.Errorf("%s: acquire database connection: %w", op, err)
+	}
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil && !errors.Is(closeErr, sql.ErrConnDone) {
+			err = errors.Join(err, fmt.Errorf("%s: close database connection: %w", op, closeErr))
+		}
+	}()
+	var busyTimeout int
+	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		return fmt.Errorf("%s: read busy timeout: %w", op, err)
+	}
+	defer func() {
+		if _, restoreErr := conn.ExecContext(context.Background(), "PRAGMA busy_timeout="+strconv.Itoa(busyTimeout)); restoreErr != nil {
+			// A connection with unrestored settings must not return to the pool.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			err = errors.Join(err, fmt.Errorf("%s: restore busy timeout: %w", op, restoreErr))
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
+		return fmt.Errorf("%s: disable busy handler: %w", op, err)
+	}
+	err = RetryOnDatabaseLocked(ctx, op, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	// A canceled driver call can surface as an interrupt rather than a
+	// context error; the caller's cancellation remains visible either way.
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = errors.Join(err, ctxErr)
+		}
+	}
+	return err
+}
+
+// RunWriteTxContext commits fn in one write transaction on a pinned pool
+// connection, retrying SQLITE_BUSY until fn commits, fails otherwise, or ctx
+// ends. Multi-statement admission paths (fresh retry attempts plus their
+// submission metadata) use it so the whole requeue waits out concurrent
+// writers with the same bounded, cancellation-aware behavior as the
+// single-write helpers. fn may run more than once and must derive its writes
+// from what it reads inside the transaction.
+func RunWriteTxContext(ctx context.Context, database *sql.DB, op string, fn func(*sql.Tx) error) error {
+	return retryWriteTxOnDatabaseLocked(ctx, database, op, fn)
 }
 
 func databaseLockRetryDelay(attempt int) time.Duration {

@@ -203,6 +203,20 @@ func TestMatchesGPU(t *testing.T) {
 		{"ampere+", "somethingweird", false},
 		{"ampere", "somethingweird", false},
 		{"nvidia", "somethingweird", false},
+
+		// Uncatalogued positively branded NVIDIA (wj16121): broad family
+		// recognition comes from branding alone, and no generation or
+		// capability is invented from it.
+		{"nvidia", "Quadro RTX 8000", true},
+		{"nvidia", "quadrortx8000", true},
+		{"turing", "quadrortx8000", false},  // branding carries no generation
+		{"turing+", "quadrortx8000", false}, // fail-closed without evidence
+		{"apple", "quadrortx8000", false},
+		{"nvidia", "Future Accelerator Z9", false}, // no vendor evidence
+		{"nvidia", "amdinstinctmi300x", false},
+		// Class-axis exact matching has no substring fallback for
+		// uncatalogued parts.
+		{"rtx8000", "quadrortx8000", false},
 	}
 
 	for _, tt := range tests {
@@ -282,6 +296,19 @@ func TestMatchesGPUFullName(t *testing.T) {
 		{"ampere+", "Some Unknown GPU", false},
 		{"ampere", "Some Unknown GPU", false},
 		{"nvidia", "Some Unknown GPU", false},
+
+		// Uncatalogued positively branded NVIDIA (wj16121): the runner's
+		// DevicesByClass preflight sees these names; broad nvidia admits
+		// them, generation constraints stay fail-closed, and the
+		// pre-existing uncatalogued-name exact-model substring boundary is
+		// intact.
+		{"nvidia", "Quadro RTX 8000", true},
+		{"nvidia", "NVIDIA Quadro RTX 8000", true},
+		{"turing", "Quadro RTX 8000", false},
+		{"turing+", "Quadro RTX 8000", false},
+		{"rtx8000", "Quadro RTX 8000", true},
+		{"apple", "Quadro RTX 8000", false},
+		{"nvidia", "Future Accelerator Z9", false},
 	}
 
 	for _, tt := range tests {
@@ -464,6 +491,37 @@ func TestParseCUDADriverFloor(t *testing.T) {
 		}
 		if got != tt.want {
 			t.Errorf("ParseCUDADriverFloor(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
+// MatchesGPUFullName matches nvidia-smi device names. The runner's GPU
+// preflight (DevicesByClass) and inventory placement both use it, so a false
+// here fails a multi-GPU job on correctly delivered hardware.
+func TestMatchesGPUFullName_VariantsAndSuffixedParts(t *testing.T) {
+	cases := []struct {
+		class, full string
+		want        bool
+	}{
+		{"v100-sxm2", "Tesla V100-SXM2-32GB", true},
+		{"h100-pcie", "NVIDIA H100 PCIe", true},
+		{"v100-sxm2", "Tesla V100-PCIE-32GB", false},
+		{"v100-sxm2", "Tesla V100-SXM4-32GB", false},
+		{"h100-pcie", "NVIDIA H100 80GB HBM3", false},
+		{"h100-hbm3", "NVIDIA H100 80GB HBM3", true},
+		// Exact variant constraints fail closed when the device name provides
+		// no positive evidence for the requested variant.
+		{"v100-sxm2", "Tesla V100-32GB", false},
+		{"v100-sxm2", "NVIDIA A100-SXM4-40GB", false},
+		{"v100", "Tesla V100-SXM2-32GB", true},
+		{"v100", "Tesla V100-PCIE-32GB", true},
+		{"rtx5880", "NVIDIA RTX 5880 Ada Generation", true},
+		{"rtx5880", "NVIDIA RTX A6000", false},
+		{"h100-sxm", "NVIDIA H100 SXM2", false},
+	}
+	for _, tc := range cases {
+		if got := ParseGPUConstraint(tc.class).MatchesGPUFullName(tc.full); got != tc.want {
+			t.Errorf("%s vs %q = %v, want %v", tc.class, tc.full, got, tc.want)
 		}
 	}
 }

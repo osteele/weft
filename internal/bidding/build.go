@@ -45,6 +45,12 @@ const (
 	SurvivalTrainExcludedSetup           SurvivalTrainingClass = "excluded_setup"
 	SurvivalTrainExcludedInvalidRequest  SurvivalTrainingClass = "excluded_invalid_request"
 	SurvivalTrainExcludedMissingEvidence SurvivalTrainingClass = "excluded_missing_evidence"
+	// SurvivalTrainExcludedOfferRace is an offer that sold out before the
+	// create: no machine ran, so it says nothing about how long one survives.
+	SurvivalTrainExcludedOfferRace SurvivalTrainingClass = "excluded_offer_race"
+	// SurvivalTrainExcludedPolicyStop is an instance stopped by the user's own
+	// policy (spend cap), not by the machine or provider.
+	SurvivalTrainExcludedPolicyStop SurvivalTrainingClass = "excluded_policy_stop"
 )
 
 func (c SurvivalTrainingClass) Trainable() bool {
@@ -58,7 +64,15 @@ func (c SurvivalTrainingClass) Survived() bool {
 const impossibleRequestDiskGB = 2000
 
 // ClassifySurvivalTrainingOutcome maps a raw launch terminal reason/detail to
-// the structured training class used by the bidding survival model.
+// the structured training class used by the bidding survival model. The
+// reason-level decision derives from jobdb.ClassifyTermination (see
+// docs/design/failure-classification.md): rental attribution trains as a
+// provider failure, completions train as survived, and every other
+// attribution is excluded — the survival model trains only on rental
+// outcomes where a machine ran, plus completions. Detail-based exclusions
+// (credit signal, local staging, impossible disk, weft-bug flag) are
+// evaluated before the reason-level default so legacy evidence keeps its
+// more specific class.
 func ClassifySurvivalTrainingOutcome(reason, detail string, diskGB int) SurvivalTrainingClass {
 	reason = strings.TrimSpace(reason)
 	detailLower := strings.ToLower(detail)
@@ -70,21 +84,48 @@ func ClassifySurvivalTrainingOutcome(reason, detail string, diskGB int) Survival
 		return SurvivalTrainExcludedAccountCredit
 	}
 
-	switch reason {
-	case "":
-		return SurvivalTrainExcludedMissingEvidence
-	case jobdb.TerminationReasonCancelled:
-		return SurvivalTrainExcludedUserCancelled
-	case jobdb.TerminationReasonAccountCreditExhausted:
-		return SurvivalTrainExcludedAccountCredit
-	case jobdb.TerminationReasonWeftBug:
-		return SurvivalTrainExcludedWeftBug
-	case jobdb.TerminationReasonProviderTimeout:
-		return SurvivalTrainExcludedProviderAPI
-	case jobdb.TerminationReasonPhaseStall:
-		return SurvivalTrainExcludedSetup
-	case jobdb.TerminationReasonInvalidRequest:
+	attribution, _ := jobdb.ClassifyTermination(reason)
+	switch attribution {
+	case jobdb.FailureAttributionRental:
+		// A machine (or the provider's delivery of one) failed. One
+		// exception: provider_timeout is a provider-API transient, not
+		// evidence about the machine, so it is explicitly excluded from
+		// the survival model.
+		if reason == jobdb.TerminationReasonProviderTimeout {
+			return SurvivalTrainExcludedProviderAPI
+		}
+	case jobdb.FailureAttributionJob:
+		// job_failure trains as survived above (the machine stayed up); what
+		// reaches here is a job spec that could never run anywhere.
 		return SurvivalTrainExcludedInvalidRequest
+	case jobdb.FailureAttributionWeft:
+		// disk_full trains as survived above; what reaches here is a weft bug.
+		return SurvivalTrainExcludedWeftBug
+	case jobdb.FailureAttributionMarket:
+		// A sell-out never created a machine. A preemption ended a running
+		// interruptible rental, which is exactly what the survival model
+		// predicts, so it trains as a failure.
+		if reason == jobdb.TerminationReasonOfferUnavailable {
+			return SurvivalTrainExcludedOfferRace
+		}
+		return SurvivalTrainProviderFailure
+	case jobdb.FailureAttributionPolicy:
+		if reason == jobdb.TerminationReasonCancelled {
+			return SurvivalTrainExcludedUserCancelled
+		}
+		return SurvivalTrainExcludedPolicyStop
+	case jobdb.FailureAttributionProviderAccount:
+		return SurvivalTrainExcludedAccountCredit
+	default:
+		if reason == jobdb.TerminationReasonPhaseStall {
+			return SurvivalTrainExcludedSetup
+		}
+		if reason == "" {
+			return SurvivalTrainExcludedMissingEvidence
+		}
+		// An unexplained terminal state after a launch trains as a failure,
+		// as it always has: excluding it would hide machines that die
+		// without leaving evidence.
 	}
 
 	if strings.Contains(detailLower, "unknown flag: --min-cuda-version") {
@@ -302,9 +343,12 @@ func addOutcome(s *SurvivalStats, survived bool, weight float64) {
 	}
 }
 
-// isSurvived returns true if the termination reason indicates the instance
-// ran its workload (was not lost to provider or infrastructure failure).
-// "exited" and "disk_full" count as survived because the job actually ran.
+// isSurvived reports outcomes where the machine stayed up until the job
+// ended: "completed", "job_failure" and "disk_full" count as survived
+// because the job actually ran on a machine that did not fail.
 func isSurvived(reason string) bool {
-	return reason == "completed" || reason == "job_failure" || reason == "disk_full" || reason == "exited"
+	return reason == jobdb.TerminationReasonCompleted ||
+		reason == jobdb.TerminationReasonJobFailure ||
+		reason == jobdb.TerminationReasonDiskFull ||
+		reason == "exited"
 }

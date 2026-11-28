@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"path"
 	"sync"
@@ -17,7 +18,9 @@ func TestJobRequestPoller_TakeDrainsAcksAndEmpties(t *testing.T) {
 	var mu sync.Mutex
 	objects := map[string]string{}
 	acked := map[string]controlplane.GraceCommandAck{}
-	payload := controlplane.GraceJobsRequest{Jobs: []cloud.AgentJob{{ID: 42, RunID: 4242, Command: "echo hi"}}}
+	job := cloud.AgentJob{ID: 42, RunID: 4242, Command: "echo hi"}
+	job.Dir = attemptProjectDir(cloud.RentalAttemptsDir, job)
+	payload := controlplane.GraceJobsRequest{Jobs: []cloud.AgentJob{job}}
 	data, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatalf("Marshal payload: %v", err)
@@ -28,7 +31,7 @@ func TestJobRequestPoller_TakeDrainsAcksAndEmpties(t *testing.T) {
 	t.Cleanup(func() {
 		graceR2List, graceR2Get, graceR2Put, graceR2Delete = prevList, prevGet, prevPut, prevDelete
 	})
-	graceR2List = func(_ string, gotPrefix string) ([]string, error) {
+	graceR2List = func(_ context.Context, _ string, gotPrefix string) ([]string, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		var names []string
@@ -39,12 +42,12 @@ func TestJobRequestPoller_TakeDrainsAcksAndEmpties(t *testing.T) {
 		}
 		return names, nil
 	}
-	graceR2Get = func(_ string, key string) (string, error) {
+	graceR2Get = func(_ context.Context, _ string, key string) (string, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return objects[key], nil
 	}
-	graceR2Put = func(_ string, key, content string) error {
+	graceR2Put = func(_ context.Context, _ string, key, content string) error {
 		mu.Lock()
 		defer mu.Unlock()
 		var ack controlplane.GraceCommandAck
@@ -55,7 +58,7 @@ func TestJobRequestPoller_TakeDrainsAcksAndEmpties(t *testing.T) {
 		acked[key] = ack
 		return nil
 	}
-	graceR2Delete = func(_ string, key string) error {
+	graceR2Delete = func(_ context.Context, _ string, key string) error {
 		mu.Lock()
 		defer mu.Unlock()
 		delete(objects, key)

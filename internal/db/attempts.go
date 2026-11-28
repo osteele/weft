@@ -58,10 +58,14 @@ type dbExecer interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
+// Checkpoint-bound mains require a fresh explicit decision after any requeue.
+const requeueRequestedStatusExpr = `CASE
+	WHEN json_type(job_metadata, '$.checkpoint_requirement') = 'object' THEN 'draft'
+	ELSE 'queued' END`
+
 // closeAttemptsAndRequeue closes open attempts for a cloud job and sets
-// requested_status='queued' so the view derives "queued" without a hostless
-// attempt. Used by ResetLaunchJobs, RequeueByID, ResetJobToUnplaced, and
-// cleanupStaleAttempts.
+// queued intent, or draft intent for checkpoint-bound mains. Used by
+// ResetLaunchJobs, RequeueByID, ResetJobToUnplaced, and cleanupStaleAttempts.
 //
 // Preserves requested_status='canceled': a user cancel is a durable intent
 // to retract the job (see CancelSurvivesInstanceTermination in
@@ -88,19 +92,25 @@ func closeAttemptsAndRequeueWithOutcome(db dbExecer, jobID int64, now int64, clo
 	if cloudOutcome != "" {
 		resolution = fmt.Sprintf("job requeued (%s); move abandoned", cloudOutcome)
 	}
+	if err := enqueueHedgeJobCancellations(db, jobID, now); err != nil {
+		return fmt.Errorf("enqueue hedge sibling cancellation for job %d: %w", jobID, err)
+	}
 	if err := resolveOpenMoveIntentAbandonedTx(db, jobID, now, resolution); err != nil {
 		return err
 	}
-	// No from-status guard by design: this is the requeue primitive shared by
-	// ResetLaunchJobs, RequeueByID, ResetJobToUnplaced, and
-	// cleanupStaleAttempts — its contract is "cancel whatever is open, then
-	// requeue", so the end_time (open-attempt) constraint is the guard.
+	// Requeue closes every open attempt, including hidden move targets.
+	// A legacy zero end timestamp is unknown: terminal status still proves the
+	// attempt closed, and its historical facts must not be restamped.
 	if _, err := db.Exec(
 		`UPDATE job_attempts
 		    SET status = ?,
 		        end_time = COALESCE(NULLIF(end_time, 0), ?),
 		        cloud_outcome = COALESCE(cloud_outcome, NULLIF(?, ''))
-		  WHERE job_id = ? AND (end_time IS NULL OR end_time = 0)`,
+		  WHERE job_id = ? AND (
+		      end_time IS NULL OR (end_time = 0 AND status NOT IN (
+		          'completed', 'dead', 'failed', 'killed', 'canceled', 'skipped', 'draft'
+		      ))
+		  )`,
 		StatusCanceled, now, cloudOutcome, jobID); err != nil {
 		return err
 	}
@@ -124,8 +134,12 @@ func closeAttemptsAndRequeueWithOutcome(db dbExecer, jobID int64, now int64, clo
 		}
 	}
 	_, err := db.Exec(
-		`UPDATE jobs SET requested_status = ? WHERE id = ? AND COALESCE(requested_status, '') != ?`,
-		StatusQueued, jobID, StatusCanceled)
+		`UPDATE jobs
+		    SET requested_status = `+requeueRequestedStatusExpr+`
+		  WHERE id = ?
+		    AND COALESCE(requested_status, '') NOT IN (?, ?, ?)
+		    AND (cancel_requested_at IS NULL OR cancel_requested_at = 0)`,
+		jobID, StatusCanceled, StatusKilled, StatusDraft)
 	return err
 }
 
@@ -151,6 +165,9 @@ func cleanupStaleAttempts(db *sql.DB) error {
 		           ELSE cloud_outcome
 		       END
 		WHERE end_time IS NULL
+		  AND NOT EXISTS (
+			SELECT 1 FROM hedge_attempts ha WHERE ha.attempt_id = job_attempts.id
+		  )
 		  AND job_id NOT IN (
 			SELECT job_id FROM move_intents WHERE state = 'open'
 		  )
@@ -171,6 +188,7 @@ func cleanupStaleAttempts(db *sql.DB) error {
 		FROM job_attempts ja
 		JOIN launches ci ON ci.id = ja.launch_id
 		WHERE ja.end_time IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM hedge_attempts ha WHERE ha.attempt_id=ja.id)
 		  AND ci.status IN (?, ?)
 		  AND NOT EXISTS (
 			SELECT 1 FROM job_attempts ja2
@@ -327,7 +345,10 @@ FROM job_open_attempts joa
 LEFT JOIN job_attempts ja ON ja.id = joa.attempt_id
 LEFT JOIN move_intents mi ON mi.id = ja.move_intent_id AND mi.state = 'open'
 WHERE joa.job_id = ? AND mi.id IS NULL
-ORDER BY joa.attempt_id DESC
+ORDER BY EXISTS (
+	SELECT 1 FROM hedge_job_authority hja
+	WHERE hja.job_id = joa.job_id AND hja.selected_attempt_id = joa.attempt_id
+) DESC, joa.attempt_id DESC
 LIMIT 1)`
 
 // latestAttemptSubquery returns a SQL subquery for the physical latest attempt,
@@ -369,7 +390,29 @@ const (
 	AttemptAbandonedMoveDestinationInfraFailed  = "move_destination_infra_failed"
 	AttemptAbandonedDuplicateSuperseded         = "duplicate_superseded"
 	AttemptAbandonedDuplicateSameLaunchTerminal = "duplicate_same_launch_terminal"
+	// AttemptAbandonedReuseDestinationRejected marks an ordinary reuse claim
+	// whose destination agent positively rejected the jobs request before
+	// the attempt started.
+	AttemptAbandonedReuseDestinationRejected = "reuse_destination_rejected"
 )
+
+// DestinationRejectedAbandonReasons lists the abandonment reasons that record
+// positive evidence that a destination refused an assignment before it
+// started. Such attempts never ran and are neutral in runaway accounting.
+func DestinationRejectedAbandonReasons() []string {
+	return []string{AttemptAbandonedMoveDestinationRejected, AttemptAbandonedReuseDestinationRejected}
+}
+
+// IsDestinationRejectedAbandonment reports whether reason is one of
+// DestinationRejectedAbandonReasons.
+func IsDestinationRejectedAbandonment(reason string) bool {
+	for _, r := range DestinationRejectedAbandonReasons() {
+		if reason == r {
+			return true
+		}
+	}
+	return false
+}
 
 // closeOpenAttempts closes all open attempts for a job.
 func closeOpenAttempts(execer dbExecer, jobID int64, now int64) error {
@@ -417,6 +460,9 @@ func CreateAttempt(db *sql.DB, jobID int64, host string, cloudInstanceID *int64,
 
 func createAttemptTx(execer dbExecer, jobID int64, host string, cloudInstanceID *int64, status string) (int64, error) {
 	now := time.Now().Unix()
+	if err := enqueueHedgeJobCancellations(execer, jobID, now); err != nil {
+		return 0, fmt.Errorf("cancel superseded hedge attempts for job %d: %w", jobID, err)
+	}
 	if err := closeOpenAttempts(execer, jobID, now); err != nil {
 		return 0, err
 	}
@@ -442,6 +488,9 @@ func createAttemptTx(execer dbExecer, jobID int64, host string, cloudInstanceID 
 	if err != nil {
 		return 0, err
 	}
+	if _, err := execer.Exec(`DELETE FROM hedge_job_authority WHERE job_id = ?`, jobID); err != nil {
+		return 0, fmt.Errorf("supersede hedge authority for job %d: %w", jobID, err)
+	}
 	if err := carryForwardPersistentMetadata(execer, jobID, attemptID); err != nil {
 		return 0, fmt.Errorf("carry forward persistent metadata for job %d: %w", jobID, err)
 	}
@@ -451,6 +500,13 @@ func createAttemptTx(execer dbExecer, jobID int64, host string, cloudInstanceID 
 // CreateMoveTargetAttempt opens a destination attempt for an open MoveIntent
 // without closing the source attempt. The attempt is hidden from job_status
 // while the intent remains open; confirming the intent makes it authoritative.
+//
+// For an automatic-drain intent the destination must be the intent's pinned
+// inventory target host, queued, and created exactly once while the handoff is
+// target_pending; the attempt id is bound into the handoff ledger in the same
+// transaction. If DB-visible evidence shows the pinned source already started,
+// the source wins durably (intent obsoleted, handoff source_won) and the call
+// returns ErrAutomaticMoveSourceWon without admitting any destination.
 func CreateMoveTargetAttempt(database *sql.DB, intentID, jobID int64, host string, cloudInstanceID *int64, status string) (int64, error) {
 	if intentID <= 0 {
 		return 0, fmt.Errorf("invalid move intent id")
@@ -460,12 +516,25 @@ func CreateMoveTargetAttempt(database *sql.DB, intentID, jobID int64, host strin
 		return 0, err
 	}
 	defer tx.Rollback()
-	var state string
-	if err := tx.QueryRow(`SELECT state FROM move_intents WHERE id = ? AND job_id = ?`, intentID, jobID).Scan(&state); err != nil {
+	var state, policy string
+	if err := tx.QueryRow(`SELECT state, cutover_policy FROM move_intents WHERE id = ? AND job_id = ?`, intentID, jobID).Scan(&state, &policy); err != nil {
 		return 0, fmt.Errorf("find move intent: %w", err)
 	}
 	if MoveIntentState(state) != MoveIntentStateOpen {
 		return 0, fmt.Errorf("move intent %d is %s, want open", intentID, state)
+	}
+	automatic := MoveCutoverPolicy(policy) == MoveCutoverAutomaticDrain
+	if automatic {
+		sourceWon, err := checkAutomaticMoveTargetAdmissionTx(tx, intentID, host, cloudInstanceID, status)
+		if err != nil {
+			return 0, err
+		}
+		if sourceWon {
+			if err := tx.Commit(); err != nil {
+				return 0, err
+			}
+			return 0, fmt.Errorf("move intent %d: %w", intentID, ErrAutomaticMoveSourceWon)
+		}
 	}
 	// A move-target attempt binds the job to its destination without passing
 	// setJobLaunchIDOnce, so it carries the same pin backstop; see
@@ -476,10 +545,21 @@ func CreateMoveTargetAttempt(database *sql.DB, intentID, jobID int64, host strin
 		if err := assertMachineAffinitySatisfied(tx, jobID, *cloudInstanceID); err != nil {
 			return 0, err
 		}
-	} else if err := assertNoMachineAffinityForHost(tx, jobID, host); err != nil {
-		return 0, err
+		if err := assertDistinctGroupSatisfied(tx, jobID, *cloudInstanceID); err != nil {
+			return 0, err
+		}
+	} else {
+		if err := assertNoMachineAffinityForHost(tx, jobID, host); err != nil {
+			return 0, err
+		}
+		if err := assertNoDistinctGroupForHost(tx, jobID, host); err != nil {
+			return 0, err
+		}
 	}
 	now := time.Now().Unix()
+	if err := enqueueHedgeJobCancellations(tx, jobID, now); err != nil {
+		return 0, fmt.Errorf("cancel superseded hedge attempts for job %d during move: %w", jobID, err)
+	}
 	var endTime any
 	if IsTerminalStatus(status) {
 		endTime = now
@@ -502,6 +582,9 @@ func CreateMoveTargetAttempt(database *sql.DB, intentID, jobID int64, host strin
 	if err != nil {
 		return 0, err
 	}
+	if _, err := tx.Exec(`DELETE FROM hedge_job_authority WHERE job_id = ?`, jobID); err != nil {
+		return 0, fmt.Errorf("supersede hedge authority for job %d during move: %w", jobID, err)
+	}
 	if err := carryForwardPersistentMetadata(tx, jobID, attemptID); err != nil {
 		return 0, fmt.Errorf("carry forward persistent metadata for job %d: %w", jobID, err)
 	}
@@ -515,6 +598,21 @@ func CreateMoveTargetAttempt(database *sql.DB, intentID, jobID int64, host strin
 	); err != nil {
 		return 0, fmt.Errorf("record move target attempt: %w", err)
 	}
+	if automatic {
+		res, err := tx.Exec(`
+			UPDATE move_automatic_handoffs
+			   SET target_run_id = ?
+			 WHERE intent_id = ? AND phase = ? AND target_run_id IS NULL`,
+			attemptID, intentID, string(AutomaticMovePhaseTargetPending))
+		if err != nil {
+			return 0, fmt.Errorf("bind automatic move target attempt: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return 0, err
+		} else if n != 1 {
+			return 0, fmt.Errorf("move intent %d automatic handoff changed while binding target attempt", intentID)
+		}
+	}
 	if _, err := tx.Exec(`UPDATE jobs SET placement_reasons = NULL WHERE id = ?`, jobID); err != nil {
 		return 0, fmt.Errorf("clear placement reasons for move target: %w", err)
 	}
@@ -527,6 +625,12 @@ func CreateMoveTargetAttempt(database *sql.DB, intentID, jobID int64, host strin
 // ConfirmMoveTargetAccepted makes the target attempt authoritative after the
 // destination has accepted the job and abandons the source attempt so late
 // source updates cannot retake the logical job.
+//
+// Generic destination acceptance never cuts over an automatic-drain intent:
+// such a call is a safe hold that changes nothing and returns an error
+// wrapping ErrAutomaticMoveCutoverHeld. Automatic authority moves only through
+// ConfirmAutomaticMoveCutover, after positive source retirement and with a
+// current destination qualification.
 func ConfirmMoveTargetAccepted(database *sql.DB, intentID int64, resolution string) error {
 	if intentID <= 0 {
 		return fmt.Errorf("invalid move intent id")
@@ -541,20 +645,32 @@ func ConfirmMoveTargetAccepted(database *sql.DB, intentID int64, resolution stri
 	defer tx.Rollback()
 	var sourceAttempt sql.NullInt64
 	var targetAttempt sql.NullInt64
-	var state string
+	var state, policy string
 	if err := tx.QueryRow(
-		`SELECT source_attempt_id, target_attempt_id, state FROM move_intents WHERE id = ?`,
+		`SELECT source_attempt_id, target_attempt_id, state, cutover_policy FROM move_intents WHERE id = ?`,
 		intentID,
-	).Scan(&sourceAttempt, &targetAttempt, &state); err != nil {
+	).Scan(&sourceAttempt, &targetAttempt, &state, &policy); err != nil {
 		return fmt.Errorf("find move intent: %w", err)
 	}
 	if MoveIntentState(state) != MoveIntentStateOpen {
 		return nil
 	}
+	if MoveCutoverPolicy(policy) == MoveCutoverAutomaticDrain {
+		return fmt.Errorf("move intent %d: %w", intentID, ErrAutomaticMoveCutoverHeld)
+	}
 	if !targetAttempt.Valid {
 		return fmt.Errorf("move intent %d has no target attempt", intentID)
 	}
-	now := time.Now().Unix()
+	if err := confirmMoveTargetAcceptedTx(tx, intentID, sourceAttempt, resolution, time.Now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// confirmMoveTargetAcceptedTx is the shared cutover write: abandon the source
+// attempt by this intent, confirm the intent, and clear placement reasons. The
+// caller owns the transaction and every policy precondition.
+func confirmMoveTargetAcceptedTx(tx *sql.Tx, intentID int64, sourceAttempt sql.NullInt64, resolution string, now int64) error {
 	if sourceAttempt.Valid {
 		if _, err := tx.Exec(
 			`UPDATE job_attempts
@@ -585,7 +701,7 @@ func ConfirmMoveTargetAccepted(database *sql.DB, intentID int64, resolution stri
 	); err != nil {
 		return fmt.Errorf("clear placement reasons for accepted move target: %w", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 type placementDisplayAttempt struct {
@@ -694,7 +810,10 @@ func isNoStartCloudDetour(a placementDisplayAttempt) bool {
 
 // carryForwardPersistentMetadata copies persistent submission metadata to a
 // new attempt. Source execution evidence is deliberately cleared because it
-// belongs to the attempt that observed it.
+// belongs to the attempt that observed it, and the worker's runtime evidence
+// (JobMetadata.Runtime) is likewise never carried: a retry is a different
+// physical attempt whose worker host and clocks are unknown until its own
+// worker records them.
 //
 // Declared placement constraints are submission facts and must survive every
 // new attempt. A requirement that is absent from an attempt is not evaluated
@@ -747,7 +866,84 @@ func carryForwardPersistentMetadata(execer dbExecer, jobID, newAttemptID int64) 
 	}
 	meta.Agent = clonePersistentJobAgent(agent)
 
-	if meta.Dependencies == nil && meta.Source == nil && meta.Agent == nil {
+	// Publication custody follows the job across attempts. These decoded
+	// values are private to this transition, so ownership can transfer intact.
+	if previous != nil {
+		meta.Publication = previous.Publication
+	}
+	if meta.Publication == nil && submission != nil {
+		meta.Publication = submission.Publication
+	}
+
+	// Attributes are opaque client metadata recorded at submission; like the
+	// declared constraints above, an attribute absent from the new attempt is
+	// not surfaced anywhere, so they are carried forward unchanged.
+	attributes := (map[string]string)(nil)
+	if previous != nil {
+		attributes = previous.Attributes
+	}
+	if len(attributes) == 0 && submission != nil {
+		attributes = submission.Attributes
+	}
+	meta.Attributes = CloneJobAttributes(attributes)
+
+	// Attempt metadata is authoritative when present; the jobs column is only
+	// the submission fallback. In particular, a zero on the previous attempt
+	// must mask a stale positive submission limit.
+	if previous != nil {
+		meta.WallTimeSeconds = previous.WallTimeSeconds
+	} else if submission != nil {
+		meta.WallTimeSeconds = submission.WallTimeSeconds
+	}
+
+	// The input-replacement marker is a submission fact: a retry of a job
+	// whose --input list replaced the script's PEP 723 inputs must keep
+	// excluding the replaced declarations. The previous attempt wins so an
+	// explicit --clear-inputs edit stays cleared across later attempts.
+	if previous != nil {
+		meta.InputsReplacedByCLI = previous.InputsReplacedByCLI
+	} else if submission != nil {
+		meta.InputsReplacedByCLI = submission.InputsReplacedByCLI
+	}
+
+	if previous != nil {
+		meta.AllocationCheckpoint = previous.AllocationCheckpoint
+		meta.CheckpointRequirement = previous.CheckpointRequirement
+	}
+	if submission != nil {
+		if meta.AllocationCheckpoint == nil {
+			meta.AllocationCheckpoint = submission.AllocationCheckpoint
+		}
+		if meta.CheckpointRequirement == nil {
+			meta.CheckpointRequirement = submission.CheckpointRequirement
+		}
+	}
+
+	// Fresh-inference suppression is the same kind of submission fact: a
+	// retry of a --no-auto-inputs job must not resurrect the scanned refs the
+	// submission declined. The previous attempt wins so an explicit edit
+	// keeps its recorded intent across later attempts.
+	if previous != nil {
+		meta.AutoInputsSuppressed = previous.AutoInputsSuppressed
+	} else if submission != nil {
+		meta.AutoInputsSuppressed = submission.AutoInputsSuppressed
+	}
+
+	// The per-job duplicate-run-risk policy is a submission fact too. The
+	// drains that read it re-place a job onto a fresh attempt, so dropping it
+	// here would silently hand the job's next drain to the global setting.
+	if previous != nil {
+		meta.DuplicateRunRisk = previous.DuplicateRunRisk
+	}
+	if meta.DuplicateRunRisk == "" && submission != nil {
+		meta.DuplicateRunRisk = submission.DuplicateRunRisk
+	}
+
+	// Even an empty previous object must mask the submission fallback.
+	// meta.Runtime is deliberately left nil above: a new attempt's worker
+	// host and clocks are unknown until that attempt's own worker records
+	// them, so runtime evidence never survives a retry.
+	if previous == nil && meta.Dependencies == nil && meta.Source == nil && meta.Publication == nil && meta.Agent == nil && meta.Attributes == nil && meta.WallTimeSeconds == 0 && meta.AllocationCheckpoint == nil && meta.CheckpointRequirement == nil && !meta.InputsReplacedByCLI && !meta.AutoInputsSuppressed && meta.DuplicateRunRisk == "" {
 		return nil
 	}
 
@@ -936,9 +1132,11 @@ func NormalizeStalePendingPlacementNoLaunch(database *sql.DB) (int64, error) {
 // Uses latestAttemptSubquery (not just open attempts) because completion is
 // authoritative — it can override a previous "failed" status from a race
 // condition (e.g., job was marked dead locally but status file shows completion).
-// Guard is caller-side: RecordCompletionByIDWithTransition runs checkTransition
-// before this write; the authoritative-override edges (failed/dead/killed/
-// canceled -> completed) are in internal/status.
+// Guard is caller-side: RecordCompletionByIDWithTransition validates the
+// same physical attempt before this write. Authoritative-override edges
+// (failed/dead/killed/canceled -> completed) are in internal/status.
+// Hedged completions require an explicit attempt ID; these job-only writes
+// cannot distinguish a winning command from a sibling.
 func UpdateAttemptCompletion(execer dbExecer, jobID int64, exitCode int, endTime int64) error {
 	// Stamp cloud_outcome in the same UPDATE for cloud rows
 	// (launch_id NOT NULL). Mirrors the derivation the
@@ -960,7 +1158,8 @@ func UpdateAttemptCompletion(execer dbExecer, jobID int64, exitCode int, endTime
 		        WHEN cloud_outcome IS NULL THEN ?
 		        ELSE cloud_outcome
 		    END
-		WHERE id = `+latestAttemptSubquery,
+		WHERE id = `+latestAttemptSubquery+`
+		  AND NOT EXISTS (SELECT 1 FROM hedge_attempts ha WHERE ha.attempt_id = job_attempts.id)`,
 		StatusCompleted, exitCode, endTime, StatusCompleted, cloudOutcome, jobID,
 	)
 	return err
@@ -986,6 +1185,7 @@ func UpdateAttemptCompletionIfNonTerminal(execer dbExecer, jobID int64, exitCode
 		        ELSE cloud_outcome
 		    END
 		WHERE id = `+latestAttemptSubquery+`
+		  AND NOT EXISTS (SELECT 1 FROM hedge_attempts ha WHERE ha.attempt_id = job_attempts.id)
 		  AND status NOT IN (?, ?, ?, ?, ?, ?)`,
 		StatusCompleted, exitCode, endTime, StatusCompleted, cloudOutcome, jobID,
 		StatusCompleted, StatusDead, StatusFailed, StatusKilled, StatusCanceled, StatusDraft,
@@ -1020,17 +1220,51 @@ func UpdateAttemptDead(execer dbExecer, jobID int64) error {
 	return err
 }
 
+// HeldDraftRequiresFreshAttempt distinguishes a held physical outcome from an
+// undispatched draft. A held outcome can run again only in a fresh attempt.
+// It reads the authoritative attempt: an abandoned move target newer than a
+// finished source does not own the job's outcome.
+func HeldDraftRequiresFreshAttempt(database *sql.DB, jobID int64) (bool, error) {
+	var held bool
+	err := database.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM job_attempts
+		WHERE id = `+latestAuthoritativeAttemptSubquery+` AND `+heldDraftExecutionHistory+`)`,
+		jobID).Scan(&held)
+	return held, err
+}
+
 // SetAttemptPendingStatus sets pending_status on the latest attempt (open or closed).
-// Pending status can be set on a terminal attempt (e.g., retry intent on a failed job).
+// Terminal retry intent is supported, but queueing is refused while the
+// authoritative attempt holds a recorded outcome: that requires an explicit
+// retry that creates a fresh attempt.
 func SetAttemptPendingStatus(db *sql.DB, jobID int64, status string) error {
 	return RetryOnDatabaseLocked(context.Background(), "set attempt pending status", func() error {
 		now := time.Now().Unix()
-		_, err := db.Exec(`
+		res, err := db.Exec(`
 			UPDATE job_attempts SET pending_status = ?, pending_at = ?
-			WHERE id = `+latestAttemptSubquery,
-			status, now, jobID,
+			WHERE id = `+latestAttemptSubquery+`
+			  AND NOT (? = ? AND EXISTS (
+			      SELECT 1 FROM job_attempts
+			      WHERE id = `+latestAuthoritativeAttemptSubquery+` AND `+heldDraftExecutionHistory+`))`,
+			status, now, jobID, status, StatusQueued, jobID,
 		)
-		return err
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 && status == StatusQueued {
+			needsRetry, err := HeldDraftRequiresFreshAttempt(db, jobID)
+			if err != nil {
+				return err
+			}
+			if needsRetry {
+				return fmt.Errorf("job %d has no eligible attempt to queue; use weft retry to create a fresh attempt", jobID)
+			}
+		}
+		return nil
 	})
 }
 
@@ -1134,7 +1368,7 @@ func UpdateAttemptStatusAndLastSynced(execer dbExecer, jobID int64, status strin
 // latest attempt carries a recorded outcome (ErrAttemptAlreadyTerminal). A
 // requeue closes the finished attempt and opens a fresh one instead; see
 // RequeueByIDTx.
-func ClearAttemptPendingAndUpdateStatus(db *sql.DB, jobID int64, status string) error {
+func ClearAttemptPendingAndUpdateStatus(db dbExecer, jobID int64, status string) error {
 	// latestAttemptSubquery rather than the open-attempt form: the reset
 	// reaches a draft or pending attempt that is closed but carries no
 	// outcome. An attempt with an outcome never arrives here.
@@ -1193,19 +1427,36 @@ type JobAttempt struct {
 
 // ListAttempts returns non-abandoned attempts for a job, newest first.
 func ListAttempts(database *sql.DB, jobID int64) ([]JobAttempt, error) {
-	rows, err := database.Query(`
-		SELECT id, job_id, attempt_number, host, launch_id, status,
-		       queued_at, start_time, end_time, exit_code,
-		       COALESCE(error_message, ''), COALESCE(failure_reason, ''),
-		       COALESCE(cloud_outcome, ''), COALESCE(backend, ''), job_metadata
-		FROM job_attempts
-		WHERE job_id = ? AND abandoned_at IS NULL
-		ORDER BY attempt_number DESC`, jobID)
+	rows, err := database.Query(listAttemptsQuery, jobID)
 	if err != nil {
 		return nil, fmt.Errorf("list attempts for job %d: %w", jobID, err)
 	}
 	defer rows.Close()
+	return scanJobAttempts(rows)
+}
 
+// listAttemptsTx is ListAttempts inside a caller-owned transaction, so a
+// caller that must decide against one consistent snapshot (the same-ID
+// donor-source retry) reads the attempts it will compare-and-set against.
+func listAttemptsTx(tx *sql.Tx, jobID int64) ([]JobAttempt, error) {
+	rows, err := tx.Query(listAttemptsQuery, jobID)
+	if err != nil {
+		return nil, fmt.Errorf("list attempts for job %d: %w", jobID, err)
+	}
+	defer rows.Close()
+	return scanJobAttempts(rows)
+}
+
+const listAttemptsQuery = `
+	SELECT id, job_id, attempt_number, host, launch_id, status,
+	       queued_at, start_time, end_time, exit_code,
+	       COALESCE(error_message, ''), COALESCE(failure_reason, ''),
+	       COALESCE(cloud_outcome, ''), COALESCE(backend, ''), job_metadata
+	FROM job_attempts
+	WHERE job_id = ? AND abandoned_at IS NULL
+	ORDER BY attempt_number DESC`
+
+func scanJobAttempts(rows *sql.Rows) ([]JobAttempt, error) {
 	var out []JobAttempt
 	for rows.Next() {
 		var a JobAttempt

@@ -8,6 +8,8 @@ Weft runs GPU research jobs across lab workstations, shared servers, borrowed
 machines, and temporary Vast.ai or RunPod rentals. It records each job in a
 local ledger, chooses a compatible host, transfers source and declared inputs,
 and dispatches the work through a remote Go agent.
+The [research workflow overview](https://osteele.com/topics/research-workflow/)
+places tools such as Weft in the execution stage of a research project.
 
 Operators can use the TUI, watch views, browser dashboard, or CLI. The CLI also
 supports scripts and coding agents with bounded waits, JSON and JSONL output,
@@ -39,22 +41,31 @@ temporary Vast.ai or RunPod instance. Each execution host runs a persistent
 Weft **agent** that owns its queue and job processes.
 
 At submission, Weft records an immutable **source closure**: the working tree
-and any local path dependencies needed by the job. **R2** is the object store
-used for rental data exchange and for inventory hosts that can reach R2 but
-cannot accept inbound SSH; it is optional when every inventory host uses direct
-SSH. **Autopilot** is the local daemon component that places unassigned jobs and
+and any local path dependencies needed by the job. **R2** stores these source
+snapshots and exchanges rental and inventory data. Normal control-machine
+submissions require R2 even when their execution hosts use direct SSH.
+**Autopilot** is the local daemon component that places unassigned jobs and
 manages rental launches. See
 [Architecture](docs/design/architecture.md) and
 [Network Resilience](docs/guides/network-resilience.md) for the detailed paths.
+
+An inventory host can be **cordoned**, by an operator, by a recurring schedule,
+or automatically when its filesystem wedges or its runner stops reporting. A
+cordon stops new placement and drains the host's own queue runner; it never
+interrupts running work. A job submitted with a host-pool intent is **pool-bound**:
+it moves only among its pool's hosts, and Weft relocates it off a cordoned host
+automatically, without ever stopping a job that has started. See
+[Placement](docs/guides/placement.md) for cordons, pool-bound jobs and automatic
+relocation.
 
 ## Job Lifecycle
 
 | Stage | What Weft handles |
 | --- | --- |
-| Submit | Records a durable job ID before network activity. Accepts CLI flags, PEP 723 script metadata, dependencies, and YAML plans. |
+| Submit | Records a recovery submission token, pins source through R2, then allocates a durable job ID upon admission. Accepts CLI flags, PEP 723 script metadata, dependencies, and YAML plans. |
 | Place | Scores inventory hosts, active rentals, and new offers. Placement includes compatibility, queue delay, data locality, transfer time, runtime, cost, and rental survival history. |
 | Stage | Moves the working tree and declared data to the selected filesystem. Inputs can include local files, Hugging Face repositories, named assets, and prior job outputs. |
-| Run | Uses persistent queues and Go agents. Jobs, dependency checks, and telemetry continue after the laptop sleeps or SSH disconnects. Cloud agents also continue R2 uploads; on-prem outputs sync after the control machine reconnects. |
+| Run | Uses persistent queues and Go agents. Jobs, dependency checks, and telemetry continue after the laptop sleeps or SSH disconnects. Rental agents and R2-enabled inventory runners continue publishing outputs; direct-SSH hosts retain outputs for synchronization after reconnection. |
 | Observe | Reports progress, logs, telemetry, placement reasons, launch phases, costs, and failures through terminal, machine-readable, notification, and web surfaces. |
 | Recover | Defers operations while hosts are offline and replaces failed rentals. Handles Vast.ai pause/resume bidding, restores streamed outputs on relaunch, and limits runaway retries. |
 | Reuse | Tracks conventional and declared outputs by job and attempt. Preserves source snapshots, attempt history, and producer-to-consumer edges. |
@@ -70,6 +81,11 @@ process-tree use and combines live RAM use with declared or predicted per-job
 reservations, preventing concurrent model-load commitments from exceeding its
 host target. See
 [Host-local RAM admission](docs/architecture/ram-admission.md).
+
+On macOS, `weft queue update HOST` installs a per-user LaunchAgent for the
+runner. Boot-time startup requires the runner account to log in automatically.
+Linux hosts and macOS hosts without a GUI login use the tmux fallback. See
+[Agent Deployment](docs/development/agent-deployment.md).
 
 ## Interfaces
 
@@ -126,6 +142,28 @@ $ weft version
 weft dev
 ```
 
+`weft version --json` emits a versioned `weft.version.v1` document for tools:
+the source revision, whether it was build-stamped, the database schema target
+and the queue protocol version. Agent versions are per target; read them from
+`weft host agent-status --json`.
+
+Configure a Cloudflare R2 bucket with read/write credentials before submitting
+jobs. Store the access key ID and secret access key with `weft secret set NAME`,
+piping each value on standard input under the names shown below. Add this to
+`~/.config/weft/config.toml`:
+
+```toml
+[r2]
+bucket = "my-weft-bucket"
+account_id = "YOUR_CLOUDFLARE_ACCOUNT_ID"
+access_key_id = "secret:r2-access-key-id"
+secret_access_key = "secret:r2-secret-access-key"
+```
+
+See [storage credential configuration](docs/guides/instances.md#configuration)
+for details. Cloud-provider credentials are separate from this source-store
+requirement.
+
 Set up each on-prem host before submitting work. In this guide, `atlas` is an
 example SSH target; replace it with a hostname or alias from `~/.ssh/config`.
 Confirm that key-based SSH works first:
@@ -145,8 +183,9 @@ $ weft host setup atlas
 Setup complete. Host atlas is ready.
 ```
 
-Cloud workflows need the provider CLI and credentials for the provider you use.
-See [Cloud GPU Instances](docs/guides/instances.md) for setup.
+Vast.ai workflows need its CLI and credentials. RunPod uses API credentials
+without a separate provider CLI. See [Cloud GPU Instances](docs/guides/instances.md)
+for setup.
 
 Submit a dependency-free smoke job to that host. Weft prints a durable job ID;
 use that ID in later commands:
@@ -165,6 +204,11 @@ Exit:     0
 $ weft log wj123
 hello from weft
 ```
+
+If submission is interrupted before a job ID appears, use the printed recovery
+token with `weft job lookup --submit-token TOKEN`. A token identifies submission
+recovery; it is not a job ID and does not mean source pinning or admission
+succeeded.
 
 Replace `wj123` with the ID printed by your submission. For longer jobs, use the
 live log, job list, or TUI:
@@ -302,10 +346,26 @@ use its own filesystem:
   `--produces` and other explicit declarations give outputs a stable per-job,
   per-attempt identity.
 - Rental agents stream outputs to R2 during execution and drain remaining
-  uploads before teardown. On-prem hosts can keep per-run snapshots and sync
-  them into the control machine's artifact cache.
-- `--needs PATH:JOB_ID` connects a downstream job to an exact producer. Weft
-  can keep related jobs on one live rental or stage the recorded artifact before
+  uploads before teardown. Cloud synchronization records remote locators and
+  sizes first. New terminal-job files of at most 100 MiB may be cached within
+  the configured budget. Larger or size-unknown bodies are fetched only when
+  requested through `artifact get`, `cat`, or `get --all`.
+- The numbered client job-output cache is disposable and has a default 10 GiB
+  retention target. Eviction preserves lineage and remote locators without
+  probing R2 or hashing bodies. Producer snapshots are separate. A cached copy
+  is not a durability guarantee for unpublished outputs. Configure `artifact_cache_max_bytes` and
+  `artifact_cache_max_entry_bytes` under `[data]` in the user config; zero
+  disables automatic eviction or new cache admission, respectively.
+  `weft artifact cache status` shows the output-cache scope, and
+  `weft artifact cache prune` previews removals; pass `--apply` to execute them.
+  Payload and system telemetry stores are separate and outside this budget.
+- On-prem hosts can retain per-run snapshots. Synchronization registers their
+  exact locators; explicit retrieval copies their bodies to the requested
+  destination.
+- `--needs PATH:VERSION` connects a downstream job to a published artifact
+  version. The version defaults to the producer's job ID; an explicit
+  `--produces PATH:VERSION` can republish it from another job. Weft can keep
+  related jobs on one live rental or stage the selected publication before
   the consumer starts.
 
 Artifacts can be listed, streamed, downloaded, or fed into another job. Direct
@@ -386,8 +446,9 @@ Interactive TUI timestamps stay local. See
 [Timestamp display](docs/reference/commands.md#timestamp-display) for CLI
 timezone and machine-readable output conventions.
 
-Use `.weft.toml` for project-level source excludes, output directories, cloud
-image overrides, and runtime disk requirements. Use the provider guides for
+Use `.weft.toml` for project-level source excludes, output directories, and cloud
+image overrides. Set extra runtime disk headroom with `weft run --runtime-disk N`
+or the PEP 723 `[tool.weft]` `runtime-disk` key. Use the provider guides for
 Vast.ai, RunPod, R2, registry credentials, retry limits, and cloud SSH setup.
 
 ## Documentation
@@ -395,6 +456,8 @@ Vast.ai, RunPod, R2, registry credentials, retry limits, and cloud SSH setup.
 Start with [docs/README.md](docs/README.md) for the documentation map.
 
 - [Workflow Guide](docs/guides/workflow-guide.md) for common usage patterns.
+- [Placement](docs/guides/placement.md) for constraints, cordons, pool-bound
+  jobs, and automatic relocation.
 - [Cloud GPU Instances](docs/guides/instances.md) for Vast.ai and RunPod setup.
 - [Autopilot](docs/guides/autopilot.md) and
   [Campaigns](docs/guides/campaigns.md) for cloud launch automation.

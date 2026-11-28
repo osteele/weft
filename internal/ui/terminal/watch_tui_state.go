@@ -392,19 +392,19 @@ func (m watchModel) computeProjectLines() ([]string, []projectLineMeta) {
 		if len(group.Running) > 0 {
 			addLine("  Running", projectLineMeta{})
 			for _, job := range group.Running {
-				addLine("    "+formatProjectWatchRow(job, "running", now), projectLineMeta{job: job, bucket: "running"})
+				addLine("    "+formatProjectWatchRow(m.ctx, job, "running", now), projectLineMeta{job: job, bucket: "running"})
 			}
 		}
 		if len(group.Queued) > 0 {
 			addLine("  Queued", projectLineMeta{})
 			for _, job := range group.Queued {
-				addLine("    "+formatProjectWatchRow(job, "queued", now), projectLineMeta{job: job, bucket: "queued"})
+				addLine("    "+formatProjectWatchRow(m.ctx, job, "queued", now), projectLineMeta{job: job, bucket: "queued"})
 			}
 		}
 		if len(group.Unplaced) > 0 {
 			addLine("  Unplaced", projectLineMeta{})
 			for _, job := range group.Unplaced {
-				row := formatProjectWatchRow(job, "queued", now) + "  " + formatWatchGPUConstraint(job)
+				row := formatProjectWatchRow(m.ctx, job, "queued", now) + "  " + formatWatchGPUConstraint(job)
 				addLine("    "+row, projectLineMeta{job: job, bucket: "unplaced"})
 			}
 		}
@@ -417,7 +417,7 @@ func (m watchModel) computeProjectLines() ([]string, []projectLineMeta) {
 		if len(group.Recent) > 0 {
 			addLine("  Recent", projectLineMeta{})
 			for _, job := range group.Recent {
-				addLine("    "+formatProjectWatchRow(job, "recent", now), projectLineMeta{job: job, bucket: "recent"})
+				addLine("    "+formatProjectWatchRow(m.ctx, job, "recent", now), projectLineMeta{job: job, bucket: "recent"})
 			}
 		}
 	}

@@ -180,8 +180,8 @@ func TestMonteCarlo_FallbackWhenNoPredictions(t *testing.T) {
 	db := setupTestDB(t)
 
 	// No predictor — should use deterministic scoring, same as scoreTestHosts
-	scoresWithPredictor := scoreTestHostsWithPredictor(db, Constraints{Command: "test"}, nil, nil)
-	scoresWithout := scoreTestHosts(db, Constraints{})
+	scoresWithPredictor := scoreTestHostsWithPredictor(t, db, Constraints{Command: "test"}, nil, nil)
+	scoresWithout := scoreTestHosts(t, db, Constraints{})
 
 	for i := range scoresWithPredictor {
 		if scoresWithPredictor[i].Total != scoresWithout[i].Total {
@@ -216,7 +216,7 @@ func TestMonteCarlo_IntegrationThroughScoreHostsWithPredictor(t *testing.T) {
 		"host-gamma": {QueueDepth: 0},
 	}
 
-	scores := scoreTestHostsWithPredictor(db, Constraints{Command: "test"}, metrics, predict)
+	scores := scoreTestHostsWithPredictor(t, db, Constraints{Command: "test"}, metrics, predict)
 
 	// host-alpha (600s, no queue) should beat host-beta (1200s, 3 queued)
 	hostAlpha := findScore(scores, "host-alpha")

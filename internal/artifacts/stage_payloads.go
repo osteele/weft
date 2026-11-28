@@ -20,7 +20,17 @@ func StagePayloads(jobID int64, payloads []dataplane.JobPayload, fetch PayloadFe
 	if len(payloads) == 0 {
 		return "", nil
 	}
-	dir := expandTildeWithEnv(PayloadStagingDir(jobID), nil)
+	return StagePayloadsInDir(expandTildeWithEnv(PayloadStagingDir(jobID), nil), payloads, fetch)
+}
+
+// StagePayloadsInDir materializes and verifies payloads in dir, an
+// owner-private directory the caller owns. Rental attempts pass a directory
+// inside their exact-attempt tree, so one physical attempt never observes
+// files another attempt of the same job left in its payload directory.
+func StagePayloadsInDir(dir string, payloads []dataplane.JobPayload, fetch PayloadFetcher) (string, error) {
+	if len(payloads) == 0 {
+		return "", nil
+	}
 	if dir == "" {
 		return "", fmt.Errorf("resolve payload staging directory")
 	}

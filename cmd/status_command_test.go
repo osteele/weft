@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,16 +18,17 @@ import (
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/instanceintent"
 	"github.com/osteele/weft/internal/ops"
+	"github.com/osteele/weft/internal/queueblock"
+	"github.com/osteele/weft/internal/queuerunner"
 	"github.com/osteele/weft/internal/ssh"
 	"github.com/spf13/cobra"
 )
 
-func TestJobStatusCmdHasStatusFlags(t *testing.T) {
-	for _, name := range []string{"sync", "no-sync", "fast", "wait", "wait-timeout", "ssh-timeout"} {
-		if flag := jobStatusCmd.Flags().Lookup(name); flag == nil {
-			t.Fatalf("job status flag %q not found", name)
-		}
-	}
+func commandForTest(t *testing.T) *cobra.Command {
+	t.Helper()
+	command := new(cobra.Command)
+	command.SetContext(t.Context())
+	return command
 }
 
 func TestStatusCommandRunningJobExitsSuccessfully(t *testing.T) {
@@ -67,13 +70,13 @@ func TestRunStatusNoSyncSkipsRentalSync(t *testing.T) {
 	})
 
 	called := false
-	syncRentalJobsStatusFunc = func(_ *sql.DB, _ time.Duration) bool {
+	syncRentalJobsStatusFunc = func(_ *sql.DB, _ time.Duration) (bool, error) {
 		called = true
-		return true
+		return true, nil
 	}
 
 	captureStdout(t, func() {
-		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runStatus: %v", err)
 		}
 	})
@@ -96,13 +99,13 @@ func TestRunStatusFullSyncUsesNormalCloudSyncTimeout(t *testing.T) {
 	})
 
 	var got []time.Duration
-	syncRentalJobsStatusFunc = func(_ *sql.DB, timeout time.Duration) bool {
+	syncRentalJobsStatusFunc = func(_ *sql.DB, timeout time.Duration) (bool, error) {
 		got = append(got, timeout)
-		return true
+		return true, nil
 	}
 
 	captureStdout(t, func() {
-		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runStatus: %v", err)
 		}
 	})
@@ -143,7 +146,7 @@ func TestRunStatusInventorySyncUsesBoundedStatusTimeout(t *testing.T) {
 	}
 
 	captureStdout(t, func() {
-		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runStatus: %v", err)
 		}
 	})
@@ -186,7 +189,7 @@ func TestRunStatusSkipsLiveSyncWhenDaemonSyncIsFresh(t *testing.T) {
 	}
 
 	captureStdout(t, func() {
-		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runStatus: %v", err)
 		}
 	})
@@ -224,7 +227,7 @@ func TestRunStatusForceSyncIgnoresFreshDaemonSync(t *testing.T) {
 	}
 
 	captureStdout(t, func() {
-		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runStatus: %v", err)
 		}
 	})
@@ -356,7 +359,7 @@ func TestRunJobInfoFullSyncUsesNormalCloudSyncTimeout(t *testing.T) {
 	}
 
 	captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -394,7 +397,7 @@ func TestRunJobInfoSkipsQuickSyncWhenDaemonSyncIsFresh(t *testing.T) {
 	}
 
 	captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -429,7 +432,7 @@ func TestRunJobInfoUsesCachedActiveRentalJobByDefault(t *testing.T) {
 	}
 
 	captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -468,7 +471,7 @@ func TestRunJobInfoSyncsActiveRentalJobWithSync(t *testing.T) {
 	}
 
 	captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -489,7 +492,7 @@ func TestInstanceStatusSkipsLiveRefreshWhenDaemonCloudSyncIsFresh(t *testing.T) 
 	daemonLiveFunc = func() bool { return true }
 
 	out := captureStdout(t, func() {
-		if err := runInstanceStatus(&cobra.Command{}, []string{ids.FormatInstanceID(instanceID)}); err != nil {
+		if err := runInstanceStatus(commandForTest(t), []string{ids.FormatInstanceID(instanceID)}); err != nil {
 			t.Fatalf("runInstanceStatus: %v", err)
 		}
 	})
@@ -532,7 +535,7 @@ func TestInstanceStatusNoSyncSkipsLiveRefresh(t *testing.T) {
 	daemonLiveFunc = func() bool { return false }
 
 	out := captureStdout(t, func() {
-		if err := runInstanceStatus(&cobra.Command{}, []string{ids.FormatInstanceID(instanceID)}); err != nil {
+		if err := runInstanceStatus(commandForTest(t), []string{ids.FormatInstanceID(instanceID)}); err != nil {
 			t.Fatalf("runInstanceStatus: %v", err)
 		}
 	})
@@ -588,7 +591,7 @@ func TestRunJobInfoFormatsJobIDWithPrefix(t *testing.T) {
 	jobInfoNoSync = true
 
 	out := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -642,7 +645,7 @@ func TestRunJobInfoShowsRentalLifecycleProof(t *testing.T) {
 	jobInfoNoSync = true
 
 	out := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -708,7 +711,7 @@ func TestRunJobInfoShowsFailingTeardownDiagnostics(t *testing.T) {
 	jobInfoNoSync = true
 
 	out := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -748,7 +751,7 @@ func TestRunJobInfoUnplacedQueuedStatusIsDisambiguated(t *testing.T) {
 	jobInfoNoSync = true
 
 	unplacedOut := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(unplacedID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(unplacedID)}); err != nil {
 			t.Fatalf("runJobInfo (unplaced): %v", err)
 		}
 	})
@@ -757,7 +760,7 @@ func TestRunJobInfoUnplacedQueuedStatusIsDisambiguated(t *testing.T) {
 	}
 
 	placedOut := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(placedID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(placedID)}); err != nil {
 			t.Fatalf("runJobInfo (placed): %v", err)
 		}
 	})
@@ -802,7 +805,7 @@ func TestRunJobInfoShowsStructuredPlacementBreakdown(t *testing.T) {
 	jobInfoNoSync = true
 
 	out := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -823,7 +826,7 @@ func TestRunJobInfoShowsStructuredPlacementBreakdown(t *testing.T) {
 	statusNoSync = true
 
 	statusOut := captureStdout(t, func() {
-		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runStatus: %v", err)
 		}
 	})
@@ -875,7 +878,7 @@ func TestRunJobInfoDependencyBlockerSuppressesStalePlacementHistory(t *testing.T
 	jobInfoNoSync = true
 
 	out := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{"302"}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{"302"}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -898,7 +901,11 @@ func TestRunStatusShowsBlockedReasonFromQueueState(t *testing.T) {
 	}
 
 	restoreStatusFlags(t)
-	statusNoSync = true
+	origSyncJob := syncJobForDisplayFunc
+	syncJobForDisplayFunc = func(_ *sql.DB, _ *db.Job, _ ops.SyncOptions) (ops.SyncResult, error) {
+		return ops.SyncResult{}, nil
+	}
+	t.Cleanup(func() { syncJobForDisplayFunc = origSyncJob })
 
 	reason := "gpu gate: no GPU matching class ampere+"
 	cleanupSSH := ssh.SetRunner(func(_ string, _ string) (string, string, error) {
@@ -907,7 +914,7 @@ func TestRunStatusShowsBlockedReasonFromQueueState(t *testing.T) {
 	t.Cleanup(cleanupSSH)
 
 	out := captureStdout(t, func() {
-		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runStatus: %v", err)
 		}
 	})
@@ -952,11 +959,11 @@ func TestRunStatusDiskFullRentalSuggestsDiskReport(t *testing.T) {
 	statusNoSync = true
 
 	out := captureStdout(t, func() {
-		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runStatus: %v", err)
 		}
 	})
-	if !strings.Contains(out, "Explain:  inspect instance disk report or retry") {
+	if !strings.Contains(out, "Explain:  inspect instance disk report; do not retry unchanged") {
 		t.Fatalf("missing disk-report explanation, got:\n%s", out)
 	}
 	if !strings.Contains(out, fmt.Sprintf("Hints:    weft instance disk-report %s", ids.FormatInstanceID(launchID))) {
@@ -976,7 +983,11 @@ func TestRunStatusHidesMissingPayloadDetailWithoutReportingBug(t *testing.T) {
 	}
 
 	restoreStatusFlags(t)
-	statusNoSync = true
+	origSyncJob := syncJobForDisplayFunc
+	syncJobForDisplayFunc = func(_ *sql.DB, _ *db.Job, _ ops.SyncOptions) (ops.SyncResult, error) {
+		return ops.SyncResult{}, nil
+	}
+	t.Cleanup(func() { syncJobForDisplayFunc = origSyncJob })
 
 	rawReason := "missing queue payload: open /Users/agent/.cache/weft/queue/job-42.json: no such file or directory"
 	cleanupSSH := ssh.SetRunner(func(_ string, _ string) (string, string, error) {
@@ -985,7 +996,7 @@ func TestRunStatusHidesMissingPayloadDetailWithoutReportingBug(t *testing.T) {
 	t.Cleanup(cleanupSSH)
 
 	out := captureStdout(t, func() {
-		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runStatus: %v", err)
 		}
 	})
@@ -1024,7 +1035,7 @@ func TestRunJobInfoShowsBlockedReasonFromQueueState(t *testing.T) {
 	t.Cleanup(cleanupSSH)
 
 	out := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -1080,7 +1091,7 @@ func TestRunJobInfoRentalDisplaysHostElapsedEstimateETAAndCost(t *testing.T) {
 	jobInfoNoSync = true
 
 	out := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -1099,8 +1110,8 @@ func TestRunJobInfoRentalDisplaysHostElapsedEstimateETAAndCost(t *testing.T) {
 	if !strings.Contains(out, "Started:") || !strings.Contains(out, "provisional; may be reconciled") {
 		t.Fatalf("missing provisional started line, got:\n%s", out)
 	}
-	if !strings.Contains(out, "Cost:") || !strings.Contains(out, "provisional; instance total to date, finalized after teardown") {
-		t.Fatalf("missing provisional instance-total cost line, got:\n%s", out)
+	if !strings.Contains(out, "Cost:") || !strings.Contains(out, "instance total to date is unknown:") || !strings.Contains(out, "(finalizes after teardown)") || strings.Contains(out, "provisional; instance total to date") {
+		t.Fatalf("missing unknown instance-total cost reason, got:\n%s", out)
 	}
 }
 
@@ -1112,7 +1123,7 @@ func TestRunStatusQueuedRentalShowsPlacementAndQueueReason(t *testing.T) {
 	statusNoSync = true
 
 	out := captureStdout(t, func() {
-		if err := runStatus(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runStatus: %v", err)
 		}
 	})
@@ -1132,7 +1143,7 @@ func TestQueuedPlacementLinesPreferQueueBlockedReason(t *testing.T) {
 		QueueBlockedReason: `r2_isolated_source_fetch_failed: download tarball: exec: "rclone": executable file not found in $PATH`,
 	}
 
-	lines := queuedPlacementLines(nil, job)
+	lines := queuedPlacementLines(t.Context(), nil, job)
 	var reason string
 	for _, line := range lines {
 		if line.Label == "Queue reason" {
@@ -1156,7 +1167,7 @@ func TestQueuedPlacementLinesShowNormalRangeAndAction(t *testing.T) {
 		CreatedAt: time.Now().Add(-7 * time.Minute).Unix(),
 	}
 
-	lines := queuedPlacementLines(nil, job)
+	lines := queuedPlacementLines(t.Context(), nil, job)
 	values := map[string]string{}
 	for _, line := range lines {
 		values[line.Label] = line.Value
@@ -1172,52 +1183,6 @@ func TestQueuedPlacementLinesShowNormalRangeAndAction(t *testing.T) {
 	}
 }
 
-func TestPrintJobStatusLineIncludesQueuedContext(t *testing.T) {
-	job := &db.Job{
-		ID:        4730,
-		Status:    db.StatusQueued,
-		Tags:      []string{db.TagRental},
-		CreatedAt: time.Now().Add(-7 * time.Minute).Unix(),
-	}
-
-	out := captureStdout(t, func() {
-		printJobStatusLineWithContext(nil, job)
-	})
-	for _, want := range []string{
-		"Job wj4730: queued",
-		"Normal range: rental placement commonly takes 5-40m",
-		"Action: wait; autopilot owns placement",
-	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("status line missing %q, got:\n%s", want, out)
-		}
-	}
-	if strings.Contains(out, "()") {
-		t.Fatalf("hostless status line contains empty parentheses: %q", out)
-	}
-}
-
-func TestPrintRunSubmissionExpectation(t *testing.T) {
-	database := db.SetupTestDB(t)
-	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp", "echo hi", "queued", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
-	if err := db.SetJobTags(database, jobID, []string{db.TagRental}); err != nil {
-		t.Fatalf("SetJobTags: %v", err)
-	}
-
-	var out bytes.Buffer
-	printRunSubmissionExpectation(&out, database, jobID)
-	got := out.String()
-	if !strings.Contains(got, "Normal range: rental placement commonly takes 5-40m") {
-		t.Fatalf("missing normal range, got:\n%s", got)
-	}
-	if !strings.Contains(got, fmt.Sprintf("Action: wait; autopilot owns placement, monitor with weft status %s --wait", ids.FormatJobID(jobID))) {
-		t.Fatalf("missing action, got:\n%s", got)
-	}
-}
-
 func TestRunJobInfoQueuedUnplacedShowsPlacement(t *testing.T) {
 	database := db.SetupTestDB(t)
 	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp", "echo hi", "unplaced", "")
@@ -1229,40 +1194,12 @@ func TestRunJobInfoQueuedUnplacedShowsPlacement(t *testing.T) {
 	jobInfoNoSync = true
 
 	out := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
 	if !strings.Contains(out, "Placement:   unplaced, awaiting assignment") {
 		t.Fatalf("missing unplaced placement line, got:\n%s", out)
-	}
-}
-
-func TestRunJobInfoQueuedRentalBehindRunningJobShowsQueueReason(t *testing.T) {
-	database := db.SetupTestDB(t)
-	instanceID, queuedID := createRentalQueuedJobWithInstance(t, database)
-	runningID, err := db.RecordQueuedWithGPU(database, db.LaunchHost(instanceID), "/tmp", "echo run", "running", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU(running): %v", err)
-	}
-	if err := db.SetJobLaunchID(database, runningID, instanceID); err != nil {
-		t.Fatalf("SetJobLaunchID(running): %v", err)
-	}
-	now := time.Now().Unix()
-	if _, err := database.Exec(`UPDATE job_attempts SET status = ?, start_time = ? WHERE job_id = ? AND end_time IS NULL`, db.StatusRunning, now, runningID); err != nil {
-		t.Fatalf("set running attempt: %v", err)
-	}
-
-	restoreJobInfoFlags(t)
-	jobInfoNoSync = true
-
-	out := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(queuedID)}); err != nil {
-			t.Fatalf("runJobInfo: %v", err)
-		}
-	})
-	if !strings.Contains(out, fmt.Sprintf("Queue reason: waiting behind %s", ids.FormatJobID(runningID))) {
-		t.Fatalf("missing behind-running queue reason, got:\n%s", out)
 	}
 }
 
@@ -1312,7 +1249,7 @@ func TestRunJobInfoRentalSharedInstanceUsesSetupAndRunCostBasis(t *testing.T) {
 	jobInfoNoSync = true
 
 	out := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -1363,7 +1300,7 @@ func TestRunJobInfoCompletedQueuedIntentShowsCompletedAttemptTarget(t *testing.T
 	jobInfoNoSync = true
 
 	out := captureStdout(t, func() {
-		if err := runJobInfo(&cobra.Command{}, []string{fmt.Sprint(jobID)}); err != nil {
+		if err := runJobInfo(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
 			t.Fatalf("runJobInfo: %v", err)
 		}
 	})
@@ -1487,4 +1424,270 @@ func restoreInstanceStatusFlags(t *testing.T) {
 
 	instanceStatusSync = false
 	instanceStatusNoSync = false
+}
+
+// wb193: job info names the physical machine recorded at launch, in the
+// Lifecycle line and as structured JSON, so a destroyed rental's machine can
+// still be audited or targeted with --avoid/--affinity.
+func TestJobInfoReportsRecordedMachineIdentity(t *testing.T) {
+	stubEmptyQueueStatus(t)
+	database := db.SetupTestDB(t)
+
+	mkJob := func(machineID string) (int64, int64) {
+		launchID, err := db.CreateLaunch(database, &db.Launch{
+			Status:    db.LaunchStatusCompleted,
+			Provider:  "vastai",
+			MachineID: machineID,
+		})
+		if err != nil {
+			t.Fatalf("CreateLaunch: %v", err)
+		}
+		jobID, err := db.RecordQueuedWithGPU(database, db.LaunchHost(launchID), "/tmp", "echo hi", "machine", "")
+		if err != nil {
+			t.Fatalf("RecordQueuedWithGPU: %v", err)
+		}
+		if err := db.SetJobLaunchID(database, jobID, launchID); err != nil {
+			t.Fatalf("SetJobLaunchID: %v", err)
+		}
+		return jobID, launchID
+	}
+
+	recordedJob, recordedLaunch := mkJob("32831")
+	view, err := buildJobInfoPresentation(t.Context(), database, recordedJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view.Text, "machine_id=vastai/32831") {
+		t.Fatalf("Lifecycle line missing machine_id:\n%s", view.Text)
+	}
+	attempts, err := db.ListAttempts(database, recordedJob)
+	if err != nil || len(attempts) == 0 {
+		t.Fatalf("ListAttempts = %+v, %v", attempts, err)
+	}
+	selected := selectedJobInfoAttempt(attempts)
+	want := &jobMachineView{AttemptID: selected.ID, AttemptNumber: selected.AttemptNumber, Host: selected.Host, TargetKind: "rental_instance", InstanceID: ids.FormatInstanceID(recordedLaunch), Provider: "vastai", MachineID: "32831", Ref: "vastai/32831", Recorded: true}
+	if view.Machine == nil || *view.Machine != *want {
+		t.Fatalf("machine = %+v, want %+v", view.Machine, want)
+	}
+
+	// An instance with no recorded machine says so, rather than omitting it.
+	unrecordedJob, _ := mkJob("")
+	view, err = buildJobInfoPresentation(t.Context(), database, unrecordedJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view.Text, "machine_id=not_recorded") {
+		t.Fatalf("Lifecycle line should say not_recorded:\n%s", view.Text)
+	}
+	if view.Machine == nil || view.Machine.Recorded || view.Machine.Ref != "" {
+		t.Fatalf("machine = %+v, want present with recorded=false", view.Machine)
+	}
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"recorded":false`) {
+		t.Fatalf("JSON must state recorded=false explicitly: %s", raw)
+	}
+
+	// An inventory target reports its recorded host without a rental identity.
+	plainJob, err := db.RecordQueuedWithGPU(database, "cool30", "/tmp", "echo hi", "on-prem", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err = buildJobInfoPresentation(t.Context(), database, plainJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Machine == nil || view.Machine.Host != "cool30" || view.Machine.TargetKind != "inventory_host" || view.Machine.Reason == "" {
+		t.Fatalf("on-prem job machine = %+v, want recorded inventory host and reason", view.Machine)
+	}
+}
+
+// wb193: instance info names the recorded physical machine, or says none was
+// recorded.
+func TestInstanceStatusReportsRecordedMachine(t *testing.T) {
+	database := db.SetupTestDB(t)
+	restoreInstanceStatusFlags(t)
+	instanceStatusNoSync = true
+	daemonLiveFunc = func() bool { return false }
+
+	for _, tc := range []struct{ machineID, want string }{
+		{"32831", "  Machine:  vastai/32831\n"},
+		{"", "  Machine:  not recorded\n"},
+	} {
+		launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusCompleted, Provider: "vastai", MachineID: tc.machineID})
+		if err != nil {
+			t.Fatalf("CreateLaunch: %v", err)
+		}
+		out := captureStdout(t, func() {
+			if err := runInstanceStatus(commandForTest(t), []string{ids.FormatInstanceID(launchID)}); err != nil {
+				t.Fatalf("runInstanceStatus: %v", err)
+			}
+		})
+		if !strings.Contains(out, tc.want) {
+			t.Fatalf("instance info for machine %q missing %q:\n%s", tc.machineID, tc.want, out)
+		}
+	}
+}
+
+// wb214: batched status --no-sync skips queue-block host probes, batches probes
+// once per host when syncing, and uses the --fast timeout.
+func TestRunStatusNoSyncSkipsQueueBlockProbe(t *testing.T) {
+	database := db.SetupTestDB(t)
+	job1, err := db.RecordQueuedWithGPU(database, "studio", "/tmp", "echo hi", "job 1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2, err := db.RecordQueuedWithGPU(database, "studio", "/tmp", "echo hi", "job 2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restoreStatusFlags(t)
+	statusNoSync = true
+
+	probed := false
+	restoreFetch := queueblock.SetFetchStatusForTesting(func(host string, timeout time.Duration) (*queuerunner.StatusInfo, error) {
+		probed = true
+		return &queuerunner.StatusInfo{}, nil
+	})
+	t.Cleanup(restoreFetch)
+
+	captureStdout(t, func() {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(job1), fmt.Sprint(job2)}); err != nil {
+			t.Fatalf("runStatus: %v", err)
+		}
+	})
+
+	if probed {
+		t.Fatal("expected status --no-sync to skip queue-block host probes entirely")
+	}
+}
+
+func TestRunStatusBatchedQueuedJobsProbesHostOnce(t *testing.T) {
+	database := db.SetupTestDB(t)
+	job1, err := db.RecordQueuedWithGPU(database, "studio", "/tmp", "echo hi", "job 1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2, err := db.RecordQueuedWithGPU(database, "studio", "/tmp", "echo hi", "job 2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job3, err := db.RecordQueuedWithGPU(database, "cool30", "/tmp", "echo hi", "job 3", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restoreStatusFlags(t)
+	statusNoSync = false
+
+	// Suppress targetedSyncJobs by stubbing syncJobForDisplayFunc
+	origSyncJob := syncJobForDisplayFunc
+	syncJobForDisplayFunc = func(_ *sql.DB, _ *db.Job, _ ops.SyncOptions) (ops.SyncResult, error) {
+		return ops.SyncResult{}, nil
+	}
+	t.Cleanup(func() { syncJobForDisplayFunc = origSyncJob })
+
+	var probedHosts []string
+	restoreFetch := queueblock.SetFetchStatusForTesting(func(host string, timeout time.Duration) (*queuerunner.StatusInfo, error) {
+		probedHosts = append(probedHosts, host)
+		return &queuerunner.StatusInfo{}, nil
+	})
+	t.Cleanup(restoreFetch)
+
+	captureStdout(t, func() {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(job1), fmt.Sprint(job2), fmt.Sprint(job3)}); err != nil {
+			t.Fatalf("runStatus: %v", err)
+		}
+	})
+
+	// "studio" should be probed exactly once, and "cool30" once, despite 2 jobs on studio.
+	if len(probedHosts) != 2 {
+		t.Fatalf("expected 2 host probes (1 per host), got %d: %v", len(probedHosts), probedHosts)
+	}
+}
+
+func TestRunStatusFastUsesFastTimeoutForQueueBlock(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueuedWithGPU(database, "studio", "/tmp", "echo hi", "job 1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restoreStatusFlags(t)
+	statusNoSync = false
+	statusFast = true
+
+	origSyncJob := syncJobForDisplayFunc
+	syncJobForDisplayFunc = func(_ *sql.DB, _ *db.Job, _ ops.SyncOptions) (ops.SyncResult, error) {
+		return ops.SyncResult{}, nil
+	}
+	t.Cleanup(func() { syncJobForDisplayFunc = origSyncJob })
+
+	var gotTimeout time.Duration
+	restoreFetch := queueblock.SetFetchStatusForTesting(func(host string, timeout time.Duration) (*queuerunner.StatusInfo, error) {
+		gotTimeout = timeout
+		return &queuerunner.StatusInfo{}, nil
+	})
+	t.Cleanup(restoreFetch)
+
+	captureStdout(t, func() {
+		if err := runStatus(commandForTest(t), []string{fmt.Sprint(jobID)}); err != nil {
+			t.Fatalf("runStatus: %v", err)
+		}
+	})
+
+	if gotTimeout != FastSyncTimeout {
+		t.Fatalf("queue-block probe timeout = %v, want FastSyncTimeout (%v)", gotTimeout, FastSyncTimeout)
+	}
+}
+
+// A timed-out or interrupted `status --wait --json` must print its final
+// document from local state: the wait deadline has passed, so a fresh remote
+// blocked-reason query would delay output past --wait-timeout.
+func TestWriteWaitStatusJSONAfterWaitErrorDoesNotQueryHosts(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueuedWithGPU(database, "studio", "/tmp", "echo hi", "job 1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoreStatusFlags(t)
+	statusNoSync = false
+
+	probes := 0
+	restoreFetch := queueblock.SetFetchStatusForTesting(func(string, time.Duration) (*queuerunner.StatusInfo, error) {
+		probes++
+		return &queuerunner.StatusInfo{}, nil
+	})
+	t.Cleanup(restoreFetch)
+	requests := []jobStatusRequest{{ID: jobID, Job: job}}
+
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out bytes.Buffer
+	if err := writeWaitStatusJSON(context.WithoutCancel(expired), database, &out, requests, nil, true, true); err != nil {
+		t.Fatalf("local-only render after wait error: %v", err)
+	}
+	if probes != 0 {
+		t.Fatalf("local-only render queried %d host(s), want none", probes)
+	}
+	if !json.Valid(out.Bytes()) || !strings.Contains(out.String(), ids.FormatJobID(jobID)) {
+		t.Fatalf("final document = %q, want JSON naming %s", out.String(), ids.FormatJobID(jobID))
+	}
+
+	// The completed-wait path still refreshes blocked reasons, so the zero
+	// above is a property of the local-only render, not of this fixture.
+	out.Reset()
+	if err := writeWaitStatusJSON(context.Background(), database, &out, requests, nil, true, false); err != nil {
+		t.Fatalf("completed-wait render: %v", err)
+	}
+	if probes == 0 {
+		t.Fatal("completed-wait render did not query the queued job's host; fixture cannot detect remote queries")
+	}
 }

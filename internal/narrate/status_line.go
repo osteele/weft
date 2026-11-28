@@ -1,6 +1,7 @@
 package narrate
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"sort"
@@ -86,13 +87,15 @@ func LoadUnprocessedCounts(database *sql.DB, project, submitterSession string) (
 
 // LoadUnprocessedJobViews returns the bounded unprocessed terminal-job inbox as
 // narrate job views, using the same project scope and age window as
-// LoadUnprocessedCounts.
-func LoadUnprocessedJobViews(database *sql.DB, project, submitterSession string) (UnprocessedJobViews, error) {
+// LoadUnprocessedCounts. ctx is the owning request/build context: the views
+// carry per-job explanations that read producer declarations, so a canceled
+// caller must not keep those reads running.
+func LoadUnprocessedJobViews(ctx context.Context, database *sql.DB, project, submitterSession string) (UnprocessedJobViews, error) {
 	result, err := loadUnprocessedJobs(database, project, submitterSession)
 	if err != nil {
 		return UnprocessedJobViews{}, err
 	}
-	return UnprocessedJobViews{Scope: result.Scope, Jobs: unprocessedJobViews(database, result.Jobs)}, nil
+	return UnprocessedJobViews{Scope: result.Scope, Jobs: unprocessedJobViews(ctx, database, result.Jobs)}, nil
 }
 
 // LoadUnprocessedCountsAndViews runs the unprocessed-inbox query once and
@@ -100,8 +103,9 @@ func LoadUnprocessedJobViews(database *sql.DB, project, submitterSession string)
 // list, for callers that need both. The inbox query is the expensive part
 // (a 14-day terminal-job scan), so callers needing counts and views must use
 // this rather than calling LoadUnprocessedCounts and LoadUnprocessedJobViews
-// separately.
-func LoadUnprocessedCountsAndViews(database *sql.DB, project, submitterSession string) (UnprocessedCountsAndViews, error) {
+// separately. ctx is the owning request/build context; it is observed by the
+// per-job view resolution.
+func LoadUnprocessedCountsAndViews(ctx context.Context, database *sql.DB, project, submitterSession string) (UnprocessedCountsAndViews, error) {
 	result, err := loadUnprocessedJobs(database, project, submitterSession)
 	if err != nil {
 		return UnprocessedCountsAndViews{}, err
@@ -109,7 +113,7 @@ func LoadUnprocessedCountsAndViews(database *sql.DB, project, submitterSession s
 	return UnprocessedCountsAndViews{
 		Scope:  result.Scope,
 		Counts: unprocessedCountsFromJobs(result.Scope, result.Jobs),
-		Jobs:   unprocessedJobViews(database, result.Jobs),
+		Jobs:   unprocessedJobViews(ctx, database, result.Jobs),
 	}, nil
 }
 
@@ -140,13 +144,14 @@ func unprocessedCountsFromJobs(scope UnprocessedScope, jobs []*db.Job) Unprocess
 	return counts
 }
 
-func unprocessedJobViews(database *sql.DB, jobs []*db.Job) []JobView {
+func unprocessedJobViews(ctx context.Context, database *sql.DB, jobs []*db.Job) []JobView {
 	views := make([]JobView, 0, len(jobs))
+	namer := newDisplayNamer(database, jobs)
 	for _, job := range jobs {
 		if !sessioninbox.IsInboxJob(job) {
 			continue
 		}
-		views = append(views, jobToView(database, job, nil, jobview.PlacementStatus{}))
+		views = append(views, jobToView(ctx, database, job, nil, jobview.PlacementStatus{}, namer))
 	}
 	sort.Slice(views, func(i, j int) bool { return views[i].ID < views[j].ID })
 	return views

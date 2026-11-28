@@ -9,13 +9,20 @@ import (
 	"github.com/osteele/weft/internal/config"
 )
 
+// IsDefaultArtifactRoot reports whether root represents the default working-directory
+// root ("" or ".").
+func IsDefaultArtifactRoot(root string) bool {
+	r := strings.TrimSpace(root)
+	return r == "" || r == "." || r == "./" || path.Clean(r) == "."
+}
+
 // ConventionOutputRelPath returns the canonical workdir-relative path when a
 // declared artifact can use the convention-output object as its durable R2
 // backing. Custom artifact roots and absolute or escaping artifact paths keep
 // their artifact-files backing because they do not have an unambiguous mapping
 // into the job's working directory.
 func ConventionOutputRelPath(manifest artifacts.Manifest, artifactPath string, outputDirs []string) (string, bool) {
-	if strings.TrimSpace(manifest.ArtifactRoot) != "" {
+	if !IsDefaultArtifactRoot(manifest.ArtifactRoot) {
 		return "", false
 	}
 	artifactPath = strings.TrimSpace(artifactPath)

@@ -30,7 +30,7 @@ enum BackgroundItemKind {
 			   convention_output | maintenance
 }
 
-enum BackgroundItemState { queued | running | succeeded | failed | canceled }
+enum BackgroundItemState { queued | running | succeeded | failed | canceled | parked }
 
 enum ReadinessState { pending | ready | failed | unknown }
 
@@ -49,6 +49,9 @@ value BackgroundItem {
     started_at: Timestamp?
     completed_at: Timestamp?
     readiness_condition: String?
+    -- The attempt's log snapshot (its logs and completion record) while a
+    -- durable descriptor owns it.
+    log_snapshot: String?
     dependent_job_ids: List<Integer>
 }
 
@@ -211,7 +214,12 @@ rule SameInstanceNeedsMayUseSharedWorkdir {
 -- ==========================================================================
 -- Bounded publication
 -- ==========================================================================
-
+-- Rclone's completed checks may be emitted during listing, metadata comparison,
+-- or setup before any payload transfer begins. They count as work for byte/file
+-- budgeting and reset the bounded initial no-transfer timer, but do not switch
+-- the upload to the shorter mid-transfer stall window. Only byte progress or a
+-- completed transfer starts that window; rclone silence, initial no-transfer,
+-- and absolute drain ceilings remain independently bounded.
 invariant WorkerLimitIsGlobalPerAgent {
     for manager in PublicationManagers:
 	count(manager.items where state = running) <= manager.worker_limit
@@ -291,6 +299,216 @@ rule AgentRestartRecoversOutstandingPublication {
     -- legacy: ensures: each recoverable snapshot becomes one queued item
     -- legacy: ensures: already committed payload objects are not transferred again
     -- legacy: ensures: incomplete objects are not marked ready
+    -- legacy: ensures: the item resumes at its earliest stage whose transfer did not commit,
+             -- legacy: never at finalization past a failed transfer
+    -- legacy: ensures: command execution is not repeated
+}
+
+-- Under the manager's explicit retention policy — the persistent inventory
+-- manager only, never inferred from a scope name — an incomplete publication
+-- pass parks its chain instead of finalizing it.
+-- The retained payload lives beside the durable descriptor as <job>-<run>/,
+-- with a manifest snapshot, immutable source bytes, and logs. A custody record
+-- naming the attempt is written only after those copies are durable; the
+-- descriptor is then persisted before the originals can be released.
+rule IncompletePublicationParksWithAttemptCustody {
+    when: EvaluateIncompletePublicationParksWithAttemptCustody(item) -- a publication pass ends with a retryable transfer, maintenance, marker, or report failure on a manager whose explicit policy retains incomplete publication over durable descriptors
+
+    ensures: item.state = parked
+    ensures: item.retained_local_bytes != null
+
+    -- Custody covers every supported declared source, so replay is
+    -- immutable: declared, attributed, and in-window convention outputs are
+    -- copied with their modification times, including absolute declarations
+    -- inside or outside the working directory and declarations under a custom
+    -- artifact root. An isolated per-job root is released only after custody
+    -- and its descriptor are durable, and only through the job's
+    -- runtime-generation fence: while the generation record names this
+    -- attempt and the root its preparation admitted. A failed release keeps
+    -- naming that generation for the release after publication, where a
+    -- refusal or failure becomes a durable cleanup-only debt that never
+    -- rewinds, re-uploads, or republishes committed publication. A retry publishes the
+    -- retained bytes under the same per-attempt keys as the failed pass, so
+    -- changing or deleting an original source between the passes cannot
+    -- change what is published. The command is not executed again, and
+    -- nothing retries the item automatically.
+}
+
+-- Construction without the retention policy — notably cloud rentals, whose
+-- descriptors and retained custody die at instance self-destruction — never
+-- parks a failed pass and never rewrites retryable artifact failures to
+-- pending. The pass finalizes as an explicit terminal drain failure: it is
+-- not parked, it holds no retained bytes, each publication facet keeps the
+-- outcome of its own stage (so a logs-only failure does not fail
+-- required_artifacts), the same-workdir barrier is released, and the attempt's
+-- local sources are removed. Interrupted-stage
+-- recovery is unaffected: a chain queued (not failed) when the agent
+-- restarted still resumes from its descriptor while the instance lives.
+rule NonRetainingConstructionFinalizesFailedPass {
+    when: EvaluateNonRetainingConstructionFinalizesFailedPass(manager, item, attempt) -- a publication pass ends with retryable failures on a manager whose policy does not retain incomplete publication
+
+    ensures: item.state = failed
+    ensures: item.retained_local_bytes = null or item.retained_local_bytes = 0
+    ensures: attempt.completion_facets.drain = failed
+
+    -- Each facet retains its own stage outcome: a diagnostic-results-only
+    -- failure does not change successful required_artifacts from ready. The
+    -- failures stay named in the facets' detail. The item's
+    -- same-workdir fence is released and the attempt's local sources are
+    -- removed with the terminal report; the fence and the local filesystem
+    -- are outside this model, so that half stays guidance.
+}
+
+-- A failed transfer whose source bytes are still held is pending, not
+-- failed: a later pass can still make it ready. A declaration confirmed
+-- missing, or modified after the attempt's end bound, cannot be published by
+-- any retry; it stays required_artifacts = failed, and a pass whose only
+-- failures are of that kind finalizes as a terminal failure that releases
+-- its bytes. Construction without the retention policy — including rentals —
+-- never rewrites retryable failures to pending, so its failed drain stays
+-- terminal too (NonRetainingConstructionFinalizesFailedPass). Failure to
+-- establish custody or to persist the descriptor never releases source bytes
+-- and is never reported as retention (see
+-- UnsettledCustodyHoldsSameWorkdirBarrier).
+
+-- Parked chains release their worker and queue slots: with parked distinct
+-- from queued and running, SnapshotReconcilesWithQueue counts them in
+-- neither. Only their bytes stay accounted.
+invariant ParkedItemsCountOnlyTowardRetainedBytes {
+    for manager in PublicationManagers:
+	count(manager.items where state = parked) > 0 implies manager.snapshot.retained_bytes != null
+}
+
+-- Attempt-owned custody of one parked chain's payload bytes.
+entity RetainedCustody {
+    item: BackgroundItem
+    job_id: Integer
+    run_id: Integer
+    -- True only when a complete custody record provably names this attempt:
+    -- readable, of a known version, matching the attempt identity and the
+    -- recorded working directory. Anything else leaves ownership unsettled.
+    settled: Boolean
+    -- The working directory whose bytes the chain reads while unsettled.
+    source_workdir: String
+}
+
+-- The per-working-directory reuse fence a next job respects before it starts
+-- in a directory a publication chain still reads.
+entity SameWorkdirBarrier {
+    workdir: String
+    -- True while the directory is fenced against reuse: an active
+    -- publication chain still reads it, or unresolved publication custody —
+    -- a parked chain, or a durable record that cannot be recovered — refuses
+    -- admission with no active worker.
+    held: Boolean
+}
+
+-- Custody failure never hands a working directory back for reuse: while a
+-- parked chain has not settled custody of its sources, the reuse fence for
+-- that directory stays held. Unrelated working directories keep publishing
+-- and agent shutdown still completes, because a parked chain holds no
+-- worker, queue, or barrier-wait slot either way.
+invariant UnsettledCustodyHoldsSameWorkdirBarrier {
+    for custody in RetainedCustodies:
+	for barrier in SameWorkdirBarriers:
+	    (custody.settled = false and barrier.workdir = custody.source_workdir) implies barrier.held = true
+}
+
+-- Waiting on a workdir that cannot make progress fails closed promptly
+-- instead of blocking the waiter forever. Three states cannot progress on
+-- their own: a durable publication record whose workdir is unknown (it
+-- might own any shared directory, so every workdir stays fenced), a durable
+-- record whose named workdir survives the damage (that directory stays
+-- fenced), and a parked chain whose custody copy or descriptor persist
+-- failed (it holds its workdir fence with no active worker). The wait
+-- returns an actionable refusal naming the operator repair/reconcile and
+-- restart/recover action, and waiters already parked on the workdir wake
+-- when a chain transitions to such a state. Every fence, descriptor, and
+-- retained byte stays preserved: no directory is guessed from job or run
+-- identifiers, no evidence is deleted or quarantined, and no fence expires.
+-- Workdirs whose ownership is known and whose uploads finished stay
+-- admitted, and active uploads keep blocking their workdir until they
+-- complete. On the inventory runner the refusal keeps the next job pending
+-- with the actionable reason and the loop responsive; on a rental agent it
+-- is an early infrastructure failure for that job (the command never
+-- starts) that stops the sequence. It is never treated as permission to
+-- start.
+rule UnresolvedPublicationRefusesAdmissionWithoutBlocking {
+    when: EvaluateUnresolvedPublicationRefusesAdmissionWithoutBlocking(job_next, barrier) -- a next job waits on a workdir fenced by unknown record ownership or by a parked chain with no active worker
+
+    ensures: job_next.working_dir = barrier.workdir
+    ensures: barrier.held = true
+
+    -- The wait itself returns the actionable refusal instead of blocking,
+    -- and a workdir whose ownership is known with no in-flight upload stays
+    -- admitted; an active upload still blocks its workdir until it
+    -- completes. Waiting and admission are runner-side behavior — see
+    -- job-lifecycle.allium § CustodyRefusalKeepsJobPendingWithoutBlockingRunner.
+    -- No fence expires and no evidence is deleted while the refusal stands.
+}
+
+-- Rental attempts run in exact-attempt trees, so a later physical attempt of
+-- the same logical job never shares the earlier attempt's workdir fence. The
+-- runner's artifact manifest is job-scoped, so admission of that attempt
+-- additionally waits until every publication chain of the job has stopped
+-- reading job-scoped state (finished, or attempt-owned custody complete and
+-- durable), and refuses without blocking under the same unresolved states as
+-- the workdir fence when the record or parked chain may belong to the job.
+-- Other jobs are never delayed. See job-lifecycle.allium
+-- § SameJobPublicationGateBeforeNextAttempt.
+rule SameJobPublicationFencesJobScopedState {
+    when: EvaluateSameJobPublicationFencesJobScopedState(attempt_next, item) -- a later attempt of item's job is about to be admitted
+
+    requires: item.job_id = attempt_next.job.id
+    requires: item.state in {queued, running}
+    -- legacy: ensures: attempt_next is not admitted until item finishes or its attempt-owned custody is durable
+
+    -- Implementation: cmd/agent/bgwork.go WaitForJobPublication.
+}
+
+-- An attempt's exact-attempt tree is released only after its readers
+-- finish: the command's and setup prewarm's source admissions and the
+-- attempt's publication fence. Unknown or unresolved publication ownership
+-- is not deletion evidence; no tree is removed while it stands, and removing
+-- one attempt's tree never touches another's.
+rule AttemptTreeReleasedAfterReaders {
+    when: EvaluateAttemptTreeReleasedAfterReaders(item) -- an attempt's publication chain finishes
+
+    -- legacy: ensures: the tree named by (item.job_id, item.run_id) is removed only once no command, setup prewarm, or publication fence holds any directory inside it
+
+    -- Implementation: cmd/agent/bgwork.go releaseAttemptTree,
+    -- cmd/agent/source_registry.go removeAttemptTree.
+}
+
+-- A crash between committing the custody record and updating the descriptor leaves a
+-- complete retained tree that no descriptor yet names as custody; this is
+-- the interval before a descriptor names custody, distinct from a descriptor
+-- that already committed its custody reference. Recovery adopts the tree
+-- only when its record provably names this attempt. A missing, unreadable,
+-- foreign-identity, unknown-version, or path-mismatched record is unknown
+-- ownership: the descriptor and bytes stay retained, the attempt is reported
+-- unknown or errored rather than pending or ready, and nothing is published
+-- from the original working directory, whose bytes a successor may already
+-- have replaced.
+rule CustodyAdoptionRequiresAuthenticRecord {
+    when: EvaluateCustodyAdoptionRequiresAuthenticRecord(custody) -- a restart recovers a retained tree whose record cannot be proven to name this attempt
+
+    requires: custody.settled = false
+    ensures: custody.item.state = parked
+    ensures: custody.item.retained_local_bytes != null
+}
+
+-- A parked chain with settled custody durably owns its log snapshot and
+-- completion record. Log snapshots owned by any queued, parked, or
+-- descriptor-recorded item are exempt from stale-log pruning. Settled custody
+-- survives temp-directory cleanup, so a retry republishes the original
+-- attempt's logs, completion, and output rather than a successor's. Recovery
+-- of a known attempt never re-snapshots the runner's shared log directory.
+rule ParkedDescriptorOwnsDurableLogs {
+    when: EvaluateParkedDescriptorOwnsDurableLogs(item) -- a publication pass parks with durable descriptors
+
+    ensures: item.state = parked
+    ensures: item.log_snapshot != null
 }
 
 invariant TerminalMarkersAreCommitRecords {
@@ -303,9 +521,11 @@ invariant TerminalMarkersAreCommitRecords {
 
 -- Implementation anchors:
 --   cmd/agent/bgwork.go                 Publication manager and snapshots.
+--   cmd/agent/publication_custody.go    Retained custody for incomplete publication.
 --   cmd/agent/runinstance.go            Payload upload and byte accounting.
 --   cmd/agent/jobloop.go                execution/publication boundaries.
 --   cmd/agent/heartbeat.go              live backlog telemetry.
+--   internal/runner/runner.go           runner admission gates and refusal handling.
 --   internal/runner/job.go              durable completion facets.
 --   internal/r2resolve/resolve.go       three-state dependency resolution.
 --   internal/db/publication.go          authoritative attempt facet storage.

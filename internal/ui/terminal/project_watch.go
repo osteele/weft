@@ -22,9 +22,16 @@ func filterProjectGroups(groups []projectGroup, project string) []projectGroup {
 	if project == "" {
 		return groups
 	}
+	// Label is the display name, which may be a short name; the filter may
+	// name the project either way.
 	for _, group := range groups {
 		if group.Label == project {
 			return []projectGroup{group}
+		}
+		for _, job := range group.Jobs {
+			if realProjectLabel(job) == project {
+				return []projectGroup{group}
+			}
 		}
 	}
 	return nil
@@ -56,7 +63,7 @@ func loadProjectWatchGroups(database *sql.DB, recentWindow time.Duration) ([]pro
 		return nil, fmt.Errorf("list recent terminal jobs: %w", err)
 	}
 
-	unplacedJobs, err := db.ListUnplacedJobs(database)
+	unplacedJobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		return nil, fmt.Errorf("list unplaced jobs: %w", err)
 	}

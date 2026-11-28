@@ -1,11 +1,11 @@
 package dataloc
 
 import (
+	"context"
 	"database/sql"
+	_ "modernc.org/sqlite"
 	"testing"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 func setupTestDB(t *testing.T) *sql.DB {
@@ -159,7 +159,7 @@ func TestFindAssetHosts(t *testing.T) {
 		}
 	}
 
-	hosts, err := FindAssetHosts(db, llama)
+	hosts, err := FindAssetHosts(context.Background(), db, llama)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestFindAssetHosts(t *testing.T) {
 	}
 
 	// Should not find unrelated asset
-	hosts, err = FindAssetHosts(db, DataAsset{AssetHFModel, "nonexistent"})
+	hosts, err = FindAssetHosts(context.Background(), db, DataAsset{AssetHFModel, "nonexistent"})
 	if err != nil {
 		t.Fatal(err)
 	}

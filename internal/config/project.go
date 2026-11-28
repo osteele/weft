@@ -24,7 +24,17 @@ type ProjectConfig struct {
 	Outputs   ProjectOutputsConfig   `yaml:"outputs" toml:"outputs"`
 	Cloud     ProjectCloudConfig     `yaml:"cloud" toml:"cloud"`
 	AutoPilot ProjectAutoPilotConfig `yaml:"autopilot" toml:"autopilot"`
-	Inputs    []string               `yaml:"inputs" toml:"inputs"` // e.g. ["hf:gpt2", "hf:meta-llama/Llama-3.1-8B"]
+	Project   ProjectIdentityConfig  `yaml:"project" toml:"project"`
+	Inputs    []string               `yaml:"inputs" toml:"inputs"`
+	Submit    SubmitConfig           `yaml:"submit" toml:"submit"`
+}
+
+// ProjectIdentityConfig holds per-project identity settings used for display.
+type ProjectIdentityConfig struct {
+	// ShortName is a short display name for this project in job list views
+	// (e.g. "augur" for llm-performance-models). Display only: machine
+	// output and job submission keep the real project name.
+	ShortName string `yaml:"short_name" toml:"short_name"`
 }
 
 // ProjectCloudConfig holds per-project cloud instance settings.
@@ -265,6 +275,16 @@ func ProjectAutoPilotRebalanceScoreEpsilon(localDir string) float64 {
 		}
 	}
 	return defaultRebalanceEpsilon
+}
+
+// ProjectShortName returns the display short name for the project at
+// localDir from [project] short_name in .weft.toml, or "" when no config or
+// no short name is set. Display only.
+func ProjectShortName(localDir string) string {
+	if cfg := loadProjectConfigOrWarn(localDir); cfg != nil {
+		return strings.TrimSpace(cfg.Project.ShortName)
+	}
+	return ""
 }
 
 // loadProjectConfigOrWarn loads the project config, logging a warning on error.

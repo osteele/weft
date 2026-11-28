@@ -1,20 +1,32 @@
 package ops
 
 import (
+	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/inventoryqueue"
+	"github.com/osteele/weft/internal/opsqueue"
+	"github.com/osteele/weft/internal/r2keys"
+	"github.com/osteele/weft/internal/telemetryarchive"
 )
 
-func TestParseBatchSourceExecution(t *testing.T) {
-	parts := strings.Split("JOB|42|RUNNING|0|pinned_inventory_manifest|source_manifest_v2|submitted|verified|verified|123|agent-1|2", "|")
-	got := parseBatchSourceExecution(parts, 4)
-	if got == nil || got.DispatchMode != "pinned_inventory_manifest" || got.VerifiedAt != 123 || got.AgentVersion != "agent-1" || got.RootCount != 2 {
-		t.Fatalf("source execution = %+v", got)
+func TestParseQueueBatchStatusPreservesAdmissionReasonSafely(t *testing.T) {
+	const reason = "cpu gate: load 5|wait\nthen retry"
+	encoded := base64.RawURLEncoding.EncodeToString([]byte(reason))
+	statuses := parseQueueBatchStatusOutput("JOB|42|QUEUED|"+encoded+"\n", 1)
+	if got := statuses[42].AdmissionReason; got != reason {
+		t.Fatalf("admission reason = %q, want %q", got, reason)
+	}
+	if got := parseQueueBatchStatusOutput("JOB|43|QUEUED\n", 1)[43].AdmissionReason; got != "" {
+		t.Fatalf("legacy queued reason = %q, want unknown/empty", got)
 	}
 }
 
@@ -52,29 +64,73 @@ func TestParseQueueBatchStatusRequiresAttemptForUnresolvedObservation(t *testing
 	}
 }
 
-func TestBatchSyncPersistsAttemptSourceVerification(t *testing.T) {
-	database := db.SetupTestDB(t)
-	jobID, err := db.RecordQueued(database, "batch-host", "/tmp", "echo test", "source verification")
+func TestParseQueueBatchStatusCarriesWorkerOutcomeAndCapturePending(t *testing.T) {
+	record, err := json.Marshal(struct {
+		ExitCode        int                           `json:"exit_code"`
+		RunID           int64                         `json:"run_id"`
+		StartTime       int64                         `json:"start_time"`
+		EndTime         int64                         `json:"end_time"`
+		CompletionToken string                        `json:"completion_token"`
+		WorkerResult    *db.CompletionSemanticOutcome `json:"worker_result"`
+	}{
+		ExitCode:        0,
+		RunID:           7,
+		StartTime:       100,
+		EndTime:         200,
+		CompletionToken: "token",
+		WorkerResult: &db.CompletionSemanticOutcome{
+			SchemaVersion: db.AgentExecutionWorkerResultSchema,
+			Status:        db.WorkerResultStatusHarnessFailed,
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta := &db.JobMetadata{Source: &db.JobSourceMetadata{Pin: &db.JobSourcePinMetadata{Hash: "manifest-a", Roots: []db.JobSourcePinRootMetadata{{Hash: "root-a"}}}}}
-	if err := db.SetJobMetadata(database, jobID, meta); err != nil {
+	fields := make([]string, 17)
+	fields[0], fields[1], fields[2] = "JOB", "42", "COMPLETED"
+	fields[3], fields[4], fields[5] = "0", "123", "7"
+	fields[15] = "completion-v1"
+	fields[16] = base64.StdEncoding.EncodeToString(record)
+	statuses := parseQueueBatchStatusOutput(strings.Join(fields, "|"), 1)
+	status, ok := statuses[42]
+	if !ok || status.State != queueStateUnknown || status.ExitCode == nil || *status.ExitCode != 0 ||
+		status.WorkerResult == nil || status.WorkerResult.Status != db.WorkerResultStatusHarnessFailed ||
+		status.Completion == nil || status.Completion.StartTime != 100 || status.Completion.EndTime != 200 {
+		t.Fatalf("parsed completion = %+v, present=%v", status, ok)
+	}
+	pending := parseQueueBatchStatusOutput("JOB|43|CAPTURE_PENDING\n", 1)[43]
+	if pending.State != queueStateCapturePending {
+		t.Fatalf("capture-pending state = %v", pending.State)
+	}
+}
+
+func TestBatchSyncCarriesAdmissionReasonAndClearsWhenRunning(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "batch-host", "/tmp", "echo test", "admission")
+	if err != nil {
 		t.Fatal(err)
 	}
 	job, _ := db.GetJobByID(database, jobID)
-	statuses := map[int64]queueBatchStatus{jobID: {State: queueStateQueued, Source: &db.JobSourceExecutionMetadata{
-		DispatchMode: "pinned_inventory_manifest", IdentityKind: db.SourceIdentityManifestV2, DispatchedSHA256: "manifest-a", VerifiedSHA256: "manifest-a", Verification: db.SourceVerificationVerified,
-	}}}
-	if _, err := applyBatchStatuses(database, []int64{jobID}, map[int64]*db.Job{jobID: job}, statuses, time.Second); err != nil {
+	status := queueBatchStatus{State: queueStateQueued, AdmissionReason: "cpu gate: waiting for capacity"}
+	if _, err := applyBatchStatuses(database, []int64{jobID}, map[int64]*db.Job{jobID: job}, map[int64]queueBatchStatus{jobID: status}, time.Second); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := db.GetJobByID(database, jobID)
-	if got.Metadata == nil || got.Metadata.Source == nil || got.Metadata.Source.Execution == nil || got.Metadata.Source.Execution.Verification != db.SourceVerificationVerified {
-		t.Fatalf("metadata = %+v", got.Metadata)
+	if job.QueueBlockedReason != status.AdmissionReason {
+		t.Fatalf("queued admission reason = %q, want %q", job.QueueBlockedReason, status.AdmissionReason)
 	}
-	if got.Metadata.Source.Execution.SubmittedIdentityKind != db.SourceIdentityManifestV2 {
-		t.Fatalf("execution = %+v", got.Metadata.Source.Execution)
+	latestRunID := int64(100)
+	job.LatestRunID = &latestRunID
+	if _, err := applyBatchStatuses(database, []int64{jobID}, map[int64]*db.Job{jobID: job}, map[int64]queueBatchStatus{jobID: {State: queueStateRunning, RunID: 99}}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if job.QueueBlockedReason != status.AdmissionReason {
+		t.Fatalf("stale run changed admission reason to %q", job.QueueBlockedReason)
+	}
+	if _, err := applyBatchStatuses(database, []int64{jobID}, map[int64]*db.Job{jobID: job}, map[int64]queueBatchStatus{jobID: {State: queueStateRunning, RunID: 100}}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if job.QueueBlockedReason != "" {
+		t.Fatalf("running job retained admission reason %q", job.QueueBlockedReason)
 	}
 }
 
@@ -259,7 +315,7 @@ func TestBatchSyncPreflightRejectedRecordsReasonAndDispatchBlock(t *testing.T) {
 
 	// A dispatch-failed lifecycle event must be present so diagnose surfaces
 	// the reason via LatestInventoryDispatchBlock.
-	events, lerr := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
+	events, lerr := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{
 		Kind: db.EventQueueDispatchFailed,
 	})
 	if lerr != nil {
@@ -348,7 +404,7 @@ func TestBatchSyncCompletedWithFailureReasonAlsoRecordsDispatchBlock(t *testing.
 		t.Fatalf("applyBatchStatuses: %v", err)
 	}
 
-	events, lerr := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
+	events, lerr := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{
 		Kind: db.EventQueueDispatchFailed,
 	})
 	if lerr != nil {
@@ -409,6 +465,37 @@ func TestBatchSyncCompletedBackfillsStartTimeFromCompletionRecord(t *testing.T) 
 	}
 	if result.StartTime != 1700000001 {
 		t.Fatalf("start_time = %d, want 1700000001 (backfilled from completion record)", result.StartTime)
+	}
+}
+
+func TestBatchSyncWaitsForSemanticCaptureAfterLegacyStatus(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "batch-host", "/tmp", "worker", "capture pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastSyncedStatus(database, jobID, db.StatusQueued); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore := setQueueRemoteClientForTesting(mockQueueRemote{
+		metadata: "completion_token=current\n",
+	})
+	defer restore()
+	exit := 0
+	if _, err := applyBatchStatuses(database, []int64{jobID}, map[int64]*db.Job{jobID: job},
+		map[int64]queueBatchStatus{jobID: {ExitCode: &exit, Mtime: 1700000011}}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != db.StatusQueued || current.EndTime != nil || current.ExitCode != nil {
+		t.Fatalf("uncaptured worker became terminal: status=%s end=%v exit=%v", current.Status, current.EndTime, current.ExitCode)
 	}
 }
 
@@ -556,7 +643,7 @@ func TestApplyBatchStatusesR2FallbackWhenMarkerMissingAfterGracePeriod(t *testin
 
 func lifecycleEventsForJob(t *testing.T, database *sql.DB, jobID int64, kind string) []db.LifecycleEvent {
 	t.Helper()
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{Kind: kind, JobID: jobID})
+	events, err := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{Kind: kind, JobID: jobID})
 	if err != nil {
 		t.Fatalf("list %s events: %v", kind, err)
 	}
@@ -792,5 +879,233 @@ func TestApplyBatchStatusesRecordsFirstHostReportedFinishOnce(t *testing.T) {
 	}
 	if !strings.Contains(events[0].Detail, fmt.Sprintf("attempt %d", *job.LatestRunID)) {
 		t.Fatalf("detail = %q, want the attempt it describes", events[0].Detail)
+	}
+}
+
+func TestBatchR2CompletionArchivesIndependentHostTelemetry(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "studio", "/tmp", "work", "host telemetry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobTags(database, jobID, []string{"host-telemetry"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateQueuedToRunning(database, jobID); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID := *job.LatestRunID
+	now := time.Now()
+	key, _ := inventoryqueue.StateKey("studio")
+	state, err := json.Marshal(inventoryqueue.State{
+		Version: inventoryqueue.Version, Host: "studio", UpdatedAt: now,
+		Runner: opsqueue.RunnerState{Finished: map[string]opsqueue.RunnerFinishedState{
+			fmt.Sprint(jobID): {RunID: runID, ExitCode: 0, FinishedAt: now.Unix()},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Appendf(nil, "{\"version\":1,\"attempt_id\":%d,\"ts\":1700000000,\"ts_unix_nano\":1700000000000000000,\"elapsed_s\":1,\"elapsed_clock\":\"monotonic\",\"collection_duration_s\":0.01,\"host\":{},\"cgroup\":{},\"processes\":{},\"observations\":[]}\n", runID)
+	resultKey := r2keys.JobAttemptResultsPrefix(jobID, runID) + fmt.Sprintf("%d.host-telemetry.jsonl", jobID)
+	store := &fakeInventoryQueueStore{objects: map[string][]byte{
+		key: state, resultKey: raw,
+		r2keys.JobAttemptComplete(jobID, runID):                                                 []byte("0"),
+		r2keys.JobAttemptResultsPrefix(jobID, runID) + fmt.Sprintf("%d.completion.json", jobID): fmt.Appendf(nil, `{"run_id":%d,"exit_code":0,"start_time":%d,"end_time":%d}`, runID, now.Unix(), now.Unix()),
+	}}
+	oldLoad, oldStore := loadQueueConfig, newInventoryQueueStore
+	t.Cleanup(func() { loadQueueConfig, newInventoryQueueStore = oldLoad, oldStore })
+	loadQueueConfig = func() (*config.Config, error) {
+		return &config.Config{Hosts: map[string]config.HostConfig{"studio": {QueueTransport: queueTransportR2Pull}}}, nil
+	}
+	newInventoryQueueStore = func() (inventoryQueueStore, error) { return store, nil }
+	telemetryStore := telemetryarchive.NewMemoryStore()
+	useTelemetryStore(t, telemetryStore)
+	if _, err := BatchSyncQueueRunnerJobs(database, "studio", []*db.Job{job}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := db.GetJobByID(database, jobID)
+	if err != nil || completed.Status != db.StatusCompleted {
+		t.Fatalf("completion = %+v, %v", completed, err)
+	}
+	receipt, err := db.GetRawTelemetryObject(database, runID, db.HostTelemetryRawKind)
+	if err != nil || receipt == nil || !receipt.Durable() {
+		t.Fatalf("host custody = %+v, %v", receipt, err)
+	}
+	// The producer's results object may be deleted at settlement; custody
+	// is the relayed copy at the attempt's immutable raw key.
+	rawKey := r2keys.JobAttemptRawHostTelemetry(jobID, runID)
+	archived, ok := telemetryStore.Object(rawKey)
+	if !ok || string(archived) != string(raw) || receipt.R2Key != rawKey || receipt.StoredPath != "" {
+		t.Fatalf("archive = %q, receipt = %+v (producer key %s)", archived, receipt, resultKey)
+	}
+	rows, err := db.GetHostTelemetryByRun(database, runID)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("raw rows after verified custody = %v, %v", rows, err)
+	}
+	rollup, err := db.GetHostTelemetryRollup(database, runID)
+	if err != nil || rollup == nil || rollup.SampleCount != 1 {
+		t.Fatalf("retained host coverage = %+v, %v", rollup, err)
+	}
+}
+
+// A job observed held and then absent from a later successful runner read no
+// longer has hold evidence, so status surfaces stop reporting awaiting_start.
+func TestApplyBatchStatusesClearsHoldEvidenceForAbsentJob(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "studio", "/tmp", "echo", "held then absent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job == nil || job.LatestRunID == nil {
+		t.Fatalf("attempt: %+v, %v", job, err)
+	}
+	held := map[int64]queueBatchStatus{jobID: {State: queueStateQueued, AdmissionRunID: *job.LatestRunID, FromR2: true}}
+	if _, err := applyBatchStatuses(database, []int64{jobID}, map[int64]*db.Job{jobID: job}, held, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	admissions, err := db.LoadQueueAdmissions(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := admissions[jobID]; !ok {
+		t.Fatal("fixture: a queued observation of the current attempt recorded no hold evidence")
+	}
+	if _, err := applyBatchStatuses(database, []int64{jobID}, map[int64]*db.Job{jobID: job}, map[int64]queueBatchStatus{}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	admissions, err = db.LoadQueueAdmissions(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := admissions[jobID]; ok {
+		t.Fatalf("a successful read without the job kept hold evidence %+v", got)
+	}
+}
+func TestBatchSyncReplansStagingTimeoutRejection(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", "/tmp", "true", "staging timeout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job.LatestRunID == nil {
+		t.Fatalf("queued attempt = %+v, err=%v", job, err)
+	}
+	rejectedRunID := *job.LatestRunID
+	status := queueBatchStatus{
+		State:         queueStatePreflightRejected,
+		RunID:         rejectedRunID,
+		Mtime:         time.Now().Unix(),
+		FailureReason: db.FailureReasonStagingTimeout,
+	}
+	if _, err := applyBatchStatuses(database, []int64{jobID}, map[int64]*db.Job{jobID: job},
+		map[int64]queueBatchStatus{jobID: status}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.TargetKind() != db.JobTargetUnplaced || updated.Status != db.StatusQueued {
+		t.Fatalf("job after timeout rejection = status:%s target:%s, want queued/unplaced", updated.Status, updated.TargetKind())
+	}
+	var attempts, preserved int
+	if err := database.QueryRow(`SELECT COUNT(*), SUM(CASE WHEN id = ? AND failure_reason = ? THEN 1 ELSE 0 END)
+		FROM job_attempts WHERE job_id = ?`, rejectedRunID, db.FailureReasonStagingTimeout, jobID).Scan(&attempts, &preserved); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 2 || preserved != 1 {
+		t.Fatalf("attempts=%d preserved timeout history=%d, want fresh attempt and retained failure", attempts, preserved)
+	}
+}
+func TestBatchSyncRequeuesAlreadyClosedStagingTimeoutOnce(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", "/tmp", "true", "parked staging timeout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job.LatestRunID == nil {
+		t.Fatalf("queued attempt = %+v, err=%v", job, err)
+	}
+	rejectedRunID := *job.LatestRunID
+	if err := db.SetJobRemoteState(database, jobID, "", db.FailureReasonStagingTimeout); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CloseAttempt(database, jobID, db.StatusFailed, nil, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	status := queueBatchStatus{
+		State:         queueStatePreflightRejected,
+		RunID:         rejectedRunID,
+		Mtime:         time.Now().Unix(),
+		FailureReason: db.FailureReasonStagingTimeout,
+	}
+	for range 2 {
+		job, err = db.GetJobByID(database, jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := applyBatchStatuses(database, []int64{jobID}, map[int64]*db.Job{jobID: job},
+			map[int64]queueBatchStatus{jobID: status}, time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.TargetKind() != db.JobTargetUnplaced || updated.Status != db.StatusQueued {
+		t.Fatalf("job after recovery = status:%s target:%s, want queued/unplaced", updated.Status, updated.TargetKind())
+	}
+	var attempts, preserved int
+	if err := database.QueryRow(`SELECT COUNT(*), SUM(CASE WHEN id = ? AND status = ? AND failure_reason = ? THEN 1 ELSE 0 END)
+		FROM job_attempts WHERE job_id = ?`, rejectedRunID, db.StatusFailed, db.FailureReasonStagingTimeout, jobID).
+		Scan(&attempts, &preserved); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 2 || preserved != 1 {
+		t.Fatalf("attempts=%d preserved pre-closed rejection=%d, want exactly one fresh attempt", attempts, preserved)
+	}
+}
+
+func TestApplyBatchStatusesSkipsAlreadyTerminalSameRun(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "studio", "/tmp", "echo test", "terminal restart")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateQueuedToRunning(database, jobID); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job.LatestRunID == nil {
+		t.Fatalf("job = %+v, %v", job, err)
+	}
+	if err := RecordJobCompletion(database, jobID, 0, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	terminal, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exitCode := 0
+	status := queueBatchStatus{RunID: *job.LatestRunID, ExitCode: &exitCode, Mtime: time.Now().Unix()}
+	if _, err := applyBatchStatusesAt(database, []int64{jobID}, map[int64]*db.Job{jobID: terminal}, map[int64]queueBatchStatus{jobID: status}, time.Second, effectiveQueueUnknownAfter(0), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := lifecycleEventsForJob(t, database, jobID, db.EventQueueCompletionObserved); len(got) != 0 {
+		t.Fatalf("terminal same-run completion was observed again: %+v", got)
+	}
+	current, err := db.GetJobByID(database, jobID)
+	if err != nil || current.Status != db.StatusCompleted {
+		t.Fatalf("terminal job after repeated runner status = %+v, %v", current, err)
 	}
 }

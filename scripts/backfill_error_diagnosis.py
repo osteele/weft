@@ -20,8 +20,9 @@ RULES: list[PatternRule] = [
         "Cloud instance was preempted",
         0.95,
         re.compile(
-            r"preempt(?:ed|ion)|spot interruption|instance reclaimed|cloud_outcome[=:]\s*preempted",
-            re.I | re.S,
+            r"\bpreempt(?:ed|ion)\b|\bspot interruption\b|\binstance reclaimed\b|"
+            r"\bcloud_outcome[=:]\s*preempted\b",
+            re.I | re.S | re.ASCII,
         ),
     ),
     (

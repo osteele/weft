@@ -17,7 +17,9 @@ func TestOpen_StartupRepairDatabaseLockedIsDeferred(t *testing.T) {
 	t.Cleanup(restorePath)
 
 	origStartupRepair := startupRepairFn
+	repairCalled := false
 	startupRepairFn = func(*sql.DB) error {
+		repairCalled = true
 		return fmt.Errorf("close duplicate open attempts: database is locked (5) (SQLITE_BUSY)")
 	}
 	t.Cleanup(func() { startupRepairFn = origStartupRepair })
@@ -30,6 +32,9 @@ func TestOpen_StartupRepairDatabaseLockedIsDeferred(t *testing.T) {
 		t.Fatal("Open() returned nil database")
 	}
 	database.Close()
+	if !repairCalled {
+		t.Fatal("Open() did not exercise the locked startup repair")
+	}
 }
 
 func TestOpen_StartupRepairNonLockStillFails(t *testing.T) {
@@ -68,7 +73,9 @@ func TestOpen_StartupRepairReadOnlyIsDeferred(t *testing.T) {
 	t.Cleanup(restorePath)
 
 	origStartupRepair := startupRepairFn
+	repairCalled := false
 	startupRepairFn = func(*sql.DB) error {
+		repairCalled = true
 		return fmt.Errorf("close duplicate open attempts: attempt to write a readonly database (8)")
 	}
 	t.Cleanup(func() { startupRepairFn = origStartupRepair })
@@ -81,6 +88,9 @@ func TestOpen_StartupRepairReadOnlyIsDeferred(t *testing.T) {
 		t.Fatal("Open() returned nil database")
 	}
 	database.Close()
+	if !repairCalled {
+		t.Fatal("Open() did not exercise the read-only startup repair")
+	}
 }
 
 func TestOpen_CurrentSchemaSkipsStartupRepair(t *testing.T) {

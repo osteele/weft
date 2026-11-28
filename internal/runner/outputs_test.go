@@ -1,11 +1,151 @@
 package runner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestFilterStagedInputOutputs(t *testing.T) {
+	work := t.TempDir()
+	write := func(name, value string) {
+		t.Helper()
+		p := filepath.Join(work, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unchanged := "output/input/file.bin"
+	changed := "output/input/changed.bin"
+	write(unchanged, "staged")
+	write(changed, "rewritten")
+	write("output/input/explicit.bin", "staged")
+	files := []OutputFile{{RelPath: unchanged}, {RelPath: changed}, {RelPath: "output/input/explicit.bin"}, {RelPath: "output/input/unknown.bin"}}
+	staged := map[string]string{
+		unchanged:                   "" + sha256Hex("staged"),
+		changed:                     sha256Hex("staged"),
+		"output/input/explicit.bin": sha256Hex("staged"),
+	}
+	got := FilterStagedInputOutputs(work, files, staged, []string{"output/input/explicit.bin"})
+	want := []string{changed, "output/input/explicit.bin", "output/input/unknown.bin"}
+	if len(got) != len(want) {
+		t.Fatalf("filtered outputs = %+v, want paths %v", got, want)
+	}
+	for i := range want {
+		if got[i].RelPath != want[i] {
+			t.Fatalf("filtered outputs = %+v, want paths %v", got, want)
+		}
+	}
+}
+
+func sha256Hex(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
+}
+
+func TestDiscoverJobOutputsSinceExcludesUnchangedStagedInputs(t *testing.T) {
+	work := t.TempDir()
+	write := func(rel, value string) {
+		t.Helper()
+		p := filepath.Join(work, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("unchanged and modified", func(t *testing.T) {
+		write("output/need.bin", "original")
+		write("output/rewrite.bin", "original")
+		if err := RecordStagedInputPaths(work, []string{"output/need.bin", "output/rewrite.bin"}); err != nil {
+			t.Fatal(err)
+		}
+		write("output/rewrite.bin", "new output")
+		files, err := DiscoverJobOutputsSince(work, []string{"output/"}, nil, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(files) != 1 || files[0].RelPath != "output/rewrite.bin" {
+			t.Fatalf("discovered = %+v, want rewritten file only", files)
+		}
+	})
+	t.Run("explicit declaration wins", func(t *testing.T) {
+		work := t.TempDir()
+		p := filepath.Join(work, "output", "declared.bin")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("same"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := RecordStagedInputPaths(work, []string{"output/declared.bin"}); err != nil {
+			t.Fatal(err)
+		}
+		files, err := DiscoverJobOutputsSince(work, []string{"output/"}, []string{"output/declared.bin"}, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(files) != 1 || files[0].RelPath != "output/declared.bin" {
+			t.Fatalf("discovered = %+v, want declared file", files)
+		}
+	})
+	t.Run("directory members excluded", func(t *testing.T) {
+		work := t.TempDir()
+		for _, rel := range []string{"output/tree/a", "output/tree/sub/b"} {
+			p := filepath.Join(work, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(rel), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := RecordStagedInputPaths(work, []string{"output/tree"}); err != nil {
+			t.Fatal(err)
+		}
+		files, err := DiscoverJobOutputsSince(work, []string{"output/"}, nil, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(files) != 0 {
+			t.Fatalf("discovered = %+v, want no unchanged directory members", files)
+		}
+	})
+}
+
+func TestResetStagedInputIdentitiesScopesAttempts(t *testing.T) {
+	work := t.TempDir()
+	path := filepath.Join(work, "output", "same.bin")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("identical bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordStagedInputPaths(work, []string{"output/same.bin"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResetStagedInputIdentities(work); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("identical bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files, err := DiscoverJobOutputsSince(work, []string{"output/"}, nil, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].RelPath != "output/same.bin" {
+		t.Fatalf("discovered = %+v, want job B's identical output retained", files)
+	}
+}
 
 func TestDiscoverOutputs(t *testing.T) {
 	t.Run("empty workdir", func(t *testing.T) {
@@ -283,5 +423,34 @@ func TestAttemptOutputThreshold(t *testing.T) {
 	want := time.Unix(start-1, 0)
 	if got := AttemptOutputThreshold(start); !got.Equal(want) {
 		t.Errorf("AttemptOutputThreshold(%d) = %v, want %v (start − 1s)", start, got, want)
+	}
+}
+
+// A declared output of the workspace root keeps every discovered file,
+// including unchanged staged inputs, in each spelling the CLI accepts.
+func TestFilterStagedInputOutputsKeepsWorkspaceRootDeclaration(t *testing.T) {
+	work := t.TempDir()
+	rel := "output/need.bin"
+	if err := os.MkdirAll(filepath.Join(work, "output"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, rel), []byte("staged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordStagedInputPaths(work, []string{rel}); err != nil {
+		t.Fatal(err)
+	}
+	staged, err := LoadStagedInputIdentities(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []OutputFile{{RelPath: rel, SizeBytes: 6}}
+	if got := FilterStagedInputOutputs(work, files, staged, nil); len(got) != 0 {
+		t.Fatalf("undeclared unchanged staged input kept: %v", got)
+	}
+	for _, ref := range []string{".", "./", "local:."} {
+		if got := FilterStagedInputOutputs(work, files, staged, []string{ref}); len(got) != 1 {
+			t.Errorf("--output %q dropped unchanged staged input: %v", ref, got)
+		}
 	}
 }

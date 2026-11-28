@@ -79,7 +79,7 @@ func TestNewModelWithOptionsUsesInitialSnapshot(t *testing.T) {
 		CloudDiscoveryFn: func(*config.Config) cloudproviders.Discovery {
 			panic("cloud discovery should not run during model construction")
 		},
-		LLMInitFn: func(*sql.DB, *config.Config) *llm.DescriptionGenerator {
+		LLMInitFn: func(*sql.DB, *config.Config) (*llm.DescriptionGenerator, error) {
 			panic("LLM init should not run during model construction")
 		},
 	})
@@ -110,9 +110,9 @@ func TestNewModelWithOptionsDoesNotRunDeferredInitSynchronously(t *testing.T) {
 			cloudCalled = true
 			return cloudproviders.Discovery{}
 		},
-		LLMInitFn: func(*sql.DB, *config.Config) *llm.DescriptionGenerator {
+		LLMInitFn: func(*sql.DB, *config.Config) (*llm.DescriptionGenerator, error) {
 			llmCalled = true
-			return nil
+			return nil, nil
 		},
 	})
 	defer model.syncWorker.Stop()

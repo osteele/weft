@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/appdirs"
+	"github.com/osteele/weft/internal/sysload"
 	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
 )
@@ -1256,7 +1257,8 @@ func runStatusCLIImpl(cfg Config) ([]byte, error) {
 		args = append(args, "--db", db)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), predictorStatusTimeout)
+	budget := sysload.ScaleBudget(predictorStatusTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "uv", args...)
 	boundEstimatorCmd(cmd)
@@ -1268,7 +1270,7 @@ func runStatusCLIImpl(cfg Config) ([]byte, error) {
 		if ctx.Err() == context.DeadlineExceeded {
 			// Bounded so a slow/hung estimator cannot wedge placement; the
 			// caller falls back to the on-disk meta read.
-			return nil, fmt.Errorf("predictor status timed out after %s", predictorStatusTimeout)
+			return nil, fmt.Errorf("predictor status timed out after %s", budget)
 		}
 		return nil, fmt.Errorf("predictor status: %w", err)
 	}
@@ -1339,14 +1341,15 @@ func runPredictCLIImpl(cfg Config, host, project, gpuClass, command string) ([]b
 		args = append(args, "--gpu-class", gpuClass)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), predictorPredictTimeout)
+	budget := sysload.ScaleBudget(predictorPredictTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "uv", args...)
 	boundEstimatorCmd(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("predictor predict timed out after %s", predictorPredictTimeout)
+			return nil, fmt.Errorf("predictor predict timed out after %s", budget)
 		}
 		return nil, fmt.Errorf("predictor predict: %w", err)
 	}
@@ -1399,7 +1402,8 @@ func runPredictBatchCLIImpl(cfg Config, jobs []BatchJob) ([]byte, error) {
 		"--model-dir", cfg.modelDir(),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), predictorPredictTimeout)
+	budget := sysload.ScaleBudget(predictorPredictTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "uv", args...)
 	boundEstimatorCmd(cmd)
@@ -1407,7 +1411,7 @@ func runPredictBatchCLIImpl(cfg Config, jobs []BatchJob) ([]byte, error) {
 	out, err := cmd.Output()
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("predictor predict-batch timed out after %s", predictorPredictTimeout)
+			return nil, fmt.Errorf("predictor predict-batch timed out after %s", budget)
 		}
 		return nil, fmt.Errorf("predictor predict-batch: %w", err)
 	}

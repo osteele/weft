@@ -2,9 +2,9 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"testing"
 
@@ -29,48 +29,6 @@ func walkRunnableCommands(t *testing.T, visit func(c *cobra.Command)) {
 		}
 	}
 	walk(rootCmd)
-}
-
-// The classification table is the policy; the tree is the truth. A command
-// added without a table entry fails here rather than falling through to
-// whatever the gate's default would be on an edge.
-func TestEdgeModeTableCoversEveryRunnableCommand(t *testing.T) {
-	var missing []string
-	walkRunnableCommands(t, func(c *cobra.Command) {
-		path := edgeCommandPath(c)
-		if _, ok := edgeCommandModes[path]; !ok {
-			missing = append(missing, path)
-		}
-	})
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		t.Fatalf("commands missing from edgeCommandModes:\n  %s", strings.Join(missing, "\n  "))
-	}
-}
-
-func TestEdgeModeTableHasNoStaleEntries(t *testing.T) {
-	var stale []string
-	for path := range edgeCommandModes {
-		resolved, _, err := rootCmd.Find(strings.Fields(path))
-		if err != nil || resolved == nil || !resolved.Runnable() || edgeCommandPath(resolved) != path {
-			stale = append(stale, path)
-		}
-	}
-	if len(stale) > 0 {
-		sort.Strings(stale)
-		t.Fatalf("edgeCommandModes entries that resolve to no runnable command:\n  %s", strings.Join(stale, "\n  "))
-	}
-}
-
-func TestEdgeModeDisabledEntriesHaveReasons(t *testing.T) {
-	for path, entry := range edgeCommandModes {
-		if entry.mode == edgeModeDisabled && strings.TrimSpace(entry.reason) == "" {
-			t.Errorf("%s: disabled without a reason", path)
-		}
-		if entry.mode != edgeModeDisabled && entry.reason != "" {
-			t.Errorf("%s: %s entry carries a reason, which is only printed for disabled", path, entry.mode)
-		}
-	}
 }
 
 // findCmd resolves a table path the way the gate does.
@@ -114,7 +72,10 @@ func captureGate(t *testing.T, cfg *config.Config, args []string) (stdout, stder
 		resolved.SetOut(nil)
 		resolved.SetErr(nil)
 	}()
-	err = applyEdgeGate(cfg, args)
+	prepare, err := applyEdgeGate(cfg, args)
+	if err == nil && prepare != nil {
+		err = prepare(resolved, nil)
+	}
 	return outBuf.String(), errBuf.String(), err
 }
 
@@ -402,4 +363,37 @@ func unannotateEdgeHelp() {
 		}
 	}
 	walk(rootCmd)
+}
+
+func TestEdgeGateRefusesUnclassifiedCommand(t *testing.T) {
+	command := &cobra.Command{Use: "unclassified-edge-fixture", Run: func(*cobra.Command, []string) {}}
+	rootCmd.AddCommand(command)
+	t.Cleanup(func() { rootCmd.RemoveCommand(command) })
+	stdout, _, err := captureGate(t, edgeConfig("edge"), []string{command.Name()})
+	var refusal *EdgeGateError
+	if !errors.As(err, &refusal) || refusal.Outcome != "blocked" || refusal.ExitCode != edgeExitBlocked {
+		t.Fatalf("unclassified command refusal: %v", err)
+	}
+	if stdout != "" {
+		t.Fatalf("unclassified command emitted result data: %q", stdout)
+	}
+}
+
+func TestEdgeGateRefusesAuthoritativeInstanceInspection(t *testing.T) {
+	stdout, _, err := captureGate(t, edgeConfig("edge"), []string{"instance", "inspect", "wi42", "--json"})
+	var refusal *EdgeGateError
+	if !errors.As(err, &refusal) || refusal.Outcome != "disabled" || refusal.ExitCode != edgeExitDisabled {
+		t.Fatalf("authoritative inspection refusal: %v", err)
+	}
+	var result struct {
+		Edge struct {
+			Outcome string `json:"outcome"`
+		} `json:"edge"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Edge.Outcome != "disabled" {
+		t.Fatalf("inspection returned result data instead of its edge refusal: %s", stdout)
+	}
 }

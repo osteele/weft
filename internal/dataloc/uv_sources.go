@@ -69,7 +69,10 @@ func ScanScriptUVPathSources(projectRoot, command string) ([]UVPathSource, error
 			}
 			return nil, fmt.Errorf("read script metadata %s: %w", abs, err)
 		}
-		block := extractPEP723Block(string(content))
+		block, err := extractPEP723Block(string(content))
+		if err != nil {
+			return nil, fmt.Errorf("parse script metadata %s: %w", abs, err)
+		}
 		if block == "" {
 			continue
 		}

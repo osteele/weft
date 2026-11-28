@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -16,14 +17,14 @@ func TestLifecycleHookDeliveryIsLeasedAndFenced(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	first, err := ClaimLifecycleHookDeliveries(database, "hook-a", jobID, 0, now, time.Minute, 10)
+	first, err := ClaimLifecycleHookDeliveries(context.Background(), database, "hook-a", jobID, 0, now, time.Minute, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(first) != 2 {
 		t.Fatalf("first claims = %d, want queued and terminal", len(first))
 	}
-	second, err := ClaimLifecycleHookDeliveries(database, "hook-a", 0, 0, now, time.Minute, 10)
+	second, err := ClaimLifecycleHookDeliveries(context.Background(), database, "hook-a", 0, 0, now, time.Minute, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +39,7 @@ func TestLifecycleHookDeliveryIsLeasedAndFenced(t *testing.T) {
 			t.Fatalf("owner finish = %v, %v", won, err)
 		}
 	}
-	again, err := ClaimLifecycleHookDeliveries(database, "hook-a", 0, 0, now.Add(time.Minute), time.Minute, 10)
+	again, err := ClaimLifecycleHookDeliveries(context.Background(), database, "hook-a", 0, 0, now.Add(time.Minute), time.Minute, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,8 +58,8 @@ func TestLifecycleHookRetryCanBeReclaimedAfterBackoff(t *testing.T) {
 	if err := CloseAttempt(database, jobID, StatusFailed, &exit, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
-	claims, err := ClaimLifecycleHookDeliveries(database, "hook-a", jobID, 0, now, time.Minute, 10)
+	now := time.Now().Truncate(time.Second)
+	claims, err := ClaimLifecycleHookDeliveries(context.Background(), database, "hook-a", jobID, 0, now, time.Minute, 10)
 	if err != nil || len(claims) != 2 {
 		t.Fatalf("claim = %v, %v", claims, err)
 	}
@@ -68,11 +69,11 @@ func TestLifecycleHookRetryCanBeReclaimedAfterBackoff(t *testing.T) {
 	if won, err := RecordLifecycleHookRetry(database, claims[1], "busy", now, 5*time.Second); err != nil || !won {
 		t.Fatalf("retry = %v, %v", won, err)
 	}
-	before, err := ClaimLifecycleHookDeliveries(database, "hook-a", 0, 0, now.Add(4*time.Second), time.Minute, 10)
+	before, err := ClaimLifecycleHookDeliveries(context.Background(), database, "hook-a", 0, 0, now.Add(4*time.Second), time.Minute, 10)
 	if err != nil || len(before) != 0 {
 		t.Fatalf("claim before backoff = %v, %v", before, err)
 	}
-	after, err := ClaimLifecycleHookDeliveries(database, "hook-a", 0, 0, now.Add(5*time.Second), time.Minute, 10)
+	after, err := ClaimLifecycleHookDeliveries(context.Background(), database, "hook-a", 0, 0, now.Add(5*time.Second), time.Minute, 10)
 	if err != nil || len(after) != 1 || after[0].Attempts != 2 {
 		t.Fatalf("claim after backoff = %v, %v", after, err)
 	}
@@ -182,7 +183,7 @@ func TestAttemptlessTerminalRequestEmitsLifecycleEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	claims, err := ClaimLifecycleHookDeliveries(database, "hook-a", jobID, 0, time.Now(), time.Minute, 10)
+	claims, err := ClaimLifecycleHookDeliveries(context.Background(), database, "hook-a", jobID, 0, time.Now(), time.Minute, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,5 +196,43 @@ func TestAttemptlessTerminalRequestEmitsLifecycleEvent(t *testing.T) {
 	}
 	if event.Project != "project-a" || event.ProjectRoot != "/project-a" || event.SubmitterSession != "session-a" {
 		t.Fatalf("attempt-less routing metadata = %+v", event)
+	}
+}
+
+func TestLifecycleHookClaimsLongestDueDeliveryFirst(t *testing.T) {
+	database := SetupTestDB(t)
+	now := time.Now()
+	// Claiming for a job that does not exist registers the hook and
+	// materializes deliveries without leasing any.
+	const noJob = -1
+	if _, err := ClaimLifecycleHookDeliveries(context.Background(), database, "hook-a", 0, noJob, now.Add(-time.Hour), time.Minute, 1); err != nil {
+		t.Fatal(err)
+	}
+	retrying, err := RecordQueued(database, "test-host", t.TempDir(), "true", "retrying")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := RecordQueued(database, "test-host", t.TempDir(), "true", "fresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaimLifecycleHookDeliveries(context.Background(), database, "hook-a", 0, noJob, now, time.Minute, 1); err != nil {
+		t.Fatal(err)
+	}
+	// The older job's delivery has been retried and is due again just now;
+	// the newer job's delivery has been due since it was recorded.
+	if _, err := database.Exec(`
+		UPDATE lifecycle_hook_deliveries SET attempts = 100, next_attempt_at = ?
+		WHERE event_id IN (SELECT event_id FROM job_lifecycle_events WHERE job_id = ?)`,
+		now.Add(-time.Second).Unix(), retrying); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := ClaimLifecycleHookDeliveries(context.Background(), database, "hook-a", 0, 0, now, time.Minute, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 || claimed[0].Event.JobNumericID != fresh {
+		t.Fatalf("claimed = %+v, want the fresh job's delivery first", claimed)
 	}
 }

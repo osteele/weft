@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -84,7 +85,7 @@ func TestDaemonWaitReconnect(t *testing.T) {
 	}()
 	final := map[int64]*db.Job{}
 	pending := map[int64]struct{}{jobID: {}}
-	used, err := waitForJobsCompletionViaDaemon(ctx, database, final, pending, []int64{jobID}, map[int64]string{}, 2*time.Second)
+	used, err := waitForJobsCompletionViaDaemon(ctx, database, final, pending, []int64{jobID}, map[int64]string{}, 2*time.Second, io.Discard)
 	if err != nil {
 		t.Fatalf("wait after transport disconnect: %v", err)
 	}
@@ -145,7 +146,7 @@ func TestDaemonWaitReconnectDeadline(t *testing.T) {
 		}
 		serverDone <- nil
 	}()
-	used, err := waitForJobsCompletionViaDaemon(ctx, database, map[int64]*db.Job{}, map[int64]struct{}{1: {}}, []int64{1}, map[int64]string{}, 300*time.Millisecond)
+	used, err := waitForJobsCompletionViaDaemon(ctx, database, map[int64]*db.Job{}, map[int64]struct{}{1: {}}, []int64{1}, map[int64]string{}, 300*time.Millisecond, io.Discard)
 	if !used || !errors.Is(err, errWaitTimeout) {
 		t.Fatalf("wait = %v, %v; want wait timeout", used, err)
 	}
@@ -187,7 +188,7 @@ func TestDaemonWaitRepeatedEOFFallsBackToPolling(t *testing.T) {
 	// bound. A stream that never delivers a snapshot must not fail the
 	// wait: observation degrades to remote status sync and database polling,
 	// so the watcher lets the caller poll (wb116/wb117).
-	used, err := waitForJobsCompletionViaDaemon(ctx, database, map[int64]*db.Job{}, map[int64]struct{}{1: {}}, []int64{1}, map[int64]string{}, 0)
+	used, err := waitForJobsCompletionViaDaemon(ctx, database, map[int64]*db.Job{}, map[int64]struct{}{1: {}}, []int64{1}, map[int64]string{}, 0, io.Discard)
 	listener.Close()
 	if used || err != nil {
 		t.Fatalf("wait = %v, %v; want polling fallback without error", used, err)
@@ -254,7 +255,7 @@ func TestDaemonWaitFallbackPreservesDeadline(t *testing.T) {
 	}
 	t.Cleanup(func() { syncJobForStatusWaitFunc = originalSync })
 	started := time.Now()
-	final, err := waitForJobsCompletion(ctx, database, []jobStatusRequest{{ID: jobID, Job: job}}, timeout, nil)
+	final, err := waitForJobsCompletion(ctx, database, []jobStatusRequest{{ID: jobID, Job: job}}, timeout, nil, io.Discard)
 	elapsed := time.Since(started)
 	if serverErr := <-serverDone; serverErr != nil {
 		t.Fatal(serverErr)

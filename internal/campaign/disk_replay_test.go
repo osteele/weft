@@ -1,16 +1,16 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"github.com/osteele/weft/internal/appdirs"
+	"github.com/osteele/weft/internal/db"
+	_ "modernc.org/sqlite"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
-
-	"github.com/osteele/weft/internal/appdirs"
-	"github.com/osteele/weft/internal/db"
-	_ "modernc.org/sqlite"
 )
 
 // TestReplayEstimateForJob reruns EstimateGroupDisk on a real job from the
@@ -62,7 +62,7 @@ func TestReplayEstimateForJob(t *testing.T) {
 		Jobs:     []*db.Job{job},
 	}
 
-	estimate, _ := EstimateGroupDisk(group, conn, nil)
+	estimate, _, _ := EstimateGroupDisk(context.Background(), group, conn, nil)
 	t.Logf("estimator: %d GB", estimate)
 
 	// Recorded launch disk and offer host disk for any launch this job ran on.

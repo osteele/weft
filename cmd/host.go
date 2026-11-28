@@ -23,6 +23,7 @@ import (
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/ops"
+	"github.com/osteele/weft/internal/orchestration"
 	"github.com/osteele/weft/internal/ssh"
 	"github.com/osteele/weft/internal/ui/terminal"
 	"github.com/osteele/weft/internal/util"
@@ -361,7 +362,10 @@ func runHostJobs(cmd *cobra.Command, args []string) error {
 		}
 		jobs, err = db.GetLaunchJobs(database, id)
 	} else {
-		jobs, err = db.ListActiveJobs(database, host)
+		jobs, err = db.ListActiveJobs(cmd.Context(), database, host)
+	}
+	if err != nil {
+		return fmt.Errorf("list active jobs on %s: %w", host, err)
 	}
 
 	if len(jobs) == 0 {
@@ -691,7 +695,7 @@ func runHostList(cmd *cobra.Command, args []string) error {
 	}
 
 	if hostListTUIFlag {
-		return runHostListTUI()
+		return runHostListTUI(cmd)
 	}
 
 	// The database is optional for the table surface (a hub with an
@@ -752,12 +756,71 @@ func filterHostListRows(rows []hostListRow, mode hostListRentalsMode) []hostList
 // writeHostListTable renders the host rows as the tabular listing.
 func writeHostListTable(w io.Writer, rows []hostListRow) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintf(tw, "TYPE\tNAME\tOS/ARCH\tCPU\tMEMORY\tGPUs\n")
+	now := time.Now()
+	fmt.Fprintf(tw, "TYPE\tNAME\tOS/ARCH\tCPU\tMEMORY\tGPUs\tCORDON\tSCHEDULE\tNEXT TRANSITION\tAGENT\n")
 	for _, row := range rows {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			row.Type, row.Name, row.OSArch, row.CPU, row.Memory, row.GPUs)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			row.Type, row.Name, row.OSArch, row.CPU, row.Memory, row.GPUs, row.cordonCell(), row.CordonSchedule, row.NextCordonTransition, row.agentDeploySummary(now))
 	}
 	return tw.Flush()
+}
+
+// cordonCell renders placement cordon state together with the separately
+// observed remote drain enforcement, so a DB cordon is never read as proof
+// that the host's runner stopped admitting work.
+func (row hostListRow) cordonCell() string {
+	switch {
+	case row.CordonEnforcement == "":
+		return row.CordonStatus
+	case row.CordonStatus == "":
+		return row.CordonEnforcement
+	default:
+		return row.CordonStatus + " [" + row.CordonEnforcement + "]"
+	}
+}
+
+// hostAdmissionEnforcement describes what the controller has observed about
+// the host runner's admission policy. Only an exact fresh acknowledgment is
+// reported as an enforced drain; published, pending, unknown and unsupported
+// states say so. An acknowledged open policy needs no annotation.
+func hostAdmissionEnforcement(admission *db.InventoryHostAdmission, cordoned bool) string {
+	if admission == nil {
+		if cordoned {
+			return "remote drain unknown: no admission policy recorded"
+		}
+		return ""
+	}
+	policy := "drain"
+	if !admission.Cordoned {
+		policy = "open"
+	}
+	if admission.Cordoned != cordoned {
+		return fmt.Sprintf("remote %s g%d disagrees with placement cordon", policy, admission.Generation)
+	}
+	detail := ""
+	if admission.ObservationDetail != "" {
+		detail = ": " + admission.ObservationDetail
+	}
+	switch admission.Delivery() {
+	case db.HostAdmissionDeliveryAcknowledged:
+		if !admission.Cordoned {
+			return ""
+		}
+		if admission.Observation == db.HostAdmissionObservationUnknown {
+			// An earlier acknowledgment is not current enforcement: the same
+			// row reports state unknown in JSON and in db.Classify.
+			return fmt.Sprintf("remote drain g%d unknown: acknowledged earlier, latest observation unknown%s", admission.Generation, detail)
+		}
+		return fmt.Sprintf("remote drain acknowledged g%d", admission.Generation)
+	case db.HostAdmissionDeliveryPublished:
+		return fmt.Sprintf("remote %s g%d published, awaiting runner acknowledgment", policy, admission.Generation)
+	case db.HostAdmissionDeliveryUnknown:
+		return fmt.Sprintf("remote %s g%d unknown%s", policy, admission.Generation, detail)
+	case db.HostAdmissionDeliveryUnsupported:
+		return fmt.Sprintf("remote %s g%d not enforced%s", policy, admission.Generation, detail)
+	default:
+		return fmt.Sprintf("remote %s g%d pending delivery", policy, admission.Generation)
+	}
 }
 
 // hostListJSONEnvelope is the machine-readable host surface. Add fields
@@ -779,10 +842,61 @@ type hostListJSONEnvelope struct {
 type hostListJSONRow struct {
 	Type                   string                             `json:"type"`
 	Name                   string                             `json:"name"`
+	CordonSchedule         string                             `json:"cordon_schedule,omitempty"`
+	CordonScheduleOwned    bool                               `json:"cordon_schedule_owned"`
+	CordonStatus           string                             `json:"cordon_status"`
+	NextCordonTransition   string                             `json:"next_cordon_transition,omitempty"`
 	SSHTarget              string                             `json:"ssh_target,omitempty"`
 	SSHIdentityFile        string                             `json:"ssh_identity_file,omitempty"`
 	Capabilities           []string                           `json:"capabilities,omitempty"`
 	CapabilityObservations []hostCapabilityObservationJSONRow `json:"capability_observations,omitempty"`
+	// CordonEnforcement is the runner's observed enforcement of the host's
+	// admission policy, separate from cordon_status (placement eligibility).
+	// It is absent for rentals and for an open host that never had a policy.
+	CordonEnforcement *hostCordonEnforcementJSONRow `json:"cordon_enforcement,omitempty"`
+
+	// CordonReason, CordonedAt, CordonSource and CordonUntil describe the
+	// cordon the host is under and are null when it is not cordoned.
+	// cordon_source is manual, schedule, connectivity or source_sync_wedge.
+	// cordon_until is the end of the current window for a schedule-owned
+	// cordon and null (open-ended) for every other cordon. Times are RFC 3339
+	// UTC. These fields and the blackout fields are additive in version 1.
+	CordonReason *string `json:"cordon_reason"`
+	CordonedAt   *string `json:"cordoned_at"`
+	CordonSource *string `json:"cordon_source"`
+	CordonUntil  *string `json:"cordon_until"`
+	// BlackoutWindows is the host's blackout schedule as rules, empty when it
+	// has none; BlackoutActive is whether now falls inside one of them,
+	// whether or not the evaluator has applied the cordon yet.
+	BlackoutWindows []hostBlackoutWindowJSONRow `json:"blackout_windows"`
+	BlackoutActive  bool                        `json:"blackout_active"`
+}
+
+// hostCordonEnforcementJSONRow publishes db.HostAdmissionEnforcement. state is
+// one of acknowledged, published, pending, unknown or not_enforced. Timestamps
+// are Unix seconds and absent when the event did not happen for the current
+// generation; observed_generation is present only when the latest runner read
+// (at checked_at) was fresh and well formed. Unknown is never reported as an
+// absent field.
+type hostCordonEnforcementJSONRow struct {
+	State              string `json:"state"`
+	Cordoned           bool   `json:"cordoned"`
+	Generation         int64  `json:"generation"`
+	ObservedGeneration *int64 `json:"observed_generation,omitempty"`
+	CheckedAt          *int64 `json:"checked_at,omitempty"`
+	PublishedAt        *int64 `json:"published_at,omitempty"`
+	AcknowledgedAt     *int64 `json:"acknowledged_at,omitempty"`
+	Reason             string `json:"reason,omitempty"`
+}
+
+// hostBlackoutWindowJSONRow is one recurring blackout window: weekdays
+// (mon..sun) with a local start and end (HH:MM) in timezone. An end at or
+// before the start means the window ends the next day.
+type hostBlackoutWindowJSONRow struct {
+	Days     []string `json:"days"`
+	Start    string   `json:"start"`
+	End      string   `json:"end"`
+	Timezone string   `json:"timezone"`
 }
 
 type hostCapabilityObservationJSONRow struct {
@@ -802,11 +916,15 @@ func writeHostListJSON(w io.Writer, view hostListView) error {
 	}
 	for _, row := range view.Hosts {
 		jsonRow := hostListJSONRow{
-			Type:            row.Type,
-			Name:            row.Name,
-			SSHTarget:       row.SSHTarget,
-			SSHIdentityFile: row.SSHIdentityFile,
-			Capabilities:    row.Capabilities,
+			Type:                 row.Type,
+			Name:                 row.Name,
+			CordonSchedule:       row.CordonSchedule,
+			CordonScheduleOwned:  row.CordonScheduleOwned,
+			CordonStatus:         row.CordonStatus,
+			NextCordonTransition: row.NextCordonTransition,
+			SSHTarget:            row.SSHTarget,
+			SSHIdentityFile:      row.SSHIdentityFile,
+			Capabilities:         row.Capabilities,
 		}
 		for _, observation := range row.CapabilityObservations {
 			jsonRow.CapabilityObservations = append(jsonRow.CapabilityObservations, hostCapabilityObservationJSONRow{
@@ -817,6 +935,30 @@ func writeHostListJSON(w io.Writer, view hostListView) error {
 				Detail:     observation.Detail,
 			})
 		}
+		if enforcement := row.AdmissionEnforcement; enforcement != nil {
+			jsonRow.CordonEnforcement = &hostCordonEnforcementJSONRow{
+				State:              string(enforcement.State),
+				Cordoned:           enforcement.Cordoned,
+				Generation:         enforcement.Generation,
+				ObservedGeneration: enforcement.ObservedGeneration,
+				CheckedAt:          enforcement.CheckedAt,
+				PublishedAt:        enforcement.PublishedAt,
+				AcknowledgedAt:     enforcement.AcknowledgedAt,
+				Reason:             enforcement.Reason,
+			}
+		}
+		jsonRow.CordonReason = row.CordonReason
+		jsonRow.CordonedAt = unixToRFC3339UTC(row.CordonedAt)
+		if row.CordonSource != "" {
+			source := row.CordonSource
+			jsonRow.CordonSource = &source
+		}
+		jsonRow.CordonUntil = unixToRFC3339UTC(row.CordonUntil)
+		jsonRow.BlackoutWindows = row.BlackoutWindows
+		if jsonRow.BlackoutWindows == nil {
+			jsonRow.BlackoutWindows = []hostBlackoutWindowJSONRow{}
+		}
+		jsonRow.BlackoutActive = row.BlackoutActive
 		envelope.Hosts = append(envelope.Hosts, jsonRow)
 	}
 	encoder := json.NewEncoder(w)
@@ -843,7 +985,7 @@ func applyHostConfigFields(rows []hostListRow, cfg *config.Config) {
 }
 
 // runHostListTUI opens the interactive hosts panel.
-func runHostListTUI() error {
+func runHostListTUI(cmd *cobra.Command) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -853,7 +995,7 @@ func runHostListTUI() error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer database.Close()
-	return terminal.RunHostsTUI(database, cfg)
+	return terminal.RunHostsTUI(cmd.Context(), database, cfg)
 }
 
 type hostListRentalsMode int
@@ -878,12 +1020,32 @@ func parseHostListRentalsMode(s string) (hostListRentalsMode, error) {
 }
 
 type hostListRow struct {
-	Type   string // "host" or "rental"
-	Name   string
-	OSArch string
-	CPU    string
-	Memory string
-	GPUs   string
+	Type                 string // "host" or "rental"
+	Name                 string
+	OSArch               string
+	CPU                  string
+	Memory               string
+	GPUs                 string
+	CordonSchedule       string
+	CordonScheduleOwned  bool
+	NextCordonTransition string
+	CordonStatus         string
+	// CordonEnforcement is the observed remote drain state, kept separate
+	// from CordonStatus (database placement eligibility).
+	CordonEnforcement string
+	// AdmissionEnforcement is the typed enforcement state behind the JSON
+	// cordon_enforcement field; nil when there is nothing to enforce.
+	AdmissionEnforcement *db.HostAdmissionEnforcement
+
+	// The standing cordon, from the execution target and the schedule state.
+	// CordonReason is nil when the host is not cordoned; CordonedAt and
+	// CordonUntil are Unix seconds, nil when unknown or open-ended.
+	CordonReason    *string
+	CordonedAt      *int64
+	CordonSource    string
+	CordonUntil     *int64
+	BlackoutWindows []hostBlackoutWindowJSONRow
+	BlackoutActive  bool
 
 	// Declared capabilities and advisory observations remain separate. See
 	// HostCapabilityObservation and HostListMachineSurface in
@@ -892,6 +1054,13 @@ type hostListRow struct {
 	CapabilityObservations []db.HostCapabilityObservation
 	SSHTarget              string
 	SSHIdentityFile        string
+
+	AgentDeployTargetVersion string
+	AgentDeployAttempts      int
+	AgentDeployLastAttemptAt int64
+	AgentDeployError         string
+	AgentDeployFailedAt      int64
+	AgentDeployNextRetryAt   int64
 }
 
 // loadHostListRows is the host-list model step: inventory files, the cached
@@ -916,10 +1085,18 @@ func loadHostListRows(now time.Time, database *sql.DB, cfg *config.Config) ([]ho
 	cachedByName := map[string]*db.CachedHostInfo{}
 	recentHosts := map[string]struct{}{}
 	observationsByHost := map[string][]db.HostCapabilityObservation{}
+	agentStateByHost := map[string]db.HostAgentState{}
 	if database != nil {
 		observationsByHost, err = db.ListAllHostCapabilityObservations(database)
 		if err != nil {
 			return nil, fmt.Errorf("load host capability observations: %w", err)
+		}
+		agentStates, err := db.ListHostAgentStates(database)
+		if err != nil {
+			return nil, fmt.Errorf("load host agent observations: %w", err)
+		}
+		for _, state := range agentStates {
+			agentStateByHost[state.Host] = state
 		}
 
 		for _, name := range listRecentHostNames(database, now.Add(-defaultHostSyncWindow)) {
@@ -998,12 +1175,150 @@ func loadHostListRows(now time.Time, database *sql.DB, cfg *config.Config) ([]ho
 	}
 
 	applyHostConfigFields(rows, cfg)
+	var admissions map[string]*db.InventoryHostAdmission
+	if database != nil {
+		admissions, err = db.ListInventoryHostAdmissions(context.Background(), database)
+		if err != nil {
+			return nil, fmt.Errorf("load host admission policies: %w", err)
+		}
+	}
+	cordonTargets := map[string]*db.ExecutionTarget{}
+	if database != nil {
+		targets, err := db.ListExecutionTargetsCached(database)
+		if err != nil {
+			return nil, fmt.Errorf("load execution targets: %w", err)
+		}
+		for _, target := range targets {
+			if target != nil && target.Kind == db.ExecutionTargetInventoryHost {
+				cordonTargets[target.Host] = target
+			}
+		}
+	}
 	for i := range rows {
 		if rows[i].Type == "host" {
 			rows[i].CapabilityObservations = observationsByHost[rows[i].Name]
+			if state, ok := agentStateByHost[rows[i].Name]; ok {
+				rows[i].applyAgentState(state)
+			}
+			if spec, ok := specByName[rows[i].Name]; ok && spec.CordonSchedule != nil {
+				rows[i].CordonSchedule = formatCordonSchedule(spec.CordonSchedule)
+				rows[i].NextCordonTransition = nextCordonTransition(spec.CordonSchedule, now)
+				rows[i].BlackoutWindows = blackoutWindows(spec.CordonSchedule)
+				_, _, rows[i].BlackoutActive = orchestration.ActiveCordonWindow(spec.CordonSchedule, now)
+			}
+			if database != nil {
+				cordoned, reason, err := db.IsInventoryExecutionTargetCordoned(context.Background(), database, rows[i].Name)
+				if err != nil {
+					return nil, fmt.Errorf("load cordon state for %s: %w", rows[i].Name, err)
+				}
+				if cordoned {
+					rows[i].CordonStatus = "cordoned"
+				} else {
+					rows[i].CordonStatus = "uncordoned"
+				}
+				rows[i].CordonEnforcement = hostAdmissionEnforcement(admissions[rows[i].Name], cordoned)
+				rows[i].AdmissionEnforcement = db.ClassifyHostAdmissionEnforcement(admissions[rows[i].Name], cordoned)
+				state, err := db.GetInventoryCordonScheduleState(context.Background(), database, rows[i].Name)
+				if err != nil {
+					return nil, fmt.Errorf("load cordon schedule state for %s: %w", rows[i].Name, err)
+				}
+				if state != nil && state.Restore && cordoned && reason == state.Reason {
+					rows[i].CordonScheduleOwned = true
+					rows[i].CordonStatus = "cordoned (scheduled)"
+					rows[i].NextCordonTransition = time.Unix(state.End, 0).Format(time.RFC3339)
+				}
+				if cordoned {
+					standing := reason
+					rows[i].CordonReason = &standing
+					if target := cordonTargets[rows[i].Name]; target != nil && target.CordonedAt != nil {
+						at := *target.CordonedAt
+						rows[i].CordonedAt = &at
+					}
+					if rows[i].CordonScheduleOwned {
+						rows[i].CordonSource = ops.CordonSourceSchedule
+						until := state.End
+						rows[i].CordonUntil = &until
+					} else {
+						rows[i].CordonSource = ops.CordonSourceForReason(reason)
+					}
+				}
+			}
 		}
 	}
 	return rows, nil
+}
+
+func formatCordonSchedule(schedule *inventory.CordonSchedule) string {
+	if schedule == nil {
+		return ""
+	}
+	zone := schedule.Timezone
+	if zone == "" {
+		zone = time.Local.String()
+	}
+	parts := make([]string, 0, len(schedule.Windows))
+	for _, w := range schedule.Windows {
+		parts = append(parts, fmt.Sprintf("%s %s-%s %s", strings.Join(w.Days, ","), w.Start, w.End, zone))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// blackoutWindows publishes a host's schedule as structured rules.
+func blackoutWindows(schedule *inventory.CordonSchedule) []hostBlackoutWindowJSONRow {
+	if schedule == nil {
+		return nil
+	}
+	zone := schedule.Timezone
+	if zone == "" {
+		zone = time.Local.String()
+	}
+	windows := make([]hostBlackoutWindowJSONRow, 0, len(schedule.Windows))
+	for _, w := range schedule.Windows {
+		windows = append(windows, hostBlackoutWindowJSONRow{
+			Days:     append([]string(nil), w.Days...),
+			Start:    w.Start,
+			End:      w.End,
+			Timezone: zone,
+		})
+	}
+	return windows
+}
+
+// unixToRFC3339UTC renders a Unix-seconds pointer as an RFC 3339 UTC string,
+// nil when absent.
+func unixToRFC3339UTC(seconds *int64) *string {
+	if seconds == nil {
+		return nil
+	}
+	text := time.Unix(*seconds, 0).UTC().Format(time.RFC3339)
+	return &text
+}
+
+func nextCordonTransition(schedule *inventory.CordonSchedule, now time.Time) string {
+	next, ok := orchestration.NextCordonTransition(schedule, now)
+	if !ok {
+		return ""
+	}
+	return next.Format(time.RFC3339)
+}
+
+func (row *hostListRow) applyAgentState(state db.HostAgentState) {
+	row.AgentDeployTargetVersion = state.DeployTargetVersion
+	row.AgentDeployAttempts = state.DeployAttempts
+	row.AgentDeployLastAttemptAt = state.DeployLastAttemptAt
+	row.AgentDeployError = state.DeployLastError
+	row.AgentDeployFailedAt = state.DeployFailedAt
+	row.AgentDeployNextRetryAt = state.DeployNextRetryAt
+}
+
+func (row hostListRow) agentDeploySummary(now time.Time) string {
+	if row.AgentDeployError == "" {
+		return "-"
+	}
+	if row.AgentDeployNextRetryAt == 0 || row.AgentDeployNextRetryAt <= now.Unix() {
+		return "deploy failed; retry due"
+	}
+	return "deploy failed; retry in " + formatAgentObservationAge(time.Unix(row.AgentDeployNextRetryAt, 0).Sub(now))
 }
 
 func hostListRowFromLaunch(launch *db.Launch) hostListRow {

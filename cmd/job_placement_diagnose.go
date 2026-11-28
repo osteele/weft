@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -16,6 +17,7 @@ import (
 const diagnoseDefaultMinSurvival = 0.4
 
 type livePlacementDiagnoser struct {
+	ctx      context.Context
 	database *sql.DB
 	once     sync.Once
 	cfg      *config.Config
@@ -24,8 +26,8 @@ type livePlacementDiagnoser struct {
 	err      error
 }
 
-func newLivePlacementDiagnoser(database *sql.DB) *livePlacementDiagnoser {
-	return &livePlacementDiagnoser{database: database}
+func newLivePlacementDiagnoser(ctx context.Context, database *sql.DB) *livePlacementDiagnoser {
+	return &livePlacementDiagnoser{ctx: ctx, database: database}
 }
 
 func (d *livePlacementDiagnoser) initialize() {
@@ -54,7 +56,10 @@ func (d *livePlacementDiagnoser) diagnose(job *db.Job) string {
 	if d.err != nil {
 		return "Placement analysis: unavailable: " + campaign.SanitizeBlockedReason(d.err.Error())
 	}
-	groups := campaign.PrepareGroupsWithConfig([]*db.Job{job}, d.database, d.cfg, "", d.r2Client)
+	groups, err := campaign.PrepareGroupsWithConfig(d.ctx, []*db.Job{job}, d.database, d.cfg, "", d.r2Client)
+	if err != nil {
+		return "Placement analysis: unavailable: " + campaign.SanitizeBlockedReason(err.Error())
+	}
 	if len(groups) == 0 {
 		return "Placement analysis: unavailable: could not derive this job's placement requirements"
 	}

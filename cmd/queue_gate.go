@@ -1,11 +1,16 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/osteele/weft/internal/campaign"
+	"github.com/osteele/weft/internal/cloudneeds"
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/orchestration"
@@ -13,7 +18,36 @@ import (
 	"github.com/osteele/weft/internal/queueblock"
 )
 
-const queueBlockedReasonTimeout = 5 * time.Second
+const (
+	queueBlockedReasonTimeout  = 5 * time.Second
+	needsAdmissionCheckTimeout = 2 * time.Second
+)
+
+var diagnoseNeedsClassify = campaign.ClassifyNeedsForLaunch
+
+func needsAdmissionDetailLine(ctx context.Context, database *sql.DB, job *db.Job) string {
+	if job == nil || len(job.Needs) == 0 {
+		return ""
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, needsAdmissionCheckTimeout)
+	defer cancel()
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Sprintf("Needs admission: unknown (load configuration: %v)", err)
+	}
+	client, err := buildR2Client(cfg)
+	if err != nil {
+		return fmt.Sprintf("Needs admission: unknown (R2 client unavailable: %v)", err)
+	}
+	_, err = diagnoseNeedsClassify(checkCtx, database, client, job)
+	if err == nil {
+		return "Needs admission: ready (all required artifacts verified)"
+	}
+	if errors.Is(err, cloudneeds.ErrArtifactPublicationFailed) || errors.Is(err, cloudneeds.ErrArtifactPublicationMissing) {
+		return fmt.Sprintf("Needs admission: failed (%v)", err)
+	}
+	return fmt.Sprintf("Needs admission: unknown (%v)", err)
+}
 
 // validatePinnedHostQueueGate rejects queue submissions that are
 // deterministically impossible for a pinned inventory host using local
@@ -143,13 +177,23 @@ func mergeBlockedReasons(live string, placement []string) []string {
 	return out
 }
 
-func blockedReasonDetailLines(database *sql.DB, job *db.Job, live string) []string {
+// blockedReasonDetailLines returns the live blocked reason, a bounded needs
+// admission check, and any producer-wait chain behind it, for detail views.
+// ctx is the owning CLI request context for both the inline R2 check and
+// producer tracing.
+func blockedReasonDetailLines(ctx context.Context, database *sql.DB, job *db.Job, live string) []string {
 	live = strings.TrimSpace(live)
-	if live == "" {
+	var lines []string
+	if live != "" {
+		lines = append(lines, live)
+	}
+	if needs := needsAdmissionDetailLine(ctx, database, job); needs != "" {
+		lines = append(lines, needs)
+	}
+	if len(lines) == 0 {
 		return nil
 	}
-	lines := []string{live}
-	chain := queueblock.TraceWaitingOnProducer(database, job)
+	chain := queueblock.TraceWaitingOnProducer(ctx, database, job)
 	for i := 1; i < len(chain); i++ {
 		label := producerWaitDetailLabel("producer", chain[i])
 		if i == len(chain)-1 {
@@ -167,12 +211,41 @@ func producerWaitDetailLabel(prefix string, wait queueblock.ProducerWait) string
 	return prefix + " blocker"
 }
 
-func hydrateQueueBlockedReasons(jobs []*db.Job) {
-	queueblock.Apply(jobs, queueblock.Fetch(jobs, queueBlockedReasonTimeout))
+// QueueBlockedReasonOptions tunes queue blocked-reason observation.
+type QueueBlockedReasonOptions struct {
+	NoSync  bool
+	Timeout time.Duration
+}
+
+func currentQueueBlockedReasonOptions() QueueBlockedReasonOptions {
+	sshTimeout, _ := statusHostSyncBounds()
+	return QueueBlockedReasonOptions{
+		NoSync:  statusNoSync,
+		Timeout: sshTimeout,
+	}
+}
+
+func hydrateQueueBlockedReasonsWithOptions(ctx context.Context, jobs []*db.Job, opts QueueBlockedReasonOptions) {
+	if len(jobs) == 0 {
+		return
+	}
+	if !opts.NoSync {
+		timeout := opts.Timeout
+		if timeout <= 0 {
+			timeout = queueBlockedReasonTimeout
+		}
+		queueblock.Apply(jobs, queueblock.Fetch(jobs, timeout))
+	} else {
+		queueblock.Apply(jobs, nil)
+	}
 	database, err := db.OpenForReading()
 	if err != nil {
 		return
 	}
 	defer database.Close()
-	orchestration.HydrateUnplacedBlockedReasons(database, jobs)
+	orchestration.HydrateUnplacedBlockedReasons(ctx, database, jobs)
+}
+
+func hydrateQueueBlockedReasons(ctx context.Context, jobs []*db.Job) {
+	hydrateQueueBlockedReasonsWithOptions(ctx, jobs, currentQueueBlockedReasonOptions())
 }

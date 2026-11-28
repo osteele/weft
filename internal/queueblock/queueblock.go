@@ -29,6 +29,15 @@ type Lookup map[string]map[int64]string
 
 var fetchQueueStatus = queuerunner.FetchStatus
 
+// SetFetchStatusForTesting overrides fetchQueueStatus for testing and returns a restore function.
+func SetFetchStatusForTesting(fn func(host string, timeout time.Duration) (*queuerunner.StatusInfo, error)) func() {
+	orig := fetchQueueStatus
+	fetchQueueStatus = fn
+	return func() {
+		fetchQueueStatus = orig
+	}
+}
+
 // FromHosts builds a blocked-reason lookup from host queue metadata.
 func FromHosts(hosts []*hostinfo.Host) Lookup {
 	lookup := make(Lookup)
@@ -52,6 +61,9 @@ func FromHosts(hosts []*hostinfo.Host) Lookup {
 
 // Fetch queries hosts for blocked queued-job reasons for the provided jobs.
 func Fetch(jobs []*db.Job, timeout time.Duration) Lookup {
+	if timeout <= 0 {
+		return make(Lookup)
+	}
 	hosts := make(map[string]struct{})
 	for _, job := range jobs {
 		if job == nil || job.EffectiveStatus() != db.StatusQueued || !job.HasInventoryHost() {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,7 +12,9 @@ import (
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
+	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/orchestration"
+	"github.com/osteele/weft/internal/ssh"
 	"github.com/spf13/cobra"
 )
 
@@ -97,6 +100,57 @@ func TestMoveJobsToAuto_ReturnsCloudJobToUnplaced(t *testing.T) {
 	}
 	if moved.LaunchID != nil {
 		t.Fatalf("launch ID = %v, want nil", *moved.LaunchID)
+	}
+}
+
+func TestAutomaticPlacementCommandsPreserveDomainTags(t *testing.T) {
+	inventory.UseTestHosts(t)
+	t.Cleanup(ssh.SetRunner(func(host, command string) (string, string, error) {
+		if host != "host-alpha" {
+			t.Errorf("unexpected SSH target %q", host)
+		}
+		return "", "", nil
+	}))
+	for _, action := range []string{"unplace", "auto"} {
+		for _, tags := range [][]string{nil, {"pilot"}, {"inventory", "pilot"}, {"rental", "pilot"}} {
+			t.Run(action+"/"+strings.Join(tags, ","), func(t *testing.T) {
+				database := db.SetupTestDB(t)
+				jobID, err := db.RecordQueued(database, "host-alpha", t.TempDir(), "echo unchanged", "placement intent")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, tag := range tags {
+					if err := db.AddJobTag(database, jobID, tag); err != nil {
+						t.Fatal(err)
+					}
+				}
+				job, err := db.GetJobByID(database, jobID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if action == "unplace" {
+					err = runJobUnplace(&cobra.Command{}, []string{ids.FormatJobID(jobID)})
+				} else {
+					err = moveJobsToAuto(database, []*db.Job{job})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				moved, err := db.GetJobByID(database, jobID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, want := slices.Clone(moved.Tags), slices.Clone(tags)
+				slices.Sort(got)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Fatalf("%s changed placement intent: tags=%v, want %v", action, got, want)
+				}
+				if moved.TargetKind() != db.JobTargetUnplaced || moved.Status != db.StatusQueued {
+					t.Fatalf("%s left target=%s status=%s; want unplaced queued", action, moved.TargetKind(), moved.Status)
+				}
+			})
+		}
 	}
 }
 
@@ -439,7 +493,7 @@ func TestMoveJobsToNewInstancesRetriesSingleJobRetryableLaunch(t *testing.T) {
 		return orchestration.Result{TargetDesc: "new A100 instance wi42"}, nil
 	}
 
-	err := moveJobsToNewInstances(nil, []*db.Job{{ID: 123}}, false, false, false)
+	err := moveJobsToNewInstances(t.Context(), nil, []*db.Job{{ID: 123}}, false, false, false)
 	if err != nil {
 		t.Fatalf("moveJobsToNewInstances: %v", err)
 	}
@@ -453,7 +507,7 @@ func TestMoveJobsToNewInstancesRetriesBulkRetryableLaunch(t *testing.T) {
 	defer restore()
 
 	attempts := 0
-	moveQueuedJobsToNewInstances = func(_ *sql.DB, _ []*db.Job, _ bool, _ bool, _ orchestration.BulkCallbacks) (orchestration.BulkResult, error) {
+	moveQueuedJobsToNewInstances = func(_ context.Context, _ *sql.DB, _ []*db.Job, _ bool, _ bool, _ orchestration.BulkCallbacks) (orchestration.BulkResult, error) {
 		attempts++
 		if attempts == 1 {
 			return orchestration.BulkResult{}, cloud.ErrProviderRejected
@@ -461,7 +515,7 @@ func TestMoveJobsToNewInstancesRetriesBulkRetryableLaunch(t *testing.T) {
 		return orchestration.BulkResult{InstanceIDs: []int64{42}}, nil
 	}
 
-	err := moveJobsToNewInstances(nil, []*db.Job{{ID: 123}, {ID: 124}}, false, false, false)
+	err := moveJobsToNewInstances(t.Context(), nil, []*db.Job{{ID: 123}, {ID: 124}}, false, false, false)
 	if err != nil {
 		t.Fatalf("moveJobsToNewInstances: %v", err)
 	}
@@ -481,7 +535,7 @@ func TestMoveJobsToNewInstancesDoesNotRetryNonRetryableLaunch(t *testing.T) {
 		return orchestration.Result{}, sentinel
 	}
 
-	err := moveJobsToNewInstances(nil, []*db.Job{{ID: 123}}, false, false, false)
+	err := moveJobsToNewInstances(t.Context(), nil, []*db.Job{{ID: 123}}, false, false, false)
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("moveJobsToNewInstances err = %v, want %v", err, sentinel)
 	}

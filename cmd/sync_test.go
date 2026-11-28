@@ -5,6 +5,11 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +17,8 @@ import (
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ops"
+	"github.com/osteele/weft/internal/r2"
+	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/syncorch"
 )
 
@@ -168,12 +175,12 @@ func TestTargetedSyncJobsRunsTargetedCloudCompletionBeforeRentalSync(t *testing.
 		}
 		return 1
 	}
-	syncRentalJobsStatusFunc = func(_ *sql.DB, timeout time.Duration) bool {
+	syncRentalJobsStatusFunc = func(_ *sql.DB, timeout time.Duration) (bool, error) {
 		events = append(events, "rental")
 		if timeout != 7*time.Second {
 			t.Fatalf("rental timeout = %v, want 7s", timeout)
 		}
-		return true
+		return true, nil
 	}
 
 	outcome := targetedSyncJobs(database, []*db.Job{job}, 5*time.Second, time.Second, 7*time.Second)
@@ -186,48 +193,107 @@ func TestTargetedSyncJobsRunsTargetedCloudCompletionBeforeRentalSync(t *testing.
 	}
 }
 
-func TestTargetedSyncJobsRefreshesTerminalRentalPublication(t *testing.T) {
+func TestTargetedSyncJobsBackfillsUnplacedTerminalRentalSource(t *testing.T) {
 	database := db.SetupTestDB(t)
-	launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusCompleted, Provider: "vastai"})
+	launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusFailed, Provider: "vastai"})
 	if err != nil {
-		t.Fatalf("CreateLaunch: %v", err)
+		t.Fatal(err)
 	}
-	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp", "echo hi", "rental", "")
+	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp", "echo retained", "rental", "")
 	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
+		t.Fatal(err)
 	}
 	if err := db.SetJobLaunchID(database, jobID, launchID); err != nil {
-		t.Fatalf("SetJobLaunchID: %v", err)
+		t.Fatal(err)
 	}
 	if err := db.UpdateQueuedToRunning(database, jobID); err != nil {
-		t.Fatalf("UpdateQueuedToRunning: %v", err)
+		t.Fatal(err)
 	}
-	exitCode := 0
-	if err := db.CloseAttempt(database, jobID, db.StatusCompleted, &exitCode, time.Now().Unix()); err != nil {
-		t.Fatalf("CloseAttempt: %v", err)
+	var runID int64
+	if err := database.QueryRow(`SELECT latest_run_id FROM job_status WHERE id = ?`, jobID).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	hash := strings.Repeat("a", 64)
+	metadata := &db.JobMetadata{Source: &db.JobSourceMetadata{
+		Pin: &db.JobSourcePinMetadata{Hash: hash, Roots: []db.JobSourcePinRootMetadata{{Hash: "root", R2Key: "sources/root.tar.gz"}}},
+		Execution: &db.JobSourceExecutionMetadata{
+			SubmittedIdentityKind: db.SourceIdentityManifestV2, SubmittedSHA256: hash,
+			DispatchMode: "pinned_cloud_manifest", IdentityKind: db.SourceIdentityManifestV2,
+			DispatchedSHA256: hash, Verification: db.SourceVerificationPending, RootCount: 1,
+		},
+	}}
+	if err := db.SetJobAttemptMetadata(database, jobID, runID, metadata); err != nil {
+		t.Fatal(err)
+	}
+	exitCode := 2
+	if err := db.CloseAttempt(database, jobID, db.StatusFailed, &exitCode, time.Now().Unix()); err != nil {
+		t.Fatal(err)
 	}
 	job, err := db.GetJobByID(database, jobID)
 	if err != nil || job == nil {
-		t.Fatalf("GetJobByID: %v", err)
+		t.Fatalf("read original terminal job: %v", err)
 	}
-
-	origTargeted := syncTargetedCloudCompletionsFunc
-	origRental := syncRentalJobsStatusFunc
+	if job.Status != db.StatusFailed || job.TargetKind() != db.JobTargetUnplaced ||
+		job.LaunchID == nil || *job.LaunchID != launchID {
+		t.Fatalf("fixture lacks terminal unplaced rental custody: %+v", job)
+	}
+	const token = "0123456789abcdef0123456789abcdef"
+	prefix := "/test-bucket/" + r2keys.JobAttemptResultsPrefix(jobID, runID)
+	objects := map[string][]byte{
+		prefix + fmt.Sprintf("%d.completion.json", jobID): fmt.Appendf(nil,
+			`{"run_id":%d,"completion_token":"%s","exit_code":2,"start_time":100,"end_time":200}`, runID, token),
+		prefix + fmt.Sprintf("%d.meta", jobID): fmt.Appendf(nil,
+			"completion_token=%s\njob_id=%d\nsource_dispatch_mode=pinned_cloud_manifest\nsource_identity_kind=%s\nsource_dispatched_sha256=%s\nsource_verified_sha256=%s\nsource_verification=verified\nsource_verified_at=150\nsource_root_count=1\nagent_version=receipt-test\n",
+			token, jobID, db.SourceIdentityManifestV2, hash, hash),
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodGet && request.URL.Query().Get("list-type") == "2" {
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>test-bucket</Name><IsTruncated>false</IsTruncated></ListBucketResult>`)
+			return
+		}
+		body, present := objects[request.URL.Path]
+		if request.Method != http.MethodGet || !present {
+			http.NotFound(w, request)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+	client, err := r2.New(r2.Config{Endpoint: server.URL, Bucket: "test-bucket", AccessKeyID: "access", SecretAccessKey: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalTargeted, originalRental := syncTargetedCloudCompletionsFunc, syncRentalJobsStatusFunc
 	t.Cleanup(func() {
-		syncTargetedCloudCompletionsFunc = origTargeted
-		syncRentalJobsStatusFunc = origRental
+		syncTargetedCloudCompletionsFunc, syncRentalJobsStatusFunc = originalTargeted, originalRental
 	})
-
-	var gotIDs []int64
-	syncTargetedCloudCompletionsFunc = func(_ *sql.DB, ids []int64, _ time.Duration) int {
-		gotIDs = append(gotIDs, ids...)
-		return 1
+	syncTargetedCloudCompletionsFunc = func(database *sql.DB, ids []int64, timeout time.Duration) int {
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		return syncorch.SyncTargetedCloudJobResultsWithClient(ctx, database, client, ids, true)
 	}
-	syncRentalJobsStatusFunc = func(_ *sql.DB, _ time.Duration) bool { return true }
+	syncRentalJobsStatusFunc = func(*sql.DB, time.Duration) (bool, error) { return false, nil }
 
-	targetedSyncJobs(database, []*db.Job{job}, 5*time.Second, time.Second, 7*time.Second)
-	if len(gotIDs) != 1 || gotIDs[0] != jobID {
-		t.Fatalf("targeted terminal rental IDs = %v, want [%d]", gotIDs, jobID)
+	targetedSyncJobs(database, []*db.Job{job}, time.Second, time.Second, 5*time.Second)
+
+	attempts, err := db.ListAttempts(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution := attempts[0].Metadata.Source.Execution
+	if execution.Verification != db.SourceVerificationVerified || execution.VerifiedSHA256 != hash ||
+		execution.SubmittedSHA256 != hash || execution.AgentVersion != "receipt-test" {
+		t.Fatalf("exact retained source receipt was not reconciled: %+v", execution)
+	}
+	after, err := db.GetJobByID(database, jobID)
+	if err != nil || after == nil {
+		t.Fatalf("read reconciled job: %v", err)
+	}
+	if after.Status != db.StatusFailed || after.TargetKind() != db.JobTargetUnplaced ||
+		after.ExitCode == nil || *after.ExitCode != exitCode || after.Command != job.Command {
+		t.Fatalf("metadata refresh changed the terminal execution or scientific command: %+v", after)
 	}
 }
 
@@ -235,11 +301,8 @@ func TestTargetedStaleDataNoteDistinguishesDeadlineAndError(t *testing.T) {
 	database := db.SetupTestDB(t)
 	now := time.Now()
 	for _, host := range []string{"alpha", "beta"} {
-		if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
-			Name:        host,
-			LastUpdated: now.Add(-90 * time.Second).Unix(),
-		}); err != nil {
-			t.Fatalf("SaveCachedHostInfo %s: %v", host, err)
+		if err := db.RecordHostSync(database, host, now.Add(-90*time.Second)); err != nil {
+			t.Fatalf("RecordHostSync %s: %v", host, err)
 		}
 	}
 
@@ -782,11 +845,8 @@ func TestJobEligibleForStartedMarker_AllowsQueuedJobOnRunningInstance(t *testing
 
 func TestBuildStaleDataNote_OfflineOnly(t *testing.T) {
 	database := db.SetupTestDB(t)
-	if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
-		Name:        "alpha",
-		LastUpdated: time.Now().Add(-2 * time.Minute).Unix(),
-	}); err != nil {
-		t.Fatalf("SaveCachedHostInfo: %v", err)
+	if err := db.RecordHostSync(database, "alpha", time.Now().Add(-2*time.Minute)); err != nil {
+		t.Fatalf("RecordHostSync: %v", err)
 	}
 
 	note := buildStaleDataNote(database, []string{"alpha"}, nil)
@@ -807,11 +867,8 @@ func TestBuildStaleDataNote_OfflineOnly(t *testing.T) {
 
 func TestBuildStaleDataNote_SlowOnly(t *testing.T) {
 	database := db.SetupTestDB(t)
-	if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
-		Name:        "beta",
-		LastUpdated: time.Now().Add(-2 * time.Minute).Unix(),
-	}); err != nil {
-		t.Fatalf("SaveCachedHostInfo: %v", err)
+	if err := db.RecordHostSync(database, "beta", time.Now().Add(-2*time.Minute)); err != nil {
+		t.Fatalf("RecordHostSync: %v", err)
 	}
 
 	note := buildStaleDataNote(database, nil, []string{"beta"})
@@ -834,11 +891,8 @@ func TestBuildStaleDataNote_OfflineAndSlow(t *testing.T) {
 	database := db.SetupTestDB(t)
 	now := time.Now()
 	for _, h := range []string{"alpha", "beta"} {
-		if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
-			Name:        h,
-			LastUpdated: now.Add(-2 * time.Minute).Unix(),
-		}); err != nil {
-			t.Fatalf("SaveCachedHostInfo %s: %v", h, err)
+		if err := db.RecordHostSync(database, h, now.Add(-2*time.Minute)); err != nil {
+			t.Fatalf("RecordHostSync %s: %v", h, err)
 		}
 	}
 
@@ -854,11 +908,8 @@ func TestBuildStaleDataNote_OfflineAndSlow(t *testing.T) {
 
 func TestBuildStaleDataNote_DedupesHostInBoth(t *testing.T) {
 	database := db.SetupTestDB(t)
-	if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
-		Name:        "alpha",
-		LastUpdated: time.Now().Add(-2 * time.Minute).Unix(),
-	}); err != nil {
-		t.Fatalf("SaveCachedHostInfo: %v", err)
+	if err := db.RecordHostSync(database, "alpha", time.Now().Add(-2*time.Minute)); err != nil {
+		t.Fatalf("RecordHostSync: %v", err)
 	}
 
 	// A host that appears in both slices should be reported as unreachable only.
@@ -879,18 +930,125 @@ func TestBuildStaleDataNote_EmptyInputsReturnsEmpty(t *testing.T) {
 	}
 }
 
-func TestHostSyncWarningsIncludesQueueDispatchFailure(t *testing.T) {
-	warnings := hostSyncWarnings("studio", ops.HostSyncResult{
-		QueueDispatchError: "job 289 input staging failed: context deadline exceeded",
-	})
+func TestStaleDataNoteAgesFromJobSyncNotHostInfo(t *testing.T) {
+	database := db.SetupTestDB(t)
+	now := time.Now()
+	if err := db.SaveCachedHostInfo(database, &db.CachedHostInfo{
+		Name:        "studio",
+		LastUpdated: now.Add(-17 * time.Minute).Unix(),
+	}); err != nil {
+		t.Fatalf("SaveCachedHostInfo: %v", err)
+	}
+	if err := db.RecordHostSync(database, "studio", now.Add(-3*time.Minute)); err != nil {
+		t.Fatalf("RecordHostSync: %v", err)
+	}
 
-	if len(warnings) != 1 {
-		t.Fatalf("len(warnings) = %d, want 1", len(warnings))
+	note := buildStaleDataNote(database, nil, []string{"studio"})
+
+	if !strings.Contains(note, "studio: last full sync 3m") {
+		t.Fatalf("note = %q, want the job-status sync age", note)
 	}
-	if !strings.Contains(warnings[0], "queued jobs were not dispatched on studio") {
-		t.Fatalf("warning = %q", warnings[0])
+	if strings.Contains(note, "17m") {
+		t.Fatalf("note = %q, reports the host-info cache age", note)
 	}
-	if !strings.Contains(warnings[0], "job 289 input staging failed") {
-		t.Fatalf("warning = %q", warnings[0])
+}
+
+func TestStaleDataNoteSaysWhenNoSyncIsRecorded(t *testing.T) {
+	database := db.SetupTestDB(t)
+	note := buildStaleDataNote(database, []string{"alpha"}, nil)
+	if !strings.Contains(note, "alpha: no recorded full sync") {
+		t.Fatalf("note = %q, want no-recorded-full-sync label", note)
+	}
+}
+
+func TestStaleDataNoteWarnsEvenAfterARecentSync(t *testing.T) {
+	database := db.SetupTestDB(t)
+	if err := db.RecordHostSync(database, "alpha", time.Now().Add(-10*time.Second)); err != nil {
+		t.Fatalf("RecordHostSync: %v", err)
+	}
+	if note := buildStaleDataNote(database, []string{"alpha"}, nil); !strings.Contains(note, "Could not reach host alpha") || !regexp.MustCompile(`alpha: last full sync \d+s ago`).MatchString(note) {
+		t.Fatalf("note = %q, want the failure and the recent sync age", note)
+	}
+	note := buildTargetedStaleDataNote(database, targetedSyncOutcome{deadline: []string{"alpha"}})
+	if !strings.Contains(note, "did not finish within the quick-refresh budget") {
+		t.Fatalf("targeted note = %q, want the deadline clause", note)
+	}
+}
+
+func TestDraftCloudEvidenceFollowsUnobservedPhysicalAttempt(t *testing.T) {
+	database := db.SetupTestDB(t)
+	launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusCompleted, Provider: "vastai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp/original", "echo original", "held original", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobLaunchID(database, jobID, launchID); err != nil {
+		t.Fatal(err)
+	}
+	runID, err := db.GetLatestAttemptID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAt := time.Now().Unix()
+	if _, err := database.Exec(`UPDATE job_attempts SET status='canceled',cloud_outcome='orphaned',start_time=NULL,exit_code=NULL,end_time=?,last_synced_status=NULL WHERE id=?`, closedAt, runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`INSERT INTO attempt_publication_state (attempt_id,sequence,observed_at,execution_state,required_artifacts_state,drain_state) VALUES (?,3,?,'complete','ready','ready')`, runID, closedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetRequestedStatus(database, jobID, db.StatusDraft); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job == nil || job.Status != db.StatusDraft || job.TargetKind() != db.JobTargetUnplaced || job.LaunchID != nil {
+		t.Fatalf("fixture does not hide physical rental behind owner draft: %+v", job)
+	}
+	if awaiting, err := jobAwaitsCloudEvidence(database, job); err != nil || !awaiting {
+		t.Fatalf("owner hold hid unobserved rental evidence: awaiting=%v err=%v", awaiting, err)
+	}
+	started, ended := closedAt+7200, closedAt+7380
+	result, err := db.RecordCloudJobCompletionWithTransition(database, jobID, 0, started, ended, "", "", time.Time{}, runID)
+	if err != nil || !result.StopEvidenceApplied || result.Transitioned {
+		t.Fatalf("exact original physical correction failed: %+v %v", result, err)
+	}
+	after, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == nil || after.Status != db.StatusDraft || after.Command != job.Command {
+		t.Fatalf("observing physical completion changed owner intent or science: %+v", after)
+	}
+	if awaiting, err := jobAwaitsCloudEvidence(database, after); err != nil || awaiting {
+		t.Fatalf("settled exact original remained pending: awaiting=%v err=%v", awaiting, err)
+	}
+	attempts, err := db.ListAttempts(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts) != 1 || attempts[0].ID != runID || attempts[0].Status != db.StatusCompleted ||
+		attempts[0].StartTime == nil || *attempts[0].StartTime != started ||
+		attempts[0].EndTime == nil || *attempts[0].EndTime != ended ||
+		attempts[0].ExitCode == nil || *attempts[0].ExitCode != 0 {
+		t.Fatalf("physical correction replayed or replaced the original attempt: %+v", attempts)
+	}
+	inventoryID, err := db.RecordQueuedWithGPU(database, "host-alpha", "/tmp/inventory", "echo inventory", "inventory", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetRequestedStatus(database, inventoryID, db.StatusDraft); err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := db.GetJobByID(database, inventoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if awaiting, err := jobAwaitsCloudEvidence(database, inventory); err != nil || awaiting {
+		t.Fatalf("inventory draft invented cloud custody: awaiting=%v err=%v", awaiting, err)
 	}
 }

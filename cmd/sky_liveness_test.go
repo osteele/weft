@@ -396,7 +396,7 @@ func TestStatusSyncAndWaitRefreshSkyPilotWithoutGenericSSH(t *testing.T) {
 	}
 	t.Cleanup(func() { syncJobForStatusWaitFunc = originalGenericSync })
 	final, err := waitForJobsCompletion(context.Background(), database,
-		[]jobStatusRequest{{ID: waitBinding.JobID, Job: running}}, time.Second, newHostConnectionTracker())
+		[]jobStatusRequest{{ID: waitBinding.JobID, Job: running}}, time.Second, newHostConnectionTracker(), io.Discard)
 	if err != nil {
 		t.Fatalf("wait for external job: %v", err)
 	}
@@ -436,7 +436,7 @@ func TestStatusWaitRefreshesMultipleSkyPilotJobsWithOneQueueSnapshot(t *testing.
 	useSkyTestClient(t, runner)
 	final, err := waitForJobsCompletionPolling(context.Background(), database, map[int64]*db.Job{},
 		map[int64]struct{}{requests[0].ID: {}, requests[1].ID: {}},
-		[]int64{requests[0].ID, requests[1].ID}, map[int64]string{}, time.Second, newHostConnectionTracker())
+		[]int64{requests[0].ID, requests[1].ID}, map[int64]string{}, time.Second, newHostConnectionTracker(), io.Discard)
 	if err != nil {
 		t.Fatalf("wait for two external jobs: %v", err)
 	}
@@ -464,7 +464,7 @@ func TestStatusWaitBoundsSkyPilotSnapshotByWaitTimeout(t *testing.T) {
 	started := time.Now()
 	_, err = waitForJobsCompletionPolling(context.Background(), database, map[int64]*db.Job{},
 		map[int64]struct{}{binding.JobID: {}}, []int64{binding.JobID}, map[int64]string{},
-		100*time.Millisecond, newHostConnectionTracker())
+		100*time.Millisecond, newHostConnectionTracker(), io.Discard)
 	if !errors.Is(err, errWaitTimeout) {
 		t.Fatalf("wait error = %v, want timeout", err)
 	}

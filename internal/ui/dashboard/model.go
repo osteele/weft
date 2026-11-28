@@ -57,8 +57,9 @@ type Model struct {
 	// UI State
 	detailTab               DetailTab // Which tab is active in detail panel (Details or Logs)
 	logContent              string
-	logStale                bool             // true if showing cached content due to connection error
-	logCache                map[int64]string // cache of last successful log content per job
+	logStale                bool // true if showing cached content due to connection error
+	logCache                map[int64]string
+	logCacheRun             map[int64]int64 // physical run associated with each cached log
 	logLoading              bool
 	logViewport             viewport.Model
 	detailViewport          *viewport.Model
@@ -66,7 +67,18 @@ type Model struct {
 	flash                   FlashState
 	hostSummaryTickerOffset int
 	daemonRestartInProgress bool
-	readOnly                bool
+	// spinnerTicking records whether a spinner tick chain is in flight. The
+	// chain runs only while spinnerWanted reports a visible spinner, so an
+	// idle dashboard does not redraw ten times a second.
+	spinnerTicking bool
+	// daemonStatusLine is the rendered daemon status. It is refreshed by
+	// daemonStatusTickMsg, never computed in View: reading daemon status
+	// spawns `ps`, and View runs on every message.
+	daemonStatusLine string
+	// scopedFeed delivers change signals for a read-only dashboard's scope;
+	// nil for interactive dashboards, which watch the database directly.
+	scopedFeed *scopedFeed
+	readOnly   bool
 
 	// Process stats for running jobs
 	processStats      *ssh.ProcessStats
@@ -189,7 +201,7 @@ type Model struct {
 	hostSummaryPending map[string]bool      // host name -> currently generating
 
 	cloudDiscoveryFn func(*config.Config) cloudproviders.Discovery
-	llmInitFn        func(*sql.DB, *config.Config) *llm.DescriptionGenerator
+	llmInitFn        func(*sql.DB, *config.Config) (*llm.DescriptionGenerator, error)
 }
 
 // JobScope restricts the dashboard to jobs attributed to one exact session
@@ -209,7 +221,7 @@ type ModelOptions struct {
 	Monitor             *monitor.Monitor
 	InitialSnapshot     *InitialSnapshot
 	CloudDiscoveryFn    func(*config.Config) cloudproviders.Discovery
-	LLMInitFn           func(*sql.DB, *config.Config) *llm.DescriptionGenerator
+	LLMInitFn           func(*sql.DB, *config.Config) (*llm.DescriptionGenerator, error)
 	JobScope            *JobScope
 	ReadOnly            bool
 }
@@ -306,7 +318,10 @@ func NewModelWithOptions(database *sql.DB, opts ModelOptions) Model {
 	s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("205"))
 
 	// Load app config
-	appCfg, _ := config.Load()
+	appCfg, configErr := config.Load()
+	if configErr != nil {
+		appCfg = nil
+	}
 
 	detailVP := viewport.New(0, 0)
 
@@ -353,6 +368,7 @@ func NewModelWithOptions(database *sql.DB, opts ModelOptions) Model {
 		queueStoppedWarnedHosts: make(map[string]bool),
 		focused:                 true,
 		logCache:                make(map[int64]string),
+		logCacheRun:             make(map[int64]int64),
 		jobDependencies:         make(map[int64]string),
 		externalBindings:        make(map[int64]*db.ExternalJobBinding),
 		progressTracker:         progress.NewTracker(),
@@ -361,6 +377,7 @@ func NewModelWithOptions(database *sql.DB, opts ModelOptions) Model {
 		hostSyncTimes:           make(map[string]time.Time),
 		appConfig:               appCfg,
 		readOnly:                opts.ReadOnly,
+		scopedFeed:              newScopedFeedFor(opts),
 		showHostSummaries:       !opts.ReadOnly,
 		hostSummaries:           make(map[string]string),
 		hostSummaryHashes:       make(map[string]string),
@@ -422,21 +439,34 @@ func NewModelWithOptions(database *sql.DB, opts ModelOptions) Model {
 		}
 	}
 
+	if configErr != nil {
+		model.setFlash(fmt.Sprintf("Configuration: %v", configErr), true)
+		return model
+	}
+
 	if !opts.ReadOnly {
 		// Create and start sync worker (with cloud clients for full reconciliation).
 		var r2Client *r2.Client
 		if appCfg != nil {
-			r2Cfg := appCfg.Vastai.R2
+			r2Cfg := appCfg.R2Settings()
 			if r2Cfg.Bucket != "" && r2Cfg.AccessKeyID != "" {
-				var err error
-				r2Client, err = r2.New(r2.Config{
-					AccountID:       r2Cfg.AccountID,
-					AccessKeyID:     r2Cfg.AccessKeyID,
-					SecretAccessKey: r2Cfg.SecretAccessKey,
-					Bucket:          r2Cfg.Bucket,
-				})
+				resolved, err := r2Cfg.Resolved()
 				if err != nil {
-					slog.Warn("R2 client init failed", "component", "tui", "error", err)
+					slog.Warn("R2 credential references unusable", "component", "tui", "error", err)
+					model.setFlash(fmt.Sprintf("R2 configuration: %v", err), true)
+					return model
+				} else {
+					r2Client, err = r2.New(r2.Config{
+						AccountID:       resolved.AccountID,
+						AccessKeyID:     resolved.AccessKeyID,
+						SecretAccessKey: resolved.SecretAccessKey,
+						Bucket:          resolved.Bucket,
+					})
+					if err != nil {
+						slog.Warn("R2 client init failed", "component", "tui", "error", err)
+						model.setFlash(fmt.Sprintf("R2 client: %v", err), true)
+						return model
+					}
 				}
 			}
 		}
@@ -454,8 +484,8 @@ func (m Model) Init() tea.Cmd {
 			m.refreshJobs(),
 			m.startSyncTicker(),
 			m.startLogTicker(),
-			m.startDBWatcher(),
-			m.spinner.Tick,
+			m.startLiveUpdates(),
+			m.refreshDaemonStatus(true),
 		)
 	}
 	if m.monitor != nil {
@@ -470,7 +500,7 @@ func (m Model) Init() tea.Cmd {
 			m.startHostRefreshTicker(),
 			m.startHostSummaryTicker(),
 			m.waitForSyncResult(),
-			m.spinner.Tick,
+			m.refreshDaemonStatus(true),
 		)
 	}
 	return tea.Batch(
@@ -485,12 +515,33 @@ func (m Model) Init() tea.Cmd {
 		m.startHostSummaryTicker(),
 		m.startDBWatcher(),
 		m.waitForSyncResult(),
-		m.spinner.Tick,
+		m.refreshDaemonStatus(true),
 	)
 }
 
 // Update handles messages
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	updated, ok := next.(Model)
+	if !ok || updated.spinnerTicking || !updated.spinnerWanted() {
+		return next, cmd
+	}
+	updated.spinnerTicking = true
+	return updated, tea.Batch(cmd, updated.spinner.Tick)
+}
+
+// spinnerWanted reports whether any view currently shows the loading
+// spinner. It must cover every m.spinner.View() call site; a missed site
+// shows a frozen spinner frame rather than an animated one.
+func (m Model) spinnerWanted() bool {
+	return m.width == 0 || m.height == 0 ||
+		m.cloudMenuLoading ||
+		m.logLoading ||
+		m.jobCPUTopLoading || m.jobCPUTopRequestedHost != "" ||
+		m.hostCPUTopLoading || m.hostCPUTopRequestedHost != ""
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -521,9 +572,32 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
+		if !m.spinnerWanted() {
+			m.spinnerTicking = false
+			return m, nil
+		}
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		return m, cmd
+
+	case scopedFeedConnectedMsg:
+		return m.handleScopedFeedConnected(msg)
+
+	case scopedFeedEventMsg:
+		return m.handleScopedFeedEvent(msg)
+
+	case scopedFeedFailedMsg:
+		return m.handleScopedFeedFailed(msg)
+
+	case scopedFeedRetryMsg:
+		return m, m.connectScopedFeed()
+
+	case daemonStatusTickMsg:
+		m.daemonStatusLine = msg.line
+		if !msg.rearm {
+			return m, nil
+		}
+		return m, m.startDaemonStatusTicker()
 
 	case tea.KeyMsg:
 		if m.inputMode {
@@ -582,7 +656,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case logFetchedMsg:
 		m.logLoading = false
-
+		if m.selectedJob != nil && msg.jobID == m.selectedJob.ID {
+			if msg.runID != jobRunID(m.selectedJob) {
+				return m, nil
+			}
+			if msg.runID == 0 {
+				hedged, err := db.IsHedgedJob(m.database, m.selectedJob.ID)
+				if err != nil || hedged {
+					return m, nil
+				}
+			}
+		}
 		// Store progress info if available (regardless of selection)
 		if msg.progress != nil {
 			m.jobProgress[msg.jobID] = msg.progress
@@ -597,8 +681,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if msg.fromCache {
 					m.logContent = msg.content
 					m.logStale = true
-					m.logCache[msg.jobID] = msg.content
-				} else if cached, ok := m.logCache[msg.jobID]; ok {
+					m.rememberJobLog(msg.jobID, msg.runID, msg.content)
+				} else if cached, ok := m.cachedJobLog(m.selectedJob); ok {
 					m.logContent = cached
 					m.logStale = true
 				} else {
@@ -607,7 +691,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			} else {
 				// Successful fetch - update cache and show content
-				m.logCache[msg.jobID] = msg.content
+				m.rememberJobLog(msg.jobID, msg.runID, msg.content)
 				m.logContent = msg.content
 				m.logStale = msg.connError
 			}
@@ -891,7 +975,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		if m.readOnly {
-			return m, tea.Batch(m.startSyncTicker(), m.refreshJobs())
+			cmds := []tea.Cmd{m.startSyncTicker()}
+			if m.scopedFeed == nil || m.scopedFeed.sub == nil {
+				cmds = append(cmds, m.refreshJobs())
+			}
+			return m, tea.Batch(cmds...)
 		}
 		cmds := []tea.Cmd{m.startSyncTicker()}
 		if m.monitor == nil {
@@ -954,6 +1042,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case llmGeneratorLoadedMsg:
+		if msg.err != nil {
+			return m, m.setFlash(fmt.Sprintf("LLM configuration: %v", msg.err), true)
+		}
 		m.llmGenerator = msg.generator
 		if m.showHostSummaries && m.llmGenerator != nil {
 			return m, m.generateAllHostSummaries()
@@ -1041,7 +1132,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.action == daemoncontrol.EnsureNoop {
 			return m, nil
 		}
-		return m, m.setFlash(fmt.Sprintf("Daemon restarted (PID %d)", msg.pid), false)
+		return m, tea.Batch(
+			m.setFlash(fmt.Sprintf("Daemon restarted (PID %d)", msg.pid), false),
+			m.refreshDaemonStatus(false),
+		)
 
 	case FlashExpiredMsg:
 		m.flash.HandleExpired()
@@ -1102,12 +1196,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func defaultLLMInit(database *sql.DB, appCfg *config.Config) *llm.DescriptionGenerator {
+func defaultLLMInit(database *sql.DB, appCfg *config.Config) (*llm.DescriptionGenerator, error) {
 	if appCfg == nil || !appCfg.IsAIEnabled() {
-		return nil
+		return nil, nil
 	}
 
-	genOpts := []llm.GeneratorOption{llm.WithClient(llm.NewConfiguredClient(appCfg))}
+	client, err := llm.NewConfiguredClient(appCfg)
+	if err != nil {
+		return nil, err
+	}
+	genOpts := []llm.GeneratorOption{llm.WithClient(client)}
 	if strings.TrimSpace(appCfg.LLM.Provider) == "" {
 		model := appCfg.AIModel()
 		genOpts = append(genOpts, llm.WithModel(model))
@@ -1115,9 +1213,9 @@ func defaultLLMInit(database *sql.DB, appCfg *config.Config) *llm.DescriptionGen
 
 	gen := llm.NewGenerator(database, genOpts...)
 	if !gen.Start() {
-		return nil
+		return nil, nil
 	}
-	return gen
+	return gen, nil
 }
 
 // View renders the UI

@@ -2,11 +2,17 @@ package ops
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
 )
+
+// ErrPoolIntentJobBindsPlacement reports an unplace refused because the job
+// carries immutable pool authority. Such a job has no host pin, so unplacing it
+// would let ordinary placement send it anywhere without qualification.
+var ErrPoolIntentJobBindsPlacement = errors.New("job carries immutable pool authority: it moves only through the qualified automatic relocation, or with `weft job move --host <host>` to a host in its original pool")
 
 // UnplaceQueuedJob removes a queued on-prem job's host requirement. The job is
 // removed from the old host's queue immediately when possible, or via deferred
@@ -17,6 +23,9 @@ func UnplaceQueuedJob(database *sql.DB, job *db.Job, opts ExecuteOptions) (Resul
 	}
 	if job.EffectiveStatus() != db.StatusQueued {
 		return Result{}, fmt.Errorf("job %s (status: %s): %w", ids.FormatJobID(job.ID), job.EffectiveStatus(), ErrNotQueued)
+	}
+	if job.CLIResourceOverrides.BindsPoolIntent() && !opts.UnplaceWithinPoolIntent {
+		return Result{}, fmt.Errorf("job %s: %w", ids.FormatJobID(job.ID), ErrPoolIntentJobBindsPlacement)
 	}
 
 	// Cloud jobs: close the attempt and create a fresh unplaced one.

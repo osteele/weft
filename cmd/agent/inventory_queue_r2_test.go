@@ -24,35 +24,56 @@ func TestInventoryQueueR2BridgeAppendsAcknowledgesAndPublishesState(t *testing.T
 		t.Fatal(err)
 	}
 	requestKey, _ := inventoryqueue.RequestKey("studio", "request-1")
+	ackKey, _ := inventoryqueue.AckKey("studio", "request-1")
 	objects := map[string]string{requestKey: string(requestData)}
 	deleted := map[string]bool{}
+	var lifecycle []string
 	bridge := &inventoryQueueR2Bridge{
 		bucket: "bucket", host: "studio",
 		commandsFile: filepath.Join(dir, opsqueue.CommandsFileName()),
 		stateFile:    filepath.Join(dir, opsqueue.StateFileName()),
 		agentVersion: "test-version", now: func() time.Time { return now },
-		get:    func(_, key string) (string, error) { return objects[key], nil },
-		put:    func(_, key, data string) error { objects[key] = data; return nil },
-		list:   func(_, prefix string) ([]string, error) { return []string{"request-1.json"}, nil },
-		delete: func(_, key string) error { delete(objects, key); deleted[key] = true; return nil },
+		get: func(_, key string) (string, error) { return objects[key], nil },
+		put: func(_, key, data string) error {
+			objects[key] = data
+			if key == ackKey {
+				lifecycle = append(lifecycle, "write ack")
+			}
+			return nil
+		},
+		list: func(_, _ string) ([]string, error) { return []string{"request-1.json"}, nil },
+		delete: func(_, key string) error {
+			if key == requestKey {
+				lifecycle = append(lifecycle, "delete request")
+			} else if key == ackKey {
+				lifecycle = append(lifecycle, "delete ack")
+			}
+			delete(objects, key)
+			deleted[key] = true
+			return nil
+		},
 	}
-
-	if err := bridge.runOnce(); err != nil {
+	if err := bridge.publishState(); err != nil {
+		t.Fatal(err)
+	}
+	if err := bridge.consumeInbox(); err != nil {
 		t.Fatal(err)
 	}
 	commands, err := os.ReadFile(bridge.commandsFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(commands), `"op":"priority"`) || !strings.Contains(string(commands), `"job_id":42`) {
+	if !strings.Contains(string(commands), `"op":"priority"`) || strings.Count(string(commands), `"op":"priority"`) != 1 || !strings.Contains(string(commands), `"job_id":42`) {
 		t.Fatalf("unexpected command log: %s", commands)
 	}
-	ackKey, _ := inventoryqueue.AckKey("studio", "request-1")
-	if objects[ackKey] == "" {
-		t.Fatal("ack was not published")
+	if objects[ackKey] != "" || !deleted[ackKey] {
+		t.Fatal("ack was not deleted after request deletion")
 	}
 	if !deleted[requestKey] {
 		t.Fatal("request was not deleted after acknowledgement")
+	}
+	if got, want := strings.Join(lifecycle, ","), "write ack,delete request,delete ack"; got != want {
+		t.Fatalf("request lifecycle = %q, want %q", got, want)
 	}
 	stateKey, _ := inventoryqueue.StateKey("studio")
 	var state inventoryqueue.State
@@ -66,49 +87,42 @@ func TestInventoryQueueR2BridgeAppendsAcknowledgesAndPublishesState(t *testing.T
 
 func TestInventoryQueueR2BridgeDoesNotAppendAnAcknowledgedRequestAgain(t *testing.T) {
 	dir := t.TempDir()
-	request := inventoryqueue.Request{
-		Version: inventoryqueue.Version, RequestID: "request-1", Host: "studio",
-		Command: opsqueue.NewCancelCommand(42),
-	}
+	request := inventoryqueue.Request{Version: inventoryqueue.Version, RequestID: "request-1", Host: "studio", Command: opsqueue.NewCancelCommand(42)}
 	requestData, _ := json.Marshal(request)
 	requestKey, _ := inventoryqueue.RequestKey("studio", "request-1")
 	ackKey, _ := inventoryqueue.AckKey("studio", "request-1")
-	ackData, _ := json.Marshal(inventoryqueue.Ack{
-		Version: inventoryqueue.Version, RequestID: "request-1", Host: "studio", ProcessedAt: time.Now(),
-	})
+	ackData, _ := json.Marshal(inventoryqueue.Ack{Version: inventoryqueue.Version, RequestID: "request-1", Host: "studio", ProcessedAt: time.Now()})
 	objects := map[string]string{requestKey: string(requestData), ackKey: string(ackData)}
+	deleted := map[string]bool{}
 	bridge := &inventoryQueueR2Bridge{
-		bucket: "bucket", host: "studio",
-		commandsFile: filepath.Join(dir, opsqueue.CommandsFileName()),
-		stateFile:    filepath.Join(dir, opsqueue.StateFileName()), now: time.Now,
+		bucket: "bucket", host: "studio", commandsFile: filepath.Join(dir, opsqueue.CommandsFileName()),
+		stateFile: filepath.Join(dir, opsqueue.StateFileName()), now: time.Now,
 		get:    func(_, key string) (string, error) { return objects[key], nil },
 		put:    func(_, key, data string) error { objects[key] = data; return nil },
-		list:   func(_, prefix string) ([]string, error) { return []string{"request-1.json"}, nil },
-		delete: func(_, key string) error { delete(objects, key); return nil },
+		list:   func(_, _ string) ([]string, error) { return []string{"request-1.json"}, nil },
+		delete: func(_, key string) error { delete(objects, key); deleted[key] = true; return nil },
 	}
-
-	if err := bridge.runOnce(); err != nil {
+	if err := bridge.consumeInbox(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(bridge.commandsFile); !os.IsNotExist(err) {
 		t.Fatalf("acknowledged request was appended again: stat error %v", err)
 	}
+	if !deleted[requestKey] || !deleted[ackKey] {
+		t.Fatalf("deleted request=%v ack=%v, want both deleted", deleted[requestKey], deleted[ackKey])
+	}
 }
 
 func TestInventoryQueueR2BridgeProcessesInboxWhenStatePublishFails(t *testing.T) {
 	dir := t.TempDir()
-	request := inventoryqueue.Request{
-		Version: inventoryqueue.Version, RequestID: "request-1", Host: "studio",
-		Command: opsqueue.NewCancelCommand(42),
-	}
+	request := inventoryqueue.Request{Version: inventoryqueue.Version, RequestID: "request-1", Host: "studio", Command: opsqueue.NewCancelCommand(42)}
 	requestData, _ := json.Marshal(request)
 	requestKey, _ := inventoryqueue.RequestKey("studio", "request-1")
 	stateKey, _ := inventoryqueue.StateKey("studio")
 	objects := map[string]string{requestKey: string(requestData)}
 	bridge := &inventoryQueueR2Bridge{
-		bucket: "bucket", host: "studio",
-		commandsFile: filepath.Join(dir, opsqueue.CommandsFileName()),
-		stateFile:    filepath.Join(dir, opsqueue.StateFileName()), now: time.Now,
+		bucket: "bucket", host: "studio", commandsFile: filepath.Join(dir, opsqueue.CommandsFileName()),
+		stateFile: filepath.Join(dir, opsqueue.StateFileName()), now: time.Now,
 		get: func(_, key string) (string, error) { return objects[key], nil },
 		put: func(_, key, data string) error {
 			if key == stateKey {
@@ -117,12 +131,14 @@ func TestInventoryQueueR2BridgeProcessesInboxWhenStatePublishFails(t *testing.T)
 			objects[key] = data
 			return nil
 		},
-		list:   func(_, prefix string) ([]string, error) { return []string{"request-1.json"}, nil },
+		list:   func(_, _ string) ([]string, error) { return []string{"request-1.json"}, nil },
 		delete: func(_, key string) error { delete(objects, key); return nil },
 	}
-
-	if err := bridge.runOnce(); err == nil || !strings.Contains(err.Error(), "publish state") {
-		t.Fatalf("runOnce() error = %v, want state publication error", err)
+	if err := bridge.publishState(); err == nil {
+		t.Fatal("publishState() succeeded, want injected state publication failure")
+	}
+	if err := bridge.consumeInbox(); err != nil {
+		t.Fatalf("consumeInbox() after state failure: %v", err)
 	}
 	commands, err := os.ReadFile(bridge.commandsFile)
 	if err != nil {
@@ -133,18 +149,64 @@ func TestInventoryQueueR2BridgeProcessesInboxWhenStatePublishFails(t *testing.T)
 	}
 }
 
+func TestInventoryQueueR2BridgeAckDeleteFailureDoesNotReappend(t *testing.T) {
+	dir := t.TempDir()
+	request := inventoryqueue.Request{Version: inventoryqueue.Version, RequestID: "request-1", Host: "studio", Command: opsqueue.NewCancelCommand(42)}
+	requestData, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestKey, _ := inventoryqueue.RequestKey("studio", "request-1")
+	ackKey, _ := inventoryqueue.AckKey("studio", "request-1")
+	objects := map[string]string{requestKey: string(requestData)}
+	requestListed := true
+	bridge := &inventoryQueueR2Bridge{
+		bucket: "bucket", host: "studio", commandsFile: filepath.Join(dir, opsqueue.CommandsFileName()),
+		stateFile: filepath.Join(dir, opsqueue.StateFileName()), now: time.Now,
+		get: func(_, key string) (string, error) { return objects[key], nil },
+		put: func(_, key, data string) error { objects[key] = data; return nil },
+		list: func(_, _ string) ([]string, error) {
+			if requestListed {
+				return []string{"request-1.json"}, nil
+			}
+			return nil, nil
+		},
+		delete: func(_, key string) error {
+			if key == ackKey {
+				return os.ErrPermission
+			}
+			delete(objects, key)
+			if key == requestKey {
+				requestListed = false
+			}
+			return nil
+		},
+	}
+	if err := bridge.consumeInbox(); err == nil || !strings.Contains(err.Error(), "delete ack") {
+		t.Fatalf("first consumeInbox() error = %v, want ack deletion error", err)
+	}
+	if objects[requestKey] != "" {
+		t.Fatal("request remains after successful request deletion")
+	}
+	if err := bridge.consumeInbox(); err != nil {
+		t.Fatalf("second consumeInbox(): %v", err)
+	}
+	commands, err := os.ReadFile(bridge.commandsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(commands), `"op":"cancel"`); got != 1 {
+		t.Fatalf("cancel command count = %d, want 1; commands: %s", got, commands)
+	}
+}
+
 func TestInventoryQueueR2BridgePublishesWorkerEvidence(t *testing.T) {
 	root := t.TempDir()
 	queueDir := filepath.Join(root, "queue")
 	if err := os.MkdirAll(queueDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	state := opsqueue.RunnerState{
-		Pending: []int64{43},
-		Running: map[string]opsqueue.RunnerJobState{
-			"42": {RunID: 1042, StartedAt: 1_700_000_000},
-		},
-	}
+	state := opsqueue.RunnerState{Pending: []int64{43}, Running: map[string]opsqueue.RunnerJobState{"42": {RunID: 1042, StartedAt: 1_700_000_000}}}
 	encoded, err := json.Marshal(state)
 	if err != nil {
 		t.Fatal(err)
@@ -164,11 +226,7 @@ func TestInventoryQueueR2BridgePublishesWorkerEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	objects := map[string]string{}
-	bridge := &inventoryQueueR2Bridge{
-		bucket: "bucket", host: "studio", stateFile: stateFile, now: time.Now,
-		put: func(_, key, data string) error { objects[key] = data; return nil },
-	}
-
+	bridge := &inventoryQueueR2Bridge{bucket: "bucket", host: "studio", stateFile: stateFile, now: time.Now, put: func(_, key, data string) error { objects[key] = data; return nil }}
 	if err := bridge.publishState(); err != nil {
 		t.Fatal(err)
 	}
@@ -201,5 +259,79 @@ func TestObservePendingPayloadInventoryReportsDirectoryFailure(t *testing.T) {
 	payloads, complete, detail := observePendingPayloadInventory(filepath.Join(t.TempDir(), "missing"))
 	if complete || payloads != nil || detail == "" {
 		t.Fatalf("payload inventory = %+v complete=%v detail=%q, want incomplete diagnostic", payloads, complete, detail)
+	}
+}
+
+func TestInventoryQueueR2RuntimePublishesWhileInboxIsBlocked(t *testing.T) {
+	stateKey, _ := inventoryqueue.StateKey("studio")
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	published := make(chan struct{}, 8)
+	bridge := &inventoryQueueR2Bridge{
+		bucket: "bucket", host: "studio", stateFile: filepath.Join(t.TempDir(), opsqueue.StateFileName()), now: time.Now,
+		put: func(_, key, _ string) error {
+			if key == stateKey {
+				select {
+				case published <- struct{}{}:
+				default:
+				}
+			}
+			return nil
+		},
+		list: func(_, _ string) ([]string, error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			return nil, nil
+		},
+	}
+	stop := make(chan struct{})
+	done := bridge.startLoops(stop, 10*time.Millisecond, func(string, error) {})
+	t.Cleanup(func() {
+		close(stop)
+		close(release)
+		waitInventorySignal(t, done, "both runtime loops to stop")
+	})
+	waitInventorySignal(t, entered, "inbox list to start")
+	waitInventorySignal(t, published, "first state publication")
+	waitInventorySignal(t, published, "another heartbeat while inbox remains blocked")
+}
+
+func TestInventoryQueueR2RuntimeInboxProgressesWhenPublicationFails(t *testing.T) {
+	stateKey, _ := inventoryqueue.StateKey("studio")
+	inboxed := make(chan struct{}, 1)
+	bridge := &inventoryQueueR2Bridge{
+		bucket: "bucket", host: "studio", stateFile: filepath.Join(t.TempDir(), opsqueue.StateFileName()), now: time.Now,
+		put: func(_, key, _ string) error {
+			if key == stateKey {
+				return os.ErrPermission
+			}
+			return nil
+		},
+		list: func(_, _ string) ([]string, error) {
+			select {
+			case inboxed <- struct{}{}:
+			default:
+			}
+			return nil, nil
+		},
+	}
+	stop := make(chan struct{})
+	done := bridge.startLoops(stop, 10*time.Millisecond, func(string, error) {})
+	t.Cleanup(func() {
+		close(stop)
+		waitInventorySignal(t, done, "both runtime loops to stop")
+	})
+	waitInventorySignal(t, inboxed, "inbox progress despite publication failure")
+}
+
+func waitInventorySignal[T any](t *testing.T, ch <-chan T, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for %s", what)
 	}
 }

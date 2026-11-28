@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"regexp"
@@ -79,13 +80,18 @@ func (i RunawayBreakerInfo) ScopeLabel() string {
 // lifecycle_events rows. The lookup reads bounded sets of trip and resume
 // events and reconstructs the matching map in Go because the project portion
 // is encoded in the detail string.
-func LookupActiveRunawayBreakers(database *sql.DB) ([]RunawayBreakerInfo, error) {
+//
+// ctx is the owning observer's context (an activity subscriber, a CLI
+// request, or a caller without one to inherit): the underlying lifecycle
+// SQL and row reads stop when it is canceled instead of holding a pooled
+// connection for an observation nobody will read.
+func LookupActiveRunawayBreakers(ctx context.Context, database *sql.DB) ([]RunawayBreakerInfo, error) {
 	if database == nil {
 		return nil, nil
 	}
 	var events []db.LifecycleEvent
 	for _, kind := range []string{db.EventRelaunchRunawayTripped, db.EventRelaunchRunawayResumed} {
-		rows, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
+		rows, err := db.ListLifecycleEvents(ctx, database, db.LifecycleEventFilter{
 			Kind:  kind,
 			Limit: 1000,
 		})
@@ -185,12 +191,13 @@ func LookupActiveRunawayBreakers(database *sql.DB) ([]RunawayBreakerInfo, error)
 // inferred campaign are used as the scope keys. The breaker pauses the
 // autopilot's launches for unplaced work, so a job already assigned to a
 // host or instance is never held by it; attributing a trip to such a job
-// sends the operator after the wrong blocker (wb173).
-func LookupRunawayBreakerForJob(database *sql.DB, job *db.Job) (*RunawayBreakerInfo, error) {
+// sends the operator after the wrong blocker (wb173). ctx is the owning
+// request's context and governs the underlying lifecycle reads.
+func LookupRunawayBreakerForJob(ctx context.Context, database *sql.DB, job *db.Job) (*RunawayBreakerInfo, error) {
 	if database == nil || job == nil || !job.IsUnplacedAwaitingPlacement() {
 		return nil, nil
 	}
-	all, err := LookupActiveRunawayBreakers(database)
+	all, err := LookupActiveRunawayBreakers(ctx, database)
 	if err != nil {
 		return nil, err
 	}

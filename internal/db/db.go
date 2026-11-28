@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ import (
 	"github.com/osteele/weft/internal/appdirs"
 	"github.com/osteele/weft/internal/db/migrations"
 	"github.com/osteele/weft/internal/ids"
+	"github.com/osteele/weft/internal/placementintent"
 	"github.com/osteele/weft/internal/status"
 	"github.com/osteele/weft/internal/util"
 	"github.com/osteele/weft/internal/workdir"
@@ -48,6 +50,7 @@ import (
 // Job represents a job record
 type Job struct {
 	ID                   int64
+	RentalBudgetID       int64 // Durable shared rental authorization; 0 means unbudgeted.
 	Host                 string
 	SessionName          string // Deprecated: kept for backward compatibility with old jobs
 	WorkingDir           string
@@ -66,7 +69,7 @@ type Job struct {
 	CPUReserveCores      *int   // Per-job CPU reservation in absolute cores; normalized to percent on the host that runs the job (nil/0 = none)
 	SetupPolicy          string // "": auto-detect target-project setup, "none": the job owns its environment; detected setup never runs
 	GPUMemGB             *int   // GPU memory reservation in GB per device (nil = use default)
-	GPUMemMaxGB          *int   // Legacy GPU memory upper metadata; ignored by placement
+	GPUMemMaxGB          *int   // GPU memory upper bound in GB; nil = no ceiling
 	MaxComputeCap        string // CUDA compute-capability cap: "" = unresolved, placement.MaxComputeCapAny = unbounded, "X.Y" = numeric
 	Metadata             *JobMetadata
 	EnvVars              []string
@@ -108,22 +111,37 @@ type Job struct {
 	EdgeDeploymentDigest  string
 	EdgeSubmissionNonce   string
 	EdgeAuthorizedTargets []string
-	RawAttemptStatus      string `json:"-"` // Authoritative attempt enum before job_status exit-code normalization
-	LaunchID              *int64 // Cloud instance ID if this job is part of a cloud instance
-	CampaignJobIndex      *int   // Position within a cloud campaign sequence, if assigned
-	LatestRunID           *int64 // Latest execution attempt row for this logical job
-	QueueBlockedReason    string // Transient UI-only queue gate reason; not persisted
-	DisplayAttemptID      int64  `json:"-"` // Transient UI-only attempt row override; 0 means authoritative job row
-	DisplayAttemptNumber  int    `json:"-"` // Transient UI-only attempt number for expanded move rows
-	DisplayMoveSource     string `json:"-"` // Transient UI-only move source label
-	DisplayMoveTarget     string `json:"-"` // Transient UI-only move target label
-	DisplayMovePhase      string `json:"-"` // Transient UI-only move phase for list/detail views
-	DisplayMoveDim        bool   `json:"-"` // Transient UI-only marker for non-authoritative attempts
+	RawAttemptStatus      string            `json:"-"` // Authoritative attempt enum before job_status exit-code normalization
+	LaunchID              *int64            // Cloud instance ID if this job is part of a cloud instance
+	CampaignJobIndex      *int              // Position within a cloud campaign sequence, if assigned
+	LatestRunID           *int64            // Latest execution attempt row for this logical job
+	AttemptExecution      *AttemptExecution `json:"attempt_execution,omitempty"` // Hydrated selected-attempt facts; not persisted.
+	QueueBlockedReason    string            // Transient UI-only queue gate reason; not persisted
+	DisplayAttemptID      int64             `json:"-"` // Transient UI-only attempt row override; 0 means authoritative job row
+	DisplayAttemptNumber  int               `json:"-"` // Transient UI-only attempt number for expanded move rows
+	DisplayMoveSource     string            `json:"-"` // Transient UI-only move source label
+	DisplayMoveTarget     string            `json:"-"` // Transient UI-only move target label
+	DisplayMovePhase      string            `json:"-"` // Transient UI-only move phase for list/detail views
+	DisplayMoveDim        bool              `json:"-"` // Transient UI-only marker for non-authoritative attempts
 
 	// Three-way merge state for reconciliation
 	LastSyncedStatus string  // Base: what remote was at last successful sync
 	PendingStatus    *string // Local: what user wants (nil = no pending change)
 	PendingAt        *int64  // When pending state was set
+
+	// effectiveTargetKind mirrors job_status.effective_target_kind for rows
+	// read through that view. It is the authoritative placement classification
+	// (the view keeps a closed orphaned attempt's historical host visible while
+	// classifying the job as unplaced), so TargetKind trusts it when set.
+	// Unexported so hand-built Job literals keep the derived fallback and the
+	// JSON surface is unchanged.
+	effectiveTargetKind JobTargetKind
+
+	// metadataUnreadable records that the row carried job metadata that could
+	// not be decoded (Metadata is then nil). Per-job policies stored there are
+	// unknown rather than absent; see DuplicateRunRiskOverride. Unexported so
+	// the JSON surface and hand-built Job literals are unchanged.
+	metadataUnreadable bool
 }
 
 // JobKillAttribution records who requested a kill, why, and when. KilledAt is
@@ -171,12 +189,22 @@ func (j *Job) IsLaunchJob() bool {
 // TargetKind reports whether the job is unplaced, assigned to an inventory
 // host, or assigned to a rental instance. Legacy synthetic rental host strings
 // are still recognized for compatibility with older rows.
+//
+// Rows read through job_status carry the view's effective_target_kind, which is
+// authoritative: the view classifies a job whose latest attempt closed with an
+// orphaned/canceled cloud outcome as unplaced even while the attempt retains
+// its historical host. Derived host/launch heuristics cannot see that closure,
+// so when the authoritative kind is present it wins; hand-built Job literals
+// (zero kind) keep the derived fallback below.
 func (j *Job) TargetKind() JobTargetKind {
 	if j == nil {
 		return JobTargetUnplaced
 	}
 	if j.Backend == BackendSkyPilot {
 		return JobTargetExternal
+	}
+	if j.effectiveTargetKind != "" {
+		return j.effectiveTargetKind
 	}
 	if j.LaunchID != nil && *j.LaunchID > 0 {
 		return JobTargetRentalInstance
@@ -199,7 +227,10 @@ func (j *Job) IsRentalJob() bool {
 
 // IsUnplacedQueued reports whether the job is queued and not yet assigned to
 // any host or rental instance. This is the canonical predicate for "work the
-// auto-pilot still needs to act on".
+// autopilot still needs to act on". Classification follows the authoritative
+// effective_target_kind: a queued retry intent over a closed orphaned/canceled
+// attempt counts as unplaced even while that attempt retains its historical
+// host.
 func (j *Job) IsUnplacedQueued() bool {
 	return j != nil && j.EffectiveStatus() == StatusQueued && j.TargetKind() == JobTargetUnplaced
 }
@@ -207,7 +238,7 @@ func (j *Job) IsUnplacedQueued() bool {
 // IsUnplacedAwaitingPlacement is like IsUnplacedQueued but also accepts
 // pending_placement, the transient state used while a relaunch pass is
 // processing the job. Use this for read paths (UI, blocked-reason hydration,
-// auto-pilot planner input) that must not lose sight of jobs mid-placement.
+// autopilot planner input) that must not lose sight of jobs mid-placement.
 func (j *Job) IsUnplacedAwaitingPlacement() bool {
 	if j == nil || j.TargetKind() != JobTargetUnplaced {
 		return false
@@ -391,14 +422,62 @@ func EffectiveCPUMemGB(rawGB int, strict bool) int {
 	return rawGB + CPUMemHeadroomGB
 }
 
-// RequestedCPUMemGB returns the effective host/system-RAM floor in GB. The raw
-// --cpu-mem value is stored (pre-headroom) so this resolves idempotently on retry.
-func (j *Job) RequestedCPUMemGB() int {
+// RequestedCPUWorkloadMemGB returns the effective workload RAM reservation in
+// GB. Host capacity requirements do not reserve per-job memory.
+func (j *Job) RequestedCPUWorkloadMemGB() int {
 	if j == nil || j.CLIResourceOverrides == nil || j.CLIResourceOverrides.CPUMemGB == nil {
 		return 0
 	}
 	strict := j.CLIResourceOverrides.CPUMemStrict != nil && *j.CLIResourceOverrides.CPUMemStrict
 	return EffectiveCPUMemGB(*j.CLIResourceOverrides.CPUMemGB, strict)
+}
+
+// RequestedGPUCapacityGB returns the independent physical GPU memory floor.
+// It is not an additional workload reservation; nil is the legacy behavior.
+func (j *Job) RequestedGPUCapacityGB() int {
+	if j == nil || j.CLIResourceOverrides == nil || j.CLIResourceOverrides.GPUCapacityGB == nil {
+		return 0
+	}
+	return max(0, *j.CLIResourceOverrides.GPUCapacityGB)
+}
+
+// RequestedHostMemGB returns the explicit host RAM capacity floor, clamped to
+// zero. This requirement affects placement but is not a workload reservation.
+func (j *Job) RequestedHostMemGB() int {
+	if j == nil || j.CLIResourceOverrides == nil || j.CLIResourceOverrides.HostMemGB == nil {
+		return 0
+	}
+	if *j.CLIResourceOverrides.HostMemGB < 0 {
+		return 0
+	}
+	return *j.CLIResourceOverrides.HostMemGB
+}
+
+// EffectiveHostMemGB combines a workload RAM requirement with an independent
+// host-capacity floor. Only the workload declaration receives headroom.
+func EffectiveHostMemGB(cpuMemGB int, strict bool, hostMemGB int) int {
+	workloadFloor := EffectiveCPUMemGB(cpuMemGB, strict)
+	if hostMemGB < 0 {
+		hostMemGB = 0
+	}
+	if hostMemGB > workloadFloor {
+		return hostMemGB
+	}
+	return workloadFloor
+}
+
+// RequestedCPUMemGB returns the combined effective host/system-RAM floor in GB.
+// Raw overrides are stored so this resolves idempotently on retry.
+func (j *Job) RequestedCPUMemGB() int {
+	if j == nil || j.CLIResourceOverrides == nil {
+		return 0
+	}
+	strict := j.CLIResourceOverrides.CPUMemStrict != nil && *j.CLIResourceOverrides.CPUMemStrict
+	var cpuMemGB int
+	if j.CLIResourceOverrides.CPUMemGB != nil {
+		cpuMemGB = *j.CLIResourceOverrides.CPUMemGB
+	}
+	return EffectiveHostMemGB(cpuMemGB, strict, j.RequestedHostMemGB())
 }
 
 // CLIResourceOverrides records explicit resource choices from submission or
@@ -411,32 +490,52 @@ func (j *Job) RequestedCPUMemGB() int {
 // a fresh `weft run`. Later edit/retry commands store the effective
 // reservation with GPUMemStrict set so the value is replayed exactly.
 type CLIResourceOverrides struct {
-	Host               string   `json:"host,omitempty"`
-	GPU                string   `json:"gpu,omitempty"`
-	GPUClass           string   `json:"gpu_class,omitempty"`
-	GPUCount           *int     `json:"gpu_count,omitempty"`
-	GPUMemGB           *int     `json:"gpu_mem_gb,omitempty"`
-	GPUMemStrict       *bool    `json:"gpu_mem_strict,omitempty"`
-	Interconnect       string   `json:"interconnect,omitempty"`
-	Platform           string   `json:"platform,omitempty"`
-	CPUCores           *int     `json:"cpu_cores,omitempty"`
-	CPUMemGB           *int     `json:"cpu_mem_gb,omitempty"`
-	CPUMemStrict       *bool    `json:"cpu_mem_strict,omitempty"`
-	DiskGB             *int     `json:"disk_gb,omitempty"`
-	DiskMaxGB          *int     `json:"disk_max_gb,omitempty"`
-	RuntimeDiskGB      *int     `json:"runtime_disk_gb,omitempty"`
-	MaxHourlyRateCents *int     `json:"max_hourly_rate_cents,omitempty"`
-	MaxSpendCents      *int     `json:"max_spend_cents,omitempty"`
-	MaxTimeSeconds     *int     `json:"max_time_seconds,omitempty"`
-	GracePeriodSeconds *int     `json:"grace_period_seconds,omitempty"`
-	MinSurvival        *float64 `json:"min_survival,omitempty"`
+	NoScriptTags        bool                    `json:"no_script_tags,omitempty"`
+	Host                string                  `json:"host,omitempty"`
+	HostPlacementIntent *placementintent.Intent `json:"host_placement_intent,omitempty"`
+	HostMemGB           *int                    `json:"host_mem_gb,omitempty"`
+	GPUCapacityGB       *int                    `json:"gpu_capacity_gb,omitempty"` // independent per-device physical VRAM floor; nil for legacy jobs
+	GPU                 string                  `json:"gpu,omitempty"`
+	GPUClass            string                  `json:"gpu_class,omitempty"`
+	GPUCount            *int                    `json:"gpu_count,omitempty"`
+	GPUMemGB            *int                    `json:"gpu_mem_gb,omitempty"`
+	GPUMemMaxGB         *int                    `json:"gpu_mem_max_gb,omitempty"`
+	GPUMemStrict        *bool                   `json:"gpu_mem_strict,omitempty"`
+	Interconnect        string                  `json:"interconnect,omitempty"`
+	Platform            string                  `json:"platform,omitempty"`
+	CPUCores            *int                    `json:"cpu_cores,omitempty"`
+	CPUMemGB            *int                    `json:"cpu_mem_gb,omitempty"`
+	CPUMemStrict        *bool                   `json:"cpu_mem_strict,omitempty"`
+	DiskGB              *int                    `json:"disk_gb,omitempty"`
+	DiskMaxGB           *int                    `json:"disk_max_gb,omitempty"`
+	RuntimeDiskGB       *int                    `json:"runtime_disk_gb,omitempty"`
+	MaxHourlyRateCents  *int                    `json:"max_hourly_rate_cents,omitempty"`
+	MaxSpendCents       *int                    `json:"max_spend_cents,omitempty"`
+	MaxTimeSeconds      *int                    `json:"max_time_seconds,omitempty"`
+	GracePeriodSeconds  *int                    `json:"grace_period_seconds,omitempty"`
+	MinSurvival         *float64                `json:"min_survival,omitempty"`
 	// MachineAffinity pins the job to specific provider physical machines,
 	// stored as resolved machine refs. Carried on the job rather than on a
 	// launch because the need is "run this next to that earlier run", which the
 	// user expresses at submit time and which must survive until placement.
 	MachineAffinity []string `json:"machine_affinity,omitempty"`
-	MinCUDAVersion  string   `json:"min_cuda_version,omitempty"`
-	RunpodCloudType string   `json:"runpod_cloud_type,omitempty"`
+	// DistinctGroup is an opaque ledger-local key: jobs sharing it must use
+	// different provider-qualified physical machines. Like MachineAffinity it
+	// is submission intent carried on the job until placement and replayed on
+	// retry; enforcement is in distinct_group.go (claim backstop and
+	// post-readback verification) and the campaign planner.
+	DistinctGroup   string `json:"distinct_group,omitempty"`
+	MinCUDAVersion  string `json:"min_cuda_version,omitempty"`
+	RunpodCloudType string `json:"runpod_cloud_type,omitempty"`
+}
+
+// RequestedDistinctGroup returns the persisted per-job physical-machine
+// distinctness key. Empty means ordinary placement semantics.
+func (j *Job) RequestedDistinctGroup() string {
+	if j == nil || j.CLIResourceOverrides == nil {
+		return ""
+	}
+	return NormalizeDistinctGroup(j.CLIResourceOverrides.DistinctGroup)
 }
 
 // RequestedRunpodCloudType returns the per-job RunPod cloud class override.
@@ -477,6 +576,22 @@ func (j *Job) StdoutSilenceTimeoutOverride() *int {
 	}
 	v := *j.Metadata.StdoutSilenceTimeoutSeconds
 	return &v
+}
+
+// ScriptInputsReplacedByCLI reports an explicit CLI input selection, including
+// an empty selection from --clear-inputs. Metadata refresh preserves an empty
+// selection; nonempty selections replace the command script's PEP 723 inputs.
+// Absent (legacy jobs) keeps merging current script declarations.
+func (j *Job) ScriptInputsReplacedByCLI() bool {
+	return j != nil && j.Metadata != nil && j.Metadata.InputsReplacedByCLI
+}
+
+// AutoInputsSuppressed reports an explicit --no-auto-inputs submission: fresh
+// source/command inference was declined, so metadata refresh must not merge
+// newly scanned HF refs into the recorded selection. Declared inputs keep
+// their exact required status. Absent (legacy jobs) keeps inferring.
+func (j *Job) AutoInputsSuppressed() bool {
+	return j != nil && j.Metadata != nil && j.Metadata.AutoInputsSuppressed
 }
 
 // RequestedMinSurvival returns the per-job cloud offer survival floor. A nil
@@ -582,7 +697,7 @@ type PlacementMeta struct {
 	RunnerUpScore       float64  `json:"runner_up_score,omitempty"`
 }
 
-const jobSelectColumns = `id, host, session_name, working_dir, command, description, generated_description, generation_hash, priority, created_at, queued_at, start_time, end_time, exit_code, status, error_message, backend, remote_id, remote_state, failure_reason, gpu, gpu_class, cpu_allotment, cpu_reserve_cores, setup_policy, gpu_mem_gb, gpu_mem_max_gb, max_compute_cap, env_vars, tags, dep_spec, inputs, observed_inputs, outputs, output_dirs, produces, needs, project, tombstoned, last_synced_status, pending_status, pending_at, job_metadata, cost, error_diagnosis, retry_count, placement_meta, placement_reasons, cli_overrides, launch_id, campaign_job_index, latest_run_id, placement_blocked, edge_authorized_targets`
+const jobSelectColumns = `id, host, session_name, working_dir, command, description, generated_description, generation_hash, priority, created_at, queued_at, start_time, end_time, exit_code, status, error_message, backend, remote_id, remote_state, failure_reason, gpu, gpu_class, cpu_allotment, cpu_reserve_cores, setup_policy, gpu_mem_gb, gpu_mem_max_gb, max_compute_cap, env_vars, tags, dep_spec, inputs, observed_inputs, outputs, output_dirs, produces, needs, project, tombstoned, last_synced_status, pending_status, pending_at, job_metadata, cost, error_diagnosis, retry_count, placement_meta, placement_reasons, cli_overrides, launch_id, campaign_job_index, latest_run_id, placement_blocked, edge_authorized_targets, rental_budget_id, effective_target_kind`
 
 func sqlStringList(values []string) string {
 	quoted := make([]string, len(values))
@@ -1046,6 +1161,8 @@ func looksLikeTestBinary(exe string, args []string) bool {
 
 // Open opens the database, creating it if necessary
 func Open() (*sql.DB, error) {
+	openDone := BeginCLITiming("database_open", true)
+	defer openDone()
 	// Refusal precedes even the mkdir: on an edge there is no local ledger,
 	// and creating its directory tree would be the first step toward one.
 	if err := localLedgerRefusedError("job"); err != nil {
@@ -1059,24 +1176,48 @@ func Open() (*sql.DB, error) {
 
 	// Use _pragma DSN parameters to set per-connection PRAGMAs.
 	// modernc.org/sqlite applies these on every new connection from the pool.
-	// - journal_mode(WAL): better concurrent access (TUI + sync + CLI)
 	// - busy_timeout(30000): wait up to 30s for locks instead of failing immediately
 	// - foreign_keys(ON): enforce FK constraints
-	connStr := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(30000)&_pragma=foreign_keys(ON)&_txlock=immediate", dbPath)
+	connStr := fmt.Sprintf("file:%s?_pragma=busy_timeout(30000)&_pragma=foreign_keys(ON)&_txlock=immediate", dbPath)
 	db, err := sql.Open("sqlite", connStr)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 	configureSQLitePool(db)
 
+	// WAL is persistent database state, not a per-connection setting.
+	// Negotiation can return SQLITE_BUSY without invoking SQLite's busy
+	// handler, so keep it outside lazy pool initialization and retry it here
+	// within the same bounded wait used for ordinary writer contention.
+	_, err = db.Exec("PRAGMA journal_mode=WAL")
+	if IsDatabaseLocked(err) {
+		journalCtx, cancelJournal := context.WithTimeout(context.Background(), 30*time.Second)
+		err = RetryOnDatabaseLocked(journalCtx, "enable WAL", func() error {
+			_, err := db.ExecContext(journalCtx, "PRAGMA journal_mode=WAL")
+			return err
+		})
+		cancelJournal()
+	}
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("enable database WAL: %w", err)
+	}
+
 	migrated, err := initSchema(db)
 	if err != nil {
+		MarkCLITiming("migration_apply", "not_reached")
+		MarkCLITiming("schema_view_verification", "not_reached")
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 
+	if !migrated {
+		MarkCLITiming("migration_apply", "not_executed")
+		MarkCLITiming("schema_view_verification", "not_executed")
+	}
 	if migrated {
 		if err := startupRepairFn(db); err != nil {
+			MarkCLITiming("schema_view_verification", "not_reached")
 			if IsDatabaseLocked(err) {
 				slog.Warn("startup repair deferred due database lock; continuing with existing schema/state", "error", err)
 			} else if IsDatabaseReadOnly(err) {
@@ -1142,6 +1283,8 @@ func OpenReadOnlyForReading() (*sql.DB, error) {
 // migrations. Use this as a fallback when Open() fails with SQLITE_BUSY or
 // SQLITE_READONLY, so read-only commands can still display data.
 func OpenReadOnly() (*sql.DB, error) {
+	openDone := BeginCLITiming("database_open_read_only", true)
+	defer openDone()
 	if err := localLedgerRefusedError("job"); err != nil {
 		return nil, err
 	}
@@ -1183,7 +1326,27 @@ func configureSQLitePool(database *sql.DB) {
 // initSchema brings the database up to the current schema version. The whole
 // schema is the squashed v1 baseline; later changes are versioned goose
 // migrations. See internal/db/migrations.
+//
+// Every pending migration, including the initialization of a fresh file, runs
+// under the database's migration lock (a persistent flock file beside the
+// database), held from the pending recheck through the recovery copy, the
+// migration and recovery-copy retention. A database whose schema is current
+// returns before the lock is taken. A caller that waited for another
+// migrator rechecks under the lock, finds the schema current, and neither
+// copies nor migrates. A caller that cannot obtain the lock returns an error
+// and does not migrate.
+//
+// Before any migration runs, the owner records in the migration recovery
+// record which recovery copy covers it (see claimRecoverySequence). An
+// interrupted, failed or partially applied migration is resumed with the copy
+// taken before its first attempt, and its partial state is never copied. A
+// record that cannot be read, or names a copy that is no longer intact, stops
+// the migration. A failed recovery copy does not stop the migration, which
+// still runs under the lock. After a successful migration its recovery copy
+// replaces the copy recorded before it.
 func initSchema(db *sql.DB) (bool, error) {
+	gateDone := BeginCLITiming("migration_gate", true)
+	defer gateDone()
 	ctx := context.Background()
 
 	pending, err := migrations.HasPending(ctx, db)
@@ -1194,37 +1357,74 @@ func initSchema(db *sql.DB) (bool, error) {
 		return false, nil
 	}
 
+	lock, err := acquireMigrationLock()
+	if err != nil {
+		// Another process may be copying or migrating this database now, so
+		// migrating without ownership could race it.
+		return false, fmt.Errorf("migration not attempted without migration ownership: %w", err)
+	}
+	defer func() {
+		if err := lock.release(); err != nil {
+			slog.Warn("release migration lock failed", "error", err)
+		}
+	}()
+	pending, err = migrations.HasPending(ctx, db)
+	if err != nil {
+		return false, fmt.Errorf("recheck pending migrations: %w", err)
+	}
+	if !pending {
+		return false, nil
+	}
+
 	if err := checkDevBuildMayMigrate(dbPath); err != nil {
 		return false, err
 	}
 
-	// Snapshot a database that already holds data before migrating, so a bad
-	// migration can be rolled back. A freshly created file has nothing to lose.
-	hasSchema := databaseHasSchema(db)
-	fromVersion := int(migrations.Version(ctx, db))
-	toVersion := int(migrations.Target())
+	// A new migration of a database that already holds data is copied first,
+	// so a bad migration can be rolled back. A freshly created file has
+	// nothing to lose and is initialized without a copy.
+	hasSchema, err := databaseHasSchema(db)
+	if err != nil {
+		return false, fmt.Errorf("inspect pre-migration schema: %w", err)
+	}
+	version, err := migrations.Version(ctx, db)
+	if err != nil {
+		return false, fmt.Errorf("read pre-migration schema version: %w", err)
+	}
+	fromVersion := int(version)
+	target := migrations.Target()
 	if hasSchema {
-		reportMigrationProgress(MigrationProgressEvent{Phase: "migration_start", FromVersion: fromVersion, ToVersion: toVersion})
-		backupBeforeMigration(db, fromVersion)
+		reportMigrationProgress(MigrationProgressEvent{Phase: "migration_start", FromVersion: fromVersion, ToVersion: int(target)})
+	}
+	sequence, err := claimRecoverySequence(ctx, db, version, target, hasSchema)
+	if err != nil {
+		return false, fmt.Errorf("migration not attempted: %w", err)
 	}
 
-	if err := migrations.Up(ctx, db); err != nil {
-		return false, err
+	migrationDone := BeginCLITiming("migration_apply", true)
+	migrationErr := migrations.Up(ctx, db)
+	migrationDone()
+	if migrationErr != nil {
+		return false, migrationErr
 	}
 	if hasSchema {
-		reportMigrationProgress(MigrationProgressEvent{Phase: "migration_done", FromVersion: fromVersion, ToVersion: toVersion})
+		reportMigrationProgress(MigrationProgressEvent{Phase: "migration_done", FromVersion: fromVersion, ToVersion: int(target)})
 	}
+	sequence.complete(ctx)
 	return true, nil
 }
 
 // databaseHasSchema reports whether the database already contains weft's
-// tables — used to decide whether a pre-migration backup is warranted.
-func databaseHasSchema(db *sql.DB) bool {
-	var n int
-	_ = db.QueryRow(
-		`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='jobs'`,
-	).Scan(&n)
-	return n > 0
+// tables — used to decide whether a pre-migration backup is warranted. A
+// failed read is an error, not an empty database.
+func databaseHasSchema(db *sql.DB) (bool, error) {
+	var exists bool
+	if err := db.QueryRow(
+		`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs')`,
+	).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
 }
 
 // dedupeArtifactsForUniqueIndexes removes duplicate artifact rows that would
@@ -1281,9 +1481,6 @@ func startupRepair(db *sql.DB) error {
 	if err := repairCompletedCloudAttemptsMissingExitCode(db); err != nil {
 		return err
 	}
-	if err := repairCompletedCloudAttemptsWithoutEvidence(db); err != nil {
-		return err
-	}
 
 	// Repair placeholder project values (e.g., ".") from older job submissions.
 	if err := repairPlaceholderProjects(db); err != nil {
@@ -1324,6 +1521,8 @@ func startupRepair(db *sql.DB) error {
 // that is missing its versioned migration — fails Open() with a clear message
 // instead of deep in a later query.
 func validateViews(db *sql.DB) error {
+	verifyDone := BeginCLITiming("schema_view_verification", true)
+	defer verifyDone()
 	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name`)
 	if err != nil {
 		return fmt.Errorf("list views: %w", err)
@@ -1573,7 +1772,7 @@ func GetJobsNeedingDescriptions(db *sql.DB, limit int) ([]*Job, error) {
 		AND (description IS NULL OR description = '')
 		AND (generated_description IS NULL OR generated_description = '')
 		ORDER BY id DESC LIMIT ?`, jobSelectColumns)
-	return queryJobs(db, query, limit)
+	return queryJobs(context.Background(), db, query, limit)
 }
 
 // UpdateJobWorkingDir updates the working directory for a queued or draft job.
@@ -1591,20 +1790,33 @@ func UpdateJobWorkingDir(db *sql.DB, id int64, workingDir string) error {
 	return err
 }
 
-// UpdateJobCommand updates the command for a queued or draft job.
+// UpdateJobCommand updates the command for a queued or draft job. It refuses
+// with ErrHostPlacementIntentBindsCommand to replace the command of a job whose
+// immutable original placement authority binds a different command.
 func UpdateJobCommand(db *sql.DB, id int64, command string) error {
-	_, err := db.Exec(
+	digest := placementintent.CommandDigest(command)
+	result, err := db.Exec(
 		`UPDATE jobs SET command = ? WHERE id = ?
-		 AND EXISTS (SELECT 1 FROM job_status js WHERE js.id = ? AND js.status IN (?, ?))`,
-		command, id, id, StatusQueued, StatusDraft,
+		 AND EXISTS (SELECT 1 FROM job_status js WHERE js.id = ? AND js.status IN (?, ?))
+		 AND `+commandKeepsPlacementIntent,
+		command, id, id, StatusQueued, StatusDraft, digest,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	return refuseCommandChangeBoundByPlacementIntent(db, result, id, digest)
 }
 
-// SetJobCommand updates the command for a job regardless of status.
+// SetJobCommand updates the command for a job regardless of status. It refuses
+// with ErrHostPlacementIntentBindsCommand to replace the command of a job whose
+// immutable original placement authority binds a different command.
 func SetJobCommand(db dbExecer, id int64, command string) error {
-	_, err := db.Exec(`UPDATE jobs SET command = ? WHERE id = ?`, command, id)
-	return err
+	digest := placementintent.CommandDigest(command)
+	result, err := db.Exec(`UPDATE jobs SET command = ? WHERE id = ? AND `+commandKeepsPlacementIntent, command, id, digest)
+	if err != nil {
+		return err
+	}
+	return refuseCommandChangeBoundByPlacementIntent(db, result, id, digest)
 }
 
 // UpdateJobHost updates the host for a job (only for queued jobs)
@@ -1627,7 +1839,7 @@ func RecordCompletionByID(db *sql.DB, id int64, exitCode int, endTime int64) err
 // Notification senders must use this instead of a separate preflight status
 // read, because the preflight read races across concurrent sync processes.
 func RecordCompletionByIDWithTransition(db *sql.DB, id int64, exitCode int, endTime int64) (bool, error) {
-	if err := checkTransition(db, id, StatusCompleted, true, status.SourceSSHSync); err != nil {
+	if err := checkJobOnlyCompletionTransition(db, id); err != nil {
 		return false, err
 	}
 	transitioned, err := UpdateAttemptCompletionIfNonTerminal(db, id, exitCode, endTime)
@@ -1637,7 +1849,7 @@ func RecordCompletionByIDWithTransition(db *sql.DB, id int64, exitCode int, endT
 	if transitioned {
 		return true, nil
 	}
-	if err := checkTransition(db, id, StatusCompleted, true, status.SourceSSHSync); err != nil {
+	if err := checkJobOnlyCompletionTransition(db, id); err != nil {
 		return false, err
 	}
 	return false, UpdateAttemptCompletion(db, id, exitCode, endTime)
@@ -1645,9 +1857,34 @@ func RecordCompletionByIDWithTransition(db *sql.DB, id int64, exitCode int, endT
 
 var ErrCompletionAttemptNotCurrent = errors.New("completion attempt is not current")
 
+func checkJobOnlyCompletionTransition(database *sql.DB, jobID int64) error {
+	var fromStatus string
+	var hedged bool
+	err := database.QueryRow(`
+		SELECT ja.status, ha.attempt_id IS NOT NULL
+		FROM job_attempts ja
+		LEFT JOIN hedge_attempts ha ON ha.attempt_id = ja.id
+		WHERE ja.id = `+latestAttemptSubquery, jobID).Scan(&fromStatus, &hedged)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if hedged {
+		return fmt.Errorf("%w: hedged job %d requires an attempt ID", ErrCompletionAttemptNotCurrent, jobID)
+	}
+	_, err = status.ValidateTransition(fromStatus, StatusCompleted, true)
+	return err
+}
+
 // RecordAttemptCompletionWithTransition records authoritative completion only
 // when attemptID is still the job's latest authoritative attempt.
-func RecordAttemptCompletionWithTransition(database *sql.DB, jobID, attemptID int64, exitCode int, startTime, endTime int64) (bool, error) {
+func RecordAttemptCompletionWithTransition(database *sql.DB, jobID, attemptID int64, exitCode int, startTime, endTime int64, outcomes ...*CompletionSemanticOutcome) (bool, error) {
+	var semantic *CompletionSemanticOutcome
+	if len(outcomes) > 0 {
+		semantic = outcomes[0]
+	}
 	return RetryOnDatabaseLockedValue(context.Background(), "record attempt completion", func() (bool, error) {
 		tx, err := database.Begin()
 		if err != nil {
@@ -1659,8 +1896,9 @@ func RecordAttemptCompletionWithTransition(database *sql.DB, jobID, attemptID in
 		err = tx.QueryRow(
 			`SELECT status
 			   FROM authoritative_job_attempts
-			  WHERE job_id = ? AND id = ?`,
-			jobID, attemptID,
+			  WHERE job_id = ? AND id = ?
+			    AND id = `+latestAuthoritativeAttemptSubquery,
+			jobID, attemptID, jobID,
 		).Scan(&fromStatus)
 		if err == sql.ErrNoRows {
 			return false, fmt.Errorf("%w: job %d run %d", ErrCompletionAttemptNotCurrent, jobID, attemptID)
@@ -1668,26 +1906,52 @@ func RecordAttemptCompletionWithTransition(database *sql.DB, jobID, attemptID in
 		if err != nil {
 			return false, err
 		}
-		if _, err := status.ValidateTransition(fromStatus, StatusCompleted, true); err != nil {
-			return false, err
+		targetStatus := StatusCompleted
+		failureReason := ""
+		if exitCode != 0 {
+			targetStatus = StatusFailed
+		}
+		if semantic != nil && semantic.Failed() {
+			targetStatus = StatusFailed
+			failureReason = SanitizeFailureReason(semantic.FailureReason())
+		} else if semantic == nil {
+			var priorFailureReason string
+			if err := tx.QueryRow(`SELECT COALESCE(failure_reason, '') FROM job_attempts WHERE id = ? AND job_id = ?`, attemptID, jobID).Scan(&priorFailureReason); err != nil {
+				return false, err
+			}
+			if priorFailureReason == FailureReasonWorkerHarnessFailed || priorFailureReason == FailureReasonWorkerResultFailed {
+				targetStatus = StatusFailed
+				failureReason = priorFailureReason
+			}
+		}
+		if _, err := status.ValidateTransition(fromStatus, targetStatus, true); err != nil {
+			// Semantic evidence for this exact attempt may refine an earlier
+			// exit-only completion, but no other terminal state is reopened.
+			if semantic == nil || !semantic.Failed() || fromStatus != StatusCompleted {
+				return false, err
+			}
 		}
 
 		cloudOutcome := AttemptOutcomeCompleted
-		if exitCode != 0 {
+		if exitCode != 0 || targetStatus == StatusFailed {
 			cloudOutcome = AttemptOutcomeFailed
 		}
 		result, err := tx.Exec(
 			`UPDATE job_attempts
-			    SET status = ?, exit_code = ?, start_time = COALESCE(start_time, NULLIF(?, 0)), end_time = ?,
-			        last_synced_status = ?, pending_status = NULL, session_name = NULL,
+			    SET status = ?, exit_code = ?, start_time = COALESCE(start_time, NULLIF(?, 0)),
+			        end_time = COALESCE(NULLIF(?, 0), end_time),
+			        last_synced_status = CASE WHEN ? > 0 THEN ? ELSE NULL END,
+			        pending_status = NULL, session_name = NULL, failure_reason = NULLIF(?, ''),
 			        cloud_outcome = CASE
 			            WHEN launch_id IS NULL THEN cloud_outcome
+			            WHEN ? THEN ?
 			            WHEN cloud_outcome IS NULL THEN ?
 			            ELSE cloud_outcome
 			        END
 			  WHERE id = ? AND job_id = ?
 			    AND id = `+latestAuthoritativeAttemptSubquery,
-			StatusCompleted, exitCode, startTime, endTime, StatusCompleted, cloudOutcome,
+			targetStatus, exitCode, startTime, endTime, endTime, targetStatus, failureReason,
+			semantic != nil || targetStatus == StatusFailed, cloudOutcome, cloudOutcome,
 			attemptID, jobID, jobID,
 		)
 		if err != nil {
@@ -1703,7 +1967,7 @@ func RecordAttemptCompletionWithTransition(database *sql.DB, jobID, attemptID in
 		if err := tx.Commit(); err != nil {
 			return false, err
 		}
-		return !IsTerminalStatus(fromStatus), nil
+		return !IsTerminalStatus(fromStatus) || (semantic != nil && semantic.Failed() && fromStatus != StatusFailed), nil
 	})
 }
 
@@ -1733,6 +1997,42 @@ func SetJobPlacementReasons(db dbExecer, jobID int64, reasons []string) error {
 	encoded := encodeStringSlice(reasons)
 	_, err := db.Exec(`UPDATE jobs SET placement_reasons = ? WHERE id = ?`, encoded, jobID)
 	return err
+}
+
+// AppendJobPlacementReason adds reason to the job's placement reasons unless it
+// is already recorded, so a condition observed again on every pass is shown once.
+func AppendJobPlacementReason(database *sql.DB, jobID int64, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return nil
+	}
+	existing, err := GetJobPlacementReasons(context.Background(), database, jobID)
+	if err != nil {
+		return err
+	}
+	for _, recorded := range existing {
+		if strings.TrimSpace(recorded) == reason {
+			return nil
+		}
+	}
+	return SetJobPlacementReasons(database, jobID, append(existing, reason))
+}
+
+// PoolIntentHeldReason explains why an automatic mover left a pool-intent job on
+// host. The text is stable for a given host and cause, so recording it on every
+// pass adds one line.
+func PoolIntentHeldReason(host, cause string) string {
+	return fmt.Sprintf("held on %s: %s; a pool-intent job is moved only by the qualified automatic relocation, never by ordinary replanning", host, cause)
+}
+
+// GetJobPlacementReasons reads the stored explanation without expanding the
+// status view, and honors the caller's preparation deadline.
+func GetJobPlacementReasons(ctx context.Context, database *sql.DB, jobID int64) ([]string, error) {
+	var reasons sql.NullString
+	if err := database.QueryRowContext(ctx, `SELECT placement_reasons FROM jobs WHERE id = ?`, jobID).Scan(&reasons); err != nil {
+		return nil, err
+	}
+	return decodeStringSlice(reasons), nil
 }
 
 // SetJobPlacementBlocked stores the structured launch/reuse breakdown for an
@@ -1782,7 +2082,16 @@ func decodeCLIResourceOverrides(value sql.NullString) *CLIResourceOverrides {
 
 // SetJobCLIResourceOverrides updates the stored CLI-submission overrides.
 // nil or a struct with no fields set clears the column.
+// Distinct-group keys are canonicalized before storage so claim queries and
+// in-memory constraint readers compare the same identity.
 func SetJobCLIResourceOverrides(db dbExecer, jobID int64, snap *CLIResourceOverrides) error {
+	if snap != nil {
+		if group := NormalizeDistinctGroup(snap.DistinctGroup); group != snap.DistinctGroup {
+			normalized := *snap
+			normalized.DistinctGroup = group
+			snap = &normalized
+		}
+	}
 	var value interface{}
 	if snap != nil && !snap.IsEmpty() {
 		data, err := json.Marshal(snap)
@@ -1797,14 +2106,34 @@ func SetJobCLIResourceOverrides(db dbExecer, jobID int64, snap *CLIResourceOverr
 
 // IsEmpty reports whether no fields are populated.
 func (o *CLIResourceOverrides) IsEmpty() bool {
-	return o.Host == "" && o.GPU == "" && o.GPUClass == "" && o.GPUCount == nil &&
-		o.GPUMemGB == nil && o.GPUMemStrict == nil && o.Interconnect == "" && o.Platform == "" && o.CPUCores == nil &&
+	return !o.NoScriptTags && o.Host == "" && o.HostPlacementIntent == nil && o.HostMemGB == nil && o.GPUCapacityGB == nil && o.GPU == "" && o.GPUClass == "" && o.GPUCount == nil &&
+		o.GPUMemGB == nil && o.GPUMemMaxGB == nil && o.GPUMemStrict == nil && o.Interconnect == "" && o.Platform == "" && o.CPUCores == nil &&
 		o.CPUMemGB == nil && o.CPUMemStrict == nil &&
 		o.DiskGB == nil && o.DiskMaxGB == nil && o.RuntimeDiskGB == nil &&
 		o.MaxHourlyRateCents == nil && o.MaxSpendCents == nil && o.MaxTimeSeconds == nil &&
 		o.GracePeriodSeconds == nil && o.MinSurvival == nil &&
-		len(o.MachineAffinity) == 0 &&
+		len(o.MachineAffinity) == 0 && o.DistinctGroup == "" &&
 		o.MinCUDAVersion == "" && o.RunpodCloudType == ""
+}
+
+// BindsPoolIntent reports whether the job carries immutable original pool
+// authority. Admission clears such a job's Host override so the initial member
+// is not a permanent pin, which also means placement that ignores the intent
+// would send the job anywhere. Only the qualified automatic relocation path may
+// move it, so every other automatic mover must skip it.
+func (o *CLIResourceOverrides) BindsPoolIntent() bool {
+	return o != nil && o.HostPlacementIntent != nil
+}
+
+// PinsPlacement reports whether automatic placement machinery must leave the
+// job on its current host: it carries an explicit host pin, or it binds pool
+// intent and so may be moved only by the qualified automatic relocation path,
+// never by overload drain or rental rebalancing.
+func (o *CLIResourceOverrides) PinsPlacement() bool {
+	if o == nil {
+		return false
+	}
+	return strings.TrimSpace(o.Host) != "" || o.BindsPoolIntent()
 }
 
 // ListActiveVastaiJobs returns jobs with backend=vastai that have an instance ID
@@ -1889,6 +2218,10 @@ func MarkRunningFromTerminal(db *sql.DB, id int64) error {
 	}
 	// Close current attempt, create new running attempt
 	now := time.Now().Unix()
+	if err := enqueueHedgeJobCancellations(tx, id, now); err != nil {
+		tx.Rollback()
+		return err
+	}
 	if err := closeOpenAttempts(tx, id, now); err != nil {
 		tx.Rollback()
 		return err
@@ -1976,14 +2309,21 @@ func MarkQueuedByID(db *sql.DB, id int64) error {
 // on the jobs table since there's no attempt row to hold pending_status.
 func SetPendingStatus(database *sql.DB, jobID int64, s string) error {
 	return RetryOnDatabaseLocked(context.Background(), "set pending status", func() error {
+		if s == StatusQueued {
+			var bound bool
+			if err := database.QueryRow(`SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ? AND json_type(job_metadata, '$.checkpoint_requirement') = 'object')`, jobID).Scan(&bound); err != nil {
+				return err
+			}
+			if bound {
+				return SetRequestedStatus(database, jobID, StatusDraft)
+			}
+		}
 		attemptID, err := GetLatestAttemptID(database, jobID)
 		if err != nil {
 			return err
 		}
 		if attemptID == 0 {
-			// No attempt exists: set requested_status directly on the job.
-			_, err := database.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, s, jobID)
-			return err
+			return SetRequestedStatus(database, jobID, s)
 		}
 		return SetAttemptPendingStatus(database, jobID, s)
 	})
@@ -2000,14 +2340,20 @@ func SetPendingStatus(database *sql.DB, jobID int64, s string) error {
 // outlive the intent it records.
 func SetRequestedStatus(database *sql.DB, jobID int64, s string) error {
 	if s == StatusCanceled {
-		_, err := database.Exec(
-			`UPDATE jobs SET requested_status = ?, cancel_requested_at = ? WHERE id = ?`,
-			s, time.Now().Unix(), jobID)
-		return err
+		// Preserve intent time while waiting so a later start remains after cancel.
+		requestedAt := time.Now().Unix()
+		return RetryOnDatabaseLocked(context.Background(), "set requested status", func() error {
+			_, err := database.Exec(
+				`UPDATE jobs SET requested_status = ?, cancel_requested_at = ? WHERE id = ?`,
+				s, requestedAt, jobID)
+			return err
+		})
 	}
-	_, err := database.Exec(
-		`UPDATE jobs SET requested_status = ?, cancel_requested_at = NULL WHERE id = ?`, s, jobID)
-	return err
+	return RetryOnDatabaseLocked(context.Background(), "set requested status", func() error {
+		_, err := database.Exec(
+			`UPDATE jobs SET requested_status = CASE WHEN ? = 'queued' THEN `+requeueRequestedStatusExpr+` ELSE ? END, cancel_requested_at = NULL WHERE id = ?`, s, s, jobID)
+		return err
+	})
 }
 
 // CancelRequestedAt reports when a cancel was requested for the job, and
@@ -2102,11 +2448,66 @@ func ClearPendingAndUpdateStatus(db *sql.DB, jobID int64, newStatus string) erro
 			return fmt.Errorf("%w: job %d attempt is %s, refusing reset to %s",
 				ErrAttemptAlreadyTerminal, jobID, from, newStatus)
 		}
+		// An abandoned move target can be the physical latest attempt while
+		// the authoritative source holds the outcome; a reset must not
+		// reopen the job through it.
+		if from := getAuthoritativeAttemptStatus(db, jobID); attemptHasRecordedOutcome(from) {
+			return fmt.Errorf("%w: job %d authoritative attempt is %s, refusing reset to %s",
+				ErrAttemptAlreadyTerminal, jobID, from, newStatus)
+		}
 	}
 	if err := checkTransition(db, jobID, newStatus, false, status.SourceReconcile); err != nil {
 		return err
 	}
-	return ClearAttemptPendingAndUpdateStatus(db, jobID, newStatus)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := ClearAttemptPendingAndUpdateStatus(tx, jobID, newStatus); err != nil {
+		return err
+	}
+	if newStatus != StatusDraft {
+		// A resolved transition out of draft must release the job-level
+		// intent in the same transaction as the attempt's pending state.
+		if _, err := tx.Exec(`UPDATE jobs SET requested_status = NULL
+			WHERE id = ? AND requested_status = ?`, jobID, StatusDraft); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// QueueDraftForStart opens an unstarted draft attempt while preserving its
+// pending running request so a failed immediate start can be retried.
+func QueueDraftForStart(database *sql.DB, jobID int64) error {
+	tx, err := database.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`
+		UPDATE job_attempts
+		SET status = ?, last_synced_status = ?, end_time = NULL
+		WHERE id = `+latestAttemptSubquery+`
+		  AND status = ? AND pending_status = ?
+		  AND start_time IS NULL AND exit_code IS NULL`,
+		StatusQueued, StatusQueued, jobID, StatusDraft, StatusRunning)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return fmt.Errorf("job %d has no unstarted draft with a pending start request", jobID)
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET requested_status = NULL
+		WHERE id = ? AND requested_status = ?`, jobID, StatusDraft); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RequeueByID resets a job back to queued status for user-initiated requeue.
@@ -2162,6 +2563,9 @@ func RequeueByIDTx(tx *sql.Tx, id int64) error {
 	if err := resolveOpenMoveIntentAbandonedTx(tx, id, now, "job requeued; move abandoned"); err != nil {
 		return err
 	}
+	if err := enqueueHedgeJobCancellations(tx, id, now); err != nil {
+		return err
+	}
 	if err := closeOpenAttempts(tx, id, now); err != nil {
 		return err
 	}
@@ -2178,7 +2582,7 @@ func RequeueByIDTx(tx *sql.Tx, id int64) error {
 	// to that state on the next view query — the cloud branch
 	// (RequeueFreshAttemptByID) handles this; the on-prem branch did not.
 	// See specs/job-lifecycle.allium UserRequeuesJob.
-	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, StatusQueued, id); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET requested_status = `+requeueRequestedStatusExpr+`, cancel_requested_at = NULL WHERE id = ?`, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE jobs SET placement_blocked = NULL WHERE id = ?`, id); err != nil {
@@ -2237,6 +2641,9 @@ func RequeueFreshAttemptByTargetTx(tx *sql.Tx, id int64, host string, launchID *
 	if err := resolveOpenMoveIntentAbandonedTx(tx, id, now, "job requeued; move abandoned"); err != nil {
 		return err
 	}
+	if err := enqueueHedgeJobCancellations(tx, id, now); err != nil {
+		return err
+	}
 	if err := closeOpenAttempts(tx, id, now); err != nil {
 		return err
 	}
@@ -2248,7 +2655,7 @@ func RequeueFreshAttemptByTargetTx(tx *sql.Tx, id int64, host string, launchID *
 		StatusQueued, now, attemptID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, StatusQueued, id); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET requested_status = `+requeueRequestedStatusExpr+`, cancel_requested_at = NULL WHERE id = ?`, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE jobs SET placement_blocked = NULL WHERE id = ?`, id); err != nil {
@@ -2341,7 +2748,7 @@ func moveQueuedJobToUnplaced(database *sql.DB, id int64, reason string, promoteT
 			return err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, StatusQueued, id); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET requested_status = `+requeueRequestedStatusExpr+`, cancel_requested_at = NULL WHERE id = ?`, id); err != nil {
 		tx.Rollback()
 		return err
 	}
@@ -2369,9 +2776,97 @@ func (j *Job) HasTagHostConflict() bool {
 		(HasRentalTag(j.Tags) || hasRequestedProvider)
 }
 
-// ResetJobToUnplaced resets a single job to unplaced state (queued with empty host),
-// clearing cloud instance association and run metadata. Used when restarting cloud
-// jobs whose original instance is no longer available.
+// ResetJobToUnplaced clears placement and run metadata for a fresh admission.
+// Ordinary jobs return to the unplaced queue; checkpoint-bound mains return
+// to draft so only explicit checkpoint admission can claim them again.
+const MaxStagingTimeoutAttempts = 2
+
+// RequeueStagingTimeoutToUnplaced idempotently replans the latest unstarted
+// staging-timeout rejection, whether this sync is closing it or replaying an
+// already-closed failed attempt. It refuses stale observations and terminal
+// or pending intent. At the retry cap it leaves a durable placement blocker.
+func RequeueStagingTimeoutToUnplaced(database *sql.DB, jobID, runID int64, endedAt int64) (bool, bool, error) {
+	tx, err := database.Begin()
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback()
+	var attemptID int64
+	var host, attemptStatus, requested, backend string
+	var startTime, endTime sql.NullInt64
+	var failure, pending sql.NullString
+	err = tx.QueryRow(`SELECT ja.id, ja.host, ja.status, ja.start_time, ja.end_time,
+			ja.failure_reason, ja.pending_status, COALESCE(j.requested_status, ?), j.backend
+		FROM job_attempts ja JOIN jobs j ON j.id = ja.job_id
+		WHERE ja.id = `+latestAttemptSubquery+``, StatusQueued, jobID).
+		Scan(&attemptID, &host, &attemptStatus, &startTime, &endTime, &failure, &pending, &requested, &backend)
+	if err != nil {
+		return false, false, err
+	}
+	if attemptID != runID || requested != StatusQueued || pending.Valid || startTime.Valid {
+		return false, false, tx.Commit()
+	}
+	alreadyRejected := attemptStatus == StatusFailed && endTime.Valid &&
+		failure.String == FailureReasonStagingTimeout
+	newRejection := attemptStatus == StatusQueued && !endTime.Valid
+	if !alreadyRejected && !newRejection {
+		return false, false, tx.Commit()
+	}
+	if newRejection {
+		if _, err := tx.Exec(`UPDATE job_attempts SET failure_reason = ? WHERE id = ?`,
+			FailureReasonStagingTimeout, attemptID); err != nil {
+			return false, false, err
+		}
+	}
+	var timeoutCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM job_attempts
+		WHERE job_id = ? AND failure_reason = ? AND start_time IS NULL AND id <= ?`,
+		jobID, FailureReasonStagingTimeout, attemptID).Scan(&timeoutCount); err != nil {
+		return false, false, err
+	}
+	if newRejection {
+		if endedAt <= 0 {
+			endedAt = time.Now().Unix()
+		}
+		if _, err := tx.Exec(`UPDATE job_attempts SET status = ?, end_time = ?, exit_code = NULL,
+			pending_status = NULL, session_name = NULL WHERE id = ?`, StatusFailed, endedAt, attemptID); err != nil {
+			return false, false, err
+		}
+	}
+	if timeoutCount >= MaxStagingTimeoutAttempts {
+		reason := fmt.Sprintf("placement blocked: reached the cap of %d staging-timeout attempts", MaxStagingTimeoutAttempts)
+		blocked, err := json.Marshal(struct {
+			Summary string `json:"summary"`
+		}{Summary: reason})
+		if err != nil {
+			return false, false, err
+		}
+		if _, err := tx.Exec(`UPDATE jobs SET placement_blocked = ?, placement_reasons = ? WHERE id = ?`,
+			string(blocked), encodeStringSlice([]string{reason}), jobID); err != nil {
+			return false, false, err
+		}
+		return false, true, tx.Commit()
+	}
+	if backend == BackendSkyPilot {
+		return false, false, fmt.Errorf("external SkyPilot job %d cannot be reset after staging timeout", jobID)
+	}
+	if err := closeAttemptsAndRequeue(tx, jobID, endedAt); err != nil {
+		return false, false, err
+	}
+	if _, err := createAttemptTx(tx, jobID, "", nil, StatusQueued); err != nil {
+		return false, false, err
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET requested_status = NULL, cancel_requested_at = NULL,
+		placement_blocked = NULL, placement_reasons = ? WHERE id = ?`,
+		encodeStringSlice([]string{"replanned after staging timeout; retry excludes the failed host"}), jobID); err != nil {
+		return false, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
+}
+
 func ResetJobToUnplaced(database *sql.DB, jobID int64) error {
 	job, _ := GetJobByID(database, jobID)
 
@@ -2399,10 +2894,13 @@ func ResetJobToUnplacedTx(tx *sql.Tx, jobID int64, job *Job) error {
 	if _, err := createAttemptTx(tx, jobID, "", nil, StatusQueued); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, StatusQueued, jobID); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET requested_status = `+requeueRequestedStatusExpr+`,
+		cancel_requested_at = NULL WHERE id = ?`, jobID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE jobs SET placement_reasons = ? WHERE id = ?`,
+	if _, err := tx.Exec(`UPDATE jobs SET placement_reasons =
+		CASE WHEN requested_status = ? THEN ? ELSE ? END WHERE id = ?`,
+		StatusDraft, `["checkpoint main returned to draft; explicit checkpoint admission required"]`,
 		encodeStringSlice(resetJobPlacementReasons(job)), jobID); err != nil {
 		return err
 	}
@@ -2542,6 +3040,35 @@ type SubmissionIdentity struct {
 	Project          string
 	SubmitterSession string
 	Edge             *EdgeSubmissionProvenance
+	// Publication carries the source side's publication admission evidence:
+	// the complete-provenance declaration plus every sealed original-origin
+	// capture reference the submission depends on. It is validated and bound
+	// in the same SQLite transaction that admits the job, and the jobs
+	// INSERT itself carries it so the migration-00104 scope boundary can
+	// match sealed original roots at admission time.
+	Publication *PublicationAdmissionMetadata
+}
+
+// PreparedSubmissionIdentity carries ownership evidence resolved before taking
+// the SQLite writer lock. Its root cannot be supplied without verification.
+type PreparedSubmissionIdentity struct {
+	identity    SubmissionIdentity
+	projectRoot string
+	publication *PublicationAdmissionMetadata
+}
+
+// PrepareSubmissionIdentity performs repository discovery outside a transaction.
+func PrepareSubmissionIdentity(workingDir string, ident SubmissionIdentity) PreparedSubmissionIdentity {
+	if ident.Edge != nil {
+		// An authenticated remote path is not a local filesystem identity.
+		// Only the hub-verified foreign capture can supply its physical root.
+		return PreparedSubmissionIdentity{identity: ident, projectRoot: ident.Edge.SourceProjectRoot, publication: ident.Publication}
+	}
+	return PreparedSubmissionIdentity{
+		identity:    ident,
+		projectRoot: workdir.VerifiedProjectRoot(ident.Project, workingDir),
+		publication: ident.Publication,
+	}
 }
 
 // EdgeSubmissionProvenance records the authenticated origin of a job admitted
@@ -2552,13 +3079,76 @@ type EdgeSubmissionProvenance struct {
 	DeploymentSourceDigest string   `json:"deployment_source_digest"`
 	Nonce                  string   `json:"nonce"`
 	AuthorizedTargets      []string `json:"authorized_targets"`
+	SourceProjectRoot      string   `json:"-"`
 }
 
 func recordQueuedWithGPU(db dbExecer, id int64, host, workingDir, command, description, gpu string, explicitID bool) (int64, error) {
-	return recordQueuedWithIdentity(db, id, host, workingDir, command, description, gpu, explicitID, SubmissionIdentity{})
+	return recordQueuedWithIdentity(db, id, host, workingDir, command, description, gpu, explicitID, PreparedSubmissionIdentity{})
 }
 
-func recordQueuedWithIdentity(db dbExecer, id int64, host, workingDir, command, description, gpu string, explicitID bool, ident SubmissionIdentity) (int64, error) {
+func recordQueuedWithIdentity(db dbExecer, id int64, host, workingDir, command, description, gpu string, explicitID bool, prepared PreparedSubmissionIdentity) (int64, error) {
+	if prepared.publication != nil {
+		// Publication admission evidence must be validated and bound in the
+		// same SQLite transaction that admits the job. Callers holding a
+		// transaction already satisfy that; a raw pool does not, so the
+		// whole insertion runs in one serialized write transaction here.
+		if database, ok := db.(*sql.DB); ok {
+			var jobID int64
+			err := RunWriteTxContext(context.Background(), database, "record queued job with publication admission", func(tx *sql.Tx) error {
+				jid, err := recordQueuedWithIdentityExec(tx, id, host, workingDir, command, description, gpu, explicitID, prepared)
+				jobID = jid
+				return err
+			})
+			return jobID, err
+		}
+	}
+	return recordQueuedWithIdentityExec(db, id, host, workingDir, command, description, gpu, explicitID, prepared)
+}
+
+// txOf returns the transaction when the execer is one, so transactional
+// admission helpers can be invoked from exec-path code that may hold either
+// a raw pool or a transaction.
+func txOf(db dbExecer) *sql.Tx {
+	if tx, ok := db.(*sql.Tx); ok {
+		return tx
+	}
+	return nil
+}
+
+// publicationAdmissionInsertJSON encodes the publication admission evidence
+// the jobs INSERT itself carries (only the publication namespace: submission
+// metadata is written after admission and preserves it). The migration-00104
+// scope boundary reads this document at INSERT time to match sealed
+// original-origin roots, so a packet sealed against an original root cannot
+// become unrelated by later submission from a private tmp or worktree.
+func publicationAdmissionInsertJSON(prepared PreparedSubmissionIdentity) (any, error) {
+	if prepared.publication == nil {
+		return nil, nil
+	}
+	data, err := json.Marshal(struct {
+		Publication *PublicationAdmissionMetadata `json:"publication"`
+	}{Publication: prepared.publication})
+	if err != nil {
+		return nil, fmt.Errorf("encode publication admission evidence: %w", err)
+	}
+	return string(data), nil
+}
+
+func recordQueuedWithIdentityExec(db dbExecer, id int64, host, workingDir, command, description, gpu string, explicitID bool, prepared PreparedSubmissionIdentity) (int64, error) {
+	if prepared.publication != nil {
+		// Validate the presented origin proofs before the INSERT so native
+		// submissions get their typed refusal envelope; the migration-00104
+		// trigger enforces exactly the same rule inside SQLite for writers
+		// that skip this path.
+		tx := txOf(db)
+		if tx == nil {
+			return 0, fmt.Errorf("publication admission evidence for job %d cannot be validated outside the admitting transaction", id)
+		}
+		if err := validatePublicationCaptureRefsTx(tx, id, prepared.publication); err != nil {
+			return 0, err
+		}
+	}
+	ident := prepared.identity
 	if gpu == "" {
 		gpu = ParseGPUFromCommandString(command)
 	}
@@ -2568,6 +3158,10 @@ func recordQueuedWithIdentity(db dbExecer, id int64, host, workingDir, command, 
 		return 0, err
 	}
 	now := time.Now().Unix()
+	publicationJSON, err := publicationAdmissionInsertJSON(prepared)
+	if err != nil {
+		return 0, err
+	}
 	// For unplaced jobs (no host), set requested_status='queued' so the view
 	// derives 'queued' without an attempt. For placed jobs (host provided),
 	// the attempt itself carries the status; requested_status is left NULL.
@@ -2579,8 +3173,8 @@ func recordQueuedWithIdentity(db dbExecer, id int64, host, workingDir, command, 
 	var edgeHost, edgeKey, edgeDigest, edgeNonce, edgeTargets any
 	if ident.Project != "" {
 		project = ident.Project
-		if root := workdir.VerifiedProjectRoot(ident.Project, workingDir); root != "" {
-			projectRoot = root
+		if prepared.projectRoot != "" {
+			projectRoot = prepared.projectRoot
 		}
 	}
 	if strings.TrimSpace(ident.SubmitterSession) != "" {
@@ -2599,8 +3193,8 @@ func recordQueuedWithIdentity(db dbExecer, id int64, host, workingDir, command, 
 	}
 	if explicitID {
 		_, err := db.Exec(
-			`INSERT INTO jobs (id, working_dir, command, description, created_at, gpu, placement_host, requested_status, project, project_root, submitter_session, edge_submitter_host, edge_signing_key_id, edge_deployment_source_digest, edge_submission_nonce, edge_authorized_targets)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`INSERT INTO jobs (id, working_dir, command, description, created_at, gpu, placement_host, requested_status, project, project_root, submitter_session, edge_submitter_host, edge_signing_key_id, edge_deployment_source_digest, edge_submission_nonce, edge_authorized_targets, job_metadata)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(id) DO UPDATE SET
 				working_dir = excluded.working_dir,
 				command = excluded.command,
@@ -2615,9 +3209,14 @@ func recordQueuedWithIdentity(db dbExecer, id int64, host, workingDir, command, 
 				edge_signing_key_id = COALESCE(excluded.edge_signing_key_id, jobs.edge_signing_key_id),
 				edge_deployment_source_digest = COALESCE(excluded.edge_deployment_source_digest, jobs.edge_deployment_source_digest),
 				edge_submission_nonce = COALESCE(excluded.edge_submission_nonce, jobs.edge_submission_nonce),
-				edge_authorized_targets = COALESCE(excluded.edge_authorized_targets, jobs.edge_authorized_targets)`,
+				edge_authorized_targets = COALESCE(excluded.edge_authorized_targets, jobs.edge_authorized_targets),
+				job_metadata = CASE
+					WHEN json_valid(COALESCE(excluded.job_metadata, ''))
+					     AND json_type(COALESCE(excluded.job_metadata, '{}'), '$.publication') IS NOT NULL
+					THEN json_set(COALESCE(jobs.job_metadata, '{}'), '$.publication', json_extract(excluded.job_metadata, '$.publication'))
+					ELSE jobs.job_metadata END`,
 			id, workingDir, command, description, now, gpu, host, requestedStatus, project, projectRoot, session,
-			edgeHost, edgeKey, edgeDigest, edgeNonce, edgeTargets,
+			edgeHost, edgeKey, edgeDigest, edgeNonce, edgeTargets, publicationJSON,
 		)
 		if err != nil {
 			return 0, err
@@ -2631,10 +3230,10 @@ func recordQueuedWithIdentity(db dbExecer, id int64, host, workingDir, command, 
 		return id, nil
 	}
 	result, err := db.Exec(
-		`INSERT INTO jobs (working_dir, command, description, created_at, gpu, placement_host, requested_status, project, project_root, submitter_session, edge_submitter_host, edge_signing_key_id, edge_deployment_source_digest, edge_submission_nonce, edge_authorized_targets)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO jobs (working_dir, command, description, created_at, gpu, placement_host, requested_status, project, project_root, submitter_session, edge_submitter_host, edge_signing_key_id, edge_deployment_source_digest, edge_submission_nonce, edge_authorized_targets, job_metadata)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		workingDir, command, description, now, gpu, host, requestedStatus, project, projectRoot, session,
-		edgeHost, edgeKey, edgeDigest, edgeNonce, edgeTargets,
+		edgeHost, edgeKey, edgeDigest, edgeNonce, edgeTargets, publicationJSON,
 	)
 	if err != nil {
 		return 0, err
@@ -2654,13 +3253,13 @@ func recordQueuedWithIdentity(db dbExecer, id int64, host, workingDir, command, 
 
 // RecordQueuedWithIdentityTx records a queued job inside tx, persisting the
 // submission identity in the same INSERT the lifecycle trigger snapshots.
-func RecordQueuedWithIdentityTx(tx *sql.Tx, host, workingDir, command, description, gpu string, ident SubmissionIdentity) (int64, error) {
+func RecordQueuedWithIdentityTx(tx *sql.Tx, host, workingDir, command, description, gpu string, ident PreparedSubmissionIdentity) (int64, error) {
 	return recordQueuedWithIdentity(tx, 0, host, workingDir, command, description, gpu, false, ident)
 }
 
 // RecordQueuedWithIdentityAndIDTx is the explicit-ID form of
 // RecordQueuedWithIdentityTx.
-func RecordQueuedWithIdentityAndIDTx(tx *sql.Tx, id int64, host, workingDir, command, description, gpu string, ident SubmissionIdentity) error {
+func RecordQueuedWithIdentityAndIDTx(tx *sql.Tx, id int64, host, workingDir, command, description, gpu string, ident PreparedSubmissionIdentity) error {
 	_, err := recordQueuedWithIdentity(tx, id, host, workingDir, command, description, gpu, true, ident)
 	return err
 }
@@ -2682,15 +3281,16 @@ func RecordDraftJobWithGPUTx(tx *sql.Tx, host, workingDir, command, description,
 
 // RecordDraftJobWithIdentityTx records a draft job inside tx with its
 // submission identity persisted in the initial INSERT.
-func RecordDraftJobWithIdentityTx(tx *sql.Tx, host, workingDir, command, description, gpu string, ident SubmissionIdentity) (int64, error) {
+func RecordDraftJobWithIdentityTx(tx *sql.Tx, host, workingDir, command, description, gpu string, ident PreparedSubmissionIdentity) (int64, error) {
 	return recordDraftJobWithIdentity(tx, host, workingDir, command, description, gpu, "", ident)
 }
 
 func recordDraftJob(db dbExecer, host, workingDir, command, description, gpu, depSpec string) (int64, error) {
-	return recordDraftJobWithIdentity(db, host, workingDir, command, description, gpu, depSpec, SubmissionIdentity{})
+	return recordDraftJobWithIdentity(db, host, workingDir, command, description, gpu, depSpec, PreparedSubmissionIdentity{})
 }
 
-func recordDraftJobWithIdentity(db dbExecer, host, workingDir, command, description, gpu, depSpec string, ident SubmissionIdentity) (int64, error) {
+func recordDraftJobWithIdentity(db dbExecer, host, workingDir, command, description, gpu, depSpec string, prepared PreparedSubmissionIdentity) (int64, error) {
+	ident := prepared.identity
 	if gpu == "" {
 		gpu = ParseGPUFromCommandString(command)
 	}
@@ -2700,20 +3300,24 @@ func recordDraftJobWithIdentity(db dbExecer, host, workingDir, command, descript
 		return 0, err
 	}
 	createdAt := time.Now().Unix()
+	publicationJSON, err := publicationAdmissionInsertJSON(prepared)
+	if err != nil {
+		return 0, err
+	}
 	var project, projectRoot, session any
 	if ident.Project != "" {
 		project = ident.Project
-		if root := workdir.VerifiedProjectRoot(ident.Project, workingDir); root != "" {
-			projectRoot = root
+		if prepared.projectRoot != "" {
+			projectRoot = prepared.projectRoot
 		}
 	}
 	if strings.TrimSpace(ident.SubmitterSession) != "" {
 		session = strings.TrimSpace(ident.SubmitterSession)
 	}
 	result, err := db.Exec(
-		`INSERT INTO jobs (working_dir, command, description, created_at, gpu, dep_spec, placement_host, project, project_root, submitter_session)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		workingDir, command, description, createdAt, gpu, depSpec, host, project, projectRoot, session,
+		`INSERT INTO jobs (working_dir, command, description, created_at, gpu, dep_spec, placement_host, project, project_root, submitter_session, requested_status, job_metadata)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		workingDir, command, description, createdAt, gpu, depSpec, host, project, projectRoot, session, StatusDraft, publicationJSON,
 	)
 	if err != nil {
 		return 0, err
@@ -2726,11 +3330,6 @@ func recordDraftJobWithIdentity(db dbExecer, host, workingDir, command, descript
 	// attempt so the reconcile path can track pending_status on them.
 	if host != "" {
 		if _, err := createAttemptTx(db, jobID, host, nil, StatusDraft); err != nil {
-			return 0, err
-		}
-	} else {
-		// For hostless draft jobs, set requested_status so the view derives 'draft'.
-		if _, err := db.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, StatusDraft, jobID); err != nil {
 			return 0, err
 		}
 	}
@@ -2803,7 +3402,7 @@ func SetJobGPUMemGB(db dbExecer, jobID int64, gpuMemGB *int) error {
 	return setJobNullableInt(db, jobID, "gpu_mem_gb", gpuMemGB)
 }
 
-// SetJobGPUMemMaxGB updates legacy GPU memory upper metadata in GB (nil clears it).
+// SetJobGPUMemMaxGB updates GPU memory upper metadata in GB (nil clears it).
 func SetJobGPUMemMaxGB(db dbExecer, jobID int64, gpuMemMaxGB *int) error {
 	return setJobNullableInt(db, jobID, "gpu_mem_max_gb", gpuMemMaxGB)
 }
@@ -2827,6 +3426,9 @@ func SetJobSubmitToken(db dbExecer, jobID int64, token string) error {
 		v = strings.TrimSpace(token)
 	}
 	_, err := db.Exec(`UPDATE jobs SET submit_token = ? WHERE id = ?`, v, jobID)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "submit token fenced") {
+		return fmt.Errorf("%w: %v", ErrSubmitTokenFenced, err)
+	}
 	return err
 }
 
@@ -2837,7 +3439,7 @@ func FindJobIDBySubmitToken(db dbExecer, token string) (int64, bool, error) {
 		return 0, false, nil
 	}
 	var jobID int64
-	err := db.QueryRow(`SELECT id FROM jobs WHERE submit_token = ? LIMIT 1`, token).Scan(&jobID)
+	err := db.QueryRow(`SELECT id FROM jobs WHERE submit_token = ? AND submit_token != '' LIMIT 1`, token).Scan(&jobID)
 	if err == nil {
 		return jobID, true, nil
 	}
@@ -2875,6 +3477,56 @@ func JobSubmitterSession(db dbExecer, jobID int64) (string, error) {
 		return "", err
 	}
 	return session.String, nil
+}
+
+// AttachJobSubmitterSessionContext fills a NULL or empty routing identity.
+// An exact existing identity is idempotent; any other nonempty identity conflicts.
+// The guarded update and classification share a write transaction.
+func AttachJobSubmitterSessionContext(ctx context.Context, database *sql.DB, jobID int64, session string) (attached bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return false, fmt.Errorf("submitter session cannot be blank")
+	}
+	err = retryWriteTxOnDatabaseLocked(ctx, database, "attach job submitter session", func(tx *sql.Tx) error {
+		attached = false
+		result, err := tx.ExecContext(ctx,
+			`UPDATE jobs SET submitter_session = ? WHERE id = ? AND (submitter_session IS NULL OR submitter_session = '')`,
+			session, jobID,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 1 {
+			attached = true
+			return nil
+		}
+		var current sql.NullString
+		err = tx.QueryRowContext(ctx, `SELECT submitter_session FROM jobs WHERE id = ?`, jobID).Scan(&current)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("job %d: %w", jobID, ErrJobNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		if current.String == session {
+			return nil
+		}
+		if current.String != "" {
+			return fmt.Errorf("job %d: %w", jobID, ErrSubmitterSessionConflict)
+		}
+		return fmt.Errorf("job %d: routing identity remained empty after guarded attachment", jobID)
+	})
+	if err != nil {
+		return false, err
+	}
+	return attached, nil
 }
 
 // SetKillRequestedStatus atomically records kill intent and its attribution.
@@ -2948,25 +3600,192 @@ func SetJobTags(db dbExecer, jobID int64, tags []string) error {
 	return err
 }
 
-// SetJobMetadata updates the stored metadata JSON for a job (nil clears it).
+// SetJobTagsContext replaces a runtime tag set and atomically records a
+// queued refresh when scheduling semantics change. Submission transactions
+// use SetJobTags because their initial dispatch already carries the tags.
+func SetJobTagsContext(ctx context.Context, database *sql.DB, jobID int64, tags []string) error {
+	normalized := normalizeTags(tags)
+	value, err := encodeNormalizedTags(normalized)
+	if err != nil {
+		return err
+	}
+	return retryWriteTxOnDatabaseLocked(ctx, database, "replace job tags", func(tx *sql.Tx) error {
+		var raw sql.NullString
+		if err := tx.QueryRow(`SELECT tags FROM jobs WHERE id = ?`, jobID).Scan(&raw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("job %d: %w", jobID, ErrJobNotFound)
+			}
+			return err
+		}
+		before := decodeTags(raw)
+		if _, err := tx.Exec(`UPDATE jobs SET tags = ? WHERE id = ?`, value, jobID); err != nil {
+			return err
+		}
+		if !sameSchedulingTags(before, normalized) {
+			return enqueueQueuedTagUpdateTx(tx, jobID)
+		}
+		return nil
+	})
+}
+
+func sameSchedulingTags(before, after []string) bool {
+	for _, tag := range before {
+		if IsPlacementTag(tag) && !slices.Contains(after, tag) {
+			return false
+		}
+	}
+	for _, tag := range after {
+		if IsPlacementTag(tag) && !slices.Contains(before, tag) {
+			return false
+		}
+	}
+	return true
+}
+
+// Generic metadata writes retain producer-owned runtime from the target row,
+// never from a possibly stale caller snapshot. This also applies to clears.
+const preserveAttemptRuntimeSQL = `CASE
+	WHEN json_valid(COALESCE(NULLIF(job_metadata, ''), '{}'))
+		AND json_type(COALESCE(NULLIF(job_metadata, ''), '{}'), '$.runtime') IS NOT NULL
+	THEN json_set(COALESCE(?, '{}'), '$.runtime', json_extract(COALESCE(NULLIF(job_metadata, ''), '{}'), '$.runtime'))
+	ELSE ? END`
+
+// preserveAttemptRuntimeSQL and preserveJobPublicationSQL keep
+// producer/admission-owned namespaces from being clobbered by a caller's
+// possibly stale snapshot. preserveAttemptRuntimeAndPublicationSQL wraps the
+// runtime fragment so an attempt row keeps both its runtime evidence and its
+// durable publication admission evidence across generic metadata writes.
+const preserveJobPublicationSQL = `CASE
+	WHEN json_valid(COALESCE(NULLIF(job_metadata, ''), '{}'))
+		AND json_type(COALESCE(NULLIF(job_metadata, ''), '{}'), '$.publication') IS NOT NULL
+	THEN json_set(COALESCE(?, '{}'), '$.publication', json_extract(job_metadata, '$.publication'))
+	ELSE ? END`
+
+// An attempt without its own publication namespace inherits submission
+// custody. Only this namespace crosses that boundary; runtime stays owned by
+// the exact physical attempt.
+const attemptPublicationMetadataSQL = `CASE
+	WHEN json_valid(COALESCE(NULLIF(job_metadata, ''), '{}'))
+		AND json_type(COALESCE(NULLIF(job_metadata, ''), '{}'), '$.publication') IS NOT NULL
+	THEN job_metadata
+	ELSE (SELECT jobs.job_metadata FROM jobs WHERE jobs.id = job_attempts.job_id)
+	END`
+
+const preserveAttemptRuntimeAndPublicationSQL = `CASE
+	WHEN json_valid(COALESCE(NULLIF(` + attemptPublicationMetadataSQL + `, ''), '{}'))
+		AND json_type(COALESCE(NULLIF(` + attemptPublicationMetadataSQL + `, ''), '{}'), '$.publication') IS NOT NULL
+	THEN json_set(COALESCE(` + preserveAttemptRuntimeSQL + `, '{}'), '$.publication', json_extract(` + attemptPublicationMetadataSQL + `, '$.publication'))
+	ELSE ` + preserveAttemptRuntimeSQL + ` END`
+
+// encodeJobMetadataWithoutRuntime encodes caller-supplied metadata for the
+// generic setter writes. Runtime is deliberately dropped from the caller's
+// struct: it is producer-owned evidence for one physical attempt
+// (RecordAttemptRuntimeObservation), so a stale caller snapshot can never
+// write its Runtime onto an attempt. The attempt's own stored runtime is
+// preserved separately, in SQL (preserveAttemptRuntimeSQL).
+func encodeJobMetadataWithoutRuntime(meta *JobMetadata) (interface{}, error) {
+	if meta == nil {
+		return encodeJobMetadata(nil)
+	}
+	caller := *meta
+	caller.Runtime = nil
+	return encodeJobMetadata(&caller)
+}
+
+// SetJobMetadata replaces caller-owned metadata (nil clears it), preserving
+// the latest attempt's producer-owned runtime atomically from that row.
+//
+// Publication admission evidence is custody, not caller state. When the
+// caller supplies none, durable custody from the row or its unplaced
+// submission is preserved (a missing legacy value stays unknown). When the caller supplies
+// current capture proofs — a genuine fresh-source retry or refresh — they
+// are validated against the seal registry (current generation, sealed,
+// current authority) and atomically appended to the stored origins inside
+// the same write transaction, durably bound to the job; they are never
+// silently dropped, and stale, withdrawn, unknown, or wrong-authority
+// proofs refuse the whole write.
 //
 // Metadata normally lives on the latest job_attempts row. A job submitted
 // while unplaced has no attempt row yet, so its metadata is stored on the
 // jobs table instead; the job_status view COALESCEs the two. Once the job
 // gets an attempt, later SetJobMetadata calls (telemetry, resource usage)
 // read-modify-write the full struct and carry the submission metadata onto
-// the attempt row.
+// the attempt row — except runtime evidence, which is never carried: a
+// runtime read alongside unplaced submission metadata must not seed a future
+// attempt, and an attempt's runtime belongs only to its own producer
+// recorder.
 func SetJobMetadata(db dbExecer, jobID int64, meta *JobMetadata) error {
-	value, err := encodeJobMetadata(meta)
+	if publicationEvidenceSupplied(meta) {
+		if database, ok := db.(*sql.DB); ok {
+			return RunWriteTxContext(context.Background(), database, "set job metadata with publication evidence", func(tx *sql.Tx) error {
+				return setJobMetadataExec(tx, jobID, meta)
+			})
+		}
+	}
+	return setJobMetadataExec(db, jobID, meta)
+}
+
+// publicationEvidenceSupplied reports whether the caller is supplying
+// publication admission evidence that must be validated and merged rather
+// than preserved.
+func publicationEvidenceSupplied(meta *JobMetadata) bool {
+	return meta != nil && meta.Publication != nil
+}
+
+// jobMetadataValueWithMergedPublication encodes the caller's metadata with
+// its publication evidence replaced by the validated merge of the target
+// row's stored evidence. The target row is the attempt selected by the
+// SQL fragment when one matches, else the jobs row — exactly the row the
+// caller's write will land on.
+func jobMetadataValueWithMergedPublication(db dbExecer, jobID int64, attemptSelector string, meta *JobMetadata) (any, error) {
+	tx := txOf(db)
+	if tx == nil {
+		return nil, fmt.Errorf("publication admission evidence for job %d cannot be merged outside the admitting transaction", jobID)
+	}
+	var storedRaw sql.NullString
+	err := tx.QueryRow(`SELECT job_metadata FROM job_attempts WHERE id = `+attemptSelector, jobID).Scan(&storedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil // The publication merge inherits the jobs namespace.
+	}
+	if err != nil {
+		return nil, err
+	}
+	merged, err := mergePublicationAdmissionEvidence(tx, jobID, storedRaw.String, meta.Publication)
+	if err != nil {
+		return nil, err
+	}
+	caller := *meta
+	caller.Runtime = nil
+	caller.Publication = merged
+	return encodeJobMetadata(&caller)
+}
+
+func setJobMetadataExec(db dbExecer, jobID int64, meta *JobMetadata) error {
+	supplied := publicationEvidenceSupplied(meta)
+	var value any
+	var err error
+	if supplied {
+		value, err = jobMetadataValueWithMergedPublication(db, jobID, latestAttemptSubquery, meta)
+	} else {
+		value, err = encodeJobMetadataWithoutRuntime(meta)
+	}
 	if err != nil {
 		return err
 	}
 	// Update latest attempt (open or not — metadata can be set after completion).
-	res, err := db.Exec(`UPDATE job_attempts SET job_metadata = ? WHERE id = `+latestAttemptSubquery, value, jobID)
+	// The merged evidence already lives in the encoded value, so only the
+	// attempt's own producer runtime is preserved from the row; without
+	// supplied evidence the row's durable publication custody is preserved.
+	var attemptRes sql.Result
+	if supplied {
+		attemptRes, err = db.Exec(`UPDATE job_attempts SET job_metadata = `+preserveAttemptRuntimeSQL+` WHERE id = `+latestAttemptSubquery, value, value, jobID)
+	} else {
+		attemptRes, err = db.Exec(`UPDATE job_attempts SET job_metadata = `+preserveAttemptRuntimeAndPublicationSQL+` WHERE id = `+latestAttemptSubquery, value, value, value, value, jobID)
+	}
 	if err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
+	n, err := attemptRes.RowsAffected()
 	if err != nil {
 		return err
 	}
@@ -2975,11 +3794,20 @@ func SetJobMetadata(db dbExecer, jobID int64, meta *JobMetadata) error {
 	}
 	// No attempt row: the job is still unplaced. Persist on the jobs table so
 	// submission metadata (cloud dependencies, disk floor) is not silently lost.
-	res, err = db.Exec(`UPDATE jobs SET job_metadata = ? WHERE id = ?`, value, jobID)
+	// The encoded value carries no runtime namespace: submission metadata never
+	// seeds runtime evidence into a future attempt. Without supplied evidence,
+	// durable publication admission evidence already on the row is preserved:
+	// it is admission-time custody, never caller-rewritable after the fact.
+	var jobsRes sql.Result
+	if supplied {
+		jobsRes, err = db.Exec(`UPDATE jobs SET job_metadata = ? WHERE id = ?`, value, jobID)
+	} else {
+		jobsRes, err = db.Exec(`UPDATE jobs SET job_metadata = `+preserveJobPublicationSQL+` WHERE id = ?`, value, value, jobID)
+	}
 	if err != nil {
 		return err
 	}
-	n, err = res.RowsAffected()
+	n, err = jobsRes.RowsAffected()
 	if err != nil {
 		return err
 	}
@@ -2989,14 +3817,73 @@ func SetJobMetadata(db dbExecer, jobID int64, meta *JobMetadata) error {
 	return nil
 }
 
+// SetJobMetadataContext is SetJobMetadata as a standalone write that waits
+// out concurrent SQLite writers until ctx ends. Only this write is retried;
+// callers inside a transaction use SetJobMetadata with that transaction.
+func SetJobMetadataContext(ctx context.Context, database *sql.DB, jobID int64, meta *JobMetadata) error {
+	return retryWriteTxOnDatabaseLocked(ctx, database, "set job metadata", func(tx *sql.Tx) error {
+		return SetJobMetadata(tx, jobID, meta)
+	})
+}
+
 // SetJobAttemptMetadata updates one exact attempt. This is used when delayed
 // external evidence names an attempt ID that may no longer be the latest.
+// Runtime evidence is not caller-owned: the caller's Runtime field is ignored,
+// and the exact attempt's own stored runtime is preserved from that row in
+// SQL, so a struct read from another attempt cannot seed evidence onto this
+// one and an older snapshot cannot rewind this attempt's producer evidence.
+// Publication admission evidence follows the same custody rule as
+// SetJobMetadata: absent evidence is preserved, newly supplied current proofs
+// are validated and atomically appended to the exact attempt's stored origins
+// (selected-attempt evidence stays truthful), and invalid or stale proofs
+// refuse the write.
 func SetJobAttemptMetadata(db dbExecer, jobID, attemptID int64, meta *JobMetadata) error {
-	value, err := encodeJobMetadata(meta)
-	if err != nil {
-		return err
+	if publicationEvidenceSupplied(meta) {
+		if database, ok := db.(*sql.DB); ok {
+			return RunWriteTxContext(context.Background(), database, "set job attempt metadata with publication evidence", func(tx *sql.Tx) error {
+				return setJobAttemptMetadataExec(tx, jobID, attemptID, meta)
+			})
+		}
 	}
-	res, err := db.Exec(`UPDATE job_attempts SET job_metadata = ? WHERE id = ? AND job_id = ?`, value, attemptID, jobID)
+	return setJobAttemptMetadataExec(db, jobID, attemptID, meta)
+}
+
+func setJobAttemptMetadataExec(db dbExecer, jobID, attemptID int64, meta *JobMetadata) error {
+	supplied := publicationEvidenceSupplied(meta)
+	var value any
+	var err error
+	if supplied {
+		tx := txOf(db)
+		if tx == nil {
+			return fmt.Errorf("publication admission evidence for attempt %d cannot be merged outside the admitting transaction", attemptID)
+		}
+		var storedRaw sql.NullString
+		if err := tx.QueryRow(`SELECT job_metadata FROM job_attempts WHERE id = ? AND job_id = ?`, attemptID, jobID).Scan(&storedRaw); err != nil {
+			return err
+		}
+		merged, err := mergePublicationAdmissionEvidence(tx, jobID, storedRaw.String, meta.Publication)
+		if err != nil {
+			return err
+		}
+		caller := *meta
+		caller.Runtime = nil
+		caller.Publication = merged
+		value, err = encodeJobMetadata(&caller)
+		if err != nil {
+			return err
+		}
+	} else {
+		value, err = encodeJobMetadataWithoutRuntime(meta)
+		if err != nil {
+			return err
+		}
+	}
+	var res sql.Result
+	if supplied {
+		res, err = db.Exec(`UPDATE job_attempts SET job_metadata = `+preserveAttemptRuntimeSQL+` WHERE id = ? AND job_id = ?`, value, value, attemptID, jobID)
+	} else {
+		res, err = db.Exec(`UPDATE job_attempts SET job_metadata = `+preserveAttemptRuntimeAndPublicationSQL+` WHERE id = ? AND job_id = ?`, value, value, value, value, attemptID, jobID)
+	}
 	if err != nil {
 		return err
 	}
@@ -3010,51 +3897,71 @@ func SetJobAttemptMetadata(db dbExecer, jobID, attemptID int64, meta *JobMetadat
 	return nil
 }
 
-// AddJobTag adds a tag to a job if it doesn't already exist.
-func AddJobTag(db *sql.DB, jobID int64, tag string) error {
+// SetJobTagContext adds (present) or removes one tag as a standalone write
+// that waits out concurrent SQLite writers until ctx ends. The tags are read
+// and rewritten inside the write transaction, so every attempt applies the
+// change to the tags current at commit and preserves concurrent tag changes.
+// Scheduling-tag changes also record exact-attempt queue refresh intent in
+// the same transaction, including idempotent commands that repair stale hosts.
+func SetJobTagContext(ctx context.Context, database *sql.DB, jobID int64, tag string, present bool) error {
 	tag = CanonicalizeTag(tag)
 	if tag == "" {
 		return fmt.Errorf("tag cannot be empty")
 	}
-	job, err := GetJobByID(db, jobID)
-	if err != nil {
-		return err
-	}
-	if job == nil {
-		return fmt.Errorf("job %d: %w", jobID, ErrJobNotFound)
-	}
-	for _, existing := range job.Tags {
-		if existing == tag {
-			return nil
+	return retryWriteTxOnDatabaseLocked(ctx, database, "set job tag", func(tx *sql.Tx) error {
+		var raw sql.NullString
+		if err := tx.QueryRow(`SELECT tags FROM jobs WHERE id = ?`, jobID).Scan(&raw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("job %d: %w", jobID, ErrJobNotFound)
+			}
+			return err
 		}
-	}
-	updated := append(append([]string(nil), job.Tags...), tag)
-	return SetJobTags(db, jobID, updated)
+		tags := decodeTags(raw)
+		updated := make([]string, 0, len(tags)+1)
+		for _, existing := range tags {
+			if existing != tag {
+				updated = append(updated, existing)
+			}
+		}
+		// decodeTags removes duplicates, so at most one entry was dropped.
+		if found := len(updated) < len(tags); found != present {
+			if present {
+				updated = append(updated, tag)
+			}
+			if err := SetJobTags(tx, jobID, updated); err != nil {
+				return err
+			}
+		}
+		if IsExecutionAffectingTag(tag) {
+			return enqueueQueuedTagUpdateTx(tx, jobID)
+		}
+		return nil
+	})
+}
+
+func enqueueQueuedTagUpdateTx(tx *sql.Tx, jobID int64) error {
+	// Each committed mutation gets its own AUTOINCREMENT outbox identity.
+	// An in-flight older sender cannot consume a newer mutation's intent.
+	_, err := tx.Exec(`
+		INSERT INTO deferred_operations (host, operation, job_id, payload, created_at)
+		SELECT host, ?, id, json_object('run_id', latest_run_id), ?
+		  FROM job_status
+		 WHERE id = ? AND status = ? AND effective_target_kind = ?
+		   AND COALESCE(backend, '') != ? AND COALESCE(session_name, '') = ''
+		   AND latest_run_id > 0`,
+		OpUpdateQueuedJob, time.Now().Unix(), jobID, StatusQueued,
+		string(JobTargetInventoryHost), string(BackendSlurm))
+	return err
+}
+
+// AddJobTag adds a tag to a job if it doesn't already exist.
+func AddJobTag(db *sql.DB, jobID int64, tag string) error {
+	return SetJobTagContext(context.Background(), db, jobID, tag, true)
 }
 
 // RemoveJobTag removes a tag from a job if present.
 func RemoveJobTag(db *sql.DB, jobID int64, tag string) error {
-	tag = CanonicalizeTag(tag)
-	if tag == "" {
-		return fmt.Errorf("tag cannot be empty")
-	}
-	job, err := GetJobByID(db, jobID)
-	if err != nil {
-		return err
-	}
-	if job == nil {
-		return fmt.Errorf("job %d: %w", jobID, ErrJobNotFound)
-	}
-	if len(job.Tags) == 0 {
-		return nil
-	}
-	updated := make([]string, 0, len(job.Tags))
-	for _, existing := range job.Tags {
-		if existing != tag {
-			updated = append(updated, existing)
-		}
-	}
-	return SetJobTags(db, jobID, updated)
+	return SetJobTagContext(context.Background(), db, jobID, tag, false)
 }
 
 // SetJobDepSpec stores the dependency specification for a job (e.g., "42" or "42:any").
@@ -3257,52 +4164,34 @@ func backfillRecentProjects(db *sql.DB) error {
 	return rows.Err()
 }
 
-var projectRepoRootResolver = workdir.DetectRepoRoot
+var projectRepoRootResolver = workdir.DetectRepoRootMarkers
+var projectRootCanonicalPathResolver = workdir.CanonicalPath
 
-// backfillProjectRoots repairs legacy jobs from local filesystem evidence.
-// Per-row filesystem failures are soft; SQL failures still surface as startup
-// repair failures. See ResolveJobProjectRootAtSubmission in job-lifecycle.allium.
+// backfillProjectRoots repairs legacy jobs using status-appropriate evidence.
+// Per-row resolution failures are soft; SQL failures surface as startup repair
+// failures. See ResolveJobProjectRootAtSubmission in job-lifecycle.allium.
 func backfillProjectRoots(db *sql.DB) error {
-	rows, err := db.Query(`SELECT id, working_dir, project FROM jobs WHERE project_root IS NULL AND TRIM(COALESCE(project, '')) != ''`)
+	rows, err := db.Query(`SELECT j.id, j.working_dir, j.project, s.status FROM jobs j
+		JOIN job_status s ON s.id = j.id
+		WHERE j.project_root IS NULL
+		  AND j.project_root_repair_attempted = 0
+		  AND TRIM(COALESCE(j.project, '')) != ''`)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	type repair struct {
-		id   int64
-		root string
+	type candidate struct {
+		id         int64
+		workingDir string
+		project    string
+		status     string
 	}
-	var repairs []repair
-	rootByDir := make(map[string]string)
+	var candidates []candidate
 	for rows.Next() {
-		var id int64
-		var workingDir, project string
-		if err := rows.Scan(&id, &workingDir, &project); err != nil {
+		var row candidate
+		if err := rows.Scan(&row.id, &row.workingDir, &row.project, &row.status); err != nil {
 			return err
 		}
-		localDir := workdir.ResolveLocal(workingDir)
-		if localDir == "" {
-			continue
-		}
-		realDir, err := workdir.CanonicalPath(localDir)
-		if err != nil {
-			continue
-		}
-		root, cached := rootByDir[realDir]
-		if !cached {
-			root = projectRepoRootResolver(realDir)
-			if root != "" {
-				root, err = workdir.CanonicalPath(root)
-				if err != nil {
-					root = ""
-				}
-			}
-			rootByDir[realDir] = root
-		}
-		if root == "" || filepath.Base(root) != project {
-			continue
-		}
-		repairs = append(repairs, repair{id: id, root: root})
+		candidates = append(candidates, row)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -3311,12 +4200,82 @@ func backfillProjectRoots(db *sql.DB) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
+	type repair struct {
+		id   int64
+		root string
+	}
+	var repairs []repair
+	rootByDir := make(map[string]string)
+	for _, row := range candidates {
+		// Mark before touching the filesystem: even paths that cannot be
+		// resolved are attempted only once across future startup repairs.
+		if _, err := db.Exec(`UPDATE jobs SET project_root_repair_attempted = 1 WHERE id = ?`, row.id); err != nil {
+			return err
+		}
+		if IsTerminalStatus(row.status) {
+			root := projectRootFromWorkingDir(row.workingDir, row.project, os.Getenv("HOME"))
+			if root != "" {
+				repairs = append(repairs, repair{id: row.id, root: root})
+			}
+			continue
+		}
+		localDir := workdir.ResolveLocal(row.workingDir)
+		if localDir == "" {
+			continue
+		}
+		realDir, err := projectRootCanonicalPathResolver(localDir)
+		if err != nil {
+			continue
+		}
+		root, cached := rootByDir[realDir]
+		if !cached {
+			root = projectRepoRootResolver(realDir)
+			if root != "" {
+				root, err = projectRootCanonicalPathResolver(root)
+				if err != nil {
+					root = ""
+				}
+			}
+			rootByDir[realDir] = root
+		}
+		if root == "" || filepath.Base(root) != row.project {
+			continue
+		}
+		repairs = append(repairs, repair{id: row.id, root: root})
+	}
 	for _, repair := range repairs {
 		if _, err := db.Exec(`UPDATE jobs SET project_root = ? WHERE id = ?`, repair.root, repair.id); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// projectRootFromWorkingDir approximates a terminal job's owning root using
+// path text only. It expands the current user's tilde prefix without touching
+// the filesystem so historical terminal jobs retain scoped-dashboard attribution.
+func projectRootFromWorkingDir(workingDir, project, home string) string {
+	cleaned := filepath.Clean(workingDir)
+	if cleaned == "~" || strings.HasPrefix(cleaned, "~"+string(filepath.Separator)) {
+		if home == "" {
+			return ""
+		}
+		cleaned = filepath.Clean(filepath.Join(home, cleaned[1:]))
+	}
+	if !filepath.IsAbs(cleaned) {
+		return ""
+	}
+	components := strings.Split(cleaned, string(filepath.Separator))
+	last := -1
+	for i, component := range components {
+		if component == project {
+			last = i
+		}
+	}
+	if last < 0 {
+		return ""
+	}
+	return strings.Join(components[:last+1], string(filepath.Separator))
 }
 
 func repairPlaceholderProjects(db *sql.DB) error {
@@ -3414,7 +4373,7 @@ func repairFailureReasons(db *sql.DB) error {
 // ListQueuedJobsWithDependency returns queued jobs whose dependency list references depID.
 func ListQueuedJobsWithDependency(db *sql.DB, depID int64) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE status = ? AND dep_spec IS NOT NULL AND dep_spec != '' AND tombstoned = 0`, jobSelectColumns)
-	jobs, err := queryJobs(db, query, StatusQueued)
+	jobs, err := queryJobs(context.Background(), db, query, StatusQueued)
 	if err != nil {
 		return nil, err
 	}
@@ -3483,7 +4442,7 @@ func ReplaceDepSpecID(spec string, oldID, newID int64) (string, bool) {
 // ListQueued returns queued jobs for a host.
 func ListQueued(db *sql.DB, host string) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE status = ? AND host = ? AND tombstoned = 0 ORDER BY priority DESC, id ASC`, jobSelectColumns)
-	return queryJobs(db, query, StatusQueued, host)
+	return queryJobs(context.Background(), db, query, StatusQueued, host)
 }
 
 // UpdateQueuedToRunning transitions a queued job to running
@@ -3632,7 +4591,7 @@ func TombstoneJob(db *sql.DB, id int64) error {
 // These need to be killed on remote hosts during sync
 func GetTombstonedActiveJobs(db *sql.DB) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE tombstoned = 1 AND status IN (?, ?, ?, ?)`, jobSelectColumns)
-	return queryJobs(db, query, StatusRunning, StatusQueued, StatusStarting, StatusPaused)
+	return queryJobs(context.Background(), db, query, StatusRunning, StatusQueued, StatusStarting, StatusPaused)
 }
 
 // GetJob retrieves a job by host and session name (most recent)
@@ -3674,7 +4633,7 @@ func GetJobsByIDs(database *sql.DB, ids []int64) (map[int64]*Job, error) {
 		return out, nil
 	}
 	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE id IN (%s)`, jobSelectColumns, strings.Join(placeholders, ","))
-	jobs, err := queryJobs(database, query, args...)
+	jobs, err := queryJobs(context.Background(), database, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -3773,6 +4732,8 @@ type jobScanFields struct {
 	latestRunID      sql.NullInt64
 	placementBlocked sql.NullString
 	edgeTargets      sql.NullString
+	rentalBudgetID   sql.NullInt64
+	targetKind       string
 }
 
 // scanDests returns pointers to all scan targets in jobSelectColumns order.
@@ -3795,6 +4756,8 @@ func (f *jobScanFields) scanDests(j *Job) []any {
 		&f.cloudInstanceID, &f.campaignJobIndex, &f.latestRunID,
 		&f.placementBlocked,
 		&f.edgeTargets,
+		&f.rentalBudgetID,
+		&f.targetKind,
 	}
 }
 
@@ -3899,6 +4862,7 @@ func (f *jobScanFields) populateJob(j *Job) {
 		j.PendingAt = &f.pendingAt.Int64
 	}
 	j.Metadata = decodeJobMetadata(f.jobMetadata)
+	j.metadataUnreadable = j.Metadata == nil && f.jobMetadata.Valid && strings.TrimSpace(f.jobMetadata.String) != ""
 	if j.Metadata != nil && len(j.Metadata.BestEffortInputs) > 0 {
 		j.BestEffortInputs = append([]string(nil), j.Metadata.BestEffortInputs...)
 	}
@@ -3916,6 +4880,9 @@ func (f *jobScanFields) populateJob(j *Job) {
 	j.PlacementBlockedJSON = f.placementBlocked.String
 	j.EdgeAuthorizedTargets = decodeStringSlice(f.edgeTargets)
 	j.CLIResourceOverrides = decodeCLIResourceOverrides(f.cliOverrides)
+	if f.rentalBudgetID.Valid {
+		j.RentalBudgetID = f.rentalBudgetID.Int64
+	}
 	if f.cloudInstanceID.Valid {
 		j.LaunchID = &f.cloudInstanceID.Int64
 	}
@@ -3929,6 +4896,8 @@ func (f *jobScanFields) populateJob(j *Job) {
 	if j.Backend == "" {
 		j.Backend = BackendQueueRunner
 	}
+	// effective_target_kind is computed by job_status and never NULL.
+	j.effectiveTargetKind = JobTargetKind(f.targetKind)
 }
 
 func scanJob(row *sql.Row) (*Job, error) {
@@ -3992,7 +4961,10 @@ func decodeEnvVars(value sql.NullString) []string {
 }
 
 func encodeTags(tags []string) (interface{}, error) {
-	normalized := normalizeTags(tags)
+	return encodeNormalizedTags(normalizeTags(tags))
+}
+
+func encodeNormalizedTags(normalized []string) (interface{}, error) {
 	if len(normalized) == 0 {
 		return nil, nil
 	}
@@ -4060,6 +5032,8 @@ func CanonicalizeTag(tag string) string {
 		return TagProviderPrefix + provider
 	}
 	switch tag {
+	case "benchmark":
+		return TagBenchmark
 	case TagCloudLegacy:
 		return TagRental
 	case TagOnPremLegacy:
@@ -4144,16 +5118,31 @@ func HasCPUIntensiveTag(tags []string) bool {
 	return false
 }
 
-// IsPlacementTag reports whether a tag directly affects scheduling or execution.
-// Tags that only affect display/filtering (e.g. 'processed' or user labels) are
-// not placement tags and can be edited on a running job.
+// IsPlacementTag reports whether a tag directly affects placement or scheduling.
+// Execution-affecting tags that do not affect placement are classified by
+// IsExecutionAffectingTag.
 func IsPlacementTag(tag string) bool {
 	canonical := CanonicalizeTag(tag)
 	switch canonical {
-	case TagExclusive, TagBenchmark, TagRental, TagInventory, TagInterruptible, TagCPUIntensive:
+	case TagExclusive, TagBenchmark, TagRental, TagInventory, TagInterruptible, TagCPUIntensive, "hedge-safe":
 		return true
 	}
 	return strings.HasPrefix(canonical, TagProviderPrefix)
+}
+
+// IsExecutionAffectingTag reports whether changing a tag can affect placement
+// or the behavior of a queued runner attempt.
+func IsExecutionAffectingTag(tag string) bool {
+	canonical := CanonicalizeTag(tag)
+	if IsPlacementTag(canonical) {
+		return true
+	}
+	switch canonical {
+	case "host-telemetry", "no-host-telemetry":
+		return true
+	default:
+		return false
+	}
 }
 
 // ProviderTag returns the canonical reserved provider tag for a provider name.
@@ -4232,27 +5221,31 @@ func FilterJobsByTags(jobs []*Job, tags []string, processedFilter string) []*Job
 	}
 	filtered := make([]*Job, 0, len(jobs))
 	for _, job := range jobs {
-		if processedFilter == "processed" && !job.HasTag(ProcessedTag) {
-			continue
+		if jobMatchesTagFilter(job, tags, processedFilter) {
+			filtered = append(filtered, job)
 		}
-		if processedFilter == "unprocessed" && job.HasTag(ProcessedTag) {
-			continue
-		}
-		if len(tags) > 0 {
-			matches := true
-			for _, tag := range tags {
-				if !job.HasTag(tag) {
-					matches = false
-					break
-				}
-			}
-			if !matches {
-				continue
-			}
-		}
-		filtered = append(filtered, job)
 	}
 	return filtered
+}
+
+// jobMatchesTagFilter is the per-job predicate of FilterJobsByTags:
+// processedFilter "processed" or "unprocessed" requires or forbids
+// ProcessedTag, and every tag of normalizedTags (already passed through
+// normalizeTags) must satisfy HasTag. listJobStatusRows applies it to rows
+// that carry only decoded tags, so it must not read any other Job field.
+func jobMatchesTagFilter(job *Job, normalizedTags []string, processedFilter string) bool {
+	if processedFilter == "processed" && !job.HasTag(ProcessedTag) {
+		return false
+	}
+	if processedFilter == "unprocessed" && job.HasTag(ProcessedTag) {
+		return false
+	}
+	for _, tag := range normalizedTags {
+		if !job.HasTag(tag) {
+			return false
+		}
+	}
+	return true
 }
 
 // FilterJobsByExcludedTags removes jobs that contain any of the excluded tags.
@@ -4363,7 +5356,7 @@ func ListJobsByAttribution(db *sql.DB, submitterSession, projectRoot string, lim
 		query += ` LIMIT ?`
 		args = append(args, limit)
 	}
-	jobs, err := queryJobs(db, query, args...)
+	jobs, err := queryJobs(context.Background(), db, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -4379,7 +5372,7 @@ func ListJobsByAttribution(db *sql.DB, submitterSession, projectRoot string, lim
 // ListJobsByStatuses returns jobs matching any provided status and optional host/project filters.
 // An empty statuses slice means no status filter.
 func ListJobsByStatuses(db *sql.DB, statuses []string, host, project string, limit int, tags []string, processedFilter string) ([]*Job, error) {
-	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE tombstoned = 0`, qualifiedJobSelectColumns("job_status"))
+	conditions := ""
 	args := make([]interface{}, 0, len(statuses)+4)
 
 	if len(statuses) > 0 {
@@ -4393,74 +5386,56 @@ func ListJobsByStatuses(db *sql.DB, statuses []string, host, project string, lim
 			args = append(args, trimmed)
 		}
 		if len(placeholders) > 0 {
-			query += ` AND status IN (` + strings.Join(placeholders, ", ") + `)`
+			conditions += ` AND status IN (` + strings.Join(placeholders, ", ") + `)`
 		}
 	}
 	if host != "" {
-		query += ` AND host = ?`
+		conditions += ` AND host = ?`
 		args = append(args, host)
 	}
 	if project != "" {
-		query += ` AND project = ?`
+		conditions += ` AND project = ?`
 		args = append(args, project)
 	}
 
-	// Order by running jobs first, then by job ID descending
-	query += ` ORDER BY CASE WHEN status IN ('running', 'starting', 'paused') THEN 0 ELSE 1 END, id DESC`
-	applyLimit := limit > 0 && len(normalizeTags(tags)) == 0 && processedFilter == ""
-	if applyLimit {
-		query += ` LIMIT ?`
-		args = append(args, limit)
-	}
-
-	jobs, err := queryJobs(db, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	jobs = FilterJobsByTags(jobs, tags, processedFilter)
-	if limit > 0 && len(jobs) > limit {
-		jobs = jobs[:limit]
-	}
-	return jobs, nil
+	return listJobStatusRows(context.Background(), db, conditions, args, limit, tags, processedFilter)
 }
 
 // ListJobsWithMaxAge returns jobs, optionally filtered by status, host, and age.
 // maxAgeDays of 0 means no age limit.
 func ListJobsWithMaxAge(db *sql.DB, status, host string, limit, maxAgeDays int, tags []string, processedFilter string) ([]*Job, error) {
-	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE tombstoned = 0`, qualifiedJobSelectColumns("job_status"))
+	return listJobsWithMaxAge(db, status, host, limit, maxAgeDays, tags, processedFilter, false)
+}
+
+// ListActiveJobCandidatesWithMaxAge excludes canonical terminal history before
+// decoding job metadata. Callers still apply effective-status display filters.
+func ListActiveJobCandidatesWithMaxAge(db *sql.DB, status, host string, limit, maxAgeDays int, tags []string, processedFilter string) ([]*Job, error) {
+	return listJobsWithMaxAge(db, status, host, limit, maxAgeDays, tags, processedFilter, true)
+}
+
+func listJobsWithMaxAge(db *sql.DB, status, host string, limit, maxAgeDays int, tags []string, processedFilter string, excludeTerminalHistory bool) ([]*Job, error) {
+	conditions := ""
 	args := []interface{}{}
 
 	if status != "" {
-		query += ` AND status = ?`
+		conditions += ` AND status = ?`
 		args = append(args, status)
 	}
+	if excludeTerminalHistory {
+		conditions += ` AND COALESCE(status, '') NOT IN (?, ?, ?, ?, ?, ?)`
+		args = append(args, StatusCompleted, StatusFailed, StatusDead, StatusKilled, StatusCanceled, StatusSkipped)
+	}
 	if host != "" {
-		query += ` AND host = ?`
+		conditions += ` AND host = ?`
 		args = append(args, host)
 	}
 	if maxAgeDays > 0 {
 		cutoff := time.Now().AddDate(0, 0, -maxAgeDays).Unix()
-		query += ` AND (start_time > ? OR start_time IS NULL OR start_time = 0)`
+		conditions += ` AND (start_time > ? OR start_time IS NULL OR start_time = 0)`
 		args = append(args, cutoff)
 	}
 
-	// Order by running jobs first, then by job ID descending
-	query += ` ORDER BY CASE WHEN status IN ('running', 'starting', 'paused') THEN 0 ELSE 1 END, id DESC`
-	applyLimit := limit > 0 && len(normalizeTags(tags)) == 0 && processedFilter == ""
-	if applyLimit {
-		query += ` LIMIT ?`
-		args = append(args, limit)
-	}
-
-	jobs, err := queryJobs(db, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	jobs = FilterJobsByTags(jobs, tags, processedFilter)
-	if limit > 0 && len(jobs) > limit {
-		jobs = jobs[:limit]
-	}
-	return jobs, nil
+	return listJobStatusRows(context.Background(), db, conditions, args, limit, tags, processedFilter)
 }
 
 // ListJobsWithMaxAgeForHosts returns jobs filtered by a host list.
@@ -4469,11 +5444,11 @@ func ListJobsWithMaxAgeForHosts(db *sql.DB, status string, hosts []string, limit
 		return ListJobsWithMaxAge(db, status, "", limit, maxAgeDays, tags, processedFilter)
 	}
 
-	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE tombstoned = 0`, qualifiedJobSelectColumns("job_status"))
+	conditions := ""
 	args := []interface{}{}
 
 	if status != "" {
-		query += ` AND status = ?`
+		conditions += ` AND status = ?`
 		args = append(args, status)
 	}
 	placeholders := make([]string, 0, len(hosts))
@@ -4481,42 +5456,187 @@ func ListJobsWithMaxAgeForHosts(db *sql.DB, status string, hosts []string, limit
 		placeholders = append(placeholders, "?")
 		args = append(args, host)
 	}
-	query += fmt.Sprintf(` AND (host IN (%s) OR host = '' OR launch_id IS NOT NULL)`, strings.Join(placeholders, ", "))
+	conditions += fmt.Sprintf(` AND (host IN (%s) OR host = '' OR launch_id IS NOT NULL)`, strings.Join(placeholders, ", "))
 	if maxAgeDays > 0 {
 		cutoff := time.Now().AddDate(0, 0, -maxAgeDays).Unix()
-		query += ` AND (start_time > ? OR start_time IS NULL OR start_time = 0)`
+		conditions += ` AND (start_time > ? OR start_time IS NULL OR start_time = 0)`
 		args = append(args, cutoff)
 	}
 
-	// Order by running jobs first, then by job ID descending
-	query += ` ORDER BY CASE WHEN status IN ('running', 'starting', 'paused') THEN 0 ELSE 1 END, id DESC`
-	applyLimit := limit > 0 && len(normalizeTags(tags)) == 0 && processedFilter == ""
-	if applyLimit {
-		query += ` LIMIT ?`
-		args = append(args, limit)
+	return listJobStatusRows(context.Background(), db, conditions, args, limit, tags, processedFilter)
+}
+
+// jobListActiveFirstOrder is the order of every job_status list: running,
+// starting, and paused jobs first, then job ID descending. sortJobsActiveFirst
+// reproduces it in Go and must stay equivalent.
+const jobListActiveFirstOrder = ` ORDER BY CASE WHEN status IN ('running', 'starting', 'paused') THEN 0 ELSE 1 END, id DESC`
+
+// jobListHydrateBatchSize caps how many job IDs one hydration query binds.
+const jobListHydrateBatchSize = 500
+
+// sqliteDefaultMaxVariables is SQLITE_MAX_VARIABLE_NUMBER's default before
+// SQLite 3.32.0 (newer releases default to 32766). Hydration batches stay
+// within it, together with the bound filter arguments, so they do not depend
+// on the newer limit.
+const sqliteDefaultMaxVariables = 999
+
+// listJobStatusRows returns the non-tombstoned job_status rows that satisfy
+// conditions (SQL predicates, each starting with " AND ", bound to args) and
+// the tag/processed filter of FilterJobsByTags, in jobListActiveFirstOrder,
+// with limit (when positive) applied after every filter.
+//
+// Without a tag or processed filter it runs a single query bounded by LIMIT.
+// With one, the predicate runs in Go, so loading every candidate fully would
+// make the cost follow the whole job history: instead the first phase reads
+// only id and tags (matchingJobIDsByTags), and only the matching rows are
+// scanned and decoded (hydrateJobStatusRows).
+func listJobStatusRows(ctx context.Context, db *sql.DB, conditions string, args []interface{}, limit int, tags []string, processedFilter string) ([]*Job, error) {
+	normalizedTags := normalizeTags(tags)
+	if len(normalizedTags) == 0 && processedFilter == "" {
+		query := fmt.Sprintf(`SELECT %s FROM job_status WHERE tombstoned = 0`, qualifiedJobSelectColumns("job_status")) + conditions + jobListActiveFirstOrder
+		queryArgs := append([]interface{}{}, args...)
+		if limit > 0 {
+			query += ` LIMIT ?`
+			queryArgs = append(queryArgs, limit)
+		}
+		return queryJobs(ctx, db, query, queryArgs...)
 	}
 
-	jobs, err := queryJobs(db, query, args...)
+	ids, err := matchingJobIDsByTags(ctx, db, conditions, args, limit, normalizedTags, processedFilter)
 	if err != nil {
 		return nil, err
 	}
+	jobs, err := hydrateJobStatusRows(ctx, db, conditions, args, ids, jobIDBatchSize(len(args)))
+	if err != nil {
+		return nil, err
+	}
+	// Re-check the hydrated rows: a row whose tags changed after the first
+	// phase is dropped rather than returned outside the filter. Rows that
+	// still match pass unchanged.
 	jobs = FilterJobsByTags(jobs, tags, processedFilter)
+	sortJobsActiveFirst(jobs)
 	if limit > 0 && len(jobs) > limit {
 		jobs = jobs[:limit]
 	}
 	return jobs, nil
 }
 
+// matchingJobIDsByTags is the narrow first phase of listJobStatusRows. It
+// reads only id and tags of the candidate rows, decodes the tags exactly as
+// populateJob does, and keeps the IDs jobMatchesTagFilter accepts. With a
+// positive limit it reads in jobListActiveFirstOrder and stops after limit
+// matches; otherwise the order is left to the caller.
+func matchingJobIDsByTags(ctx context.Context, db *sql.DB, conditions string, args []interface{}, limit int, normalizedTags []string, processedFilter string) ([]int64, error) {
+	query := `SELECT id, tags FROM job_status WHERE tombstoned = 0` + conditions
+	if limit > 0 {
+		query += jobListActiveFirstOrder
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var rawTags sql.NullString
+		if err := rows.Scan(&id, &rawTags); err != nil {
+			return nil, err
+		}
+		probe := Job{Tags: decodeTags(rawTags)}
+		if !jobMatchesTagFilter(&probe, normalizedTags, processedFilter) {
+			continue
+		}
+		ids = append(ids, id)
+		if limit > 0 && len(ids) >= limit {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// jobIDBatchSize returns how many job IDs one hydration query may bind next
+// to boundArgs filter arguments without exceeding sqliteDefaultMaxVariables.
+func jobIDBatchSize(boundArgs int) int {
+	size := jobListHydrateBatchSize
+	if room := sqliteDefaultMaxVariables - boundArgs; room < size {
+		size = room
+	}
+	if size < 1 {
+		size = 1
+	}
+	return size
+}
+
+// hydrateJobStatusRows fully scans the job_status rows with the given IDs,
+// batchSize IDs per query. conditions are applied again, so a row that
+// stopped satisfying them after its ID was read is dropped. The result order
+// is unspecified.
+func hydrateJobStatusRows(ctx context.Context, db *sql.DB, conditions string, args []interface{}, ids []int64, batchSize int) ([]*Job, error) {
+	if batchSize < 1 {
+		return nil, fmt.Errorf("hydrate jobs: batch size %d must be positive", batchSize)
+	}
+	prefix := fmt.Sprintf(`SELECT %s FROM job_status WHERE tombstoned = 0`, qualifiedJobSelectColumns("job_status")) + conditions
+	var jobs []*Job
+	for start := 0; start < len(ids); start += batchSize {
+		batch := ids[start:min(start+batchSize, len(ids))]
+		query := prefix + ` AND id IN (` + strings.TrimSuffix(strings.Repeat("?, ", len(batch)), ", ") + `)`
+		batchArgs := make([]interface{}, 0, len(args)+len(batch))
+		batchArgs = append(batchArgs, args...)
+		for _, id := range batch {
+			batchArgs = append(batchArgs, id)
+		}
+		batchJobs, err := queryJobs(ctx, db, query, batchArgs...)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, batchJobs...)
+	}
+	return jobs, nil
+}
+
+// sortJobsActiveFirst sorts jobs in jobListActiveFirstOrder. Job IDs are
+// unique, so the order is total and equals the order SQLite returns.
+func sortJobsActiveFirst(jobs []*Job) {
+	slices.SortFunc(jobs, func(a, b *Job) int {
+		if rankA, rankB := jobListActiveRank(a.Status), jobListActiveRank(b.Status); rankA != rankB {
+			return rankA - rankB
+		}
+		switch {
+		case a.ID > b.ID:
+			return -1
+		case a.ID < b.ID:
+			return 1
+		default:
+			return 0
+		}
+	})
+}
+
+// jobListActiveRank is the CASE expression of jobListActiveFirstOrder.
+func jobListActiveRank(status string) int {
+	switch status {
+	case "running", "starting", "paused":
+		return 0
+	default:
+		return 1
+	}
+}
+
 // ListRunning returns running jobs for a host
 func ListRunning(db *sql.DB, host string) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE status = ? AND host = ? AND tombstoned = 0 ORDER BY start_time DESC`, jobSelectColumns)
-	return queryJobs(db, query, StatusRunning, host)
+	return queryJobs(context.Background(), db, query, StatusRunning, host)
 }
 
 // ListAllRunning returns all running jobs across all hosts
 func ListAllRunning(db *sql.DB) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE status = ? AND tombstoned = 0 ORDER BY start_time DESC`, jobSelectColumns)
-	return queryJobs(db, query, StatusRunning)
+	return queryJobs(context.Background(), db, query, StatusRunning)
 }
 
 // ListRecentFailed returns recently failed jobs (last 24 hours)
@@ -4533,32 +5653,35 @@ func ListRecentFailed(db *sql.DB, limit int) ([]*Job, error) {
 		)
 		ORDER BY end_time DESC
 		LIMIT ?`, jobSelectColumns)
-	return queryJobs(db, query, cutoff, StatusCompleted, StatusFailed, StatusDead, limit)
+	return queryJobs(context.Background(), db, query, cutoff, StatusCompleted, StatusFailed, StatusDead, limit)
 }
 
 // ListUnprocessedJobs returns non-draft, non-tombstoned jobs without the
 // reserved processed tag.
 func ListUnprocessedJobs(db *sql.DB) ([]*Job, error) {
-	query := fmt.Sprintf(`SELECT %s FROM job_status
-		WHERE tombstoned = 0 AND status != ?
-		ORDER BY CASE WHEN status IN ('running', 'starting', 'paused') THEN 0 ELSE 1 END, id DESC`, jobSelectColumns)
-	jobs, err := queryJobs(db, query, StatusDraft)
-	if err != nil {
-		return nil, err
-	}
-	return FilterJobsByTags(jobs, nil, "unprocessed"), nil
+	return listJobStatusRows(context.Background(), db, ` AND status != ?`, []interface{}{StatusDraft}, 0, nil, "unprocessed")
 }
 
 // ListRecentTerminalJobs returns terminal jobs whose end time is at or after
 // the provided Unix timestamp.
+//
+// Attempt end times bound the candidate lookup. The view still decides the
+// latest authoritative attempt and terminal state, so an older ended attempt
+// cannot make a currently active job appear terminal.
 func ListRecentTerminalJobs(db *sql.DB, sinceUnix int64) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status
-		WHERE tombstoned = 0
+		WHERE id IN (
+			SELECT job_id FROM job_attempts
+			WHERE end_time IS NOT NULL
+			AND end_time != 0
+			AND end_time >= ?
+		)
+		AND tombstoned = 0
 		AND end_time IS NOT NULL
 		AND end_time >= ?
 		AND status IN (?, ?, ?, ?, ?)
 		ORDER BY end_time DESC, id DESC`, jobSelectColumns)
-	return queryJobs(db, query, sinceUnix, StatusCompleted, StatusFailed, StatusDead, StatusKilled, StatusCanceled)
+	return queryJobs(context.Background(), db, query, sinceUnix, sinceUnix, StatusCompleted, StatusFailed, StatusDead, StatusKilled, StatusCanceled)
 }
 
 // UpdateErrorDiagnosis stores an error diagnosis and increments retry count for a job.
@@ -4590,7 +5713,7 @@ func ListRecentFailedUndiagnosed(db *sql.DB, limit int) ([]*Job, error) {
 		AND (error_diagnosis IS NULL OR error_diagnosis = '')
 		ORDER BY end_time DESC
 		LIMIT ?`, jobSelectColumns)
-	return queryJobs(db, query, cutoff, StatusCompleted, StatusFailed, StatusDead, limit)
+	return queryJobs(context.Background(), db, query, cutoff, StatusCompleted, StatusFailed, StatusDead, limit)
 }
 
 // ListUniqueRunningHosts returns all unique hosts with running or unresolved
@@ -4614,9 +5737,11 @@ func ListUniqueRunningHosts(db *sql.DB) ([]string, error) {
 }
 
 // ListUniqueActiveHosts returns unique hosts with jobs that require execution,
-// reconciliation, or pending draft cleanup.
-func ListUniqueActiveHosts(db *sql.DB) ([]string, error) {
-	rows, err := db.Query(`
+// reconciliation, or pending draft cleanup. The scan runs under ctx, so a sync
+// pass whose budget or lifetime ends interrupts it instead of holding a pool
+// connection to completion.
+func ListUniqueActiveHosts(ctx context.Context, db *sql.DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `
 		SELECT DISTINCT host FROM (
 			SELECT host FROM job_status
 			WHERE tombstoned = 0
@@ -4712,72 +5837,109 @@ func ListHostsWithDraftsPending(db *sql.DB) ([]string, error) {
 // ListJobsForReconciliation returns queue-runner jobs whose remote state still
 // needs observation. Unlike ListActiveJobs, this includes unresolved attempts;
 // callers must not use it for placement capacity accounting.
-func ListJobsForReconciliation(db *sql.DB, host string) ([]*Job, error) {
+func ListJobsForReconciliation(ctx context.Context, db *sql.DB, host string) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status
 		WHERE host = ? AND effective_target_kind = ? AND status IN (?, ?, ?, ?, ?) AND tombstoned = 0
 		ORDER BY start_time ASC`, jobSelectColumns)
-	return queryJobs(db, query, host, string(JobTargetInventoryHost), StatusRunning, StatusStarting, StatusPaused, StatusQueued, StatusUnresolved)
+	return queryJobs(ctx, db, query, host, string(JobTargetInventoryHost), StatusRunning, StatusStarting, StatusPaused, StatusQueued, StatusUnresolved)
 }
 
-// ListActiveJobs returns all running and queued jobs for a host
-func ListActiveJobs(db *sql.DB, host string) ([]*Job, error) {
-	query := fmt.Sprintf(`SELECT %s FROM job_status
+// ListActiveJobs returns canonically active inventory jobs for a host.
+func ListActiveJobs(ctx context.Context, db *sql.DB, host string) ([]*Job, error) {
+	// The sparse attempt index bounds host candidates before resolving
+	// canonical authority. Legacy and unrecognized targets retain their
+	// raw-host fallback; final view predicates decide authoritative membership.
+	query := fmt.Sprintf(`WITH active_attempts AS MATERIALIZED (
+		SELECT job_id, target_id, host FROM job_attempts
+		WHERE end_time IS NULL OR end_time = 0
+		   OR (start_time IS NULL AND exit_code IS NULL AND COALESCE(failure_reason, '') != '')
+	), host_jobs AS MATERIALIZED (
+		SELECT job_id FROM active_attempts
+		WHERE target_id IN (
+			SELECT id FROM execution_targets WHERE kind = 'inventory_host' AND host = ?
+		)
+		UNION
+		SELECT job_id FROM active_attempts WHERE target_id IS NULL AND host = ?
+		UNION
+		SELECT job_id FROM active_attempts
+		WHERE host = ? AND target_id IN (
+			SELECT target_id FROM active_attempts
+			EXCEPT
+			SELECT id FROM execution_targets WHERE kind IN ('inventory_host', 'rental_instance')
+		)
+	)
+	SELECT %s FROM host_jobs
+		CROSS JOIN job_status ON job_status.id = host_jobs.job_id
 		WHERE host = ? AND effective_target_kind = ? AND status IN (?, ?, ?, ?) AND tombstoned = 0
 		ORDER BY start_time ASC`, jobSelectColumns)
-	return queryJobs(db, query, host, string(JobTargetInventoryHost), StatusRunning, StatusStarting, StatusPaused, StatusQueued)
+	return queryJobs(ctx, db, query, host, host, host, host, string(JobTargetInventoryHost), StatusRunning, StatusStarting, StatusPaused, StatusQueued)
 }
 
 // ListActiveOnPremJobs returns all on-prem jobs that need execution,
 // reconciliation, or display as unresolved.
 func ListActiveOnPremJobs(db *sql.DB) ([]*Job, error) {
+	// The sparse candidate index avoids reading historical routing rows.
+	// Open attempts (including legacy zero end times) and closed preflight
+	// rejections can project an active inventory status. The canonical view
+	// still decides status, target kind, hedge selection, and move intent.
 	query := fmt.Sprintf(`SELECT %s FROM job_status
-		WHERE effective_target_kind = ?
+		WHERE id IN (
+			SELECT job_id FROM job_attempts
+			WHERE end_time IS NULL OR end_time = 0
+			   OR (start_time IS NULL AND exit_code IS NULL AND COALESCE(failure_reason, '') != '')
+		)
+		AND effective_target_kind = ?
 		AND status IN (?, ?, ?, ?, ?) AND tombstoned = 0
 		ORDER BY host ASC,
 			CASE WHEN status IN ('running', 'starting', 'paused') THEN 0 ELSE 1 END,
 			id ASC`, jobSelectColumns)
-	return queryJobs(db, query, string(JobTargetInventoryHost), StatusRunning, StatusStarting, StatusPaused, StatusQueued, StatusUnresolved)
+	return queryJobs(context.Background(), db, query, string(JobTargetInventoryHost), StatusRunning, StatusStarting, StatusPaused, StatusQueued, StatusUnresolved)
 }
 
 // ListUnsyncedQueuedJobs returns queued jobs on a host that haven't been pushed
 // to the remote queue yet (last_synced_status is not 'queued' and no pending operation).
-func ListUnsyncedQueuedJobs(db *sql.DB, host string) ([]*Job, error) {
+// The scan runs under ctx, so a host sync whose budget or lifetime ends
+// interrupts it instead of holding a pool connection to completion.
+func ListUnsyncedQueuedJobs(ctx context.Context, db *sql.DB, host string) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status
 		WHERE host = ? AND effective_target_kind = ? AND status = ?
 		  AND (last_synced_status IS NULL OR last_synced_status != ?)
 		  AND (pending_status IS NULL OR pending_status = ?) AND tombstoned = 0
 		ORDER BY id ASC`, jobSelectColumns)
-	return queryJobs(db, query, host, string(JobTargetInventoryHost), StatusQueued, StatusQueued, StatusQueued)
+	return queryJobs(ctx, db, query, host, string(JobTargetInventoryHost), StatusQueued, StatusQueued, StatusQueued)
 }
 
 // ListSyncedQueuedJobs returns queued jobs on a host that were already pushed to
 // the remote queue (last_synced_status = 'queued') but may be missing from the
 // runner's live state (e.g. runner crashed before processing the command).
-func ListSyncedQueuedJobs(db *sql.DB, host string) ([]*Job, error) {
+// The scan runs under ctx, so a host sync whose budget or lifetime ends
+// interrupts it instead of holding a pool connection to completion.
+func ListSyncedQueuedJobs(ctx context.Context, db *sql.DB, host string) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status
 		WHERE host = ? AND effective_target_kind = ? AND status = ?
 		  AND last_synced_status = ? AND pending_status IS NULL AND tombstoned = 0
 		ORDER BY id ASC`, jobSelectColumns)
-	return queryJobs(db, query, host, string(JobTargetInventoryHost), StatusQueued, StatusQueued)
+	return queryJobs(ctx, db, query, host, string(JobTargetInventoryHost), StatusQueued, StatusQueued)
 }
 
 // ListDraftJobsPendingSync returns draft jobs that still need remote cleanup.
+// Drafts with another pending transition belong to pending reconciliation.
 func ListDraftJobsPendingSync(db *sql.DB, host string) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status
 		WHERE host = ? AND effective_target_kind = ? AND status = ? AND tombstoned = 0
-		  AND (pending_status = ? OR IFNULL(last_synced_status, '') <> ?)
+		  AND (pending_status = ? OR (pending_status IS NULL AND IFNULL(last_synced_status, '') <> ?))
 		ORDER BY id ASC`, jobSelectColumns)
-	return queryJobs(db, query, host, string(JobTargetInventoryHost), StatusDraft, StatusDraft, StatusDraft)
+	return queryJobs(context.Background(), db, query, host, string(JobTargetInventoryHost), StatusDraft, StatusDraft, StatusDraft)
 }
 
 // ListJobsPendingReconciliation returns jobs that have unresolved pending operations.
 // These are jobs where the user requested a status change (kill, cancel, etc.) that
 // may not have been applied to the remote yet.
-func ListJobsPendingReconciliation(db *sql.DB, host string) ([]*Job, error) {
+func ListJobsPendingReconciliation(ctx context.Context, db *sql.DB, host string) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status
 		WHERE host = ? AND effective_target_kind = ? AND pending_status IS NOT NULL AND tombstoned = 0
 		ORDER BY id ASC`, jobSelectColumns)
-	return queryJobs(db, query, host, string(JobTargetInventoryHost))
+	return queryJobs(ctx, db, query, host, string(JobTargetInventoryHost))
 }
 
 // ListPotentiallyRestartedJobs returns jobs that may have been restarted by the queue runner.
@@ -4788,13 +5950,13 @@ func ListPotentiallyRestartedJobs(db *sql.DB, host string) ([]*Job, error) {
 		WHERE host = ? AND effective_target_kind = ? AND (backend IS NULL OR backend = ?)
 		  AND status IN (?, ?) AND tombstoned = 0
 		ORDER BY id ASC`, jobSelectColumns)
-	return queryJobs(db, query, host, string(JobTargetInventoryHost), BackendQueueRunner, StatusFailed, StatusDead)
+	return queryJobs(context.Background(), db, query, host, string(JobTargetInventoryHost), BackendQueueRunner, StatusFailed, StatusDead)
 }
 
 // ListAllQueued returns all queued jobs across all hosts
 func ListAllQueued(db *sql.DB) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE status = ? AND tombstoned = 0 ORDER BY start_time ASC`, jobSelectColumns)
-	return queryJobs(db, query, StatusQueued)
+	return queryJobs(context.Background(), db, query, StatusQueued)
 }
 
 // ListUniqueHosts returns all unique hosts from all jobs
@@ -4890,7 +6052,7 @@ func SearchJobs(db *sql.DB, query string, limit int) ([]*Job, error) {
 		stmt += ` LIMIT ?`
 		args = append(args, limit)
 	}
-	return queryJobs(db, stmt, args...)
+	return queryJobs(context.Background(), db, stmt, args...)
 }
 
 // CleanupOld deletes terminal jobs older than the given number of days
@@ -4953,14 +6115,14 @@ func ListJobsForPrune(db *sql.DB, deadOnly bool, olderThan *time.Time) ([]*Job, 
 	}
 
 	query += ` ORDER BY start_time DESC`
-	return queryJobs(db, query, args...)
+	return queryJobs(context.Background(), db, query, args...)
 }
 
-func queryJobs(db *sql.DB, query string, args ...interface{}) ([]*Job, error) {
-	rows, err := db.Query(query, args...)
+func queryJobs(ctx context.Context, db *sql.DB, query string, args ...interface{}) ([]*Job, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		if legacyQuery, ok := rewriteQueryForMissingCLIOverrides(query, err); ok {
-			rows, err = db.Query(legacyQuery, args...)
+			rows, err = db.QueryContext(ctx, legacyQuery, args...)
 		}
 	}
 	if err != nil {
@@ -5255,22 +6417,69 @@ func (j *Job) HostWithGPU() string {
 	return target
 }
 
+// decodeShellLiteral decodes a shell word that is a simple quoted literal,
+// following the same convention ParseCdPrefix uses for quoted directories:
+// strip exactly one surrounding single- or double-quote pair and nothing else.
+//
+//   - ” and "" are a valid shell assignment value meaning "empty", not a
+//     two-character run of quote characters.
+//   - '0,1' and "0" decode to their literal contents.
+//   - Anything that is not one clean quote pair is returned unchanged:
+//     unbalanced or embedded quotes (where the quote characters are not a
+//     single enclosing pair), and double-quoted content containing $,
+//     backtick or backslash, which would need variable, command or escape
+//     expansion to decode. No variables or substitutions are evaluated.
+//
+// Decoding only ever narrows the value; callers keep the raw bytes whenever
+// a value cannot be decoded statically. Unquoted values return immediately
+// without any allocation.
+func decodeShellLiteral(value string) string {
+	if value == "" {
+		return value
+	}
+	quote := value[0]
+	if quote != '\'' && quote != '"' {
+		// Ordinary unquoted value: nothing to decode.
+		return value
+	}
+	if len(value) < 2 || value[len(value)-1] != quote {
+		// Unbalanced quote: preserve the raw bytes.
+		return value
+	}
+	inner := value[1 : len(value)-1]
+	if strings.IndexByte(inner, quote) >= 0 {
+		// The quote character also appears inside: this is not one
+		// enclosing literal, so do not strip embedded quotes.
+		return value
+	}
+	if quote == '"' && strings.ContainsAny(inner, "$`\\") {
+		// Double-quoted content that would expand or need escape
+		// decoding cannot be resolved statically; keep it raw.
+		return value
+	}
+	return inner
+}
+
 // ParseGPUFromCommandString extracts CUDA_VISIBLE_DEVICES from a command string.
 // This standalone function works without a Job struct and is used at job insertion
 // time to auto-populate the gpu column.
+// Shell-quoted assignment values are decoded as literals: CUDA_VISIBLE_DEVICES=""
+// and CUDA_VISIBLE_DEVICES=” are an empty value (no device), while
+// CUDA_VISIBLE_DEVICES="0" yields 0. Values that cannot be decoded statically
+// (unbalanced or embedded quotes, expansions) are returned raw.
 func ParseGPUFromCommandString(command string) string {
 	// Check for env prefix: "env CUDA_VISIBLE_DEVICES=0 ..."
 	_, envVars := ParseEnvPrefix(command)
 	for _, ev := range envVars {
 		if val, ok := strings.CutPrefix(ev, cudaVisibleDevicesPrefix); ok {
-			return val
+			return decodeShellLiteral(val)
 		}
 	}
 
 	// Check inline assignment: "CUDA_VISIBLE_DEVICES=0 python ..."
 	for _, part := range strings.Fields(command) {
 		if val, ok := strings.CutPrefix(part, cudaVisibleDevicesPrefix); ok {
-			return val
+			return decodeShellLiteral(val)
 		}
 		if !strings.Contains(part, "=") {
 			break
@@ -5297,7 +6506,7 @@ func (j *Job) parseGPUFromCommand() string {
 	// Then check exports (handles cd prefix first) — requires Job struct
 	for _, ev := range j.ParseExportVars() {
 		if val, ok := strings.CutPrefix(ev, cudaVisibleDevicesPrefix); ok {
-			return val
+			return decodeShellLiteral(val)
 		}
 	}
 
@@ -6065,21 +7274,23 @@ func PopulateSubmitterSessions(db *sql.DB, jobs []*Job) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := db.Query(`SELECT id, submitter_session FROM jobs WHERE id IN (`+sqlPlaceholders(len(ids))+`)`, ids...)
-	if err != nil {
-		return fmt.Errorf("read submitter sessions: %w", err)
-	}
-	defer rows.Close()
 	sessions := make(map[int64]string, len(ids))
-	for rows.Next() {
-		var id int64
-		var session sql.NullString
-		if err := rows.Scan(&id, &session); err != nil {
-			return fmt.Errorf("scan submitter session: %w", err)
+	if err := forEachIDBatch(ids, func(batch []any) error {
+		rows, err := db.Query(`SELECT id, submitter_session FROM jobs WHERE id IN (`+sqlPlaceholders(len(batch))+`)`, batch...)
+		if err != nil {
+			return fmt.Errorf("read submitter sessions: %w", err)
 		}
-		sessions[id] = session.String
-	}
-	if err := rows.Err(); err != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var session sql.NullString
+			if err := rows.Scan(&id, &session); err != nil {
+				return fmt.Errorf("scan submitter session: %w", err)
+			}
+			sessions[id] = session.String
+		}
+		return rows.Err()
+	}); err != nil {
 		return err
 	}
 	for _, job := range jobs {
@@ -6113,32 +7324,34 @@ func PopulateKillAttributions(database *sql.DB, jobs []*Job) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := database.Query(
-		`SELECT id, kill_actor, kill_reason, killed_at FROM jobs WHERE id IN (`+sqlPlaceholders(len(ids))+`)`,
-		ids...,
-	)
-	if err != nil {
-		return fmt.Errorf("read kill attribution: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var actor, reason sql.NullString
-		var killedAt sql.NullInt64
-		if err := rows.Scan(&id, &actor, &reason, &killedAt); err != nil {
-			return fmt.Errorf("scan kill attribution: %w", err)
+	return forEachIDBatch(ids, func(batch []any) error {
+		rows, err := database.Query(
+			`SELECT id, kill_actor, kill_reason, killed_at FROM jobs WHERE id IN (`+sqlPlaceholders(len(batch))+`)`,
+			batch...,
+		)
+		if err != nil {
+			return fmt.Errorf("read kill attribution: %w", err)
 		}
-		for _, job := range byID[id] {
-			job.KillActor = actor.String
-			job.KillReason = reason.String
-			job.KilledAt = nil
-			if killedAt.Valid {
-				value := killedAt.Int64
-				job.KilledAt = &value
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var actor, reason sql.NullString
+			var killedAt sql.NullInt64
+			if err := rows.Scan(&id, &actor, &reason, &killedAt); err != nil {
+				return fmt.Errorf("scan kill attribution: %w", err)
+			}
+			for _, job := range byID[id] {
+				job.KillActor = actor.String
+				job.KillReason = reason.String
+				job.KilledAt = nil
+				if killedAt.Valid {
+					value := killedAt.Int64
+					job.KilledAt = &value
+				}
 			}
 		}
-	}
-	return rows.Err()
+		return rows.Err()
+	})
 }
 
 // PopulateEdgeSubmissionProvenance fills authenticated edge origin fields from
@@ -6161,26 +7374,28 @@ func PopulateEdgeSubmissionProvenance(db *sql.DB, jobs []*Job) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := db.Query(`SELECT id, edge_submitter_host, edge_signing_key_id, edge_deployment_source_digest, edge_submission_nonce, edge_authorized_targets FROM jobs WHERE id IN (`+sqlPlaceholders(len(ids))+`)`, ids...)
-	if err != nil {
-		return fmt.Errorf("read edge submission provenance: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var host, key, digest, nonce, targets sql.NullString
-		if err := rows.Scan(&id, &host, &key, &digest, &nonce, &targets); err != nil {
-			return fmt.Errorf("scan edge submission provenance: %w", err)
+	return forEachIDBatch(ids, func(batch []any) error {
+		rows, err := db.Query(`SELECT id, edge_submitter_host, edge_signing_key_id, edge_deployment_source_digest, edge_submission_nonce, edge_authorized_targets FROM jobs WHERE id IN (`+sqlPlaceholders(len(batch))+`)`, batch...)
+		if err != nil {
+			return fmt.Errorf("read edge submission provenance: %w", err)
 		}
-		for _, job := range byID[id] {
-			job.EdgeSubmitterHost = host.String
-			job.EdgeSigningKeyID = key.String
-			job.EdgeDeploymentDigest = digest.String
-			job.EdgeSubmissionNonce = nonce.String
-			job.EdgeAuthorizedTargets = decodeStringSlice(targets)
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var host, key, digest, nonce, targets sql.NullString
+			if err := rows.Scan(&id, &host, &key, &digest, &nonce, &targets); err != nil {
+				return fmt.Errorf("scan edge submission provenance: %w", err)
+			}
+			for _, job := range byID[id] {
+				job.EdgeSubmitterHost = host.String
+				job.EdgeSigningKeyID = key.String
+				job.EdgeDeploymentDigest = digest.String
+				job.EdgeSubmissionNonce = nonce.String
+				job.EdgeAuthorizedTargets = decodeStringSlice(targets)
+			}
 		}
-	}
-	return rows.Err()
+		return rows.Err()
+	})
 }
 
 // FindJobIDByEdgeNonce resolves an admitted edge submission nonce.
@@ -6236,22 +7451,24 @@ func PopulateProjectRoots(db *sql.DB, jobs []*Job) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := db.Query(`SELECT id, project_root FROM jobs WHERE id IN (`+sqlPlaceholders(len(ids))+`)`, ids...)
-	if err != nil {
-		return fmt.Errorf("read project roots: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var root sql.NullString
-		if err := rows.Scan(&id, &root); err != nil {
-			return fmt.Errorf("scan project root: %w", err)
+	return forEachIDBatch(ids, func(batch []any) error {
+		rows, err := db.Query(`SELECT id, project_root FROM jobs WHERE id IN (`+sqlPlaceholders(len(batch))+`)`, batch...)
+		if err != nil {
+			return fmt.Errorf("read project roots: %w", err)
 		}
-		if job := byID[id]; job != nil {
-			job.ProjectRoot = root.String
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var root sql.NullString
+			if err := rows.Scan(&id, &root); err != nil {
+				return fmt.Errorf("scan project root: %w", err)
+			}
+			if job := byID[id]; job != nil {
+				job.ProjectRoot = root.String
+			}
 		}
-	}
-	return rows.Err()
+		return rows.Err()
+	})
 }
 
 // PopulateRawAttemptStatuses retains the authoritative attempt enum before
@@ -6272,20 +7489,22 @@ func PopulateRawAttemptStatuses(db *sql.DB, jobs []*Job) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := db.Query(`SELECT id, status FROM job_attempts WHERE id IN (`+sqlPlaceholders(len(ids))+`)`, ids...)
-	if err != nil {
-		return fmt.Errorf("read raw attempt statuses: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var status string
-		if err := rows.Scan(&id, &status); err != nil {
-			return fmt.Errorf("scan raw attempt status: %w", err)
+	return forEachIDBatch(ids, func(batch []any) error {
+		rows, err := db.Query(`SELECT id, status FROM job_attempts WHERE id IN (`+sqlPlaceholders(len(batch))+`)`, batch...)
+		if err != nil {
+			return fmt.Errorf("read raw attempt statuses: %w", err)
 		}
-		for _, job := range byAttemptID[id] {
-			job.RawAttemptStatus = status
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var status string
+			if err := rows.Scan(&id, &status); err != nil {
+				return fmt.Errorf("scan raw attempt status: %w", err)
+			}
+			for _, job := range byAttemptID[id] {
+				job.RawAttemptStatus = status
+			}
 		}
-	}
-	return rows.Err()
+		return rows.Err()
+	})
 }

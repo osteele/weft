@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/cloudneeds"
@@ -14,130 +15,82 @@ import (
 	"github.com/osteele/weft/internal/runner"
 )
 
-// ClassifyNeedsForLaunch inspects each --needs spec attached to a consumer job
-// at placement/launch time and decides, per-spec, whether the producer's
-// output is reachable via same-instance co-location (CloudAfter) or whether
-// the output needs to be staged from R2 (CloudNeeds).
+// ClassifyNeedsForLaunch resolves every rental-bound --needs spec to an exact,
+// R2-backed CloudNeed from the selected publisher's authoritative physical
+// attempt. Producer locality is never a backing: a producer that shares the
+// consumer's rental (same live instance or same launch batch) must still
+// publish the required artifact before the consumer is admitted, and producer
+// files, satisfied markers, an equal source pin, or an instance match are not
+// readiness evidence. Inventory producer locality is likewise not delivery.
+// Producer state is re-read so retries, replacements and instance churn are
+// reflected at admission.
 //
-// Inputs are re-read from the database so that producer status changes between
-// submission and launch (retries, instance churn, grace expiration) are
-// reflected.
-//
-// Rules:
-//   - Producer is on-prem: skip. The consumer was host-pinned at submission
-//     time (see resolveArtifactNeedsPlacement); local queue-runner handles it.
-//   - Producer is a rental job pinned to the same LaunchID as the consumer
-//     and that launch is not terminal or self-destructing: emit a CloudAfter
-//     ref. This covers both same-batch co-location (instance still
-//     `planned`/`launching`) and reuse of an already-`running`/`grace`
-//     instance. The consumer reads outputs from the shared workdir; the
-//     agent will skip the consumer if the producer failed on this instance.
-//   - Producer is a rental job on a different live instance: fall through to
-//     R2 staging (cross-instance co-location is a future enhancement).
-//   - Producer is a rental job whose instance is terminal (completed,
-//     failed, canceled) or missing: resolve the spec to an R2 key via
-//     cloudneeds.ResolveSpecs and emit a CloudNeed.
+// Errors carry the cloudneeds publication sentinels where readiness has been
+// classified: pending (producer still executing or publication draining),
+// unknown (evidence unavailable), failed and missing (confirmed). A direct
+// producer that ended without completing keeps an unclassified error: it is
+// not confirmed artifact absence, and the consumer stays waitable.
 func ClassifyNeedsForLaunch(
 	ctx context.Context,
 	database *sql.DB,
 	client *r2.Client,
 	job *db.Job,
-	targetInstanceID int64,
-) ([]cloud.CloudNeed, []cloud.CloudAfterRef, []string, error) {
+) ([]cloud.CloudNeed, error) {
 	if job == nil {
-		return nil, nil, nil, fmt.Errorf("job is nil")
+		return nil, fmt.Errorf("job is nil")
 	}
 	if len(job.Needs) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil
 	}
+	if err := classifyNeedsLocally(ctx, database, job); err != nil {
+		return nil, err
+	}
+	return resolveCloudNeedsFunc(ctx, database, client, append([]string(nil), job.Needs...))
+}
 
-	var (
-		r2Specs    []string
-		cloudAfter []cloud.CloudAfterRef
-		onPrem     []string
-		seenAfter  = make(map[int64]bool)
-	)
-
+// classifyNeedsLocally is the database-only part of ClassifyNeedsForLaunch:
+// spec parsing, producer resolution and the direct producer's status gate.
+// It never touches R2, so a planning owner can run it inline. A non-nil
+// error is never a confirmed publication failure: it is pending, or an
+// unclassified wait (a direct producer that ended without completing, a
+// producer that cannot be resolved).
+func classifyNeedsLocally(ctx context.Context, database *sql.DB, job *db.Job) error {
 	for _, spec := range job.Needs {
 		parsed, err := runner.ParseNeedsSpec(spec)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("parse --needs %q: %w", spec, err)
+			return fmt.Errorf("parse --needs %q: %w", spec, err)
 		}
 		// Named assets are not bound to a producer job: always R2-staged.
 		if parsed.IsAsset() {
-			r2Specs = append(r2Specs, spec)
 			continue
 		}
-		producer, err := db.GetJobByID(database, parsed.Version)
+		producer, err := db.ResolveArtifactProducer(ctx, database, parsed.Path, parsed.Version)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("lookup producer job %s for %q: %w", ids.FormatJobID(parsed.Version), spec, err)
+			return fmt.Errorf("lookup producer job %s for %q: %w", ids.FormatJobID(parsed.Version), spec, err)
 		}
 		if producer == nil {
-			return nil, nil, nil, fmt.Errorf("producer job %s for %q not found", ids.FormatJobID(parsed.Version), spec)
+			return fmt.Errorf("producer job %s for %q not found", ids.FormatJobID(parsed.Version), spec)
 		}
 
-		// On-prem producer: handled by submit-time host pinning.
-		if producer.HasInventoryHost() {
-			onPrem = append(onPrem, spec)
+		// Replacement identity is resolved through its published attempt by
+		// the shared resolver, which classifies its readiness itself.
+		if producer.ID != parsed.Version {
 			continue
 		}
 
-		// Rental or unplaced producer: decide between same-instance co-location
-		// and cross-instance R2 staging based on the producer's current launch.
-		if isSameLiveInstance(database, producer, targetInstanceID) {
-			if !seenAfter[producer.ID] {
-				runID := int64(0)
-				if producer.LatestRunID != nil {
-					runID = *producer.LatestRunID
-				}
-				cloudAfter = append(cloudAfter, cloud.CloudAfterRef{
-					JobID: producer.ID,
-					RunID: runID,
-				})
-				seenAfter[producer.ID] = true
+		// Cheap DB-only gate before any R2 probe. A producer that is still
+		// queued or executing has nothing authoritative to stage yet, even
+		// when it runs on the consumer's rental.
+		if status := producer.EffectiveStatus(); status != db.StatusCompleted {
+			if db.IsTerminalStatus(status) {
+				return fmt.Errorf("producer job %s for %q has not completed (status=%s)",
+					ids.FormatJobID(producer.ID), spec, status)
 			}
-			continue
+			return fmt.Errorf("%w: producer job %s for %q has not completed (status=%s)",
+				cloudneeds.ErrArtifactPublicationPending, ids.FormatJobID(producer.ID), spec, status)
 		}
-
-		r2Specs = append(r2Specs, spec)
 	}
-
-	if len(r2Specs) == 0 {
-		return nil, cloudAfter, onPrem, nil
-	}
-
-	cloudNeeds, err := resolveCloudNeedsFunc(ctx, database, client, r2Specs)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return cloudNeeds, cloudAfter, onPrem, nil
-}
-
-// isSameLiveInstance reports whether the producer job is bound to the same
-// rental instance the consumer is being launched on, and that instance has
-// not yet reached a terminal state. It covers both mid-launch batches (where
-// the instance is still "planned" or "launching") and reuse of an existing
-// running/grace instance; co-location is guaranteed by shared LaunchID in
-// either case.
-//
-// A self-destructing instance (HasActiveTerminationIntent) is rejected so we
-// do not co-locate a consumer onto an instance about to disappear.
-func isSameLiveInstance(database *sql.DB, producer *db.Job, targetInstanceID int64) bool {
-	if producer == nil || producer.LaunchID == nil || targetInstanceID == 0 {
-		return false
-	}
-	if *producer.LaunchID != targetInstanceID {
-		return false
-	}
-	launch, err := db.GetLaunch(database, targetInstanceID)
-	if err != nil || launch == nil {
-		return false
-	}
-	switch launch.Status {
-	case db.LaunchStatusCompleted, db.LaunchStatusFailed, db.LaunchStatusCancelled:
-		return false
-	}
-	return !launch.HasActiveTerminationIntent()
+	return nil
 }
 
 func confirmedCloudDependencyFailure(err error) bool {
@@ -152,52 +105,212 @@ func cloudDependencyDiagnosis(job *db.Job, err error) error {
 	return fmt.Errorf("job %s dependency is not ready: %w", ids.FormatJobID(job.ID), err)
 }
 
-// preflightCloudNeeds checks external artifacts before allocating a launch or
-// claiming a reuse attempt. Same-batch producers on a fresh launch are resolved
-// after claims establish their concrete CloudAfter attempt pins.
-func preflightCloudNeeds(ctx context.Context, database *sql.DB, client *r2.Client, jobs []*db.Job, targetInstanceID int64) error {
-	batch := make(map[int64]bool, len(jobs))
-	for _, job := range jobs {
-		if job != nil {
-			batch[job.ID] = true
-		}
+// needsAdmission is one job's rental --needs admission decision.
+type needsAdmission int
+
+const (
+	// needsAdmitted: no --needs, or every need has a verified exact-attempt
+	// R2 publication.
+	needsAdmitted needsAdmission = iota
+	// needsDeferred: a dependency is pending, unknown, or unobservable. The
+	// job must not be claimed and nothing about it is written.
+	needsDeferred
+	// needsFailed: a dependency publication is positively confirmed failed
+	// or missing; the consumer alone was failed with dependency_failed.
+	needsFailed
+	// needsWithdrawn: the job is no longer awaiting admission (terminal,
+	// draft, or tombstoned) and simply leaves this placement.
+	needsWithdrawn
+)
+
+func cloudConsumerWithdrawal(job *db.Job) error {
+	status := job.EffectiveStatus()
+	if status == db.StatusCanceled || status == db.StatusKilled {
+		return fmt.Errorf("job %s is no longer awaiting rental admission (status=%s): %w", ids.FormatJobID(job.ID), status, db.ErrJobCanceled)
 	}
+	if db.IsTerminalStatus(status) || status == db.StatusDraft || job.Tombstoned {
+		return fmt.Errorf("job %s is no longer awaiting rental admission (status=%s)", ids.FormatJobID(job.ID), status)
+	}
+	return nil
+}
+
+// admitJobCloudNeeds decides one job's --needs admission. A non-nil fatal
+// error means durable state could not be recorded and the caller must stop.
+// For deferred, failed and withdrawn decisions, reason explains why.
+func admitJobCloudNeeds(ctx context.Context, database *sql.DB, client *r2.Client, original *db.Job) (decision needsAdmission, reason, fatal error) {
+	job, decision, reason, decided := currentNeedsConsumer(database, original)
+	if decided {
+		return decision, reason, nil
+	}
+	_, classifyErr := ClassifyNeedsForLaunch(ctx, database, client, job)
+	return applyCloudNeedsClassification(database, job, classifyErr)
+}
+
+// currentNeedsConsumer re-reads the consumer before any admission decision.
+// decided is true when that read alone settles admission (unreadable,
+// withdrawn, or no --needs); otherwise job is the current row whose
+// dependencies still need classification.
+func currentNeedsConsumer(database *sql.DB, original *db.Job) (job *db.Job, decision needsAdmission, reason error, decided bool) {
+	job, readErr := db.GetJobByID(database, original.ID)
+	if readErr != nil {
+		// Unknown durable state never proves readiness.
+		return nil, needsDeferred, fmt.Errorf("read job %s before dependency admission: %w", ids.FormatJobID(original.ID), readErr), true
+	}
+	if job == nil {
+		return nil, needsWithdrawn, fmt.Errorf("job %s is no longer available for dependency admission", ids.FormatJobID(original.ID)), true
+	}
+	if err := cloudConsumerWithdrawal(job); err != nil {
+		return job, needsWithdrawn, err, true
+	}
+	if len(job.Needs) == 0 {
+		return job, needsAdmitted, nil, true
+	}
+	return job, needsDeferred, nil, false
+}
+
+// applyCloudNeedsClassification turns one exact classification of job's
+// current dependencies into an admission decision. Only a positively
+// confirmed failed or missing publication fails the consumer, under the
+// existing dependency_failed policy; every other error defers it. Callers
+// must pass a classification of job's current generation.
+func applyCloudNeedsClassification(database *sql.DB, job *db.Job, classifyErr error) (decision needsAdmission, reason, fatal error) {
+	if classifyErr == nil {
+		return needsAdmitted, nil, nil
+	}
+	diagnosis := cloudDependencyDiagnosis(job, classifyErr)
+	if confirmedCloudDependencyFailure(classifyErr) {
+		if failErr := db.FailCloudDependency(database, job, diagnosis.Error()); failErr != nil {
+			return needsFailed, diagnosis, errors.Join(diagnosis, fmt.Errorf("record dependency failure: %w", failErr))
+		}
+		return needsFailed, diagnosis, nil
+	}
+	return needsDeferred, diagnosis, nil
+}
+
+// preflightCloudNeeds checks every --needs dependency against published R2
+// state before a fresh launch allocation or a reuse claim. Jobs whose needs
+// are ready are returned in admitted, in input order.
+//
+// When allowDefer is true the batch is filtered rather than refused: a
+// consumer whose dependency is not ready (pending, unknown, or unobservable)
+// is returned in deferred, and a consumer whose dependency publication is
+// positively confirmed failed or missing is failed alone with
+// dependency_failed under the existing failure policy. Neither is claimed by
+// this placement, and every other job — the producer itself and healthy
+// independent siblings — stays admitted. A deferred consumer receives no
+// claim, attempt, placement reason or other consumer-side write: it remains
+// unplaced and a later pass admits it only after the producer's exact
+// attempt has published the artifact. When nothing in the batch is admitted
+// the call returns the confirmed-failure or pending error so the caller
+// allocates nothing.
+//
+// Callers that cannot drop jobs from their batch (moves, hedge cohorts) pass
+// false: any unready dependency rejects the batch without allocating a rental
+// attempt, and a confirmed failure is still attributed to the consumer.
+func preflightCloudNeeds(ctx context.Context, database *sql.DB, client *r2.Client, jobs []*db.Job, allowDefer bool) (admitted, deferred []*db.Job, err error) {
+	admitted = make([]*db.Job, 0, len(jobs))
+	var refusals, deferrals []error
 	for _, original := range jobs {
 		if original == nil {
 			continue
 		}
-		job, err := db.GetJobByID(database, original.ID)
-		if err != nil {
-			return fmt.Errorf("read job %s before dependency admission: %w", ids.FormatJobID(original.ID), err)
+		decision, reason, fatal := admitJobCloudNeeds(ctx, database, client, original)
+		if fatal != nil {
+			return nil, nil, fatal
 		}
-		if job == nil || len(job.Needs) == 0 {
+		switch decision {
+		case needsAdmitted:
+			admitted = append(admitted, original)
 			continue
-		}
-		if db.IsTerminalStatus(job.Status) || job.Status == db.StatusDraft || job.Tombstoned {
-			return fmt.Errorf("job %s is no longer awaiting dependency admission (status=%s)", ids.FormatJobID(job.ID), job.Status)
-		}
-		candidate := *job
-		if targetInstanceID == 0 {
-			candidate.Needs = make([]string, 0, len(job.Needs))
-			for _, spec := range job.Needs {
-				need, parseErr := runner.ParseNeedsSpec(spec)
-				if parseErr == nil && !need.IsAsset() && need.Version != job.ID && batch[need.Version] {
-					continue
-				}
-				candidate.Needs = append(candidate.Needs, spec)
+		case needsDeferred:
+			if !allowDefer {
+				return nil, nil, reason
 			}
-		}
-		_, _, _, err = ClassifyNeedsForLaunch(ctx, database, client, &candidate, targetInstanceID)
-		if err == nil {
-			continue
-		}
-		diagnosis := cloudDependencyDiagnosis(job, err)
-		if confirmedCloudDependencyFailure(err) {
-			if failErr := db.FailCloudDependency(database, job, diagnosis.Error()); failErr != nil {
-				return errors.Join(diagnosis, fmt.Errorf("record dependency failure: %w", failErr))
+			slog.Info("deferring consumer until its producer's exact attempt publishes",
+				"component", "dependency_admission", "job_id", original.ID, "reason", reason)
+			deferred = append(deferred, original)
+			deferrals = append(deferrals, reason)
+		default:
+			if !allowDefer {
+				return nil, nil, reason
 			}
+			refusals = append(refusals, reason)
 		}
-		return diagnosis
 	}
-	return nil
+	if len(admitted) == 0 {
+		switch {
+		case len(refusals) > 0:
+			return nil, deferred, errors.Join(refusals...)
+		case len(deferred) > 0:
+			return nil, deferred, errors.Join(
+				fmt.Errorf("%w: every job in this placement waits for an unpublished producer artifact",
+					cloudneeds.ErrArtifactPublicationPending),
+				errors.Join(deferrals...))
+		}
+	}
+	return admitted, deferred, nil
+}
+
+// FilterRentalNeedsReady partitions rental candidates before any planning
+// side effect — reuse submission, runaway-breaker evaluation, eligibility
+// events, grouping, disk estimation, offer search, rental ceilings, run-rate
+// or cost projection, placement-reason bookkeeping, handoffs. It applies the
+// same exact-attempt R2 verification as the launch and reuse preflight:
+// only jobs whose every --needs producer has a positively verified
+// publication remain in ready. A waiting job is neither claimed nor written
+// to the job row; its reason is returned separately for in-memory pass and
+// status surfaces. A confirmed publication failure fails only that consumer,
+// under the existing failure policy, and it appears in neither list. Inventory-tagged jobs are not rental
+// candidates and pass through untouched.
+//
+// source decides how R2 publication readiness is learned. A sustained
+// planning loop passes ObserveNeeds with the NeedsObserver it owns: the R2
+// probe runs off the pass, the pass only applies a completed observation of
+// the consumer's current dependency generation, and a consumer without one
+// waits. A one-shot manual operation may pass AwaitNeeds to classify inline
+// under its own context. The zero NeedsSource observes nothing: consumers
+// with --needs wait.
+func FilterRentalNeedsReady(ctx context.Context, database *sql.DB, client *r2.Client, source NeedsSource, jobs []*db.Job) (ready, waiting []*db.Job, reasons map[int64]string) {
+	ready = make([]*db.Job, 0, len(jobs))
+	reasons = make(map[int64]string)
+	round := source.observer.beginRound()
+	defer source.observer.endRound(round)
+	for _, job := range jobs {
+		if job == nil {
+			continue
+		}
+		if job.HasTag(db.TagInventory) {
+			ready = append(ready, job)
+			continue
+		}
+		if database == nil {
+			// Publication cannot be verified without durable state.
+			waiting = append(waiting, job)
+			reasons[job.ID] = "rental needs admission unknown: database unavailable"
+			continue
+		}
+		decision, reason, fatal := source.admit(ctx, database, client, job)
+		if fatal != nil {
+			// The failure could not be recorded; the consumer must not be
+			// planned either way, and a later pass retries.
+			slog.Warn("dependency admission could not record its decision",
+				"component", "dependency_admission", "job_id", job.ID, "error", fatal)
+			waiting = append(waiting, job)
+			reasons[job.ID] = fmt.Sprintf("rental needs admission unknown: %v", fatal)
+			continue
+		}
+		switch decision {
+		case needsAdmitted:
+			ready = append(ready, job)
+		case needsDeferred:
+			slog.Debug("rental planning skips consumer until its producer publishes",
+				"component", "dependency_admission", "job_id", job.ID, "reason", reason)
+			waiting = append(waiting, job)
+			reasons[job.ID] = fmt.Sprintf("rental needs admission unknown: %v", reason)
+		default:
+			slog.Info("rental planning drops consumer",
+				"component", "dependency_admission", "job_id", job.ID, "reason", reason)
+		}
+	}
+	return ready, waiting, reasons
 }

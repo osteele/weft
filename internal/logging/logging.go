@@ -37,14 +37,21 @@ func Setup(w io.Writer, mode string) *slog.Logger {
 	} else {
 		handler = slog.NewTextHandler(w, opts)
 	}
-	handler = redactingHandler{next: handler}
+	handler = newRedactingHandler(handler)
 	logger := slog.New(handler)
 	slog.SetDefault(logger)
 	return logger
 }
 
 type redactingHandler struct {
-	next slog.Handler
+	next         slog.Handler
+	contextAttrs []slog.Attr
+	groups       []string
+	contextOK    bool
+}
+
+func newRedactingHandler(next slog.Handler) redactingHandler {
+	return redactingHandler{next: next, contextOK: true}
 }
 
 func (h redactingHandler) Enabled(ctx context.Context, level slog.Level) bool {
@@ -61,11 +68,43 @@ func (h redactingHandler) Handle(ctx context.Context, record slog.Record) error 
 }
 
 func (h redactingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return redactingHandler{next: h.next.WithAttrs(attrs)}
+	out := h
+	out.next = h.next.WithAttrs(attrs)
+	out.contextAttrs = append([]slog.Attr(nil), h.contextAttrs...)
+	for _, attr := range attrs {
+		if len(out.contextAttrs) == coalesceMaxAttrs {
+			out.contextOK = false
+			break
+		}
+		copy, ok := snapshotContextAttr(attr)
+		if !ok {
+			out.contextOK = false
+			break
+		}
+		for i := len(h.groups) - 1; i >= 0; i-- {
+			copy = slog.Attr{Key: h.groups[i], Value: slog.GroupValue(copy)}
+		}
+		out.contextAttrs = append(out.contextAttrs, copy)
+	}
+	return out
 }
 
 func (h redactingHandler) WithGroup(name string) slog.Handler {
-	return redactingHandler{next: h.next.WithGroup(name)}
+	out := h
+	out.next = h.next.WithGroup(name)
+	out.groups = append([]string(nil), h.groups...)
+	if name != "" {
+		if len(out.groups) == coalesceMaxAttrs {
+			out.contextOK = false
+		} else {
+			bounded, clipped := boundedRepeatText(name)
+			if clipped {
+				out.contextOK = false
+			}
+			out.groups = append(out.groups, bounded)
+		}
+	}
+	return out
 }
 
 func redactAttr(_ []string, attr slog.Attr) slog.Attr {

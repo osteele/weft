@@ -128,6 +128,9 @@ func Rows(database *sql.DB, project, submitterSession string) (Scope, []*db.Job,
 		jobs = db.FilterJobsByProject(jobs, project)
 	}
 	scope, inbox := classify(result.Scoped, submitterSession, jobs)
+	if err := db.PopulateSubmitterSessions(database, inbox); err != nil {
+		return Scope{}, nil, err
+	}
 	return scope, inbox, nil
 }
 
@@ -295,10 +298,13 @@ func isInfraSuspectedReason(reason string) bool {
 		db.FailureReasonStdoutSilence,
 		db.FailureReasonSetupTimeout,
 		db.FailureReasonRunTimeout,
+		db.FailureReasonRentalLifetimeTimeout,
 		db.FailureReasonCUDADriverTooOld,
 		db.FailureReasonInfraPrewarmDownloadFailed,
 		db.FailureReasonInfraCloudArtifactStageFailed,
 		db.FailureReasonInfraTorchPreflightFailed,
+		db.FailureReasonTorchPreflightPlacementDefect,
+		db.FailureReasonInfraGPUOccupied,
 		db.FailureReasonInfraCUDAHardwareFault,
 		db.FailureReasonR2ResultsNotSynced,
 		db.FailureReasonPrewarmFailed,

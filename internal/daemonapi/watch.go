@@ -23,6 +23,7 @@ const (
 	RequestWatchJobs  = "watch_jobs"
 	RequestSubscribe  = "subscribe"
 	RequestDaemonInfo = "daemon_info"
+	RequestHealth     = "health"
 	RequestShutdown   = "shutdown"
 	RequestSubmitJob  = "submit_job"
 	RequestMutate     = "mutate"
@@ -31,6 +32,7 @@ const (
 	EventDone                 = "done"
 	EventError                = "error"
 	EventDaemonInfo           = "daemon_info"
+	EventHealth               = "health"
 	EventJobSubmitted         = "job_submitted"
 	EventMutationResult       = "mutation_result"
 	EventSubscriptionReady    = "subscription_ready"
@@ -77,6 +79,8 @@ type SubscriptionRequest struct {
 	MaxEventBytes    int     `json:"max_event_bytes,omitempty"`
 	PollSeconds      int64   `json:"poll_seconds,omitempty"`
 	TimeoutSeconds   int64   `json:"timeout_seconds,omitempty"`
+	SubmitterSession string  `json:"submitter_session,omitempty"`
+	ProjectRoot      string  `json:"project_root,omitempty"`
 }
 
 type JobSnapshot struct {
@@ -95,7 +99,9 @@ type Event struct {
 	Jobs           []JobSnapshot              `json:"jobs,omitempty"`
 	Snapshot       *watchevents.SnapshotEvent `json:"snapshot,omitempty"`
 	Activity       *ActivityPayload           `json:"activity,omitempty"`
+	ScopedJobs     *ScopedJobsPayload         `json:"scoped_jobs,omitempty"`
 	Daemon         *DaemonInfo                `json:"daemon,omitempty"`
+	Health         *HealthSnapshot            `json:"health,omitempty"`
 	SubmittedJob   *SubmitJobResult           `json:"submitted_job,omitempty"`
 	Mutation       *MutationResult            `json:"mutation,omitempty"`
 	ErrorCode      string                     `json:"error_code,omitempty"`
@@ -140,20 +146,26 @@ type RunawayBreakerView struct {
 }
 
 type Server struct {
-	listener   net.Listener
-	socketPath string
-	closeOnce  sync.Once
-	info       DaemonInfo
-	shutdown   func()
-	mutate     MutationHandler
-	writer     *WriteExecutor
+	listener       net.Listener
+	socketPath     string
+	closeOnce      sync.Once
+	cancel         context.CancelFunc
+	scopedDatabase *sql.DB
+	info           DaemonInfo
+	health         func() HealthSnapshot
+	shutdown       func()
+	mutate         MutationHandler
+	writer         *WriteExecutor
 
 	budgetCentsPerHour int
 	runawayBreakers    runawayBreakerCache
 	activityInputs     activityInputsCache
+	scopedChanges      *changeBroadcaster
 }
 
 const runawayBreakerRefreshInterval = 5 * time.Second
+
+const activitySubscriptionPollInterval = time.Second
 
 // activityHeartbeatInterval bounds silence between activity snapshots on an
 // idle subscription; clients treat longer silence as staleness.
@@ -165,27 +177,100 @@ const activityHeartbeatInterval = 45 * time.Second
 // per interval, so a one-interval TTL collapses the per-subscriber duplicate
 // builds within a tick into a single build while adding at most one tick of
 // staleness.
-const activityInputsCacheTTL = time.Second
+const activityInputsCacheTTL = activitySubscriptionPollInterval
 
+// runawayBreakerCache shares a TTL-bounded snapshot and one in-flight refresh.
 type runawayBreakerCache struct {
 	mu          sync.Mutex
 	refreshedAt time.Time
 	infos       []campaign.RunawayBreakerInfo
+
+	attempt *runawayBreakerLoad
 }
 
-func (c *runawayBreakerCache) load(database *sql.DB, now time.Time) ([]campaign.RunawayBreakerInfo, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.refreshedAt.IsZero() && now.Before(c.refreshedAt.Add(runawayBreakerRefreshInterval)) {
-		return c.infos, nil
+// A refresh owns its context; followers can cancel without waiting for its SQL.
+type runawayBreakerLoad struct {
+	done     chan struct{} // closed when the load attempt finishes
+	ownerCtx context.Context
+	loadErr  error
+}
+
+func (l *runawayBreakerLoad) finished() bool {
+	select {
+	case <-l.done:
+		return true
+	default:
+		return false
 	}
-	infos, err := campaign.LookupActiveRunawayBreakers(database)
-	if err != nil {
-		return nil, err
+}
+
+// load preserves the last healthy snapshot on failure. Live followers replace
+// abandoned owners and recheck their own context and freshness window.
+func (c *runawayBreakerCache) load(ctx context.Context, database *sql.DB, now time.Time) ([]campaign.RunawayBreakerInfo, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		if !c.refreshedAt.IsZero() && now.Before(c.refreshedAt.Add(runawayBreakerRefreshInterval)) {
+			infos := c.infos
+			c.mu.Unlock()
+			return infos, nil
+		}
+		attempt := c.attempt
+		finished := attempt != nil && attempt.finished()
+		abandoned := attempt != nil && !finished && attempt.ownerCtx != nil && attempt.ownerCtx.Err() != nil
+		if attempt == nil || finished || abandoned {
+			// Become the owner when the prior attempt cannot provide a fresh read.
+			attempt = &runawayBreakerLoad{done: make(chan struct{}), ownerCtx: ctx}
+			c.attempt = attempt
+			c.mu.Unlock()
+
+			infos, err := campaign.LookupActiveRunawayBreakers(ctx, database)
+			c.mu.Lock()
+			if err == nil {
+				err = ctx.Err()
+			}
+			attempt.loadErr = err
+			if err == nil && c.attempt == attempt {
+				c.infos = infos
+				c.refreshedAt = now
+			}
+			c.mu.Unlock()
+			close(attempt.done)
+			if err != nil {
+				return nil, err
+			}
+			return infos, nil
+		}
+		// Wait without holding the mutex needed to complete the refresh.
+		c.mu.Unlock()
+		var ownerDone <-chan struct{}
+		if attempt.ownerCtx != nil {
+			ownerDone = attempt.ownerCtx.Done()
+		}
+		select {
+		case <-attempt.done:
+			c.mu.Lock()
+			loadErr := attempt.loadErr
+			ownerCanceled := attempt.ownerCtx != nil && attempt.ownerCtx.Err() != nil
+			c.mu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if loadErr == nil || ownerCanceled {
+				// The current snapshot may have expired for this follower or
+				// been replaced while it waited. Recheck before returning.
+				continue
+			}
+			return nil, loadErr
+		case <-ownerDone:
+			// Re-evaluate ownership after the prior owner's cancellation.
+			continue
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	c.refreshedAt = now
-	c.infos = infos
-	return c.infos, nil
 }
 
 // activityInputs holds the project-scoped reads behind an activity payload:
@@ -203,41 +288,130 @@ type activityInputs struct {
 }
 
 // activityInputsCache shares activityInputs across subscribers per project.
-// The mutex covers the whole load so a cache miss runs one build even when
-// several subscribers miss simultaneously.
+// Loads are single-flight per project: concurrent subscribers join the
+// in-flight load instead of rebuilding. Unlike a plain mutex-held load, the
+// in-flight wait happens outside the cache mutex and selects over the
+// waiting subscriber's context, so a subscriber that disconnects stops
+// waiting immediately, and a healthy subscriber is never serialized behind
+// a load it cannot observe. A load whose owning subscriber was canceled
+// records that fact; waiters with live contexts discard the abandoned
+// attempt and run their own rather than inheriting someone else's
+// cancellation as a build failure.
 type activityInputsCache struct {
 	mu      sync.Mutex
-	entries map[string]activityInputsEntry
+	entries map[string]*activityInputsEntry
 }
 
+// activityInputsEntry is one project's shared inputs plus the completion
+// signal for its single-flight load. done is closed exactly once, after
+// the attempt's outcome is recorded under the cache mutex.
 type activityInputsEntry struct {
 	refreshedAt time.Time
 	inputs      activityInputs
+
+	done     chan struct{} // closed when the load attempt finishes
+	ownerCtx context.Context
+	loadErr  error
 }
 
-func (c *activityInputsCache) load(database *sql.DB, project string, now time.Time) (activityInputs, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if entry, ok := c.entries[project]; ok && now.Before(entry.refreshedAt.Add(activityInputsCacheTTL)) {
-		return entry.inputs, nil
+func (e *activityInputsEntry) finished() bool {
+	select {
+	case <-e.done:
+		return true
+	default:
+		return false
 	}
-	inputs, err := loadActivityInputs(database, project)
+}
+
+func (c *activityInputsCache) load(ctx context.Context, database *sql.DB, project string, now time.Time) (activityInputs, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return activityInputs{}, err
+		}
+		c.mu.Lock()
+		entry := c.entries[project]
+		finished := entry != nil && entry.finished()
+		abandoned := entry != nil && !finished && entry.ownerCtx != nil && entry.ownerCtx.Err() != nil
+		if entry == nil || finished || abandoned {
+			if finished && entry.loadErr == nil && now.Before(entry.refreshedAt.Add(activityInputsCacheTTL)) {
+				inputs := entry.inputs
+				c.mu.Unlock()
+				return inputs, nil
+			}
+			// No usable entry: missing, past the TTL, or a completed
+			// attempt this subscriber cannot reuse (expired inputs, a
+			// failed attempt, or one abandoned by its owner's
+			// cancellation). Become the load's owner under this
+			// subscriber's context.
+			entry = &activityInputsEntry{done: make(chan struct{}), ownerCtx: ctx}
+			if c.entries == nil {
+				c.entries = map[string]*activityInputsEntry{}
+			}
+			c.entries[project] = entry
+			c.mu.Unlock()
+
+			inputs, err := loadActivityInputs(ctx, database, project)
+			if err == nil {
+				err = ctx.Err()
+			}
+			if err != nil {
+				inputs = activityInputs{}
+			}
+			c.mu.Lock()
+			entry.inputs = inputs
+			entry.loadErr = err
+			entry.refreshedAt = now
+			c.mu.Unlock()
+			close(entry.done)
+			if err != nil {
+				return activityInputs{}, err
+			}
+			return inputs, nil
+		}
+		// A load is in flight. Wait for its outcome or this subscriber's
+		// own cancellation without holding the mutex, so the in-flight
+		// read can still finish and later loads can start.
+		c.mu.Unlock()
+		var ownerDone <-chan struct{}
+		if entry.ownerCtx != nil {
+			ownerDone = entry.ownerCtx.Done()
+		}
+		select {
+		case <-entry.done:
+			c.mu.Lock()
+			if entry.loadErr == nil && now.Before(entry.refreshedAt.Add(activityInputsCacheTTL)) {
+				inputs := entry.inputs
+				c.mu.Unlock()
+				return inputs, nil
+			}
+			ownerCanceled := entry.loadErr != nil && entry.ownerCtx != nil && entry.ownerCtx.Err() != nil
+			if ownerCanceled && ctx.Err() == nil {
+				// Retry against the current entry, which another live
+				// subscriber may already have replaced.
+				c.mu.Unlock()
+				continue
+			}
+			err := entry.loadErr
+			inputs := entry.inputs
+			c.mu.Unlock()
+			if err != nil {
+				return activityInputs{}, err
+			}
+			return inputs, nil
+		case <-ownerDone:
+			continue
+		case <-ctx.Done():
+			return activityInputs{}, ctx.Err()
+		}
+	}
+}
+
+func loadActivityInputs(ctx context.Context, database *sql.DB, project string) (activityInputs, error) {
+	snap, err := narrate.BuildSnapshot(ctx, database, narrate.SnapshotOptions{Project: project})
 	if err != nil {
 		return activityInputs{}, err
 	}
-	if c.entries == nil {
-		c.entries = map[string]activityInputsEntry{}
-	}
-	c.entries[project] = activityInputsEntry{refreshedAt: now, inputs: inputs}
-	return inputs, nil
-}
-
-func loadActivityInputs(database *sql.DB, project string) (activityInputs, error) {
-	snap, err := narrate.BuildSnapshot(database, narrate.SnapshotOptions{Project: project})
-	if err != nil {
-		return activityInputs{}, err
-	}
-	inbox, err := narrate.LoadUnprocessedCountsAndViews(database, project, "")
+	inbox, err := narrate.LoadUnprocessedCountsAndViews(ctx, database, project, "")
 	if err != nil {
 		return activityInputs{}, fmt.Errorf("load unprocessed inbox: %w", err)
 	}
@@ -254,6 +428,7 @@ type DaemonInfo struct {
 
 type ServerOptions struct {
 	Info     DaemonInfo
+	Health   func() HealthSnapshot
 	Shutdown func()
 	Mutate   MutationHandler
 	Writer   *WriteExecutor
@@ -274,31 +449,50 @@ func StartServerWithOptions(ctx context.Context, database *sql.DB, socketPath st
 	if err := prepareSocketPath(socketPath); err != nil {
 		return nil, err
 	}
+	serverCtx, cancel := context.WithCancel(ctx)
+	scopedDatabase, err := openScopedJobsReader(serverCtx, database)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
+		cancel()
+		if scopedDatabase != nil {
+			scopedDatabase.Close()
+		}
 		return nil, fmt.Errorf("listen on daemon watch socket: %w", err)
 	}
 	if err := os.Chmod(socketPath, 0o600); err != nil {
 		listener.Close()
+		cancel()
+		if scopedDatabase != nil {
+			scopedDatabase.Close()
+		}
 		_ = os.Remove(socketPath)
 		return nil, fmt.Errorf("chmod daemon watch socket: %w", err)
 	}
 	s := &Server{
-		listener:   listener,
-		socketPath: socketPath,
-		info:       opts.Info,
-		shutdown:   opts.Shutdown,
-		mutate:     opts.Mutate,
-		writer:     opts.Writer,
+		listener:       listener,
+		socketPath:     socketPath,
+		cancel:         cancel,
+		scopedDatabase: scopedDatabase,
+		info:           opts.Info,
+		health:         opts.Health,
+		shutdown:       opts.Shutdown,
+		mutate:         opts.Mutate,
+		writer:         opts.Writer,
 
 		budgetCentsPerHour: opts.BudgetCentsPerHour,
+		scopedChanges:      newChangeBroadcaster(),
 	}
+	s.scopedChanges.startDatabaseChangeFeed(serverCtx)
 	if s.writer == nil {
-		s.writer = NewWriteExecutor(ctx, database)
+		s.writer = NewWriteExecutor(serverCtx, database)
 	}
-	go s.acceptLoop(ctx, database)
+	go s.acceptLoop(serverCtx, database)
 	go func() {
-		<-ctx.Done()
+		<-serverCtx.Done()
 		_ = s.Close()
 	}()
 	return s, nil
@@ -307,8 +501,14 @@ func StartServerWithOptions(ctx context.Context, database *sql.DB, socketPath st
 func (s *Server) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
+		s.cancel()
 		err = s.listener.Close()
 		_ = os.Remove(s.socketPath)
+		if s.scopedDatabase != nil {
+			if closeErr := s.scopedDatabase.Close(); err == nil {
+				err = closeErr
+			}
+		}
 	})
 	return err
 }
@@ -354,6 +554,17 @@ func (s *Server) handleConn(ctx context.Context, database *sql.DB, conn net.Conn
 	case RequestDaemonInfo:
 		info := s.info
 		_ = encoder.Encode(Event{Type: EventDaemonInfo, Daemon: &info})
+	case RequestHealth:
+		if s.health == nil {
+			_ = encoder.Encode(Event{Type: EventError, Error: "daemon health observations unavailable"})
+			return
+		}
+		snapshot := s.health()
+		if err := snapshot.Validate(); err != nil {
+			_ = encoder.Encode(Event{Type: EventError, Error: fmt.Sprintf("invalid daemon health observation: %s", err)})
+			return
+		}
+		_ = encoder.Encode(Event{Type: EventHealth, APIVersion: HealthVersion, Health: &snapshot})
 	case RequestShutdown:
 		_ = encoder.Encode(Event{Type: EventDone})
 		if s.shutdown != nil {
@@ -364,7 +575,11 @@ func (s *Server) handleConn(ctx context.Context, database *sql.DB, conn net.Conn
 	case RequestMutate:
 		s.mutateRequest(reqCtx, database, encoder, req)
 	case RequestSubscribe:
-		subscribe(reqCtx, database, encoder, req, s.budgetCentsPerHour, &s.runawayBreakers, &s.activityInputs)
+		readDatabase := database
+		if req.Subscribe != nil && req.Subscribe.Resource == ResourceScopedJobs {
+			readDatabase = s.scopedDatabase
+		}
+		subscribe(reqCtx, readDatabase, encoder, req, s.budgetCentsPerHour, &s.runawayBreakers, &s.activityInputs, s.scopedChanges)
 	case RequestWatchJobs:
 		watchJobs(reqCtx, database, encoder, req)
 	default:
@@ -373,12 +588,15 @@ func (s *Server) handleConn(ctx context.Context, database *sql.DB, conn net.Conn
 }
 
 func cancelOnConnClose(conn net.Conn, cancel context.CancelFunc) {
-	var b [1]byte
-	if _, err := conn.Read(b[:]); err != nil {
-		cancel()
-		return
+	// A JSON decoder can leave trailing whitespace in the connection.
+	// Receiving bytes is not a disconnect; keep watching until EOF/error.
+	var b [256]byte
+	for {
+		if _, err := conn.Read(b[:]); err != nil {
+			cancel()
+			return
+		}
 	}
-	cancel()
 }
 
 func (s *Server) mutateRequest(ctx context.Context, database *sql.DB, encoder *json.Encoder, req Request) {
@@ -427,7 +645,7 @@ func (s *Server) submitJob(ctx context.Context, database *sql.DB, encoder *json.
 	})
 }
 
-func subscribe(parent context.Context, database *sql.DB, encoder *json.Encoder, req Request, budgetCentsPerHour int, runawayBreakers *runawayBreakerCache, activityInputs *activityInputsCache) {
+func subscribe(parent context.Context, database *sql.DB, encoder *json.Encoder, req Request, budgetCentsPerHour int, runawayBreakers *runawayBreakerCache, activityInputs *activityInputsCache, scopedChanges *changeBroadcaster) {
 	sub := req.Subscribe
 	if sub == nil {
 		sub = &SubscriptionRequest{
@@ -443,7 +661,7 @@ func subscribe(parent context.Context, database *sql.DB, encoder *json.Encoder, 
 		_ = encoder.Encode(Event{Type: EventError, Error: "subscribe requires resource"})
 		return
 	}
-	if sub.Resource != ResourceJobStatus && sub.Resource != ResourceProjectWatch && sub.Resource != ResourceActivity {
+	if sub.Resource != ResourceJobStatus && sub.Resource != ResourceProjectWatch && sub.Resource != ResourceActivity && sub.Resource != ResourceScopedJobs {
 		_ = encoder.Encode(Event{Type: EventError, Resource: sub.Resource, Error: fmt.Sprintf("unsupported subscription resource %q", sub.Resource)})
 		return
 	}
@@ -472,6 +690,8 @@ func subscribe(parent context.Context, database *sql.DB, encoder *json.Encoder, 
 		subscribeProjectWatch(parent, database, encoder, id, *sub)
 	case ResourceActivity:
 		subscribeActivity(parent, database, encoder, id, *sub, budgetCentsPerHour, runawayBreakers, activityInputs)
+	case ResourceScopedJobs:
+		subscribeScopedJobs(parent, database, encoder, id, *sub, scopedChanges, activityHeartbeatInterval)
 	}
 }
 
@@ -621,8 +841,8 @@ func projectWatchJobs(database *sql.DB, project string, recentWindow time.Durati
 
 func runActivitySubscriptionLoop(parent context.Context, database *sql.DB, encoder *json.Encoder, id string, sub SubscriptionRequest, budgetCentsPerHour int, runawayBreakers *runawayBreakerCache, inputs *activityInputsCache, heartbeat time.Duration) {
 	includeStatus := sub.IncludeStatus || !sub.IncludeDelta
-	build := func(prev *narrate.Snapshot) (*ActivityPayload, bool, error) {
-		return buildCachedActivityPayload(database, sub, prev, includeStatus, budgetCentsPerHour, runawayBreakers, inputs)
+	build := func(ctx context.Context, prev *narrate.Snapshot) (*ActivityPayload, bool, error) {
+		return buildCachedActivityPayload(ctx, database, sub, prev, includeStatus, budgetCentsPerHour, runawayBreakers, inputs)
 	}
 	runActivityLoop(parent, encoder, id, sub, heartbeat, build)
 }
@@ -637,7 +857,7 @@ type activityBuildResult struct {
 // subscriber's most recent snapshot (nil before the first build). The delta
 // is per-subscriber state, so each subscription builds its own payload even
 // when the underlying project-scoped reads are shared.
-type activityBuildFunc func(prev *narrate.Snapshot) (*ActivityPayload, bool, error)
+type activityBuildFunc func(ctx context.Context, prev *narrate.Snapshot) (*ActivityPayload, bool, error)
 
 // runActivityLoop emits activity snapshots on change and heartbeats on idle.
 // Builds run in a worker goroutine, at most one at a time, so a build slower
@@ -655,7 +875,7 @@ func runActivityLoop(parent context.Context, encoder *json.Encoder, id string, s
 	}
 	defer cancel()
 
-	poll := time.Second
+	poll := activitySubscriptionPollInterval
 	if sub.PollSeconds > 0 {
 		poll = time.Duration(sub.PollSeconds) * time.Second
 	}
@@ -674,7 +894,7 @@ func runActivityLoop(parent context.Context, encoder *json.Encoder, id string, s
 	startBuild := func(prev *narrate.Snapshot) {
 		buildInFlight = true
 		go func() {
-			payload, active, err := build(prev)
+			payload, active, err := build(ctx, prev)
 			results <- activityBuildResult{payload: payload, active: active, err: err}
 		}()
 	}
@@ -821,42 +1041,42 @@ func writeActivityEventSizeError(encoder *json.Encoder, id string, sub Subscript
 	})
 }
 
-func buildCachedActivityPayload(database *sql.DB, sub SubscriptionRequest, prev *narrate.Snapshot, includeStatus bool, budgetCentsPerHour int, breakerCache *runawayBreakerCache, inputsCache *activityInputsCache) (*ActivityPayload, bool, error) {
+func buildCachedActivityPayload(ctx context.Context, database *sql.DB, sub SubscriptionRequest, prev *narrate.Snapshot, includeStatus bool, budgetCentsPerHour int, breakerCache *runawayBreakerCache, inputsCache *activityInputsCache) (*ActivityPayload, bool, error) {
 	var breakers []campaign.RunawayBreakerInfo
 	var err error
 	if breakerCache != nil {
-		breakers, err = breakerCache.load(database, time.Now())
+		breakers, err = breakerCache.load(ctx, database, time.Now())
 	} else {
-		breakers, err = campaign.LookupActiveRunawayBreakers(database)
+		breakers, err = campaign.LookupActiveRunawayBreakers(ctx, database)
 	}
 	if err != nil {
 		return nil, false, fmt.Errorf("load active runaway breakers: %w", err)
 	}
 	var inputs activityInputs
 	if inputsCache != nil {
-		inputs, err = inputsCache.load(database, sub.Project, time.Now())
+		inputs, err = inputsCache.load(ctx, database, sub.Project, time.Now())
 	} else {
-		inputs, err = loadActivityInputs(database, sub.Project)
+		inputs, err = loadActivityInputs(ctx, database, sub.Project)
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	return buildActivityPayloadWithBreakers(database, sub, prev, includeStatus, budgetCentsPerHour, breakers, inputs)
+	return buildActivityPayloadWithBreakers(ctx, database, sub, prev, includeStatus, budgetCentsPerHour, breakers, inputs)
 }
 
-func buildActivityPayload(database *sql.DB, sub SubscriptionRequest, prev *narrate.Snapshot, includeStatus bool, budgetCentsPerHour int) (*ActivityPayload, bool, error) {
-	breakers, err := campaign.LookupActiveRunawayBreakers(database)
+func buildActivityPayload(ctx context.Context, database *sql.DB, sub SubscriptionRequest, prev *narrate.Snapshot, includeStatus bool, budgetCentsPerHour int) (*ActivityPayload, bool, error) {
+	breakers, err := campaign.LookupActiveRunawayBreakers(ctx, database)
 	if err != nil {
 		return nil, false, fmt.Errorf("load active runaway breakers: %w", err)
 	}
-	inputs, err := loadActivityInputs(database, sub.Project)
+	inputs, err := loadActivityInputs(ctx, database, sub.Project)
 	if err != nil {
 		return nil, false, err
 	}
-	return buildActivityPayloadWithBreakers(database, sub, prev, includeStatus, budgetCentsPerHour, breakers, inputs)
+	return buildActivityPayloadWithBreakers(ctx, database, sub, prev, includeStatus, budgetCentsPerHour, breakers, inputs)
 }
 
-func buildActivityPayloadWithBreakers(database *sql.DB, sub SubscriptionRequest, prev *narrate.Snapshot, includeStatus bool, budgetCentsPerHour int, breakers []campaign.RunawayBreakerInfo, inputs activityInputs) (*ActivityPayload, bool, error) {
+func buildActivityPayloadWithBreakers(ctx context.Context, database *sql.DB, sub SubscriptionRequest, prev *narrate.Snapshot, includeStatus bool, budgetCentsPerHour int, breakers []campaign.RunawayBreakerInfo, inputs activityInputs) (*ActivityPayload, bool, error) {
 	snap := inputs.snapshot
 	payload := &ActivityPayload{Snapshot: snap}
 	includeFormatted := sub.IncludeFormatted == nil || *sub.IncludeFormatted
@@ -866,10 +1086,10 @@ func buildActivityPayloadWithBreakers(database *sql.DB, sub SubscriptionRequest,
 	payload.RunawayBreakers = runawayBreakerViews(breakers, sub.Project)
 	if sub.IncludeDelta {
 		delta := narrate.DiffSnapshots(prev, snap)
-		if err := delta.ResolveRemovedJobs(database); err != nil {
+		if err := delta.ResolveRemovedJobs(ctx, database); err != nil {
 			return nil, false, fmt.Errorf("resolve removed jobs: %w", err)
 		}
-		if err := delta.AddRecentTerminalJobs(database, prev, sub.Project); err != nil {
+		if err := delta.AddRecentTerminalJobs(ctx, database, prev, sub.Project); err != nil {
 			return nil, false, fmt.Errorf("resolve recent terminal jobs: %w", err)
 		}
 		if err := delta.ResolveRemovedInstances(database); err != nil {
@@ -949,6 +1169,7 @@ type activitySnapshotKey struct {
 	Jobs      map[int64]narrate.JobView      `json:"jobs,omitempty"`
 	Instances map[int64]narrate.InstanceView `json:"instances,omitempty"`
 	Autopilot narrate.AutopilotView          `json:"autopilot"`
+	Hosts     map[string]narrate.HostView    `json:"hosts,omitempty"`
 }
 
 type activityStatusLineKey struct {
@@ -989,6 +1210,7 @@ func stableSnapshotKey(snapshot *narrate.Snapshot) activitySnapshotKey {
 		Jobs:      jobs,
 		Instances: snapshot.Instances,
 		Autopilot: autopilot,
+		Hosts:     snapshot.Hosts,
 	}
 }
 

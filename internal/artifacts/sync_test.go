@@ -2,6 +2,8 @@ package artifacts
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -50,5 +52,48 @@ func TestFetchManifest_ParsesPresentManifest(t *testing.T) {
 	}
 	if len(manifest.Artifacts) != 1 || manifest.Artifacts[0].Path != "output/model.pt" {
 		t.Fatalf("FetchManifest() = %+v, want one artifact output/model.pt", manifest)
+	}
+}
+
+func TestCopyLocalFileSamePathPreservesContent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "artifact.bin")
+	want := []byte("same-path artifact bytes")
+	if err := os.WriteFile(path, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CopyLocalArtifactBody(path, path); err != nil {
+		t.Fatalf("copy artifact body: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("content after same-path copy = %q, want %q", got, want)
+	}
+}
+
+func TestCopyLocalFileHardLinkPreservesContent(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source.bin")
+	dst := filepath.Join(dir, "cache-link.bin")
+	want := []byte("hard-linked artifact bytes")
+	if err := os.WriteFile(src, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(src, dst); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	if err := CopyLocalArtifactBody(src, dst); err != nil {
+		t.Fatalf("copy artifact body: %v", err)
+	}
+	for _, path := range []string{src, dst} {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("content at %s = %q, want %q", path, got, want)
+		}
 	}
 }

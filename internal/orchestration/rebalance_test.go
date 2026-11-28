@@ -175,6 +175,9 @@ func TestRebalanceQueuedJobsAcrossInstances_TieBreaksByRemainingRental(t *testin
 	}
 
 	queuedJob := createQueuedLaunchJob(t, database, srcID, "A100", t.TempDir())
+	if err := db.SetJobMetadata(database, queuedJob, &db.JobMetadata{WallTimeSeconds: 60}); err != nil {
+		t.Fatalf("declare a runtime horizon fitting both rentals: %v", err)
+	}
 	_ = createQueuedLaunchJob(t, database, srcID, "A100", t.TempDir())
 	_ = createQueuedLaunchJob(t, database, srcID, "A100", t.TempDir())
 	_ = createQueuedLaunchJob(t, database, dstShort, "A100", t.TempDir())
@@ -337,7 +340,7 @@ func createRebalanceLaunch(t *testing.T, database *sql.DB, gpuClass string, gpuM
 	if dockerImage == "" {
 		dockerImage = "nvidia/cuda:12.4.1-runtime-ubuntu22.04"
 	}
-	id, err := db.CreateLaunch(database, &db.Launch{
+	id, err := createAutoPilotReusableLaunch(t, database, &db.Launch{
 		Status:           db.LaunchStatusRunning,
 		Provider:         "vastai",
 		GPUClass:         gpuClass,

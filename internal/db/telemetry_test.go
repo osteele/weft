@@ -1,6 +1,10 @@
 package db
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/osteele/weft/internal/hosttelemetry"
+)
 
 func TestInsertAndSummarizeTelemetry(t *testing.T) {
 	database := SetupTestDB(t)
@@ -190,4 +194,167 @@ func TestGetTelemetryByRunAttachesGPUsToEverySample(t *testing.T) {
 
 func telemetryUint32Ptr(value uint32) *uint32 {
 	return &value
+}
+func TestGPUThrottleReasonMaskPreservesMeasuredZeroAndBits(t *testing.T) {
+	database := SetupTestDB(t)
+	jobID, err := RecordQueued(database, "host-alpha", "/tmp", "work", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateQueuedToRunning(database, jobID); err != nil {
+		t.Fatal(err)
+	}
+	zero, highBit, maxUint := uint64(0), uint64(1)<<63, ^uint64(0)
+	anchor := int64(1720000000000000000)
+	samples := []TelemetrySample{
+		{Ts: 1, GPUs: []TelemetryGPUSample{{GPUIndex: "0", GPUThrottleReasonsActive: &zero}}},
+		{Ts: 2, GPUs: []TelemetryGPUSample{{GPUIndex: "0", GPUThrottleReasonsActive: &highBit,
+			GPUECCCorrected: &maxUint, GPUECCUncorrected: &zero, GPUPCIeReplayCounter: &maxUint,
+			GPUXidErrorsObserved: &zero, GPULastXid: &maxUint, GPUXidObservedSinceNano: &anchor,
+			GPUObservations: []hosttelemetry.Observation{{Source: "nvml", Scope: "device", Status: "unsupported", Error: "not supported"}}}}},
+	}
+	if err := InsertTelemetrySamples(database, jobID, samples); err != nil {
+		t.Fatal(err)
+	}
+	job, err := GetJobByID(database, jobID)
+	if err != nil || job.LatestRunID == nil {
+		t.Fatalf("job attempt: %+v, %v", job, err)
+	}
+	got, err := GetTelemetryByRun(database, *job.LatestRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].GPUs[0].GPUThrottleReasonsActive == nil || *got[0].GPUs[0].GPUThrottleReasonsActive != 0 {
+		t.Fatalf("measured zero mask was lost: %+v", got)
+	}
+	if got[1].GPUs[0].GPUThrottleReasonsActive == nil || *got[1].GPUs[0].GPUThrottleReasonsActive != highBit {
+		t.Fatalf("high mask bits were lost: %+v", got[1].GPUs[0])
+	}
+	gotGPU := got[1].GPUs[0]
+	if gotGPU.GPUECCCorrected == nil || *gotGPU.GPUECCCorrected != maxUint ||
+		gotGPU.GPUECCUncorrected == nil || *gotGPU.GPUECCUncorrected != 0 ||
+		gotGPU.GPUPCIeReplayCounter == nil || *gotGPU.GPUPCIeReplayCounter != maxUint ||
+		gotGPU.GPUXidErrorsObserved == nil || *gotGPU.GPUXidErrorsObserved != 0 ||
+		gotGPU.GPULastXid == nil || *gotGPU.GPULastXid != maxUint ||
+		gotGPU.GPUXidObservedSinceNano == nil || *gotGPU.GPUXidObservedSinceNano != anchor ||
+		len(gotGPU.GPUObservations) != 1 || gotGPU.GPUObservations[0].Status != "unsupported" {
+		t.Fatalf("GPU hardware observation fields did not round trip: %+v", gotGPU)
+	}
+}
+func TestHostTelemetryAttemptScopedNanosecondIdempotencyAndOwnership(t *testing.T) {
+	database := SetupTestDB(t)
+	jobID, err := RecordQueued(database, "host-alpha", "/tmp", "work", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateQueuedToRunning(database, jobID); err != nil {
+		t.Fatal(err)
+	}
+	first, err := GetLatestAttemptID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample := hostDBSample(1_000_000_001, 1, 0)
+	if err := InsertHostTelemetrySamples(database, jobID, first, []hosttelemetry.Sample{sample}); err != nil {
+		t.Fatal(err)
+	}
+	changedDuplicate := hostDBSample(1_000_000_001, 9, 0)
+	if err := InsertHostTelemetrySamples(database, jobID, first, []hosttelemetry.Sample{changedDuplicate}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := CreateAttempt(database, jobID, "host-alpha", nil, StatusRunning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongAttempt := hostDBSample(2_000_000_001, 3, 0)
+	wrongAttempt.AttemptID = first
+	if err := InsertHostTelemetrySamples(database, jobID, second, []hosttelemetry.Sample{wrongAttempt}); err == nil {
+		t.Fatal("accepted a prior attempt's raw stream under the retry")
+	}
+	if err := InsertHostTelemetrySamples(database, jobID, second, []hosttelemetry.Sample{hostDBSample(1_000_000_001, 2, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	gotFirst, err := GetHostTelemetryByRun(database, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSecond, err := GetHostTelemetryByRun(database, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotFirst) != 1 || gotFirst[0].Host.Load1 == nil || *gotFirst[0].Host.Load1 != 1 {
+		t.Fatalf("duplicate timestamp replaced first attempt sample: %+v", gotFirst)
+	}
+	if len(gotSecond) != 1 || gotSecond[0].Host.Load1 == nil || *gotSecond[0].Host.Load1 != 2 {
+		t.Fatalf("retry shared samples with prior attempt: %+v", gotSecond)
+	}
+	if err := InsertHostTelemetrySamples(database, jobID+1, first, []hosttelemetry.Sample{sample}); err == nil {
+		t.Fatal("accepted a sample under the wrong job owner")
+	}
+}
+func TestHostTelemetryTerminalRowsRemainArchiveCandidatesUntilFinalized(t *testing.T) {
+	database := SetupTestDB(t)
+	jobID, err := RecordQueued(database, "host-alpha", "/tmp", "work", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateQueuedToRunning(database, jobID); err != nil {
+		t.Fatal(err)
+	}
+	runID, err := GetLatestAttemptID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample := hostDBSample(2_000_000_000, 0, 0)
+	if err := InsertHostTelemetrySamples(database, jobID, runID, []hosttelemetry.Sample{sample}); err != nil {
+		t.Fatal(err)
+	}
+	if err := CloseAttempt(database, jobID, StatusCompleted, nil, 3); err != nil {
+		t.Fatal(err)
+	}
+	candidates, err := ListTelemetryArchiveCandidates(database, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].HostSamples != 1 {
+		t.Fatalf("terminal host-only candidate = %+v", candidates)
+	}
+	present, err := AttemptHasRawTelemetryRows(database, runID)
+	if err != nil || !present {
+		t.Fatalf("host raw row presence = %v, %v", present, err)
+	}
+}
+
+func hostDBSample(nano int64, load float64, pressure uint64) hosttelemetry.Sample {
+	return hosttelemetry.Sample{
+		Version: hosttelemetry.Version, Ts: nano / 1_000_000_000, TsUnixNano: nano,
+		ElapsedS: float64(nano) / 1e9, ElapsedClock: "monotonic", CollectionDurationS: 0.01,
+		Host:         hosttelemetry.HostObservation{Load1: &load, CPUPSI: &hosttelemetry.Pressure{SomeTotalUS: &pressure}},
+		Observations: []hosttelemetry.Observation{{Source: "procfs", Scope: "host", Status: "observed"}},
+	}
+}
+
+func TestInsertTelemetryFailureRollsBackSamples(t *testing.T) {
+	database := SetupTestDB(t)
+	jobID, err := RecordQueued(database, "host-alpha", "/tmp", "work", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateQueuedToRunning(database, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec("DROP TABLE job_telemetry_gpus"); err != nil {
+		t.Fatal(err)
+	}
+	err = InsertTelemetrySamples(database, jobID, []TelemetrySample{{Ts: 1, GPUs: []TelemetryGPUSample{{GPUIndex: "0"}}}})
+	if err == nil {
+		t.Fatal("GPU storage failure was not returned")
+	}
+	var samples int
+	if err := database.QueryRow("SELECT COUNT(*) FROM job_telemetry_samples WHERE job_id = ?", jobID).Scan(&samples); err != nil {
+		t.Fatal(err)
+	}
+	if samples != 0 {
+		t.Fatalf("GPU storage failure left %d partially committed samples", samples)
+	}
 }

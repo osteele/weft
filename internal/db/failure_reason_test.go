@@ -19,6 +19,7 @@ func TestSanitizeFailureReasonClosedVocabulary(t *testing.T) {
 		FailureReasonSetupTimeout,
 		FailureReasonRunTimeout,
 		FailureReasonWallTimeout,
+		FailureReasonRentalLifetimeTimeout,
 		FailureReasonCUDADriverTooOld,
 		FailureReasonError,
 		FailureReasonPrewarmFailed,
@@ -26,16 +27,21 @@ func TestSanitizeFailureReasonClosedVocabulary(t *testing.T) {
 		FailureReasonR2ResultsNotSynced,
 		FailureReasonSourceRestoreFailed,
 		FailureReasonGPUCountPreflightFailed,
+		FailureReasonGPUPreflightFailed,
 		FailureReasonPinnedSourceUnavailable,
 		FailureReasonPinnedSourceFetchFailed,
 		FailureReasonR2IsolatedSourceUnavailable,
 		FailureReasonR2IsolatedSourceFetchFailed,
 		FailureReasonSourceProvenanceMismatch,
 		FailureReasonCloudAfterFailed,
+		FailureReasonWorkerHarnessFailed,
+		FailureReasonWorkerResultFailed,
 		FailureReasonInfraPrewarmDownloadFailed,
 		FailureReasonInfraCloudArtifactStageFailed,
 		FailureReasonInfraCUDAHardwareFault,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonInfraGPUOccupied,
+		FailureReasonBenchmarkNotIdle,
 		FailureReasonTorchPreflightEnvironmentFailed,
 		FailureReasonTorchPreflightImportFailed,
 	}
@@ -88,6 +94,8 @@ func TestIsRentalTargetIncompatibleFailureReason(t *testing.T) {
 		FailureReasonGPUCountPreflightFailed,
 		FailureReasonInfraCUDAHardwareFault,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonTorchPreflightPlacementDefect,
+		FailureReasonInfraGPUOccupied,
 	} {
 		if !IsRentalTargetIncompatibleFailureReason(reason) {
 			t.Errorf("IsRentalTargetIncompatibleFailureReason(%q) = false", reason)
@@ -95,6 +103,8 @@ func TestIsRentalTargetIncompatibleFailureReason(t *testing.T) {
 	}
 	for _, reason := range []string{
 		FailureReasonGPUOOM,
+		FailureReasonBenchmarkNotIdle,
+		FailureReasonGPUPreflightFailed,
 		FailureReasonDiskFull,
 		FailureReasonSetupTimeout,
 		FailureReasonInfraPrewarmDownloadFailed,

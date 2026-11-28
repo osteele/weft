@@ -3,15 +3,13 @@ package sync
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -108,28 +106,32 @@ const (
 
 // UploadSourceToR2 creates a content-addressed tarball of localDir and uploads
 // it to R2 if it doesn't already exist. Returns the R2 key.
-func UploadSourceToR2(ctx context.Context, r2Client *r2.Client, localDir string) (string, error) {
-	return UploadSourceToR2ForInputs(ctx, r2Client, localDir, nil)
+//
+// The live source read is owned through the publication-use fence: capture
+// holds bound to jobIDs (empty for unbound work) are acquired before any byte
+// is hashed and released once hashing has produced the private archives.
+func UploadSourceToR2(ctx context.Context, database *sql.DB, jobIDs []int64, r2Client *r2.Client, localDir string) (string, error) {
+	return UploadSourceToR2ForInputs(ctx, database, jobIDs, r2Client, localDir, nil)
 }
 
 // UploadSourceToR2ForInputs creates a content-addressed tarball for localDir,
 // ensuring declared local: inputs are included even if the source snapshot would
 // normally exclude them.
-func UploadSourceToR2ForInputs(ctx context.Context, r2Client *r2.Client, localDir string, inputs []string) (string, error) {
-	return UploadSourceToR2WithProgressForInputs(ctx, r2Client, localDir, inputs, nil)
+func UploadSourceToR2ForInputs(ctx context.Context, database *sql.DB, jobIDs []int64, r2Client *r2.Client, localDir string, inputs []string) (string, error) {
+	return UploadSourceToR2WithProgressForInputs(ctx, database, jobIDs, r2Client, localDir, inputs, nil)
 }
 
 // UploadSourceToR2WithProgress creates a content-addressed tarball of localDir,
 // uploads it to R2 if needed, and reports coarse phase changes via onProgress.
-func UploadSourceToR2WithProgress(ctx context.Context, r2Client *r2.Client, localDir string, onProgress UploadSourceProgressFunc) (string, error) {
-	return UploadSourceToR2WithProgressForInputs(ctx, r2Client, localDir, nil, onProgress)
+func UploadSourceToR2WithProgress(ctx context.Context, database *sql.DB, jobIDs []int64, r2Client *r2.Client, localDir string, onProgress UploadSourceProgressFunc) (string, error) {
+	return UploadSourceToR2WithProgressForInputs(ctx, database, jobIDs, r2Client, localDir, nil, onProgress)
 }
 
 // UploadSourceToR2WithProgressForInputs creates a content-addressed tarball of
 // localDir, overlays declared local: inputs when needed, uploads it to R2 if
 // needed, and reports coarse phase changes via onProgress.
-func UploadSourceToR2WithProgressForInputs(ctx context.Context, r2Client *r2.Client, localDir string, inputs []string, onProgress UploadSourceProgressFunc) (string, error) {
-	result, err := uploadSourceRootsToR2(ctx, r2Client, localDir, inputs, nil, onProgress, false)
+func UploadSourceToR2WithProgressForInputs(ctx context.Context, database *sql.DB, jobIDs []int64, r2Client *r2.Client, localDir string, inputs []string, onProgress UploadSourceProgressFunc) (string, error) {
+	result, err := uploadSourceRootsToR2(ctx, database, jobIDs, r2Client, localDir, inputs, nil, onProgress, false)
 	if err != nil {
 		return "", err
 	}
@@ -141,31 +143,31 @@ func UploadSourceToR2WithProgressForInputs(ctx context.Context, r2Client *r2.Cli
 
 // UploadCloudSourceRootsToR2ForInputs uploads cloud source roots, diverting
 // large files into content-addressed blob objects.
-func UploadCloudSourceRootsToR2ForInputs(ctx context.Context, r2Client *r2.Client, localDir string, inputs []string) (SourceUploadResult, error) {
-	return UploadCloudSourceRootsToR2WithProgressForInputsAndCommands(ctx, r2Client, localDir, inputs, nil, nil)
+func UploadCloudSourceRootsToR2ForInputs(ctx context.Context, database *sql.DB, jobIDs []int64, r2Client *r2.Client, localDir string, inputs []string) (SourceUploadResult, error) {
+	return UploadCloudSourceRootsToR2WithProgressForInputsAndCommands(ctx, database, jobIDs, r2Client, localDir, inputs, nil, nil)
 }
 
 // UploadCloudSourceRootsToR2WithProgressForInputsAndCommands uploads the
 // cloud snapshot for a submitted command, including command-derived sibling
 // roots and diverted large-file blobs.
-func UploadCloudSourceRootsToR2WithProgressForInputsAndCommands(ctx context.Context, r2Client *r2.Client, localDir string, inputs []string, commands []string, onProgress UploadSourceProgressFunc) (SourceUploadResult, error) {
-	return uploadSourceRootsToR2(ctx, r2Client, localDir, inputs, commands, onProgress, true)
+func UploadCloudSourceRootsToR2WithProgressForInputsAndCommands(ctx context.Context, database *sql.DB, jobIDs []int64, r2Client *r2.Client, localDir string, inputs []string, commands []string, onProgress UploadSourceProgressFunc) (SourceUploadResult, error) {
+	return uploadSourceRootsToR2(ctx, database, jobIDs, r2Client, localDir, inputs, commands, onProgress, true)
 }
 
 // UploadSourceRootsToR2WithProgressForInputs uploads each content-addressed
 // source root tarball and returns the ordered manifest for the whole source
 // state.
-func UploadSourceRootsToR2WithProgressForInputs(ctx context.Context, r2Client *r2.Client, localDir string, inputs []string, onProgress UploadSourceProgressFunc) (SourceUploadResult, error) {
-	return UploadSourceRootsToR2WithProgressForInputsAndCommands(ctx, r2Client, localDir, inputs, nil, onProgress)
+func UploadSourceRootsToR2WithProgressForInputs(ctx context.Context, database *sql.DB, jobIDs []int64, r2Client *r2.Client, localDir string, inputs []string, onProgress UploadSourceProgressFunc) (SourceUploadResult, error) {
+	return UploadSourceRootsToR2WithProgressForInputsAndCommands(ctx, database, jobIDs, r2Client, localDir, inputs, nil, onProgress)
 }
 
 // UploadSourceRootsToR2WithProgressForInputsAndCommands uploads source roots
 // including project/script-derived uv path sources from commands.
-func UploadSourceRootsToR2WithProgressForInputsAndCommands(ctx context.Context, r2Client *r2.Client, localDir string, inputs []string, commands []string, onProgress UploadSourceProgressFunc) (SourceUploadResult, error) {
-	return uploadSourceRootsToR2(ctx, r2Client, localDir, inputs, commands, onProgress, true)
+func UploadSourceRootsToR2WithProgressForInputsAndCommands(ctx context.Context, database *sql.DB, jobIDs []int64, r2Client *r2.Client, localDir string, inputs []string, commands []string, onProgress UploadSourceProgressFunc) (SourceUploadResult, error) {
+	return uploadSourceRootsToR2(ctx, database, jobIDs, r2Client, localDir, inputs, commands, onProgress, true)
 }
 
-func uploadSourceRootsToR2(ctx context.Context, store sourceObjectStore, localDir string, inputs []string, commands []string, onProgress UploadSourceProgressFunc, divertLargeFiles bool) (SourceUploadResult, error) {
+func uploadSourceRootsToR2(ctx context.Context, database *sql.DB, jobIDs []int64, store sourceObjectStore, localDir string, inputs []string, commands []string, onProgress UploadSourceProgressFunc, divertLargeFiles bool) (SourceUploadResult, error) {
 	if onProgress == nil {
 		onProgress = func(string) {}
 	}
@@ -173,7 +175,11 @@ func uploadSourceRootsToR2(ctx context.Context, store sourceObjectStore, localDi
 	stats := SourceUploadStats{}
 	hashStarted := time.Now()
 	onProgress("hashing source")
-	build, err := buildSourceManifestForInputsAndCommands(localDir, inputs, commands, divertLargeFiles)
+	// The manifest build is the only phase that reads live source; it runs
+	// under capture holds covering every origin (roots and overlays) for
+	// every bound job. Hashing afterward reads only the private archives, so
+	// ownership ends when the build returns.
+	build, err := buildSourceManifestForInputsAndCommands(ctx, database, localDir, inputs, commands, divertLargeFiles, jobIDs)
 	if err != nil {
 		return SourceUploadResult{}, fmt.Errorf("create source manifest: %w", err)
 	}
@@ -313,7 +319,8 @@ func buildSourceUploadObjects(build sourceManifestBuild) ([]sourceUploadObject, 
 				progress:    "uploading source blob",
 				size:        fileSizeOrZero(blobPath),
 				open: func() (*os.File, func(), error) {
-					return openSourceBlobSnapshot(blobPath, blobHash)
+					file, err := os.Open(blobPath)
+					return file, func() {}, err
 				},
 			}); err != nil {
 				return nil, err
@@ -610,61 +617,6 @@ func logSourceUploadStats(ctx context.Context, stats SourceUploadStats) {
 		"discovery_ms", stats.DiscoveryDuration.Milliseconds(),
 		"upload_ms", stats.UploadDuration.Milliseconds(),
 	)
-}
-
-func openSourceBlobSnapshot(filename, expectedHash string) (*os.File, func(), error) {
-	src, err := os.Open(filename)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer src.Close()
-	tmp, err := os.CreateTemp("", "weft-source-blob-*")
-	if err != nil {
-		return nil, nil, err
-	}
-	cleanup := func() { _ = os.Remove(tmp.Name()) }
-	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, h), src); err != nil {
-		tmp.Close()
-		cleanup()
-		return nil, nil, err
-	}
-	actualHash := hex.EncodeToString(h.Sum(nil))
-	if actualHash != expectedHash {
-		tmp.Close()
-		cleanup()
-		return nil, nil, fmt.Errorf("source changed while snapshotting: SHA-256 is %s, want %s", actualHash, expectedHash)
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		tmp.Close()
-		cleanup()
-		return nil, nil, err
-	}
-	return tmp, cleanup, nil
-}
-
-func stageSourceDirWithLocalInputs(localDir string, inputs []string) (string, []string, func(), error) {
-	return stageSourceDirWithLocalInputsLimit(localDir, inputs, MaxSourceTarballBytes)
-}
-
-func stageSourceDirWithLocalInputsLimit(localDir string, inputs []string, maxBytes int64) (string, []string, func(), error) {
-	localDir, err := filepath.Abs(localDir)
-	if err != nil {
-		return "", nil, nil, fmt.Errorf("resolve source directory: %w", err)
-	}
-	overlays, err := LocalInputOverlays(localDir, inputs, RequireLocalInput)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	if len(overlays) == 0 {
-		return "", nil, func() {}, nil
-	}
-	names := make([]string, len(overlays))
-	for i, o := range overlays {
-		names[i] = o.Input
-	}
-	dir, cleanup, err := buildSourceSnapshotWithOverlaysLimit(localDir, overlays, maxBytes)
-	return dir, names, cleanup, err
 }
 
 // fileSizeOrZero returns the size of path, or 0 when it cannot be determined.

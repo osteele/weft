@@ -53,7 +53,7 @@ func resolveCheckpointTransport(ctx context.Context, database *sql.DB, client *r
 	if database == nil {
 		return checkpointTransportInfo{state: checkpointTransportUnknown}, nil
 	}
-	entries, err := dataloc.FindAssetHosts(database, asset)
+	entries, err := dataloc.FindAssetHosts(context.Background(), database, asset)
 	if err != nil {
 		return checkpointTransportInfo{state: checkpointTransportUnknown}, fmt.Errorf("find hosts for %s: %w", asset.Ref(), err)
 	}

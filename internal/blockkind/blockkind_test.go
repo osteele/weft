@@ -1,9 +1,6 @@
 package blockkind
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 func TestReasonKindTaxonomy(t *testing.T) {
 	cases := []struct {
@@ -21,7 +18,6 @@ func TestReasonKindTaxonomy(t *testing.T) {
 		{`waiting for "output/model.pt" from wj1570 (running); could not reuse wi42: image incompatible`, KindWaiting},
 		{`waiting for "output/model.pt" from wj1570 (failed)`, KindBlocked},
 		{`waiting for "output/model.pt" from wj1570 (producer not found)`, KindBlocked},
-		{`waiting for "output/model.pt" from wj1570 (on-prem, not in R2)`, KindBlocked},
 		{"planner: search offers: provider rejected request: 400 invalid filter", KindBlocked},
 		{"new-instance retry blocked: paused: repeated launch failures without progress", KindPaused},
 		{"gpu gate: no GPU with 26GB free", KindBlocked},
@@ -36,16 +32,35 @@ func TestReasonKindTaxonomy(t *testing.T) {
 	}
 }
 
-func TestNormalizeOfferFetchUnavailable(t *testing.T) {
-	got := NormalizeOfferFetchUnavailable("planner: offer fetch unavailable: cached offer snapshot missing")
-	for _, want := range []string{
-		"planner: provider offer fetch unavailable",
-		"cached offer snapshot missing",
-		"market unknown",
-		"Weft will retry",
+func TestJobDependencyReasonProtocolSeparatesOrderingFromOtherBlockers(t *testing.T) {
+	for _, reason := range []string{
+		"waiting for wj42 to succeed (status: queued)",
+		"waiting for wj42 to finish (status: running)",
+		"dependency wj42 not found",
+		"dependency wj42 status unknown: database is closed",
+		"dependency wj42 exited non-zero; re-queue or switch to --after-any",
+		"dependency wj42 canceled; re-queue or switch to --after-any",
+		"new-instance retry blocked: waiting for wj42 to succeed (status: queued)",
 	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("NormalizeOfferFetchUnavailable = %q, want %q", got, want)
+		if !IsJobDependencyReason(reason) {
+			t.Errorf("ordering blocker was not recognized: %q", reason)
+		}
+	}
+	for _, reason := range []string{
+		`waiting for "output/model.pt" from wj42 (queued)`,
+		"planner: provider offer fetch unavailable; market unknown",
+		"waiting for host capacity",
+		"waiting for wj0 to succeed (status: queued)",
+		"waiting for wj-1 to succeed (status: queued)",
+		"waiting for wj9223372036854775808 to succeed (status: queued)",
+		"waiting for wj42 to succeed (status: )",
+		"waiting for wj42 to succeed (status:  )",
+		"waiting for wj42 to succeed (status: queued",
+		"waiting for wj42 to succeed (status: queued)\nprovider failure",
+		"dependency wj42 GPU market unavailable",
+	} {
+		if IsJobDependencyReason(reason) {
+			t.Errorf("unrelated or malformed blocker was classified as ordering: %q", reason)
 		}
 	}
 }

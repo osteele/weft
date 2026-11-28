@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -85,14 +86,14 @@ func TestObserveQueueWorkerAbsentBoundsUnknownAndReleasesCapacity(t *testing.T) 
 	if active != 0 {
 		t.Fatalf("queue-runner active count = %d, want 0", active)
 	}
-	placementJobs, err := ListActiveJobs(database, "host-alpha")
+	placementJobs, err := ListActiveJobs(t.Context(), database, "host-alpha")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(placementJobs) != 0 {
 		t.Fatalf("placement active jobs = %d, want 0", len(placementJobs))
 	}
-	reconcileJobs, err := ListJobsForReconciliation(database, "host-alpha")
+	reconcileJobs, err := ListJobsForReconciliation(context.Background(), database, "host-alpha")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +116,7 @@ func TestObserveQueueWorkerAbsentBoundsUnknownAndReleasesCapacity(t *testing.T) 
 			return hosts
 		},
 		"active": func(t *testing.T) []string {
-			hosts, err := ListUniqueActiveHosts(database)
+			hosts, err := ListUniqueActiveHosts(context.Background(), database)
 			if err != nil {
 				t.Fatal(err)
 			}

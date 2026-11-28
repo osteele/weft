@@ -114,6 +114,11 @@ enum SourceExcludeOrigin {
                           | gitignore | project_output_dir
 }
 
+-- A pattern without a slash is a basename glob matched at any depth. A
+-- pattern with a slash is anchored to the source root, as in .gitignore, and
+-- is stored with a leading "/": `/agent` excludes the top-level entry only,
+-- never `cmd/agent/`. Ignore-file entries using `**` or `!` negation are not
+-- represented and exclude nothing.
 value ExcludePattern {
     pattern: String
     origin: SourceExcludeOrigin
@@ -401,7 +406,6 @@ default ExcludePattern exclude_pytest    = { pattern: ".pytest_cache", origin: b
 default ExcludePattern exclude_ds_store  = { pattern: ".DS_Store",  origin: builtin }
 default ExcludePattern exclude_outputs   = { pattern: "output",     origin: builtin }
 default ExcludePattern exclude_outputs_s = { pattern: "outputs",    origin: builtin }
-default ExcludePattern exclude_testdata  = { pattern: "testdata",   origin: builtin }
 default ExcludePattern exclude_env       = { pattern: ".env",       origin: builtin }
 -- Source provenance markers are excluded so peer jobs' rsync --delete does
 -- not reap this job's per-job marker (or the rolling per-workdir marker
@@ -700,6 +704,47 @@ rule MaterializePinnedSourceOnPrem {
 			RunnerValidatesCanonicalTarHash(root.snapshot.content_hash)
 			and RunnerMaterializes(root.snapshot, root.blobs)
 		and JobWorkingDirectory(job) = PerJobSourceRoot(job, job.source_pin.roots[0])
+}
+
+-- Inventory batch source and GPU observations require an explicit physical
+-- run ID. An unbound observation cannot attest the current attempt, even when
+-- its source hash matches. Source ingestion compares against the attempt's
+-- current submitted pin, preserving real exact-run mismatches. Source and GPU
+-- updates patch only their own fields and preserve unknown metadata.
+-- Native SSH active records carry the assignment's physical run ID in a
+-- versioned run-v1 suffix. Their structured source block requires the same
+-- run_id in the worker sidecar. New per-job metadata also binds single-job
+-- GPU observations; unbound legacy metadata supplies neither fact.
+-- A submitted pin without worker evidence stays pending even when its
+-- attempt is terminal. Completion cannot establish legacy execution.
+
+-- A pinned rental execution attests the source only after exact registered
+-- mount admission. Its native completion capture, not its outcome, carries the
+-- evidence. Recovery can ingest a retained receipt after execution settles but
+-- cannot manufacture one for an older capture that has no structured sidecar.
+rule AttestPinnedCloudSourceFromNativeCompletion {
+    when: PublishOrRecoverCloudCompletion(job, attempt)
+
+    requires: job.source_pin != null
+
+    ensures:
+        if ExactSourceMountsAdmitted(job, attempt):
+            NativeSourceReceipt.created(
+                job: job,
+                attempt: attempt,
+                manifest_hash: job.source_pin.manifest_hash,
+                root_count: count(job.source_pin.roots),
+                verification: verified
+            )
+            and CompletionCaptureBindsReceipt(
+                attempt: attempt,
+                completion_token: NativeSourceReceipt.completion_token
+            )
+        if TokenBoundReceiptMatches(job, attempt):
+            RecordAttemptSourceExecution(job, attempt, NativeSourceReceipt)
+        else:
+            PreserveSourceVerificationUnknownOrPending(job, attempt)
+        and not InferSourceVerificationFromExitOrArtifacts(job, attempt)
 }
 
 -- Compatibility path for rows created before submit-time pinning. Send the
@@ -1049,6 +1094,20 @@ rule EscalateToR2IsolatedSource {
 rule UploadSourceToCloud {
     when: EvaluateUploadSourceToCloud()
 
+    -- Capture every selected root, external target, and primary-root local
+    -- overlay before hashing or any object-cache lookup. Hashing, packaging,
+    -- and raw-blob reads use only that owned capture through upload completion
+    -- or receipt reuse; every error path releases it. Later live-tree edits
+    -- cannot alter uploaded bytes. File capture is not an atomic tree snapshot.
+    --
+    -- Darwin uses descriptor-based COW clones when supported. Unsupported and
+    -- cross-device cloning stream from the same opened regular-file descriptor.
+    -- Permission, disk-full, and unexpected I/O failures remain errors. Captured
+    -- files have distinct inodes, and staging mode normalization must preserve
+    -- canonical source identity and existing blob-diversion eligibility.
+    -- Walks and local overlays omit private capture holders from concurrent
+    -- builds while preserving ordinary selected directories and user data.
+
     -- The manifest hash names an immutable versioned closure receipt. Its
     -- existence proves that every content-addressed source object was present
     -- after a prior upload. On a miss, Weft discovers the object set with
@@ -1117,11 +1176,132 @@ rule SelectCloudSourceManifestAtDispatch {
 		-- Reuse: internal/campaign/reuse.go sourceUploadForReuse.
 }
 
+-- `weft run --source-of JOB [--source-attempt N]` submits a new job whose
+-- submitted source is an existing job's recorded immutable closure. It is the
+-- only submission path that skips UploadSourceToCloud: nothing is captured,
+-- hashed, or uploaded from the current tree, and the recorded pin is adopted
+-- with its manifest hash, root keys, and blob identities unchanged.
+rule ReuseSubmittedSourceClosure {
+	when: RunSourceOfRequested(source_job, attempt_selector, submission)
+
+	-- Selection is the `weft source` convention: selector 0 takes the latest
+	-- non-abandoned attempt and may fall back to the job row's submission
+	-- record; a positive selector takes exactly that attempt's own record.
+	let selected = SelectRecordedSource(source_job, attempt_selector)
+	let job = NewSubmissionJob(submission)
+
+	requires: not submission.via_edge
+	requires: selected.pin != null
+	requires: selected.pin.manifest_hash = ManifestHash(selected.pin.roots)
+	requires: for root in selected.pin.roots:
+		root.content_hash != "" and SafeMountBasename(root.mount_basename)
+	requires: for root in selected.pin.roots:
+		CanonicalTarSHA256(R2Get(root.r2_key)) = root.content_hash
+	requires: for root in selected.pin.roots:
+		for blob in root.blobs:
+			R2ObjectExists(blob.r2_key)
+	requires: for input in submission.local_inputs:
+		ExistsIn(PrivateClosureView(selected.pin), input)
+
+	ensures: NewJob(job)
+	ensures: job.id != source_job.id
+	ensures: JobMetadata(job).source.pin = selected.pin
+	ensures: JobMetadata(job).source.execution = null
+	ensures: JobMetadata(job).source.reused_from = {
+		job_id: source_job.id,
+		attempt_id: if selected.from_attempt: selected.attempt.id else: 0,
+		attempt_number: if selected.from_attempt: selected.attempt.attempt_number else: 0
+	}
+	ensures: job.working_dir = source_job.working_dir
+	ensures: SubmitTimeInspection(job).reads = PrivateClosureView(selected.pin)
+	ensures: Unchanged(source_job) and Unchanged(source_job.attempts)
+
+	-- legacy annotation: @guidance
+		-- Any failed requirement is a no-job outcome before admission; there is
+		-- no fallback to the current tree, to the job row under a positive
+		-- selector, or to a prior execution record as evidence of completeness.
+		-- PrivateClosureView lays roots out as dispatch does (first root as the
+		-- project directory, later roots as adjacent siblings) in owned scratch,
+		-- verifies archives by canonical tar SHA-256 and read blobs by SHA-256,
+		-- confirms unreferenced opaque data blobs exist without downloading
+		-- them; blobs needed by declared local inputs are downloaded and
+		-- verified before validation and resource estimation. It refuses
+		-- symlinks that physically resolve outside their root, bounds project
+		-- config lookup at the view, and is deleted before the command returns.
+		-- Its paths are never persisted as source or project identity.
+		-- Command, settings, needs, resources, secrets, and CLI precedence are
+		-- unchanged; --from stays a settings copy and composes independently.
+		-- reused_from obliges dispatch to execute the pin exactly: placement
+		-- derives RequiresPinnedSource from it and refuses transports (Slurm,
+		-- live-tree sync) that cannot. It is not a capability tag.
+		-- Implementation anchor:
+		--   cmd/run_source_of.go — resolveRunSourceReuse, materializeSourceOfView
+		--   cmd/source.go        — lookupJobSourceSelection, validateCompleteSourceClosure
+		--   internal/db/metadata.go — JobSourceReuseMetadata
+}
+
+-- A same-ID donor retry adopts source, not the donor's execution settings.
+-- Physical history and cumulative accounting remain the borrower's.
+rule RetryWithRecordedDonorClosure {
+	when: RestartSourceOfRequested(borrower, source_job, attempt_selector)
+
+	let selected = SelectRecordedSource(source_job, attempt_selector)
+	let observed = ObserveBorrowerCustody(borrower)
+
+	requires: borrower.id != source_job.id
+	requires: not ViaEdgeSubmission(borrower)
+	requires: borrower.backend != slurm
+	requires: (
+		borrower.status = failed
+		and count(observed.attempts) > 0
+		and for attempt in observed.attempts:
+			DecisivePhysicalClosure(attempt)
+			or VerifiedAdministrativeRentalClaimHandoff(attempt, observed.attempts)
+	) or (
+		borrower.status = draft
+		and for attempt in observed.attempts: NeverDispatched(attempt)
+	)
+	requires: CompleteRecordedClosureVerifiedFromR2(selected.pin)
+	requires: CommandAndLocalInputsValidInPrivateView(borrower, selected.pin)
+	requires: BorrowerCustodyEqualsAtCommit(borrower, observed)
+	requires: CumulativeRentalBudgetHasAdmissionHeadroom(borrower)
+
+	ensures: NewPhysicalAttempt(borrower, status: queued)
+	ensures: borrower.id = observed.job_id
+	ensures: JobMetadata(borrower).source.pin = selected.pin
+	ensures: JobMetadata(borrower).source.execution = null
+	ensures: RecordedDonorOrigin(borrower, source_job, selected)
+	ensures: PreservePriorSourceAndPhysicalExecutionEvidence(observed.attempts)
+	ensures: PreserveCumulativeSpendTimeAndAttemptAccounting(borrower)
+	ensures: Unchanged(source_job) and Unchanged(source_job.attempts)
+
+	-- Missing objects, uncertain physical custody, exhausted admission
+	-- headroom, or changed borrower/target/budget facts refuse without
+	-- creating an attempt or replacing source. Verification uses an owned
+	-- private closure view outside the write transaction, never a live tree.
+	-- Administrative handoff is not a terminal result: a closed, unassigned
+	-- native queue slot has no host, target, launch, start, session, or queue
+	-- publication/delivery evidence, and its adjacent successor is the
+	-- target-bound rental claim whose persisted predecessor link names that
+	-- slot. Queue, close, and successor times must be ordered consistently;
+	-- timestamps or missing completion data alone never suffice. The claim
+	-- relationship is observed and compared again in the custody transaction.
+	-- Prior rows and outcomes remain unchanged.
+	-- Implementation: cmd/restart_source_of.go and
+	-- internal/db/restart_source_of.go.
+}
+
+
 -- When a cloud instance reaches the sources_extracted bootstrap stage, the
 -- agent has pulled each exact versioned source key named in the manifest and
--- expanded it into that root's mount directory. After that point, per-job
--- dispatches on that instance reuse the already-extracted trees and repair
--- any missing mount before setup or command execution.
+-- expanded it into that root's mount directory. CloudSourceRootDir is
+-- attempt-specific: <rental attempts dir>/job-<job>-run-<run>/<mount basename>
+-- (job-lifecycle.allium § RentalAttemptOwnsExactTree), so the project and its
+-- siblings stay adjacent inside one physical attempt's tree and equal pins of
+-- different jobs or attempts extract separately. Reuse source updates extract
+-- into the claimed attempt's tree the same way. Each attempt's dispatch then
+-- uses its own extracted trees and repairs any missing mount before setup or
+-- command execution.
 rule StageSourceOnCloudInstance {
     when: instance: cloud/Instance.bootstrap_stage
           transitions_to status_sync/sources_extracted
@@ -1144,6 +1324,14 @@ rule StageSourceOnCloudInstance {
 		-- AgentStagingContract. The agent repair path must test every
 		-- mounted root, not only the project directory, because a wiped
 		-- sibling still leaves root 0 looking populated.
+		-- Before either setup prewarm or execution, each mounted root's pin
+		-- verification and active-use admission share the replacement gate.
+		-- Source-update and missing-root restoration refuse an admitted root.
+		-- Network preparation stays outside the gate; destructive extraction
+		-- stays inside it. Partial multi-root admission releases every hold
+		-- on error; it is not one atomic transaction across all mounted roots.
+		-- A repair that still leaves the pin unverified fails source recovery;
+		-- admission does not loop indefinitely over successful extractions.
 }
 
 -- The cloud extraction primitive owns exactly one target directory and may
@@ -1159,9 +1347,9 @@ rule SourceRootExtractTargetIsExclusive {
     -- legacy annotation: @guidance
 		-- A fused tarball rooted at the parent would contain both
 		-- mental-spaces/ and research-expkit/ and would need extraction at
-		-- /workspace. The existing safe extraction primitive removes the
-		-- target directory first; pointed at /workspace, that would delete
-		-- unrelated project trees on the rental. A fused tarball nested
+		-- the attempt tree itself. The existing safe extraction primitive
+		-- removes the target directory first; pointed at the attempt tree,
+		-- that would delete the attempt's staged payloads and other roots. A fused tarball nested
 		-- under the project avoids deletion but changes uv paths from
 		-- ../research-expkit to .weft/siblings/research-expkit. Split
 		-- tarballs preserve both deletion scope and identical relative
@@ -1185,8 +1373,13 @@ rule ClassifyInputs {
     -- legacy annotation: @guidance
         -- Implementation anchor:
         --   internal/dataloc/types.go  — ParseInputRef, ClassifyInputs
-        -- Prefixes: hf:, hf-dataset:, checkpoint:, corpus:, job-output:,
-        --           asset: (named_asset), local:
+        -- Prefixes: hf:, hf-dataset:, hf-file:[ORG/]REPO@<full-40-hex-commit>/path
+        --           (exact model-repo file; see StageExactHFFileInputs),
+        --           checkpoint:, corpus:, job-output:, asset: (named_asset),
+        --           local:
+        -- A recognized hf-file prefix with a malformed payload is an
+        -- actionable submission error, never a local path or a whole-repo
+        -- download (ValidateExplicitHFInputs).
 }
 
 -- Declared file-path inputs that live outside working_dir (e.g.
@@ -1245,6 +1438,50 @@ rule PrestageMissingAssetsOnPrem {
         --   internal/prestage/prestage.go  — BuildPlan, Execute
         -- Push-then-pull fallback: if the donor can't reach the target,
         -- target SSHes into donor and pulls.
+        -- hf-file inputs are excluded from the donor plan on purpose:
+        -- rsync granularity is a whole repo-cache directory, which cannot
+        -- prove the pinned revision/file and over-copies; they are staged
+        -- by the direct per-file rung (StageExactHFFileInputs).
+}
+
+-- Exact pinned-file HF inputs (hf-file:[ORG/]REPO@<full-40-hex-commit>/PATH)
+-- denote one immutable model-repository file. Sizing, staging, and locality
+-- operate on exactly that file — never on the enclosing repository — so a
+-- job reading a few files does not fetch or pay for a whole-repo snapshot.
+rule StageExactHFFileInputs {
+    when: StageDeclaredInputs(job, host)
+
+    ensures:
+        for input in job.inputs where kind = hf_file:
+            -- full 40-hex commit required; branches/tags cannot pin a file
+            PinnedRevisionValidated(input)
+            -- known zero-byte files are valid; unknown size and directories
+            -- are errors, never zero or a whole-repository size estimate
+            HFFileSizeResolvedFromHubMetadata(input)
+            -- only the requested filename at the pinned revision lands on
+            -- disk, via hf_hub_download into the ordinary HF cache layout;
+            -- no snapshot_download and no repo-wide CLI fallback
+            HFFileStagedViaHfHubDownload(input)
+            -- REPO and ORG/REPO IDs retain their supplied spelling/cache
+            -- namespace; a qualified alias never satisfies an unqualified ID.
+            -- readiness is recorded only after verifying that exact file;
+            -- a partial download or a broad repo cache entry never counts
+            HFFilePresenceVerifiedBeforeRecorded(host, input)
+
+    -- legacy annotation: @guidance
+        -- Implementation anchor:
+        --   internal/dataloc/hffile.go      — ParseHFFileRef, FetchHFFileSize,
+        --     VerifyHFFileOnHost, buildHFFileDownloadCommand
+        --   internal/dataloc/download.go    — DownloadAssetToHost (hf-file kind)
+        --   internal/ops/host_sync.go       — ensureHFInputsAvailable
+        --   internal/campaign/bootstrap.go  — hf_file_download helper
+        --   cmd/agent/jobloop.go            — prewarm hf_file_download calls
+        -- A broad repo-cache row does not prove an hf-file input: verify the
+        -- readable regular file at the exact pinned revision, including size0.
+        -- File-only staging marks the repo cache as partial so host scans do
+        -- not publish broad hf: readiness from the snapshot directory. Only a
+        -- successful whole-repository download clears that partial marker;
+        -- failure preserves it. The kinds also stay distinct in host_data.
 }
 
 -- Guard: prestaging to a target host requires knowing where that host's
@@ -1461,16 +1698,27 @@ rule CloudDataStagingViaR2 {
         )
 
     -- legacy annotation: @guidance
-        -- NOT YET WIRED FOR PRODUCER OUTPUTS: R2PutFromHost exists for
-        -- data publish/checkpoint staging, but this `--needs` path does not
-        -- yet call it. Until it is wired, cloud consumers of unco-located on-prem
-        -- artifacts fail with ErrArtifactMissing. The anchors below
-        -- describe where the implementation is intended to live / partly
-        -- lives for the consumer-side manifest plumbing:
+        -- Host-to-R2 upload through R2PutFromHost is wired for data publish
+        -- and checkpoint staging, but not for this producer-output path.
+        -- Inventory outputs already published by the authoritative attempt
+        -- use the same publication-readiness and payload checks as rental
+        -- outputs. Unpublished host-local bytes require the staging path
+        -- described by the implementation anchors below:
         --   internal/cloudneeds/            — spec parsing and producer lookup
         --   internal/cloud/wrapper.go CloudNeed struct — manifest entry shape
         -- The agent reads cloud_needs from the manifest and rclone-copies
         -- each r2_key into path before starting the job.
+        -- Agent input downloads (needs, payloads, source tarballs and blobs)
+        -- have no elapsed-time limit: a transfer that keeps delivering bytes
+        -- runs to completion. rclone's configured idle I/O and connection
+        -- timeouts (--timeout / --contimeout, settable through rclone's
+        -- standard RCLONE_* environment) end a stalled transfer; a need keeps
+        -- three attempts 5s then 15s apart. The caller's preparation context
+        -- owns cancellation: ending it terminates and reaps the rclone child,
+        -- starts no further attempt, leaves the destination with its prior
+        -- bytes, and returns an error wrapping the context error and cause.
+        -- Implementation anchor: cmd/agent/rclone_download.go
+        --   runRcloneDownload.
         --
         -- Existing ready cloud publications are resolved by
         -- r2resolve.ResolvePublishedNeed within the authoritative attempt.
@@ -1486,6 +1734,8 @@ rule CloudDataStagingViaR2 {
         -- A declared artifact's own ready state can release its consumers
         -- before the overall drain finishes. An undeclared path requires
         -- drain=ready; required-artifacts readiness does not settle it.
+        -- Exact object existence does not prove final publication: the periodic
+        -- resilience uploader writes mid-run snapshots to the same prefix.
         -- Pending or unknown drain is not confirmed absence, including when
         -- none of the directory's children are visible yet.
         -- The agent marks the original dependency satisfied only after all
@@ -1507,7 +1757,7 @@ rule OnPremStagingFromR2 {
     when: OnPremDispatchTick(host)
     requires: host.target_kind = inventory_host
 
-    for job in host.queued_jobs:
+    for job in host.queued_jobs where RequiresCanonicalStaging(job):
       for need in job.needs:
         let producer = ResolveProducerJob(need)
         requires: producer.target_kind = rental_instance
@@ -1519,12 +1769,49 @@ rule OnPremStagingFromR2 {
             SatisfiedMarkerWritten(host, need.version, need.path, exit_code: 0)
 
     -- legacy annotation: @guidance
-        -- Implementation anchor:
-        --   internal/ops/host_sync.go stageArtifactNeedsFromR2  — staging
-        --   internal/r2resolve/             — R2 key resolution (shared)
-        -- Idempotent: needs whose marker already exists are skipped, and a
-        -- size-equality check guards against an interrupted scp leaving a
-        -- truncated file at the final path.
+        -- Resolve the effective host backend before delivery classification;
+        -- explicit host configuration takes precedence over queued-row defaults.
+        -- Slurm uses canonical staging even when submission recorded a source
+        -- pin. Other R2-pull hosts and non-Slurm pinned runtimes receive
+        -- structured needs materialized by their agent.
+        -- Slurm finishes every source write, including sibling and extra roots,
+        -- before staging inputs and submitting any job. A source write
+        -- invalidates readiness beneath its destination even when a marker or
+        -- same-size replacement remains.
+        -- Readiness is keyed by both marker and destination. A missing,
+        -- malformed, or incomplete probe is unknown and blocks dispatch.
+        -- A peer-owned transfer defers the consumer without adding dispatch
+        -- failure backoff; only positive materialization satisfies the need.
+        -- Non-Slurm legacy R2 escalation is chosen during source sync, after
+        -- its canonical-staging pass.
+        -- Implementation anchors:
+        --   internal/ops/host_sync.go stageArtifactNeedsForHost
+        --   internal/r2resolve/ — R2 key resolution
+        -- A satisfied marker certifies its observed destination only when no
+        -- subsequent source write can modify it. Size equality can resume an
+        -- interrupted transfer but cannot validate bytes replaced by source sync.
+        -- Only replacements validate current authoritative publication before
+        -- the marker probe. Ordinary needs retain marker-first behavior without
+        -- requiring completion or R2 access when their destination is present.
+        -- Replacement markers keep exit code 0 on line one; subsequent rows
+        -- carry weft-publisher-v1:<destination-id>:<identity-sha256>:<bytes-sha256>.
+        -- Destination-id hashes the remote path. Under the host/marker lease,
+        -- finalization replaces only that destination's row; other trees retain
+        -- their stamps rather than repeatedly evicting each other. Identity binds
+        -- publisher, immutable version/path, destination and exact-attempt
+        -- payload key. Finalization compares the installed destination digest
+        -- against the downloaded payload before atomically writing the stamp.
+        -- Reuse requires both current publication evidence and a positively
+        -- observed destination whose SHA-256 matches the stamp.
+        -- Old generic markers and size equality cannot attest a replacement.
+        -- Publisher, attempt or payload-key changes re-stage once, not every
+        -- sync. A same-size source overwrite (even with preserved mtime, or
+        -- from an earlier failed pass) invalidates the destination digest.
+        -- Current-pass sourceWrites also conservatively invalidates readiness.
+        -- Native status readers accept the leading exit code; Slurm uses the
+        -- same canonical probe. Unknown/failed/pending publication still blocks.
+        -- Non-replacements retain marker/size reuse. Canonical staging supports
+        -- single files/members; expanded directories require isolated runtimes.
         -- The atomic-rename pattern (scp to <path>.weft-staging then mv) keeps
         -- a killed transfer from being mistaken for a complete one on the
         -- next sync cycle.
@@ -1538,14 +1825,32 @@ rule OnPremStagingFromR2 {
 }
 
 -- R2-pull inventory hosts cannot rely on a shared source tree or on the
--- producer runner's local satisfied marker. Their queue entry therefore
--- carries the producer artifact as a structured ArtifactNeed, exactly as a
--- rental manifest carries a CloudNeed. Resolution is attempt-scoped: bytes
--- left by an older run of the logical producer job are not admissible evidence.
+-- producer runner's local satisfied marker. Neither can any other
+-- non-Slurm source-isolated runtime: a submit-time-pinned closure (decision 0016) or a
+-- legacy R2-isolated tarball executes from a per-job root the agent
+-- materializes, so the canonical tree's satisfied markers and pre-staged
+-- bytes are invisible to it. Every such entry therefore carries the producer
+-- artifact as a structured ArtifactNeed, exactly as a rental manifest carries
+-- a CloudNeed. Resolution is attempt-scoped: bytes left by an older run of
+-- the logical producer job are not admissible evidence.
+-- ResolveProducerJob(need) uses jobs.produces JSON declarations, not the
+-- downloaded-artifacts cache. The highest matching job ID is the publisher:
+-- SQLite's submission order is the recorded replacement ordering. Unversioned
+-- declarations default to their job ID; absent matching declarations preserve
+-- conventional job-ID output lookup. A directory declaration covers members
+-- only at a slash boundary. Selection precedes readiness: failed, pending,
+-- unknown, and tombstoned newer publishers never resurrect older declarations.
+-- Further retries can supersede an earlier failed replacement. The immutable
+-- need.version/spec and satisfied-marker name do not change; only the selected
+-- publisher's authoritative physical attempt supplies readiness and namespace.
+-- Inventory and rental materializers share db.ResolveArtifactProducer and
+-- r2resolve.PublicationArtifact. Conflicting same-path bindings are not positive
+-- evidence; no run-zero or historical-run object fallback is admission proof.
 rule R2PullInventoryProducerNeedStaging {
     when: InventoryQueuePublicationRequested(job, host)
     requires: host.target_kind = inventory_host
-    requires: host.queue_transport = r2_pull
+    requires: host.queue_transport = r2_pull or SourceIsolatedExecution(job)
+    requires: host.backend != slurm
 
     for need in job.needs where IsProducerArtifactSpec(need):
         let producer = ResolveProducerJob(need)
@@ -1574,8 +1879,15 @@ rule R2PullInventoryProducerNeedStaging {
                 implies not QueueEntryPublished(job)
             DuplicateQueuePublication(job.id, job.latest_run_id)
                 implies CountJobExecutions(job.id, job.latest_run_id) = 1
+            (host.queue_transport = r2_pull or HasSubmittedSourcePin(job)) implies
+                not CanonicalSharedTreeStaging(host, job)
 
     -- legacy annotation: @guidance
+        -- On non-Slurm hosts, SourceIsolatedExecution(job) holds when the entry
+        -- carries a submit-time pinned source_manifest or a legacy
+        -- source_r2_key, or the host's queue_transport is r2_pull.
+        -- RuntimeWorkingDir(job) is the per-job root the agent materialized,
+        -- not the canonical working directory.
         -- Implementation anchors:
         --   internal/ops/host_sync.go resolveR2QueueNeeds and
         --     resolvePublishedProducerNeed — require the completed
@@ -1590,10 +1902,23 @@ rule R2PullInventoryProducerNeedStaging {
         --     unchanged. All R2 evidence probes (report fetch and
         --     object-existence checks) run under a 20s bounded context
         --     matching the r2resolve object-existence policy.
-        --   internal/ops/queue.go — carries the resolved ArtifactNeed in the
-        --     R2 inbox add command and gates producer support by runner version
-        --   internal/runner/runner.go — stages the exact R2 key after source
-        --     materialization and before setup or command execution
+        --   internal/ops/host_sync.go collectPendingNeeds — keeps
+        --     inventory producers portable for source-isolated consumers:
+        --     the producer runner's satisfied marker lands on the producer's
+        --     host and is never visible to a per-job runtime, so only
+        --     shared-tree consumers may rely on co-location.
+        --   internal/ops/host_sync.go stageArtifactNeedsForHost — skips
+        --     non-Slurm source-isolated jobs entirely; a failed canonical
+        --     probe must not gate materialization that happens on the agent.
+        --   internal/ops/queue.go — resolves full declared needs whenever
+        --     the entry runs from a source-isolated runtime and carries the
+        --     resolved ArtifactNeed in the queue add, gating producer
+        --     support by runner version
+        --   internal/ops/queue_ops_pending.go — queue-entry rebuilds
+        --     re-resolve the same structured needs for source-isolated jobs
+        --   internal/runner/runner.go — stages the exact R2 key into the
+        --     per-job runtime root after source materialization and before
+        --     setup or command execution
         --   internal/runner/commands.go — duplicate adds for the same job/run
         --     merge into one pending or live attempt
         -- Ready directories expand into exact child-file ArtifactNeed entries
@@ -1707,6 +2032,15 @@ rule HFAssetsPrestagedOnCloud {
         -- the agent logs a warning and starts the job. If the command truly
         -- needs that ref, user code fails at runtime; a spurious argparse
         -- default must not block a job with a different explicit model.
+        --
+        -- An infrastructure prewarm failure stops the sequence with an
+        -- infrastructure outcome. Its job log includes every prewarm
+        -- attempt's stdout/stderr and enters the diagnostic publication
+        -- queue before the sequence's upload barrier. Teardown belongs to
+        -- the caller after that barrier, using the bounded upload-drain
+        -- policy; the failure branch must not destroy the instance before
+        -- scheduling publication. Later jobs remain unstarted and this
+        -- outcome skips warm grace, including concurrent-slot sequences.
         -- Implementation:
         -- cmd/agent/jobloop.go runHFDownloadPrewarm, hfPrewarmBackoff,
         -- hfPrewarmTextHasXetWriterError.
@@ -1977,12 +2311,17 @@ invariant DeclaredInputStagedOrDispatchBlocked {
                          and exists DispatchFailureRecorded{job: job})
 
     -- legacy annotation: @guidance
-        -- Per-scheme enforcement points (internal/ops/host_sync.go unless
-        -- noted):
-        --   hf: / hf-dataset:   — ensureHFInputsAvailable builds and runs
-        --     the prestage plan; on failure recordFailure emits
-        --     EventQueueDispatchFailed("input staging failed") and the
-        --     dispatch loop `continue`s past the queue append.
+        -- Per-scheme enforcement points:
+        --   hf: / hf-dataset:   — appendJobToQueueWithSourceManifest
+        --     (internal/ops/queue.go) calls ensureHFInputsAvailable before
+        --     appending any executable queue entry, including explicit moves.
+        --     Required-input staging failure refuses that append; best-effort
+        --     inputs retain their non-blocking warning policy.
+        --   hf-file:            — ensureHFInputsAvailable verifies the exact
+        --     pinned file on the host and otherwise stages it via
+        --     DownloadAssetToHost (hf-file kind, hf_hub_download); a
+        --     malformed ref fails dispatch loudly (see
+        --     StageExactHFFileInputs).
         --   asset: (named_asset) — mirrored into --needs at submission
         --     (cmd/run.go); stageArtifactNeedsForHost stages from R2; a
         --     stage failure puts the job in stageFailures and the dispatch
@@ -2002,12 +2341,18 @@ invariant DeclaredInputStagedOrDispatchBlocked {
 -- consumer weft itself knows about before launch or reuse admission:
 --   * declared HF inputs (deduplicated across the instance's jobs),
 --   * every source root that weft syncs onto the instance,
---   * the project environment (uv sync footprint from the manifest or
---     lockfile),
+--   * each physical attempt's own project environment and private uv
+--     cache: every attempt materializes its environment from its own
+--     cache inside its exact-attempt tree as an independent copy
+--     (UV_LINK_MODE=copy), so a manifest- or lockfile-sized environment
+--     is charged cache + environment per attempt, never one shared cache
+--     for N attempts; a manifest whose entries carry no known size is
+--     treated as missing, never as a zero-byte environment,
 --   * isolated PEP-723 script environments — heavy ML frameworks declared
 --     via inline `dependencies` or `uv run --with` materialize their own
---     env under environments-v2, which on provider filesystems can be a
---     wheel clone/copy rather than a free hardlink (the wb39 fix).
+--     env inside the attempt's private uv cache, which on provider
+--     filesystems can be a wheel clone/copy rather than a free hardlink
+--     (the wb39 fix) — charged once per attempt.
 -- Undercounting any of these risks disk-full termination mid-run on a
 -- correctly-declared job.
 invariant DiskEstimateCoversDeclaredFootprint {
@@ -2022,14 +2367,28 @@ invariant DiskEstimateCoversDeclaredFootprint {
         -- Implementation anchor (internal/campaign/):
         --   disk.go EstimateGroupDisk         — fresh-launch sizing
 		--   disk.go estimateGroupSourceRootBytes — project and sibling
-		--     source-root bytes
-        --   disk.go heavyDepIncrementalEnvGB,
-        --           commandDepIncrementalEnvGB — isolated PEP-723 env /
-        --     wheel-clone overhead per heavy framework (torch, vllm,
-        --     sglang, tensorflow, jax/jaxlib, lmcache)
+		--     source-root bytes, charged once per job because every
+		--     physical attempt extracts its own exact-attempt tree
+        --   disk.go attemptUVFootprintBytes — one attempt's private uv
+        --     cache plus its independently copied project environment,
+        --     charged once per physical attempt
+        --   disk.go heavyDepAttemptGB,
+        --           commandDepAttemptGB — one attempt's private uv cache
+        --     plus isolated PEP-723 env / wheel-clone overhead per heavy
+        --     framework (torch, vllm, sglang, tensorflow, jax/jaxlib,
+        --     lmcache)
         --   reuse.go estimateReuseJobDiskNeedGB — reuse admission charges
-        --     the incremental script-env estimate against current free
+        --     the per-attempt script-env estimate against current free
         --     disk (scriptEnvGB term).
+        -- DeclaredHFInputGB covers hf:/hf-dataset:/hf-file: inputs:
+        -- hf-file sizes come from per-file Hub metadata at the pinned
+        -- revision (StageExactHFFileInputs) and sum with whole-repo
+        -- inputs before the group floors/ceilings apply.
+        -- ProjectEnvGB evidence comes from the uv manifest an attempt
+        -- writes after its own setup: installed sizes read from that
+        -- attempt's project environment (dist-info METADATA/RECORD), never
+        -- the agent's global uv cache; the wheel/download size stays
+        -- unknown when no supported public boundary can establish it.
         -- Related: DeclaredInputsCoverDownloads keeps the declared-input
         -- term honest; an undeclared download escapes this estimate
         -- entirely.

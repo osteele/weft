@@ -22,12 +22,14 @@ import (
 	"github.com/osteele/weft/internal/bidding"
 	"github.com/osteele/weft/internal/blockreason"
 	"github.com/osteele/weft/internal/campaign"
+	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/dataplane"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/edge"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/localmutate"
@@ -50,18 +52,23 @@ var runCmd = &cobra.Command{
 	Long: `Queue a job for managed execution on a remote host.
 
 If --host is omitted, automatic placement selects the best host based on
-GPU constraints (--gpu, --gpu-class, --gpu-mem) and data locality (--input).
+GPU constraints (--gpu, --gpu-class, --gpu-mem), RAM constraints, and data
+locality (--input). --cpu-mem is workload RAM and receives 2 GiB placement
+headroom unless --cpu-mem-strict; --host-mem is a reported-capacity floor
+with no headroom.
 
 Examples:
   weft run 'python train.py'                           # Auto-place on best host
   weft run --gpu nvidia 'python train.py'              # Any NVIDIA GPU
-  weft run --gpu nvidia>=24GB 'python train.py'        # Any NVIDIA GPU with 24+ GB
+  weft run --gpu nvidia>=24GB 'python train.py'        # 24+ GB capacity and conservative live gate
+  weft run --gpu 'nvidia>=24GB' --gpu-mem 8 'python train.py' # Independent capacity + illustrative workload reservation
   weft run --gpu ampere+ 'python train.py'             # Ampere or newer
   weft run --gpu a100 'python train.py'                # Place on A100 host
   weft run --gpu-class a100 --gpu-mem 60 'python ...'  # Separate flags still work
   weft run --host cool30 'python train.py'              # Explicit host
   weft run -m "Training" --host cool30 'python train.py'
   weft run --after wj42 'python eval.py'                # Run after job wj42
+  weft run --source-of wj42 'python eval.py'            # Reuse wj42's submitted source closure
   weft run --wait --host cool30 'python train.py'       # Queue and wait for completion
   weft run -f --host cool30 'python train.py'           # Queue and follow log output`,
 	Args: usageArgs(func(cmd *cobra.Command, args []string) error {
@@ -103,6 +110,7 @@ Examples:
 
 var (
 	runHost                     string
+	runHostPlacementIntentFile  string
 	runDir                      string
 	runDescription              string
 	runProject                  string
@@ -117,14 +125,18 @@ var (
 	runFromRaw                  string
 	runEnvVars                  []string
 	runTags                     []string
-	runAfter                    int64
-	runAfterRaw                 string
-	runAfterAny                 int64
-	runAfterAnyRaw              string
+	runNoScriptTags             bool
+	runAfter                    []int64
+	runAfterRaw                 []string
+	runDependsOnRaw             []string
+	runAfterAny                 []int64
+	runAfterAnyRaw              []string
 	runGPU                      string
 	runAffinity                 []string
+	runDistinctGroup            string
 	runGPUCount                 int
 	runGPUMem                   int
+	runGPUMemMax                int
 	runGPUMemStrict             bool
 	runInterconnect             string
 	runPlatform                 string
@@ -133,6 +145,7 @@ var (
 	runSetupPolicy              string
 	runCPUMem                   int
 	runCPUMemStrict             bool
+	runHostMem                  int
 	runDiskGB                   int
 	runDiskMaxGB                int
 	runRuntimeDiskGB            int
@@ -144,16 +157,23 @@ var (
 	runMaxSpend                 string
 	runMaxTime                  string
 	runWallTime                 string
+	runAllocationCheckpoint     string
+	runAllocationCheckpointWait string
 	runGPUIdleTimeout           string
 	runStdoutSilenceTimeout     string
+	runDuplicateRunRisk         string
 	runGracePeriod              string
 	runMinSurvival              float64
 	runInputs                   []string
+	runNoAutoInputs             bool
 	runOutputs                  []string
 	runProduces                 []string
 	runNeeds                    []string
+	runAttrs                    []string
+	runAttributes               map[string]string
 	runDryRun                   bool
 	runNoSync                   bool
+	runNoVerify                 bool
 	runIfOnline                 bool
 	runJSON                     bool
 	runAgent                    string
@@ -163,6 +183,13 @@ var (
 	runHFTokenFrom              string
 	runSecretVars               []string
 	runPayloads                 []string
+	// runPublicationCaptureTokens carries repeated
+	// --publication-capture-token values: opaque durable origin proofs minted
+	// by `weft fence use` sessions (or other native external producers) for
+	// original origins outside this working tree. They are admission
+	// evidence, not a bypass: the store validates and binds each sealed
+	// reference when the job row is recorded.
+	runPublicationCaptureTokens []string
 
 	submitJobsToInstanceFunc = campaign.SubmitJobsToInstance
 )
@@ -179,15 +206,26 @@ const (
 var validateRentalJobImageFunc = campaign.ValidateJobImageAvailability
 var pinRunSourceSnapshotFunc = pinRunSourceSnapshot
 var evaluateRunPlacementFunc = placement.Evaluate
+var buildRunPlacementR2Client = buildR2Client
+var buildRunDependencyOnPremSource = func(r2Client *r2.Client) placement.CandidateSource {
+	return &placement.OnPremSource{R2Client: r2Client}
+}
 var syncRunHostFunc = ops.SyncHost
+
+// Tests replace these process-exiting boundaries, not job statuses or receipts.
+var waitForRunJobCompletionFunc = waitForQueuedJobCompletion
+var followRunJobFunc = followQueuedJob
 
 type runPayloadDeclaration struct {
 	Name string
 	Path string
 }
 
+// runPayloadObjectStore publishes admission payloads. Identity checks use
+// HEAD (size and single-part ETag) and, when the ETag cannot decide, a
+// streamed SHA-256 of the existing object; existence alone never counts.
 type runPayloadObjectStore interface {
-	ObjectExists(context.Context, string) (bool, error)
+	artifacts.PayloadRemote
 	PutObject(context.Context, string, io.Reader, string) error
 }
 
@@ -226,7 +264,18 @@ func parseRunPayloadDeclarations(values []string) ([]runPayloadDeclaration, erro
 	return out, nil
 }
 
-func captureRunPayloads(ctx context.Context, declarations []runPayloadDeclaration) ([]db.JobPayload, error) {
+// captureRunPayloads captures each declaration into this operation's owned
+// staging, publishes it to R2 with verified identity, and releases the stage
+// before returning, on success and on every failure path. Submission is not
+// archival: the job is accepted only after its packet is durable in R2, so
+// the transient stage is never an accepted packet's custody and a failed
+// pre-acceptance stage is disposable without any upload. The returned
+// StoredPath is a locator only; it carries no residency promise.
+//
+// After the declarations, one bounded nonblocking collection pass reclaims
+// staging that earlier crashed operations abandoned. Its problems are
+// warnings on warn; they never fail or alter this submission.
+func captureRunPayloads(ctx context.Context, database *sql.DB, warn io.Writer, declarations []runPayloadDeclaration) ([]db.JobPayload, error) {
 	if len(declarations) == 0 {
 		return nil, nil
 	}
@@ -237,46 +286,141 @@ func captureRunPayloads(ctx context.Context, declarations []runPayloadDeclaratio
 	if store == nil {
 		return nil, fmt.Errorf("prepare payload storage: R2 is not configured")
 	}
+	defer runPayloadStagingSweep(ctx, database, store, warn)
 	payloads := make([]db.JobPayload, 0, len(declarations))
 	for _, declaration := range declarations {
-		storedPath, size, digest, err := artifacts.CapturePayload(declaration.Path)
+		payload, err := captureAndPublishRunPayload(ctx, store, declaration, warn)
 		if err != nil {
-			return nil, fmt.Errorf("capture --payload %s=%s: %w", declaration.Name, declaration.Path, err)
+			return nil, err
 		}
-		key := r2keys.NamedAsset(digest)
-		exists, err := store.ObjectExists(ctx, key)
-		if err != nil {
-			return nil, fmt.Errorf("check payload %q in R2: %w", declaration.Name, err)
-		}
-		if !exists {
-			localPath, err := artifacts.LocalPathFromStored(storedPath)
-			if err != nil {
-				return nil, err
-			}
-			file, err := os.Open(localPath)
-			if err != nil {
-				return nil, fmt.Errorf("open captured payload %q: %w", declaration.Name, err)
-			}
-			uploadErr := store.PutObject(ctx, key, file, "application/octet-stream")
-			closeErr := file.Close()
-			if uploadErr != nil {
-				return nil, fmt.Errorf("upload payload %q: %w", declaration.Name, uploadErr)
-			}
-			if closeErr != nil {
-				return nil, fmt.Errorf("close payload %q: %w", declaration.Name, closeErr)
-			}
-		}
-		payloads = append(payloads, db.JobPayload{
-			Name: declaration.Name, StoredPath: storedPath, SizeBytes: size,
-			SHA256: digest, R2Key: key,
-		})
+		payloads = append(payloads, payload)
 	}
 	sort.Slice(payloads, func(i, j int) bool { return payloads[i].Name < payloads[j].Name })
 	return payloads, nil
 }
 
+// resolveRunPayloads applies --payload as a complete replacement for inherited
+// payloads. Without explicit declarations, --from reuses the donor's
+// content-addressed R2 objects after verifying each immutable identity.
+func resolveRunPayloads(ctx context.Context, database *sql.DB, donorJobID int64, declarations []runPayloadDeclaration, warn io.Writer) ([]db.JobPayload, error) {
+	if len(declarations) > 0 {
+		return captureRunPayloads(ctx, database, warn, declarations)
+	}
+	if donorJobID <= 0 {
+		return nil, nil
+	}
+	payloads, err := db.ListJobPayloads(ctx, database, donorJobID)
+	if err != nil {
+		return nil, fmt.Errorf("read payloads from donor job %d: %w", donorJobID, err)
+	}
+	if len(payloads) == 0 {
+		return nil, nil
+	}
+	store, err := buildRunPayloadObjectStore()
+	if err != nil {
+		return nil, fmt.Errorf("verify donor payloads in R2: %w", err)
+	}
+	if store == nil {
+		return nil, fmt.Errorf("verify donor payloads in R2: R2 is not configured")
+	}
+	for _, payload := range payloads {
+		if err := artifacts.ValidatePayloadName(payload.Name); err != nil {
+			return nil, fmt.Errorf("donor job %d has invalid payload metadata: %w", donorJobID, err)
+		}
+		if payload.SizeBytes < 0 || payload.SHA256 == "" || payload.R2Key == "" {
+			return nil, fmt.Errorf("donor job %d payload %q has incomplete identity metadata", donorJobID, payload.Name)
+		}
+		state, _, verifyErr := artifacts.VerifyRemotePayload(ctx, store, payload.R2Key, artifacts.PayloadIdentity{Size: payload.SizeBytes, SHA256: payload.SHA256}, 0)
+		if verifyErr != nil {
+			return nil, fmt.Errorf("verify donor job %d payload %q at %s: %w", donorJobID, payload.Name, payload.R2Key, verifyErr)
+		}
+		if state != artifacts.RemotePayloadVerified {
+			return nil, fmt.Errorf("verify donor job %d payload %q at %s: expected %d bytes with SHA-256 %s, remote object is %s", donorJobID, payload.Name, payload.R2Key, payload.SizeBytes, payload.SHA256, state)
+		}
+	}
+	return payloads, nil
+}
+
+func captureAndPublishRunPayload(ctx context.Context, store runPayloadObjectStore, declaration runPayloadDeclaration, warn io.Writer) (db.JobPayload, error) {
+	stage, err := artifacts.CapturePayloadStage(declaration.Path)
+	if err != nil {
+		return db.JobPayload{}, fmt.Errorf("capture --payload %s=%s: %w", declaration.Name, declaration.Path, err)
+	}
+	// Only this operation's unique stage is ever removed here: never the
+	// source file, and never another capture of the same content.
+	defer func() {
+		if releaseErr := stage.Release(); releaseErr != nil && warn != nil {
+			fmt.Fprintf(warn, "Warning: payload %q staging was not removed: %v (the next payload operation or `weft artifact payload prune --apply` reclaims it)\n", declaration.Name, releaseErr)
+		}
+	}()
+	key := r2keys.NamedAsset(stage.SHA256)
+	if err := publishRunPayloadStage(ctx, store, stage, key, declaration.Name); err != nil {
+		return db.JobPayload{}, err
+	}
+	return db.JobPayload{
+		Name: declaration.Name, StoredPath: stage.StoredPath, SizeBytes: stage.Size,
+		SHA256: stage.SHA256, R2Key: key,
+	}, nil
+}
+
+// publishRunPayloadStage makes key hold exactly the stage's bytes. A
+// verified existing object is reused; an absent object is uploaded; an
+// existing object with different bytes is replaced (the key is content
+// addressed, so the stage's verified bytes are the correct ones). An
+// undecidable check fails the submission rather than guessing.
+func publishRunPayloadStage(ctx context.Context, store runPayloadObjectStore, stage *artifacts.PayloadStage, key, name string) error {
+	state, _, err := artifacts.VerifyRemotePayload(ctx, store, key, stage.Identity(), 0)
+	switch state {
+	case artifacts.RemotePayloadVerified:
+		_ = stage.MarkPublished()
+		return nil
+	case artifacts.RemotePayloadAbsent, artifacts.RemotePayloadMismatch:
+	default:
+		return fmt.Errorf("check payload %q in R2: %w", name, err)
+	}
+	file, err := os.Open(stage.Path)
+	if err != nil {
+		return fmt.Errorf("open captured payload %q: %w", name, err)
+	}
+	uploadErr := store.PutObject(ctx, key, file, "application/octet-stream")
+	closeErr := file.Close()
+	if uploadErr != nil {
+		return fmt.Errorf("upload payload %q: %w", name, uploadErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close payload %q: %w", name, closeErr)
+	}
+	// A completed PutObject is positive publication evidence.
+	_ = stage.MarkPublished()
+	return nil
+}
+
+// runPayloadStagingSweep is the bounded cleanup an accumulating payload
+// operation pays. Busy collectors and retained entries are silent; only
+// real failures are surfaced, as warnings.
+func runPayloadStagingSweep(ctx context.Context, database *sql.DB, remote artifacts.PayloadRemote, warn io.Writer) {
+	report, err := artifacts.SweepPayloadStaging(ctx, database, remote)
+	reportPayloadSweepProblems(warn, report, err)
+}
+
+func reportPayloadSweepProblems(warn io.Writer, report *artifacts.PayloadCollectReport, err error) {
+	if warn == nil {
+		return
+	}
+	if err != nil {
+		fmt.Fprintf(warn, "Warning: payload staging cleanup skipped: %v\n", err)
+		return
+	}
+	for _, entry := range report.ErrorEntries() {
+		fmt.Fprintf(warn, "Warning: payload staging cleanup: %s: %s: %s\n", entry.Path, entry.Reason, entry.Detail)
+	}
+	if report != nil && report.CursorError != "" {
+		fmt.Fprintf(warn, "Warning: payload staging cleanup progress not saved: %s\n", report.CursorError)
+	}
+}
+
 func requireRunPayloadMatch(database *sql.DB, jobID int64, submitted []db.JobPayload) error {
-	existing, err := db.ListJobPayloads(database, jobID)
+	existing, err := db.ListJobPayloads(context.Background(), database, jobID)
 	if err != nil {
 		return err
 	}
@@ -305,13 +449,16 @@ func submitJobToCloudReuse(database *sql.DB, r2Client *r2.Client, instanceID int
 	defer cancel()
 	ctx = controlplane.WithGraceAckPollInterval(ctx, runCloudReuseAckPollInterval)
 
-	err := submitJobsToInstanceFunc(ctx, database, r2Client, instanceID, []*db.Job{job})
+	result, err := submitJobsToInstanceFunc(ctx, database, r2Client, instanceID, []*db.Job{job})
 	duration := time.Since(start)
-	if err == nil {
+	if err == nil && len(result.SubmittedJobIDs) == 1 && result.SubmittedJobIDs[0] == job.ID {
 		return cloudReuseAckReceived, duration, nil
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return cloudReuseAckNotObserved, duration, nil
+	}
+	if err == nil {
+		err = db.ErrJobCanceled
 	}
 	return cloudReuseSubmitFailed, duration, err
 }
@@ -341,6 +488,9 @@ func trySubmitJobToGraceReuse(cmd *cobra.Command, database *sql.DB, jobID int64)
 
 	outcome, _, err := submitJobToCloudReuse(database, r2Client, inst.ID, job)
 	if err != nil {
+		if errors.Is(err, db.ErrJobCanceled) {
+			return false, err
+		}
 		fmt.Fprintf(os.Stderr, "warning: found warm instance %s from failed job %s, but automatic submit failed: %v\n",
 			ids.FormatInstanceID(inst.ID), ids.FormatJobID(matchedJob.ID), err)
 		return false, nil
@@ -350,7 +500,7 @@ func trySubmitJobToGraceReuse(cmd *cobra.Command, database *sql.DB, jobID int64)
 		if !runJSON {
 			fmt.Fprintf(cmd.OutOrStdout(), "Job %s accepted and assigned to warm instance %s\n",
 				ids.FormatJobID(jobID), ids.FormatInstanceID(inst.ID))
-			printRunSubmissionExpectation(cmd.OutOrStdout(), database, jobID)
+			printRunSubmissionExpectation(cmd.Context(), cmd.OutOrStdout(), database, jobID)
 		}
 		return true, nil
 	case cloudReuseAckNotObserved:
@@ -459,46 +609,72 @@ func normalizedPythonScripts(command string) []string {
 }
 
 type draftRunParams struct {
-	Config                      *config.Config
-	Host                        string
-	WorkingDir                  string
-	Command                     string
-	Description                 string
-	ProjectName                 string
-	EnvVars                     []string
-	Tags                        []string
-	GPU                         string
-	GPUClass                    string
-	GPUMemGB                    *int
-	GPUMemMaxGB                 *int
-	MaxComputeCap               string
-	SubmitterSession            string
-	CLIOverrides                *db.CLIResourceOverrides
-	Inputs                      []string
-	Payloads                    []db.JobPayload
-	BestEffortInputs            []string
-	Outputs                     []string
-	OutputDirs                  []string
-	Produces                    []string
-	Needs                       []string
-	Disk                        *db.JobDiskMetadata
-	Source                      *db.JobSourceMetadata
+	Config           *config.Config
+	Host             string
+	WorkingDir       string
+	Command          string
+	SetupPolicy      string
+	Description      string
+	ProjectName      string
+	EnvVars          []string
+	SecretImports    []pendingSecretImport
+	Tags             []string
+	GPU              string
+	GPUClass         string
+	GPUMemGB         *int
+	GPUMemMaxGB      *int
+	MaxComputeCap    string
+	SubmitterSession string
+	CLIOverrides     *db.CLIResourceOverrides
+	Inputs           []string
+	Payloads         []db.JobPayload
+	BestEffortInputs []string
+	Outputs          []string
+	OutputDirs       []string
+	Produces         []string
+	Needs            []string
+	Disk             *db.JobDiskMetadata
+	Source           *db.JobSourceMetadata
+	// Publication carries the submit-time sealed capture references for the
+	// captured source; RecordDraftJob binds them with the initial INSERT.
+	Publication                 *db.PublicationAdmissionMetadata
+	Attributes                  map[string]string
 	WallTimeSeconds             int
+	AllocationCheckpoint        *dataplane.AllocationCheckpointSpec
 	GPUIdleTimeoutSeconds       *int
 	StdoutSilenceTimeoutSeconds *int
+	// InputsReplacedByCLI records the submission's explicit --input
+	// replacement of the script's PEP 723 inputs; see db.JobMetadata.
+	InputsReplacedByCLI bool
+	// AutoInputsSuppressed records the submission's explicit --no-auto-inputs
+	// suppression of fresh inference; see db.JobMetadata.
+	AutoInputsSuppressed bool
+	// DuplicateRunRisk is the job's own duplicate-run-risk policy; empty
+	// leaves the global setting in charge. See db.JobMetadata.
+	DuplicateRunRisk db.JobDuplicateRunRisk
 }
 
 func recordDraftRunJob(cmd *cobra.Command, database *sql.DB, params draftRunParams) error {
+	importLock, err := acquireSecretStoreLockForImports(params.SecretImports)
+	if err != nil {
+		return fmt.Errorf("import env-sourced secrets: %w", err)
+	}
+	defer importLock.Close()
 	metadata := &db.JobMetadata{
 		Source:                      params.Source,
 		WallTimeSeconds:             params.WallTimeSeconds,
+		AllocationCheckpoint:        params.AllocationCheckpoint,
 		GPUIdleTimeoutSeconds:       params.GPUIdleTimeoutSeconds,
 		StdoutSilenceTimeoutSeconds: params.StdoutSilenceTimeoutSeconds,
+		InputsReplacedByCLI:         params.InputsReplacedByCLI,
+		AutoInputsSuppressed:        params.AutoInputsSuppressed,
+		DuplicateRunRisk:            params.DuplicateRunRisk,
 	}
 	jobID, err := ops.RecordDraftJob(database, ops.QueueJobParams{
 		Host:             params.Host,
 		WorkingDir:       params.WorkingDir,
 		Command:          params.Command,
+		SetupPolicy:      params.SetupPolicy,
 		Description:      params.Description,
 		Project:          params.ProjectName,
 		EnvVars:          params.EnvVars,
@@ -515,10 +691,12 @@ func recordDraftRunJob(cmd *cobra.Command, database *sql.DB, params draftRunPara
 		Produces:         params.Produces,
 		Needs:            params.Needs,
 		Disk:             params.Disk,
+		Attributes:       params.Attributes,
 		Metadata:         metadata,
 		CLIOverrides:     params.CLIOverrides,
 		MaxComputeCap:    params.MaxComputeCap,
 		SubmitterSession: effectiveSubmitterSession(params.SubmitterSession),
+		Publication:      params.Publication,
 	})
 	if err != nil {
 		return fmt.Errorf("record draft job: %w", err)
@@ -531,6 +709,12 @@ func recordDraftRunJob(cmd *cobra.Command, database *sql.DB, params draftRunPara
 		return fmt.Errorf("set job backend: %w", err)
 	}
 
+	if _, err := importSecretBatch(params.SecretImports); err != nil {
+		if deleteErr := db.DeleteJob(database, jobID); deleteErr != nil {
+			return errors.Join(fmt.Errorf("import env-sourced secrets: %w", err), fmt.Errorf("delete draft job after import failure: %w", deleteErr))
+		}
+		return fmt.Errorf("import env-sourced secrets: %w", err)
+	}
 	w := cmd.OutOrStdout()
 	if params.Host != "" {
 		fmt.Fprintf(w, "Draft job #%d saved for %s\n\n", jobID, params.Host)
@@ -552,6 +736,7 @@ func init() {
 	rootCmd.AddCommand(runCmd)
 
 	runCmd.Flags().StringVarP(&runHost, "host", "H", "", "Remote host to run on (default: auto-place)")
+	runCmd.Flags().StringVar(&runHostPlacementIntentFile, "host-placement-intent", "", "Immutable versioned original host-pool intent JSON")
 	runCmd.Flags().BoolVar(&runDraft, "draft", false, "Create the job in draft status without contacting remote hosts")
 	runCmd.Flags().StringVarP(&runDir, "directory", "C", "", "Working directory (default: current directory path; alias: --dir)")
 	runCmd.Flags().StringVar(&runProject, "project", "", "Project name (default: repo root name for the working directory)")
@@ -562,24 +747,29 @@ func init() {
 	runCmd.Flags().BoolVarP(&runFollow, "follow", "f", false, "Follow log output after starting")
 	runCmd.Flags().StringVar(&runKillJobIDRaw, "kill", "", "Kill a job by ID (synonym for 'weft kill')")
 	runCmd.Flags().StringVar(&runFromRaw, "from", "", "Copy settings from existing job ID before running")
+	addRunSourceOfFlags()
 	runCmd.Flags().StringSliceVarP(&runEnvVars, "env", "e", nil, "Environment variable (VAR=value), can be repeated")
 	addSecretEnvFlags(runCmd, &runHFToken, &runHFTokenFrom, &runSecretVars)
 	runCmd.Flags().StringSliceVar(&runTags, "tag", nil, "Tag to attach to the job (can be repeated). Reserved tags: 'exclusive' runs alone; 'benchmark-isolation' waits for system-wide idle; 'rental' skips local placement; 'inventory' blocks rental placement; 'interruptible' allows interruptible cloud placement ('preemptible' is accepted as a synonym)")
-	runCmd.Flags().StringVar(&runAfterRaw, "after", "", "Start job after another job succeeds (implies --queue)")
-	runCmd.Flags().StringVar(&runAfterRaw, "depends-on", "", "Alias for --after; start job after another job succeeds (implies --queue)")
-	runCmd.Flags().StringVar(&runAfterAnyRaw, "after-any", "", "Start job after another job completes, success or failure (implies --queue)")
+	runCmd.Flags().BoolVar(&runNoScriptTags, "no-script-tags", false, "Do not infer tags (including interruptible) from script metadata")
+	runCmd.Flags().StringArrayVar(&runAfterRaw, "after", nil, "Start job after every specified job succeeds; repeat for multiple prerequisites (implies --queue)")
+	runCmd.Flags().StringArrayVar(&runDependsOnRaw, "depends-on", nil, "Alias for --after; repeatable and accumulates with --after (implies --queue)")
+	runCmd.Flags().StringArrayVar(&runAfterAnyRaw, "after-any", nil, "Start job after every specified job completes, success or failure; repeat for multiple prerequisites (implies --queue)")
 	runCmd.Flags().StringArrayVar(&runAffinity, "affinity", nil, "Pin this job to the Vast.ai physical machine of a machine ID, instance (wi...), or job (wj...); repeatable and comma-separated")
-	runCmd.Flags().StringVar(&runGPU, "gpu", "", "GPU constraint: class, generation, or family (e.g., a100, ampere+, nvidia); append >=NGB for memory (e.g., nvidia>=24GB)")
+	runCmd.Flags().StringVar(&runDistinctGroup, "distinct-group", "", "Require jobs with this opaque key to use different provider physical machines")
+	runCmd.Flags().StringVar(&runGPU, "gpu", "", "GPU constraint: class, generation, or family (e.g., a100, ampere+, nvidia); append >=NGB for memory (e.g., nvidia>=24GB); 'cpu' requests no GPU")
 	runCmd.Flags().IntVar(&runGPUCount, "gpus", 0, "Exact number of GPUs to expose on one host or rental instance")
-	runCmd.Flags().IntVar(&runGPUMem, "gpu-mem", 0, "GPU memory reservation in GB per device (default: 20 when GPU is used)")
+	runCmd.Flags().IntVar(&runGPUMem, "gpu-mem", 0, "Workload VRAM reservation per device in GiB (+2 GiB headroom by default); combine with --gpu 'nvidia>=24GB' for an independent physical capacity floor")
+	runCmd.Flags().IntVar(&runGPUMemMax, "gpu-mem-max", 0, "Maximum GPU memory in GB per device (rejects instances with more VRAM)")
 	runCmd.Flags().BoolVar(&runGPUMemStrict, "gpu-mem-strict", false, "Use exact gpu-mem matching without default safety headroom")
 	runCmd.Flags().StringVar(&runInterconnect, "interconnect", "", "Multi-GPU interconnect requirement: any, pcie, nvlink (present), or nvlink-uniform (every GPU pair)")
 	runCmd.Flags().StringVar(&runPlatform, "platform", "", "Required workload OS/architecture (e.g. linux/amd64 or darwin/arm64)")
 	runCmd.Flags().Bool("nvlink-required", false, "Alias for --interconnect=nvlink")
 	runCmd.Flags().Bool("same-host", false, "Require all requested GPUs on one host (default for --gpus)")
 	runCmd.Flags().IntVar(&runCPUCores, "cpu-cores", 0, "Minimum effective CPU cores/vCPUs for rental placement")
-	runCmd.Flags().IntVar(&runCPUMem, "cpu-mem", 0, "Minimum host/system RAM in GB; filters rental offers and gates on-prem hosts")
-	runCmd.Flags().BoolVar(&runCPUMemStrict, "cpu-mem-strict", false, "Use exact cpu-mem matching without default safety headroom")
+	runCmd.Flags().IntVar(&runCPUMem, "cpu-mem", 0, "Minimum workload RAM in GiB; placement adds 2 GiB headroom unless --cpu-mem-strict")
+	runCmd.Flags().BoolVar(&runCPUMemStrict, "cpu-mem-strict", false, "Use exact cpu-mem matching without the default 2 GiB workload headroom")
+	runCmd.Flags().IntVar(&runHostMem, "host-mem", 0, "Minimum reported host RAM capacity in GiB (no headroom)")
 	runCmd.Flags().IntVar(&runCPUReserve, "cpu-reserve", 0, "Per-job CPU reservation in cores, normalized on the destination host (e.g. 2 reserves 2 of the host's cores)")
 	runCmd.Flags().StringVar(&runSetupPolicy, "setup", "", "Environment ownership: omit to auto-detect target-project setup, or \"none\" when the job owns its environment (e.g. installed workers)")
 	runCmd.Flags().IntVar(&runDiskGB, "disk", 0, "Rental instance disk floor in GB")
@@ -592,22 +782,29 @@ func init() {
 	runCmd.Flags().StringVar(&runProvider, "provider", "", "Cloud provider for rental placement (vastai or runpod)")
 	runCmd.Flags().StringVar(&runRunpodCloudType, "runpod-cloud-type", "", "RunPod cloud type for rental placement: community or secure")
 	runCmd.Flags().StringVar(&runMaxHourlyRate, "max-hourly-rate", "", "Maximum rental offer rate in USD per hour; 0 clears")
-	runCmd.Flags().StringVar(&runMaxSpend, "max-spend", "", "Maximum total rental spend in USD; 0 clears")
+	runCmd.Flags().StringVar(&runMaxSpend, "max-spend", "", "Maximum attributed rental spend for this logical job across attempts in USD; 0 clears")
 	runCmd.Flags().StringVar(&runMaxTime, "max-time", "", "Maximum rental lifetime (for example, 3h); 0 clears")
 	runCmd.Flags().StringVar(&runWallTime, "wall-time", "", "Maximum job wall-clock time including setup (for example, 2h); 0 clears")
+	runCmd.Flags().StringVar(&runAllocationCheckpoint, "allocation-checkpoint", "", "Freeze this relative artifact after successful completion and hold the same GPU allocation for explicit admission")
+	runCmd.Flags().StringVar(&runAllocationCheckpointWait, "allocation-checkpoint-wait", "2m", "Maximum checkpoint decision wait, bounded by the original rental lifetime")
 	runCmd.Flags().StringVar(&runGPUIdleTimeout, "gpu-idle-timeout", "", "Kill the job after this much all-GPU-idle time (for example, 45m); 0/off disables; default picks by host cost")
 	runCmd.Flags().StringVar(&runStdoutSilenceTimeout, "stdout-silence-timeout", "", "Kill the job after this much log silence (for example, 40m); 0/off disables; default picks by host cost")
+	runCmd.Flags().StringVar(&runDuplicateRunRisk, "duplicate-run-risk", "", "This job's policy when its host becomes unobservable: accept (re-place it, may run twice) or avoid (keep it in place); default is [autopilot] duplicate_run_risk")
 	runCmd.Flags().StringVar(&runGracePeriod, "grace-period", "", "Keep a failed rental alive for this duration; 0 disables, default clears")
 	runCmd.Flags().Float64Var(&runMinSurvival, "min-survival", 0.4, "Minimum Weft learned end-to-end survival probability (0-1; 0 disables; distinct from provider reliability)")
 	runCmd.Flags().BoolVar(&runWait, "wait", false, "Wait for job to complete before returning")
 	runCmd.Flags().BoolVar(&runNoWait, "no-wait", false, "Don't wait for job (default behavior, for explicit acknowledgment)")
 	runCmd.Flags().StringSliceVar(&runInputs, "input", nil, "Input data asset (e.g., hf:EleutherAI/pythia-160m), can be repeated")
+	runCmd.Flags().BoolVar(&runNoAutoInputs, "no-auto-inputs", false, "Skip auto-detected HF inputs; declared inputs remain required")
 	runCmd.Flags().StringSliceVar(&runOutputs, "output", nil, "Output data asset (e.g., checkpoint:llama-ft-v1), can be repeated")
 	runCmd.Flags().StringSliceVar(&runProduces, "produces", nil, "Artifact path this job produces (repeatable, e.g., output/model.pt or output/model.pt:100)")
 	runCmd.Flags().StringSliceVar(&runNeeds, "needs", nil, "Artifact path:version this job needs (repeatable, e.g., output/model.pt:100)")
 	runCmd.Flags().StringArrayVar(&runPayloads, "payload", nil, "Immutable input artifact NAME=PATH (repeatable)")
+	runCmd.Flags().StringArrayVar(&runPublicationCaptureTokens, "publication-capture-token", nil, "Opaque durable origin proof from `weft fence use --kind capture` for an original source outside this tree (repeatable)")
+	runCmd.Flags().StringArrayVar(&runAttrs, "attr", nil, "Opaque client attribute KEY=VALUE recorded on the job and never read by weft (repeatable, at most 32; keys match ^[a-z][a-z0-9_.-]{0,63}$, values are 1-256 bytes of UTF-8 without control characters)")
 	runCmd.Flags().BoolVar(&runDryRun, "dry-run", false, "Show placement scores without submitting the job")
-	runCmd.Flags().BoolVar(&runNoSync, "no-sync", false, "Skip source sync before submission")
+	runCmd.Flags().BoolVar(&runNoVerify, "no-verify", false, "Skip pre-submit hooks and source-snapshot checks")
+	runCmd.Flags().BoolVar(&runNoSync, "no-sync", false, "Record the job without pushing it to its host now; the daemon dispatches it on its next pass (the source snapshot is still pinned)")
 	runCmd.Flags().BoolVar(&runIfOnline, "if-online", false, "Submit immediately to an online inventory host, or create no job")
 	runCmd.Flags().BoolVar(&runIfOnline, "no-queue", false, "Alias for --if-online")
 	runCmd.Flags().BoolVar(&runJSON, "json", false, "Print a versioned JSON submission receipt")
@@ -618,6 +815,23 @@ func init() {
 }
 
 var recordQueuedJobMutationFunc = localmutate.RecordQueuedJob
+
+// refuseFencedRun returns err, first emitting a not_accepted receipt under
+// --json when err is a fenced idempotency key: a key fenced while this run was
+// in flight is refused by the database when the job is recorded.
+func refuseFencedRun(cmd *cobra.Command, err error) error {
+	if !runJSON || !errors.Is(err, db.ErrSubmitTokenFenced) {
+		return err
+	}
+	if emitErr := emitRunReceipt(cmd, runSubmissionReceipt{
+		PlacementDecision: "not_accepted",
+		IdempotencyKey:    runIdempotencyKey,
+		Rejection:         newRunRejection("idempotency_key_fenced", err),
+	}); emitErr != nil {
+		return emitErr
+	}
+	return err
+}
 
 func recordQueuedJobSingleWriter(database *sql.DB, params ops.QueueJobParams) (int64, error) {
 	return recordQueuedJobMutationFunc(context.Background(), database, params)
@@ -649,19 +863,72 @@ func parseRunJobIDFlags() error {
 	if runFrom, err = parseOptionalJobIDFlag("from", runFromRaw); err != nil {
 		return err
 	}
-	if runAfter, err = parseOptionalJobIDFlag("after", runAfterRaw); err != nil {
+	if runSourceOf, err = parseOptionalJobIDFlag("source-of", runSourceOfRaw); err != nil {
 		return err
 	}
-	if runAfterAny, err = parseOptionalJobIDFlag("after-any", runAfterAnyRaw); err != nil {
+	if runAfter, err = parseRunDependencyIDs("after/--depends-on", runAfterRaw, runDependsOnRaw); err != nil {
+		return err
+	}
+	if runAfterAny, err = parseRunDependencyIDs("after-any", runAfterAnyRaw); err != nil {
 		return err
 	}
 	return nil
 }
 
+func parseRunDependencyIDs(name string, groups ...[]string) ([]int64, error) {
+	count := 0
+	for _, group := range groups {
+		count += len(group)
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	jobIDs := make([]int64, 0, count)
+	for _, group := range groups {
+		for _, raw := range group {
+			jobID, err := parseOptionalJobIDFlag(name, raw)
+			if err != nil {
+				return nil, err
+			}
+			if jobID > 0 && !slices.Contains(jobIDs, jobID) {
+				jobIDs = append(jobIDs, jobID)
+			}
+		}
+	}
+	return jobIDs, nil
+}
+
+// inheritFromJobTags copies scheduling and user labels without the source
+// result's processed marker. An explicit --tag list bypasses inheritance.
+func inheritFromJobTags(tags []string) []string {
+	inherited := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		if db.CanonicalizeTag(tag) == db.ProcessedTag {
+			continue
+		}
+		inherited = append(inherited, tag)
+	}
+	if len(inherited) == 0 {
+		return nil
+	}
+	return inherited
+}
+
 func runRun(cmd *cobra.Command, args []string) error {
+	if cmd.Flags().Changed("distinct-group") && strings.TrimSpace(runDistinctGroup) == "" {
+		return fmt.Errorf("--distinct-group must be non-empty")
+	}
 	if err := parseRunJobIDFlags(); err != nil {
 		return err
 	}
+	if err := parseRunSourceOfFlags(); err != nil {
+		return err
+	}
+	attributes, err := db.ParseJobAttributeMap(runAttrs)
+	if err != nil {
+		return usageError{err: err}
+	}
+	runAttributes = attributes
 	edgeSubmit := activeEdgeSubmit != nil
 	if edgeSubmit {
 		switch {
@@ -669,11 +936,13 @@ func runRun(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("--kill is a job-control request and is not served by the edge submission path in this phase")
 		case runFrom > 0:
 			return fmt.Errorf("--from requires a hub job lookup and is not served by the edge submission path in this phase")
+		case runSourceOf > 0:
+			return fmt.Errorf("--source-of requires a hub job and source-closure lookup and is not served by the edge submission path in this phase")
 		case len(runAffinity) > 0:
 			return fmt.Errorf("--affinity requires hub machine identity resolution and is not served by the edge submission path in this phase")
 		case runDraft || runDryRun || runIfOnline:
 			return fmt.Errorf("draft, dry-run, and if-online modes require hub-local execution and are not served by the edge submission path")
-		case runAfter > 0 || runAfterAny > 0:
+		case len(runAfter) > 0 || len(runAfterAny) > 0:
 			return fmt.Errorf("job dependencies require hub job resolution and are not served by the edge submission path in this phase")
 		case len(runPayloads) > 0:
 			return fmt.Errorf("--payload uses the results store and is not served by the isolated edge submission path in this phase")
@@ -681,11 +950,13 @@ func runRun(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("--wait and --follow require post-admission hub state; submit without them and address the admitted job by nonce")
 		}
 	}
-	if runIfOnline && (runDraft || runAfter > 0 || runAfterAny > 0 || runNoSync) {
+	if runIfOnline && (runDraft || len(runAfter) > 0 || len(runAfterAny) > 0 || runNoSync) {
 		return fmt.Errorf("--if-online cannot be combined with --draft, dependencies, or --no-sync")
 	}
-	if runJSON && (runDraft || runDryRun || runWait || runFollow || runAfter > 0 || runAfterAny > 0 || runKillJobID > 0) {
-		return fmt.Errorf("--json is supported for direct submissions; it cannot be combined with draft, dry-run, wait/follow, dependency, or kill modes")
+	// Receipts acknowledge durable hub admission, not later execution or
+	// job-control outcomes.
+	if runJSON && (runDraft || runDryRun || runWait || runFollow || runKillJobID > 0) {
+		return fmt.Errorf("--json is supported for direct and hub-local dependency submissions; it cannot be combined with draft, dry-run, wait/follow, or kill modes")
 	}
 	if key := strings.TrimSpace(runIdempotencyKey); strings.ContainsAny(key, "\r\n") || len(key) > 200 {
 		return fmt.Errorf("--idempotency-key must be at most 200 characters and contain no newlines")
@@ -714,6 +985,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	effectiveWallTimeSeconds := 0
+	var effectiveAllocationCheckpoint *dataplane.AllocationCheckpointSpec
 	if cmd.Flags().Changed("wall-time") {
 		parsedWallTime, parseErr := parseDurationCap("wall-time", runWallTime, true)
 		if parseErr != nil {
@@ -731,6 +1003,26 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	effectiveDuplicateRunRisk, err := parseDuplicateRunRiskFlag(cmd, runDuplicateRunRisk)
+	if err != nil {
+		return err
+	}
+	// The flag outranks script metadata and --from, as for the other
+	// submit-time keys.
+	duplicateRunRiskFromFlag := effectiveDuplicateRunRisk != ""
+	// Explicit CPU intent (--gpu cpu / --gpu-class cpu) is checked against this
+	// invocation's own GPU flags before --from or script defaults merge in, so
+	// a contradictory command line is rejected rather than silently cleared.
+	cliCPU, err := cpuGPUSelection(runGPU, runGPUClass)
+	if err != nil {
+		return fmt.Errorf("--gpu: %w", err)
+	}
+	if cliCPU {
+		if err := validateCPUOnlyRequest(runGPUCount, runGPUMem, runGPUMemMax, ""); err != nil {
+			return err
+		}
+		runGPU, runGPUClass = cpuGPUSelector, ""
+	}
 
 	// Open database early for --from support
 	var database *sql.DB
@@ -742,15 +1034,41 @@ func runRun(cmd *cobra.Command, args []string) error {
 		defer database.Close()
 	}
 
+	// --source-of selects a recorded immutable closure before any settings
+	// are copied or the current tree is consulted. Its working directory and
+	// project are source identity, so they default from the source job ahead
+	// of --from (which stays a settings copy); an explicit --project wins and
+	// an explicit --directory must agree with the closure.
+	explicitRunDir := runDir
+	var sourceReuse *runSourceReuse
+	if runSourceOf > 0 {
+		sourceReuse, err = resolveRunSourceReuse(database, runSourceOf, runSourceAttempt)
+		if err != nil {
+			return err
+		}
+		defer sourceReuse.cleanup()
+		if runDir == "" {
+			runDir = sourceReuse.sourceJob.WorkingDir
+		}
+		if strings.TrimSpace(runProject) == "" {
+			runProject = sourceReuse.sourceJob.Project
+		}
+	}
+
 	var host, command string
 	// All --needs specs flow into jobs.needs and are classified later at
 	// placement/launch time (see internal/campaign/needs_classify.go).
 	resolvedNeeds := append([]string(nil), runNeeds...)
 
-	// --host flag takes priority
+	// --host flag takes priority. Only explicit host intent is persisted; a
+	// donor's effective placement is not a submission-time pin.
 	host = runHost
+	hostExplicit := cmd.Flags().Changed("host")
 
 	var fromJob *db.Job
+	var inheritedEffectiveGPUMem bool
+	var inheritedGPUMemStrict bool
+	gpuMemMaxOverridden := cmd.Flags().Changed("gpu-mem-max")
 	// Handle --from mode: copy settings from existing job
 	if runFrom > 0 {
 		fromJob, err = db.GetJobByID(database, runFrom)
@@ -761,11 +1079,18 @@ func runRun(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("job %s not found", ids.FormatJobID(runFrom))
 		}
 
-		// Copy settings from existing job (explicit flags take priority)
-		if host == "" && fromJob.HasInventoryHost() {
-			host = fromJob.Host
+		// Copy settings from existing job (explicit flags take priority).
+		// The effective host may be an auto-placement outcome, not user intent.
+		if host == "" && fromJob.CLIResourceOverrides != nil {
+			if donorHost := strings.TrimSpace(fromJob.CLIResourceOverrides.Host); donorHost != "" {
+				host = donorHost
+				hostExplicit = true
+			}
 		}
 		command = fromJob.Command
+		if !cmd.Flags().Changed("setup") {
+			runSetupPolicy = fromJob.SetupPolicy
+		}
 		if runDir == "" {
 			runDir = fromJob.WorkingDir
 		}
@@ -775,13 +1100,19 @@ func runRun(cmd *cobra.Command, args []string) error {
 		if runProject == "" {
 			runProject = fromJob.Project
 		}
-		if len(runTags) == 0 {
-			runTags = append([]string(nil), fromJob.Tags...)
+		if len(runTags) == 0 && !cmd.Flags().Changed("tag") {
+			runTags = inheritFromJobTags(fromJob.Tags)
 		}
 		if runGPUClass == "" && runGPU == "" {
 			runGPUClass = fromJob.GPUClass
+			if cliOverridesSelectCPU(fromJob.CLIResourceOverrides) {
+				runGPU = cpuGPUSelector
+			}
 		}
-		if runGPUCount == 0 {
+		// Under CPU intent (this command's or the copied job's), inherited GPU
+		// requirements are lower-precedence defaults and do not apply.
+		fromCPU := isCPUGPUSelector(runGPU)
+		if runGPUCount == 0 && !fromCPU {
 			if count := fromJob.RequestedGPUCount(); count > 1 {
 				runGPUCount = count
 			}
@@ -794,8 +1125,24 @@ func runRun(cmd *cobra.Command, args []string) error {
 		if !cmd.Flags().Changed("runpod-cloud-type") && runRunpodCloudType == "" {
 			runRunpodCloudType = fromJob.RequestedRunpodCloudType()
 		}
-		if runGPUMem == 0 && fromJob.GPUMemGB != nil {
+		if !fromCPU && !cmd.Flags().Changed("gpu-mem") && fromJob.CLIResourceOverrides != nil && fromJob.CLIResourceOverrides.GPUMemGB != nil {
+			runGPUMem = *fromJob.CLIResourceOverrides.GPUMemGB
+			if !cmd.Flags().Changed("gpu-mem-strict") && fromJob.CLIResourceOverrides.GPUMemStrict != nil {
+				runGPUMemStrict = *fromJob.CLIResourceOverrides.GPUMemStrict
+				inheritedGPUMemStrict = true
+			}
+		} else if !fromCPU && runGPUMem == 0 && !cmd.Flags().Changed("gpu-mem") && fromJob.GPUMemGB != nil {
 			runGPUMem = *fromJob.GPUMemGB
+			// An effective reservation needs no additional headroom or device ceiling.
+			inheritedEffectiveGPUMem = true
+		}
+		if !fromCPU && !gpuMemMaxOverridden {
+			if fromJob.CLIResourceOverrides != nil && fromJob.CLIResourceOverrides.GPUMemMaxGB != nil {
+				runGPUMemMax = *fromJob.CLIResourceOverrides.GPUMemMaxGB
+				gpuMemMaxOverridden = true
+			} else if fromJob.GPUMemMaxGB != nil {
+				runGPUMemMax = *fromJob.GPUMemMaxGB
+			}
 		}
 		if runInterconnect == "" {
 			runInterconnect = fromJob.RequestedInterconnect()
@@ -806,11 +1153,14 @@ func runRun(cmd *cobra.Command, args []string) error {
 		if runCPUCores == 0 {
 			runCPUCores = fromJob.RequestedCPUCores()
 		}
-		if runCPUMem == 0 && fromJob.CLIResourceOverrides != nil && fromJob.CLIResourceOverrides.CPUMemGB != nil {
+		if !cmd.Flags().Changed("cpu-mem") && fromJob.CLIResourceOverrides != nil && fromJob.CLIResourceOverrides.CPUMemGB != nil {
 			runCPUMem = *fromJob.CLIResourceOverrides.CPUMemGB
-			if fromJob.CLIResourceOverrides.CPUMemStrict != nil {
+			if !cmd.Flags().Changed("cpu-mem-strict") && fromJob.CLIResourceOverrides.CPUMemStrict != nil {
 				runCPUMemStrict = *fromJob.CLIResourceOverrides.CPUMemStrict
 			}
+		}
+		if !cmd.Flags().Changed("host-mem") && fromJob.CLIResourceOverrides != nil && fromJob.CLIResourceOverrides.HostMemGB != nil {
+			runHostMem = *fromJob.CLIResourceOverrides.HostMemGB
 		}
 		if fromJob.Metadata != nil && fromJob.Metadata.Disk != nil {
 			if runDiskGB == 0 {
@@ -827,11 +1177,22 @@ func runRun(cmd *cobra.Command, args []string) error {
 			effectiveWallTimeSeconds = fromJob.Metadata.WallTimeSeconds
 		}
 		if fromJob.Metadata != nil {
+			if fromJob.Metadata.AllocationCheckpoint != nil {
+				spec := *fromJob.Metadata.AllocationCheckpoint
+				effectiveAllocationCheckpoint = &spec
+			}
 			if !cmd.Flags().Changed("gpu-idle-timeout") {
 				effectiveGPUIdleTimeoutSeconds = fromJob.Metadata.GPUIdleTimeoutSeconds
 			}
 			if !cmd.Flags().Changed("stdout-silence-timeout") {
 				effectiveStdoutSilenceTimeoutSeconds = fromJob.Metadata.StdoutSilenceTimeoutSeconds
+			}
+		}
+		if effectiveDuplicateRunRisk == "" {
+			// Only a readable override is copied; an unreadable one is not
+			// re-stated as a valid policy on the new job.
+			if value, set, valid := fromJob.DuplicateRunRiskOverride(); set && valid {
+				effectiveDuplicateRunRisk = value
 			}
 		}
 		if len(runEnvVars) == 0 {
@@ -843,11 +1204,13 @@ func runRun(cmd *cobra.Command, args []string) error {
 		if len(runOutputs) == 0 {
 			runOutputs = append([]string(nil), fromJob.Outputs...)
 		}
-		if len(runProduces) == 0 {
-			runProduces = append([]string(nil), fromJob.Produces...)
-		}
 		if len(runNeeds) == 0 {
 			runNeeds = append([]string(nil), fromJob.Needs...)
+		}
+		if len(runAttrs) == 0 && fromJob.Metadata != nil {
+			// --from copies submission settings; opaque client attributes
+			// travel with them unless this submission declares its own.
+			runAttributes = db.CloneJobAttributes(fromJob.Metadata.Attributes)
 		}
 		if len(runCapabilities) == 0 && runAgent == "" && fromJob.Metadata != nil && fromJob.Metadata.Agent != nil {
 			runCapabilities = append([]string(nil), fromJob.Metadata.Agent.RequiredCapabilities...)
@@ -870,7 +1233,21 @@ func runRun(cmd *cobra.Command, args []string) error {
 			command = args[0]
 		} else if len(args) == 2 && host == "" {
 			host = args[0]
+			hostExplicit = true
 			command = args[1]
+		}
+	}
+
+	// Mint the submission token as soon as command parsing is complete. Keyed
+	// runs persist received before config, source, or payload work can block.
+	submitToken := "run-" + uuid.NewString()
+	submissionNonce := ""
+	var pendingSubmission *pendingRunSubmission
+	if runIdempotencyKey = strings.TrimSpace(runIdempotencyKey); runIdempotencyKey != "" {
+		submitToken = idempotencySubmitToken(runIdempotencyKey)
+		submissionNonce = uuid.NewString()
+		if !edgeSubmit && !runDryRun && !runDraft {
+			pendingSubmission = beginKeyedRunIntake(io.Discard, submitToken, command, "", runDescription)
 		}
 	}
 
@@ -899,24 +1276,67 @@ func runRun(cmd *cobra.Command, args []string) error {
 		dirExplicit = true
 	}
 
-	// Resolve working directory
-	workingDir, err := workdir.ResolveWorkingDir(runDir, cmd.ErrOrStderr())
-	if err != nil {
-		return fmt.Errorf("get working dir: %w", err)
+	// Resolve working directory. A reused closure keeps the source job's
+	// recorded working directory and never auto-maps the current directory.
+	var workingDir string
+	if sourceReuse != nil {
+		// runDir was defaulted to the recorded directory above, so a command
+		// "cd X && ..." prefix naming a different directory stays part of the
+		// command and runs inside the closure, exactly as it does alongside an
+		// explicit --directory.
+		workingDir, err = sourceReuse.workingDir(explicitRunDir)
+		if err != nil {
+			return err
+		}
+	} else {
+		workingDir, err = workdir.ResolveWorkingDir(runDir, cmd.ErrOrStderr())
+		if err != nil {
+			return fmt.Errorf("get working dir: %w", err)
+		}
 	}
 
-	// Warn about literal local home paths (e.g. /Users/osteele/...) that won't exist on remote
+	// Pinned execution materializes the recorded working directory as the
+	// admitted source tree (--source-of and --from keep the recorded
+	// directory; --directory sets it). A leading cd that redundantly names
+	// that same directory would escape the materialization to whatever
+	// currently sits at the recorded path on the destination host; strip
+	// exactly that prefix and keep the remainder, verbatim. Deliberate cd
+	// targets survive untouched, and the phase recorder above kept the
+	// submitted spelling for auditing.
+	command = dataloc.StripRedundantSourceRootCd(command, workingDir)
+
+	// Warn about literal local home paths (e.g. /Users/alice/...) that won't exist on remote
 	if dirExplicit {
 		maybeWarnHomePrefixedDir(host, workingDir)
 	}
 
-	projectName, err := workdir.ResolveProjectName(runProject, workingDir)
-	if err != nil {
-		return fmt.Errorf("resolve project: %w", err)
+	var projectName string
+	if sourceReuse != nil {
+		// Project identity comes from the submission, not from repo
+		// detection in whatever tree now sits at the working directory.
+		projectName = sourceReuse.projectName(runProject)
+	} else {
+		projectName, err = workdir.ResolveProjectName(runProject, workingDir)
+		if err != nil {
+			return fmt.Errorf("resolve project: %w", err)
+		}
 	}
 
 	// Load output directories from .weft.toml for convention-based output collection
 	localDir := workdir.ResolveLocal(workingDir)
+	if sourceReuse != nil {
+		// Every submit-time inspection below (project inputs/outputs, PEP 723
+		// metadata, torch/runtime bounds, model refs, image defaults) reads
+		// the verified materialization of the reused closure, never the
+		// current files at the working directory.
+		endView := rec.Phase("source", "materializing reused source closure")
+		view, viewErr := sourceReuse.materialize(context.Background(), command)
+		endView()
+		if viewErr != nil {
+			return refuseRunSourceReuse(cmd, host, viewErr)
+		}
+		localDir = view.ProjectDir
+	}
 
 	// Fail fast when the command directly execs a local script that lacks the
 	// +x bit; otherwise the job dies at runtime with exit 126 "Permission denied".
@@ -937,15 +1357,56 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if scriptMetaErr != nil {
 		return scriptMetaErr
 	}
-	if scriptMeta != nil && len(scriptMeta.Inputs) > 0 {
-		runInputs = mergeDedup(runInputs, scriptMeta.Inputs)
+	// Apply PEP 723 [tool.weft] script metadata as defaults. An explicit CLI
+	// --input list replaces script-inferred inputs, while project declarations
+	// remain independent and authoritative.
+	scriptInputs := scriptMetaInputs(scriptMeta)
+	if len(scriptInputs) > 0 && !cmd.Flags().Changed("input") {
+		runInputs = mergeDedup(runInputs, scriptInputs)
 	}
-	explicitInputs := mergeDedup(mergeDedup(projectInputs, originalRunInputs), scriptMetaInputs(scriptMeta))
+	explicitInputs := mergeDedup(projectInputs, originalRunInputs)
+	if !cmd.Flags().Changed("input") {
+		explicitInputs = mergeDedup(explicitInputs, scriptInputs)
+	}
+	// Record the CLI replacement intent on the job: a repeated --input list
+	// replaces the script's PEP 723 inputs, so retry-time metadata refresh
+	// must not re-merge them. Project declarations stay included either way,
+	// and a submission without --input keeps the merged semantics.
+	inputsReplacedByCLI := cmd.Flags().Changed("input")
 
-	autoDetectedInputs := autoDetectedInputsForCommand(localDir, command, explicitInputs)
-	runInputs = mergeDedup(runInputs, autoDetectedInputs)
-	if len(autoDetectedInputs) > 0 {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Auto-detected inputs: %s\n", strings.Join(autoDetectedInputs, ", "))
+	// Suppression affects fresh inference, not the required declarations
+	// selected above; retries retain this submission intent in metadata.
+	var autoDetectedInputs []string
+	if !runNoAutoInputs {
+		autoDetectedInputs = autoDetectedInputsForCommand(localDir, command, explicitInputs)
+		runInputs = mergeDedup(runInputs, autoDetectedInputs)
+		if len(autoDetectedInputs) > 0 {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Auto-detected inputs: %s\n", strings.Join(autoDetectedInputs, ", "))
+		}
+	}
+
+	projectConfig, err := config.LoadProjectConfig(localDir)
+	if err != nil {
+		return fmt.Errorf("load project config: %w", err)
+	}
+	hooks := cfg.Submit.Hooks
+	if projectConfig != nil {
+		hooks = mergeSubmitHooks(hooks, projectConfig.Submit.Hooks)
+	}
+	var inheritedPayloadNames []string
+	if !runNoVerify && fromJob != nil && len(payloadDeclarations) == 0 {
+		inherited, listErr := db.ListJobPayloads(cmd.Context(), database, fromJob.ID)
+		if listErr != nil {
+			return fmt.Errorf("read payloads from donor job %d for pre-submit checks: %w", fromJob.ID, listErr)
+		}
+		for _, payload := range inherited {
+			inheritedPayloadNames = append(inheritedPayloadNames, payload.Name)
+		}
+	}
+	payloadContext := submitHookPayloadContext{declarations: payloadDeclarations, inheritedNames: inheritedPayloadNames}
+	runAttributes, err = runPreSubmitChecksOrSkip(cmd.ErrOrStderr(), hooks, localDir, command, projectName, runInputs, runNeeds, runNoVerify, runAttributes, payloadContext)
+	if err != nil {
+		return err
 	}
 
 	// Capture CLI intent for resource flags BEFORE script defaults are merged in.
@@ -977,9 +1438,20 @@ func runRun(cmd *cobra.Command, args []string) error {
 	cliOverrides := &db.CLIResourceOverrides{}
 	if fromJob != nil {
 		inheritRentalPolicyOverrides(cliOverrides, fromJob.CLIResourceOverrides)
+		if fromJob.CLIResourceOverrides != nil {
+			cliOverrides.NoScriptTags = fromJob.CLIResourceOverrides.NoScriptTags
+			cliOverrides.DistinctGroup = fromJob.CLIResourceOverrides.DistinctGroup
+		}
+	}
+	if cmd.Flags().Changed("no-script-tags") {
+		cliOverrides.NoScriptTags = runNoScriptTags
+	}
+	if cmd.Flags().Changed("distinct-group") {
+		// Validate before admission and persist the canonical group key.
+		cliOverrides.DistinctGroup = db.NormalizeDistinctGroup(runDistinctGroup)
 	}
 	applyRentalPolicyFlags(cmd, cliOverrides, rentalPolicyFlags)
-	if strings.TrimSpace(host) != "" {
+	if hostExplicit && strings.TrimSpace(host) != "" {
 		cliOverrides.Host = strings.TrimSpace(host)
 	}
 	if runGPU != "" {
@@ -992,11 +1464,23 @@ func runRun(cmd *cobra.Command, args []string) error {
 		count := runGPUCount
 		cliOverrides.GPUCount = &count
 	}
-	if runGPUMem != 0 {
+	cliCPUIntent := isCPUGPUSelector(runGPU)
+	if !cliCPUIntent && !inheritedEffectiveGPUMem && (runGPUMem != 0 || cmd.Flags().Changed("gpu-mem") || (fromJob != nil && fromJob.CLIResourceOverrides != nil && fromJob.CLIResourceOverrides.GPUMemGB != nil)) {
 		mem := runGPUMem
 		cliOverrides.GPUMemGB = &mem
 	}
-	if cmd.Flags().Changed("gpu-mem-strict") {
+	if runGPUMemMax != 0 || gpuMemMaxOverridden {
+		memMax := runGPUMemMax
+		cliOverrides.GPUMemMaxGB = &memMax
+	}
+	if cliCPUIntent {
+		// The recorded selector keeps CPU precedence on retry; an explicit zero
+		// ceiling (distinct from absent) keeps a script gpu-mem-max out of
+		// placement, which reads that key directly from script metadata.
+		clear := 0
+		cliOverrides.GPUMemMaxGB = &clear
+	}
+	if cmd.Flags().Changed("gpu-mem-strict") || inheritedGPUMemStrict {
 		s := runGPUMemStrict
 		cliOverrides.GPUMemStrict = &s
 	}
@@ -1036,11 +1520,49 @@ func runRun(cmd *cobra.Command, args []string) error {
 			cliOverrides.MinCUDAVersion = canonical
 		}
 	}
-	submitToken := "run-" + uuid.NewString()
-	submissionNonce := ""
-	if runIdempotencyKey = strings.TrimSpace(runIdempotencyKey); runIdempotencyKey != "" {
-		submitToken = "external:" + runIdempotencyKey
-		submissionNonce = uuid.NewString()
+	// An unkeyed submission's only durable identity is the submit token minted
+	// above, and before admission it exists nowhere but this process. Preprint
+	// it and persist a pending-submission record so a client killed between
+	// "submitting" and the acknowledged job ID can recover custody from the
+	// ledger without replaying the held original. Keyed hub runs persist the
+	// same token's intake phase; dry-runs, drafts, and edge submissions admit
+	// nothing through this protocol.
+	var receiptOutput *runSubmissionReceiptWriter
+	admissionStarted := false
+	if !edgeSubmit && !runDryRun && !runDraft {
+		if runIdempotencyKey == "" {
+			pendingSubmission = beginRunPendingSubmission(cmd.ErrOrStderr(), submitToken, command, projectName, runDescription)
+		}
+		originalOutput := cmd.OutOrStdout()
+		receiptOutput = &runSubmissionReceiptWriter{Writer: originalOutput}
+		cmd.SetOut(receiptOutput)
+		defer func() {
+			cmd.SetOut(originalOutput)
+			// Before an admission call, every return is a positive no-job
+			// outcome. Afterwards, only a delivered receipt or an explicit
+			// no-job verdict resolves custody; lookup absence proves nothing.
+			if !admissionStarted {
+				pendingSubmission.resolve()
+			}
+		}()
+	}
+	recordRejection := func(code string, err error) { pendingSubmission.update("rejected", code, 0) }
+	refuseAdmission := func(err error) error {
+		if errors.Is(err, db.ErrSubmitTokenFenced) {
+			recordRejection("idempotency_key_fenced", err)
+		}
+		// A fenced token is an authoritative no-job rejection. Resolve it
+		// before emitting the refusal, even if that receipt cannot be written.
+		if errors.Is(err, db.ErrSubmitTokenFenced) {
+			pendingSubmission.resolve()
+		}
+		return refuseFencedRun(cmd, err)
+	}
+	finishReceipt := func(err error) error {
+		if err != nil {
+			return err
+		}
+		return pendingSubmission.receiptDelivered(receiptOutput)
 	}
 	runSubmitterSession := effectiveSubmitterSession(runSubmitterSessionOverride)
 	requiredCapabilities, err := normalizeRunCapabilities(runAgent, runCapabilities)
@@ -1050,6 +1572,19 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 	if meta := scriptMeta; meta != nil {
 		var applied []string
+		// CPU intent from the CLI or --from outranks every script GPU
+		// requirement, not only the script's selector.
+		higherCPU := isCPUGPUSelector(runGPU)
+		if runGPU == "" && runGPUClass == "" {
+			metaCPU, metaErr := scriptMetaCPUSelection(meta)
+			if metaErr != nil {
+				return metaErr
+			}
+			if metaCPU {
+				runGPU = cpuGPUSelector
+				applied = append(applied, "gpu="+cpuGPUSelector)
+			}
+		}
 		if runGPU == "" && runGPUClass == "" && meta.GPU != "" {
 			runGPU = meta.GPU
 			applied = append(applied, fmt.Sprintf("gpu=%s", meta.GPU))
@@ -1058,15 +1593,20 @@ func runRun(cmd *cobra.Command, args []string) error {
 			runGPUClass = meta.GPUClass
 			applied = append(applied, fmt.Sprintf("gpu-class=%s", meta.GPUClass))
 		}
-		if !cmd.Flags().Changed("gpus") && runGPUCount == 0 && meta.GPUCount > 0 {
+		if !higherCPU && !cmd.Flags().Changed("gpus") && runGPUCount == 0 && meta.GPUCount > 0 {
 			runGPUCount = meta.GPUCount
 			applied = append(applied, fmt.Sprintf("gpus=%d", meta.GPUCount))
 		}
-		if runGPUMem == 0 && meta.GPUMemGB > 0 {
+		fromGPUMemOverride := inheritedEffectiveGPUMem || (fromJob != nil && fromJob.CLIResourceOverrides != nil && fromJob.CLIResourceOverrides.GPUMemGB != nil)
+		if !higherCPU && !cmd.Flags().Changed("gpu-mem") && !fromGPUMemOverride && runGPUMem == 0 && meta.GPUMemGB > 0 {
 			runGPUMem = meta.GPUMemGB
 			applied = append(applied, fmt.Sprintf("gpu-mem=%dGB", meta.GPUMemGB))
 		}
-		if !cmd.Flags().Changed("gpu-mem-strict") && meta.GPUMemStrict != nil {
+		if !higherCPU && !gpuMemMaxOverridden && runGPUMemMax == 0 && meta.GPUMemMaxGB != nil && *meta.GPUMemMaxGB > 0 {
+			runGPUMemMax = *meta.GPUMemMaxGB
+			applied = append(applied, fmt.Sprintf("gpu-mem-max=%dGB", *meta.GPUMemMaxGB))
+		}
+		if !higherCPU && !cmd.Flags().Changed("gpu-mem-strict") && !fromGPUMemOverride && meta.GPUMemStrict != nil {
 			runGPUMemStrict = *meta.GPUMemStrict
 			applied = append(applied, fmt.Sprintf("gpu-mem-strict=%t", runGPUMemStrict))
 		}
@@ -1082,13 +1622,20 @@ func runRun(cmd *cobra.Command, args []string) error {
 			runCPUCores = meta.CPUCores
 			applied = append(applied, fmt.Sprintf("cpu-cores=%d", meta.CPUCores))
 		}
-		if !cmd.Flags().Changed("cpu-mem") && runCPUMem == 0 && meta.CPUMemGB > 0 {
+		fromOverrides := fromJob != nil && fromJob.CLIResourceOverrides != nil
+		fromCPUMemOverride := fromOverrides && fromJob.CLIResourceOverrides.CPUMemGB != nil
+		fromHostMemOverride := fromOverrides && fromJob.CLIResourceOverrides.HostMemGB != nil
+		if !cmd.Flags().Changed("cpu-mem") && !fromCPUMemOverride && runCPUMem == 0 && meta.CPUMemGB > 0 {
 			runCPUMem = meta.CPUMemGB
 			applied = append(applied, fmt.Sprintf("cpu-mem=%dGB", meta.CPUMemGB))
 		}
-		if !cmd.Flags().Changed("cpu-mem-strict") && meta.CPUMemStrict != nil {
+		if !cmd.Flags().Changed("cpu-mem-strict") && !fromCPUMemOverride && meta.CPUMemStrict != nil {
 			runCPUMemStrict = *meta.CPUMemStrict
 			applied = append(applied, fmt.Sprintf("cpu-mem-strict=%t", runCPUMemStrict))
+		}
+		if !cmd.Flags().Changed("host-mem") && !fromHostMemOverride && runHostMem == 0 && meta.HostMemGB > 0 {
+			runHostMem = meta.HostMemGB
+			applied = append(applied, fmt.Sprintf("host-mem=%dGB", meta.HostMemGB))
 		}
 		if !cmd.Flags().Changed("disk") && runDiskGB == 0 && meta.DiskGB > 0 {
 			runDiskGB = meta.DiskGB
@@ -1129,7 +1676,16 @@ func runRun(cmd *cobra.Command, args []string) error {
 			effectiveStdoutSilenceTimeoutSeconds = parsed
 			applied = append(applied, fmt.Sprintf("stdout-silence-timeout=%s", formatWatchdogTimeoutOverride(parsed)))
 		}
-		if len(meta.Inputs) > 0 {
+		if !duplicateRunRiskFromFlag && meta.DuplicateRunRisk != "" {
+			// ParseScriptMeta already refused any value but accept/avoid.
+			policy, parseErr := db.ParseJobDuplicateRunRisk(meta.DuplicateRunRisk)
+			if parseErr != nil {
+				return fmt.Errorf("script metadata: %w", parseErr)
+			}
+			effectiveDuplicateRunRisk = policy
+			applied = append(applied, "duplicate-run-risk="+string(policy))
+		}
+		if len(meta.Inputs) > 0 && !cmd.Flags().Changed("input") {
 			runInputs = mergeDedup(runInputs, meta.Inputs)
 			explicitInputs = mergeDedup(explicitInputs, meta.Inputs)
 			applied = append(applied, fmt.Sprintf("inputs=%v", meta.Inputs))
@@ -1138,13 +1694,15 @@ func runRun(cmd *cobra.Command, args []string) error {
 			runOutputs = mergeDedup(runOutputs, meta.Outputs)
 			applied = append(applied, fmt.Sprintf("outputs=%v", meta.Outputs))
 		}
-		if len(meta.Tags) > 0 {
-			runTags = mergeDedup(runTags, meta.Tags)
-			applied = append(applied, fmt.Sprintf("tags=%v", meta.Tags))
-		}
-		if meta.Preemptible {
-			runTags = mergeDedup(runTags, []string{db.TagInterruptible})
-			applied = append(applied, "interruptible=true")
+		if !cliOverrides.NoScriptTags {
+			if len(meta.Tags) > 0 {
+				runTags = mergeDedup(runTags, meta.Tags)
+				applied = append(applied, fmt.Sprintf("tags=%v", meta.Tags))
+			}
+			if meta.Preemptible {
+				runTags = mergeDedup(runTags, []string{db.TagInterruptible})
+				applied = append(applied, "interruptible=true")
+			}
 		}
 		if !cmd.Flags().Changed("runpod-cloud-type") && runRunpodCloudType == "" && meta.RunpodCloudType != "" {
 			runRunpodCloudType = meta.RunpodCloudType
@@ -1163,7 +1721,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 		if len(meta.Env) > 0 {
 			runEnvVars = append(runEnvVars, applyEnvMap(meta.Env)...)
-			applied = append(applied, fmt.Sprintf("env=%v", meta.Env))
+			applied = append(applied, fmt.Sprintf("env (%d variables)", len(meta.Env)))
 		}
 		if meta.HFOffline != nil && *meta.HFOffline {
 			// Opt-in: run with HF offline so a fully-staged job never touches
@@ -1176,6 +1734,27 @@ func runRun(cmd *cobra.Command, args []string) error {
 		if len(applied) > 0 {
 			fmt.Fprintf(cmd.ErrOrStderr(), "Script metadata: %s\n", strings.Join(applied, ", "))
 		}
+	}
+
+	// The intent binds the exact command recorded on the job, so it is checked
+	// only after script metadata (uv-args, pre-install) has finished rewriting
+	// the command.
+	if cmd.Flags().Changed("host-placement-intent") {
+		intent, err := readHostPlacementIntentFile(runHostPlacementIntentFile)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(host) == "" {
+			// Without --host, the candidate the producer qualified is the initial
+			// pool member; admission still requires it to be inside the pool.
+			host = intent.SDKRequest.Candidate.Host
+		}
+		if err := intent.ValidateAdmission(command, "", host); err != nil {
+			return err
+		}
+		cliOverrides.HostPlacementIntent = intent
+		// --host chooses the initial pool member, not a permanent user pin.
+		cliOverrides.Host = ""
 	}
 
 	// Prefer hf-dataset:X over a same-ID hf:X: the former is the authoritative
@@ -1193,17 +1772,48 @@ func runRun(cmd *cobra.Command, args []string) error {
 			"Warning: %s declared as hf: but resolves to an HF dataset; staging as hf-dataset:. Declare hf-dataset:<id> to silence this.\n",
 			strings.Join(corrected, ", "))
 	}
+	// Refuse statically unprovable Python interpreter scopes while this is
+	// still an admission decision, before source publication or placement.
+	// Commands that do not require the runner-owned CUDA environment probe
+	// remain admissible without resolving its interpreter scope.
+	if err := validateRunInterpreterScope(localDir, command, scriptMeta, runSetupPolicy, runEnvVars,
+		isCPUGPUSelector(runGPU), runGPU != "" || runGPUClass != "" || runGPUMem > 0 || runGPUCount > 0 || extractGPUFromEnvVars(runEnvVars) != ""); err != nil {
+		return err
+	}
+	if sourceReuse != nil {
+		if err := sourceReuse.materializeInputs(context.Background(), runInputs); err != nil {
+			return refuseRunSourceReuse(cmd, host, err)
+		}
+	}
 	bestEffortInputs := bestEffortAutoDetectedInputs(runInputs, autoDetectedInputs, explicitInputs)
 	if err := dataloc.ValidateExplicitHFInputs(runInputs, bestEffortInputs); err != nil {
 		return fmt.Errorf("--input: %w", err)
 	}
-	runEnvVars, err = applySecretEnv(runEnvVars, runInputs, runHFToken, runHFTokenFrom, runSecretVars)
+	var runSecretImports []pendingSecretImport
+	runEnvVars, runSecretImports, err = applySecretEnv(runEnvVars, runInputs, runHFToken, runHFTokenFrom, runSecretVars)
 	if err != nil {
 		return err
 	}
+	// Resolve effective CPU intent to the canonical no-GPU request before GPU
+	// memory estimation, torch CUDA/driver inference, persistence, and
+	// placement. A GPU requirement that survived precedence (an explicit flag
+	// alongside a script or --from CPU selection, or a device pin) contradicts
+	// it and is rejected.
+	cpuOnly := isCPUGPUSelector(runGPU)
+	if cpuOnly {
+		if err := validateCPUOnlyRequest(runGPUCount, runGPUMem, runGPUMemMax, extractGPUFromEnvVars(runEnvVars)); err != nil {
+			return err
+		}
+		runGPU, runGPUClass = "", ""
+	}
 	var sourceMeta *db.JobSourceMetadata
-	if runDryRun {
-		sourceMeta, err = buildJobSourceMetadata(localDir, runInputs, []string{command})
+	if runDryRun && sourceReuse != nil {
+		sourceMeta, err = sourceReuse.admit(cmd.ErrOrStderr(), runInputs, command)
+		if err != nil {
+			return err
+		}
+	} else if runDryRun {
+		sourceMeta, _, err = buildJobSourceMetadata(context.Background(), database, localDir, runInputs, []string{command})
 		if err != nil {
 			return err
 		}
@@ -1216,7 +1826,8 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// Only jobs that request a GPU consume a GPU rental where a driver floor
 	// matters; a no-GPU job is CPU-placed, so the torch driver-floor gate has
 	// nothing to protect (runGPU/runGPUClass/runGPUMem/runGPUCount already
-	// reflect CLI flags and PEP 723 [tool.weft] GPU metadata by this point).
+	// reflect CLI flags and PEP 723 [tool.weft] GPU metadata by this point, and
+	// explicit CPU intent has been resolved to the canonical no-GPU request).
 	gpuRequested := runGPU != "" || runGPUClass != "" || runGPUMem > 0 || runGPUCount > 0
 	if err := rejectUnlockedTorchCloudRuntime(localDir, command, host, runCUDADriverMin, runTags, scriptMeta, gpuRequested); err != nil {
 		return err
@@ -1227,19 +1838,32 @@ func runRun(cmd *cobra.Command, args []string) error {
 	printCommandRecommendations(command, localDir)
 
 	// Validate flag combinations
-	if runFollow && runAfter > 0 {
+	effectiveAllocationCheckpoint, err = parseAllocationCheckpointSpec(cmd, effectiveAllocationCheckpoint)
+	if err != nil {
+		return err
+	}
+	if effectiveAllocationCheckpoint != nil {
+		if !db.HasBenchmarkTag(runTags) {
+			return fmt.Errorf("--allocation-checkpoint requires --tag benchmark")
+		}
+		if !slices.Contains(runTags, "rental") {
+			runTags = append(runTags, "rental")
+		}
+	}
+
+	if runFollow && len(runAfter) > 0 {
 		return fmt.Errorf("--follow cannot be used with --after/--depends-on")
 	}
-	if runFollow && runAfterAny > 0 {
+	if runFollow && len(runAfterAny) > 0 {
 		return fmt.Errorf("--follow cannot be used with --after-any")
 	}
-	if runAfter > 0 && runAfterAny > 0 {
+	if len(runAfter) > 0 && len(runAfterAny) > 0 {
 		return fmt.Errorf("cannot use both --after/--depends-on and --after-any")
 	}
 	if runDraft && runFollow {
 		return fmt.Errorf("--draft cannot be combined with --follow")
 	}
-	if runDraft && (runAfter > 0 || runAfterAny > 0) {
+	if runDraft && (len(runAfter) > 0 || len(runAfterAny) > 0) {
 		return fmt.Errorf("--draft cannot be combined with --after/--depends-on or --after-any")
 	}
 	if runWait && runFollow {
@@ -1269,7 +1893,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if runGPUCount < 0 {
 		return fmt.Errorf("--gpus must be >= 1")
 	}
-	if err := validateRunResourceFlags(runCPUCores, runCPUMem, runCPUReserve); err != nil {
+	if err := validateRunResourceFlags(runCPUCores, runCPUMem, runCPUReserve, runHostMem); err != nil {
 		return err
 	}
 	if err := validateSetupPolicy(runSetupPolicy); err != nil {
@@ -1302,13 +1926,22 @@ func runRun(cmd *cobra.Command, args []string) error {
 		cores := runCPUCores
 		cliOverrides.CPUCores = &cores
 	}
-	if runCPUMem > 0 {
+	if cmd.Flags().Changed("cpu-mem") || (fromJob != nil && fromJob.CLIResourceOverrides != nil && fromJob.CLIResourceOverrides.CPUMemGB != nil) {
+		mem := runCPUMem
+		cliOverrides.CPUMemGB = &mem
+		strict := runCPUMemStrict
+		cliOverrides.CPUMemStrict = &strict
+	} else if runCPUMem > 0 {
 		mem := runCPUMem
 		cliOverrides.CPUMemGB = &mem
 		if runCPUMemStrict {
 			strict := true
 			cliOverrides.CPUMemStrict = &strict
 		}
+	}
+	if cmd.Flags().Changed("host-mem") || runHostMem > 0 || (fromJob != nil && fromJob.CLIResourceOverrides != nil && fromJob.CLIResourceOverrides.HostMemGB != nil) {
+		mem := runHostMem
+		cliOverrides.HostMemGB = &mem
 	}
 	providerFlagChanged := cmd.Flags().Changed("provider")
 	if providerFlagChanged {
@@ -1338,6 +1971,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 
 	gpuMemHardwareFloor := false
+	gpuCapacityGB := 0
+	if fromJob != nil && !cpuOnly && !cmd.Flags().Changed("gpu") && !cmd.Flags().Changed("gpu-class") {
+		gpuCapacityGB = fromJob.RequestedGPUCapacityGB()
+	}
 	// Resolve --gpu into --gpu-class (and optionally a hardware memory floor).
 	if runGPU != "" {
 		if runGPUClass != "" {
@@ -1349,15 +1986,26 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 		runGPUClass = parsedClass
 		if parsedMem > 0 {
-			if runGPUMem > 0 {
-				return fmt.Errorf("--gpu with >=NGB and --gpu-mem cannot be used together")
+			if cmd.Flags().Changed("gpu-mem") || (cliOverrides.GPUMemGB != nil && *cliOverrides.GPUMemGB > 0) || (scriptMeta != nil && scriptMeta.GPUMemGB > 0) {
+				gpuCapacityGB = parsedMem
+			} else {
+				runGPUMem = parsedMem
+				gpuMemHardwareFloor = true
 			}
-			runGPUMem = parsedMem
-			gpuMemHardwareFloor = true
 		}
+	}
+	if gpuCapacityGB > 0 {
+		capacity := gpuCapacityGB
+		cliOverrides.GPUCapacityGB = &capacity
+	} else if fromJob != nil && fromJob.CLIResourceOverrides != nil && fromJob.CLIResourceOverrides.GPUCapacityGB != nil && !cmd.Flags().Changed("gpu") && !cmd.Flags().Changed("gpu-class") {
+		clear := 0
+		cliOverrides.GPUCapacityGB = &clear
 	}
 	if err := validateGPUSKUMemory(runGPUClass); err != nil {
 		return err
+	}
+	if runGPUMemMax > 0 && runGPUMem > 0 && runGPUMemMax < runGPUMem {
+		return fmt.Errorf("--gpu-mem-max (%dGB) cannot be less than --gpu-mem (%dGB)", runGPUMemMax, runGPUMem)
 	}
 
 	// --input participates in placement, while --needs drives staging.
@@ -1370,21 +2018,33 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if err := campaign.ValidateCUDADriverMinOverride(cliOverrides.MinCUDAVersion); err != nil {
 		return err
 	}
+	// Where producers stored their artifacts is a placement preference for an
+	// automatic submission, never a host choice (wb300). It is weighed against
+	// the consumer's resolved constraints below; an explicit, inherited or
+	// positional host stays authoritative and is validated against producer
+	// hosts inside resolveArtifactNeedsPlacement.
+	var needsLocality artifactLocality
 	if len(runNeeds) > 0 {
 		if edgeSubmit {
 			resolvedNeeds = append([]string(nil), runNeeds...)
 		} else {
-			resolvedHost, allNeeds, err := resolveArtifactNeedsPlacement(database, runNeeds, host)
+			locality, allNeeds, err := resolveArtifactNeedsPlacement(cmd.Context(), database, runNeeds, host, runTags)
 			if err != nil {
 				return fmt.Errorf("--needs: %w", err)
 			}
-			host = resolvedHost
+			if strings.TrimSpace(host) == "" {
+				needsLocality = locality
+			}
 			resolvedNeeds = allNeeds
 		}
 	}
+	// A single eligible producer host is reused exactly as an explicit pin
+	// would be, so keep the predictor off as that pinned path always has.
+	artifactLocalityCandidate := host == "" && needsLocality.Host() != ""
 	requestedProvider, hasRequestedProvider := db.RequestedProvider(runTags)
 	if runIfOnline && (hasRequestedProvider || db.HasRentalTag(runTags) || db.IsLaunchHost(host)) {
 		err := fmt.Errorf("--if-online admits inventory hosts only; no job was created")
+		recordRejection("inventory_target_required", err)
 		if runJSON {
 			_ = emitRunReceipt(cmd, runSubmissionReceipt{
 				PlacementDecision: "not_accepted",
@@ -1398,12 +2058,15 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if hasRequestedProvider && host != "" && !db.IsLaunchHost(host) {
 		return fmt.Errorf("--provider=%s cannot be used with inventory host %q; omit --host to keep the job unplaced for rental launch", requestedProvider, host)
 	}
-	fastAutoSubmit := host == "" && !runIfOnline && !runDraft && !runDryRun && !runWait && !runFollow && runAfter == 0 && runAfterAny == 0
+	if db.HasRentalTag(runTags) && host != "" && !db.IsLaunchHost(host) {
+		return fmt.Errorf("--tag rental cannot be used with inventory host %q; omit --host to keep the job unplaced for rental launch", host)
+	}
+	fastAutoSubmit := host == "" && !runIfOnline && !runDraft && !runDryRun && !runWait && !runFollow && len(runAfter) == 0 && len(runAfterAny) == 0
 	// Skip predictor entirely when placement won't use it: explicit --host,
 	// rental-tagged jobs, draft submissions, and the fast auto-submit path.
 	// The daemon/autopilot performs predictor-backed placement after the job
 	// is durably recorded.
-	predictorNeeded := !edgeSubmit && host == "" && !db.HasRentalTag(runTags) && !runDraft && !fastAutoSubmit
+	predictorNeeded := !edgeSubmit && host == "" && !artifactLocalityCandidate && !db.HasRentalTag(runTags) && !runDraft && !fastAutoSubmit
 	if predictorNeeded {
 		endPredictor := rec.Phase("predictor", "checking predictor")
 		err := ensurePredictorUsableFunc(cmd, cfg, "placement prediction")
@@ -1436,7 +2099,16 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if !predictorNeeded {
 		gpuMemCfg = nil // Skip predictor shell-out; use explicit value or fallback.
 	}
-	resolvedGPUMemGB, resolvedGPUMemMaxGB, _ := resolveEffectiveGPUMemAndCeiling(gpuMemCfg, intPtrOrNil(runGPUMem), gpu, gpuClass, runGPUMemStrict || gpuMemHardwareFloor, host, projectName, command, oomFloor)
+	gpuMemMaxOverride := cliOverrides.GPUMemMaxGB
+	if gpuMemMaxOverride == nil {
+		gpuMemMaxOverride = intPtrOrNil(runGPUMemMax)
+	}
+	resolvedGPUMemGB, resolvedGPUMemMaxGB, _ := resolveEffectiveGPUMemAndCeiling(gpuMemCfg, func() *int {
+		if cliOverrides.GPUMemGB != nil {
+			return cliOverrides.GPUMemGB
+		}
+		return intPtrOrNil(runGPUMem)
+	}(), gpuMemMaxOverride, gpu, gpuClass, runGPUMemStrict, gpuMemHardwareFloor || inheritedEffectiveGPUMem, host, projectName, command, oomFloor)
 	diskMeta := buildDiskMetadata(runDiskGB, runDiskMaxGB, runRuntimeDiskGB)
 
 	// Placement scoring (used for auto-placement and dry-run)
@@ -1444,40 +2116,90 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if resolvedGPUMemGB != nil {
 		gpuMemGB = *resolvedGPUMemGB
 	}
+	gpuMemMaxGB := 0
+	if resolvedGPUMemMaxGB != nil {
+		gpuMemMaxGB = *resolvedGPUMemMaxGB
+	}
 	resolvedConstraints, err := placement.ResolveConstraints(placement.ConstraintSource{
 		GPUClass:             gpuClass,
 		Provider:             requestedProvider,
 		NumGPUs:              runGPUCount,
 		GPUMemGB:             gpuMemGB,
+		GPUCapacityGB:        gpuCapacityGB,
+		GPUMemMaxGB:          gpuMemMaxGB,
 		CPUCores:             runCPUCores,
 		CPUMemGB:             db.EffectiveCPUMemGB(runCPUMem, runCPUMemStrict),
+		HostMemGB:            runHostMem,
 		Interconnect:         runInterconnect,
 		Platform:             runPlatform,
 		Inputs:               runInputs,
+		Needs:                resolvedNeeds,
 		Command:              command,
+		EnvVars:              runEnvVars,
 		Project:              projectName,
 		Tags:                 runTags,
 		RequiredCapabilities: requiredCapabilities,
 		LocalDir:             localDir,
+		SetupPolicy:          runSetupPolicy,
 		CLIOverrides:         cliOverrides,
+		// A reused closure must execute exactly as pinned; initial placement
+		// agrees with the persisted ReusedFrom marker the backend derives
+		// the same requirement from.
+		RequiresPinnedSource: runSourceOf > 0,
 	})
 	if err != nil {
 		return err
 	}
 	placementConstraints := resolvedConstraints.Constraints
+	var placementR2Client *r2.Client
+	if (host == "" || runDryRun) && len(resolvedNeeds) > 0 {
+		placementR2Client, _ = buildRunPlacementR2Client(cfg)
+	}
 	persistMaxComputeCap := resolvedConstraints.MaxComputeCapForPersistence
 	// Tip placement toward producers' live rental instances so --needs
 	// consumers co-locate with their producers and can read outputs from
 	// the shared workdir (the classifier in internal/campaign/
 	// needs_classify.go does the actual routing at launch time).
 	if !edgeSubmit {
-		placementConstraints.PreferredInstanceIDs = campaign.PreferredInstanceIDsFromNeeds(database, resolvedNeeds)
+		placementConstraints.PreferredInstanceIDs = campaign.PreferredInstanceIDsFromNeeds(cmd.Context(), database, resolvedNeeds)
+	}
+	// Match the payload set that will be persisted: explicit declarations
+	// replace inherited payloads, while --from inherits them when none are
+	// declared. Dispatch uses that persisted set to require runner state.
+	localityPayloadCount := len(payloadDeclarations)
+	if localityPayloadCount == 0 && fromJob != nil {
+		donorPayloads, err := db.ListJobPayloads(cmd.Context(), database, fromJob.ID)
+		if err != nil {
+			return fmt.Errorf("read payloads from donor job %d: %w", fromJob.ID, err)
+		}
+		localityPayloadCount = len(donorPayloads)
+	}
+	// Reuse the producer's inventory host only when it passes the same hard
+	// eligibility every placement candidate must pass. Otherwise the job keeps
+	// ordinary automatic placement with its tags untouched (wb300).
+	localityHostChosen := false
+	if !edgeSubmit && host == "" && len(needsLocality.Hosts) > 0 {
+		target, reason, localityErr := artifactLocalityTarget(cmd.Context(), database, needsLocality, placementConstraints, placementR2Client, localityRequiresRunnerState(localityPayloadCount, resolvedNeeds, needsLocality.Hosts, placementConstraints))
+		if localityErr != nil {
+			return fmt.Errorf("artifact locality scoring: %w", localityErr)
+		}
+		if target != "" {
+			host = target
+			localityHostChosen = true
+		} else if reason != "" {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Note: %s; using automatic placement\n", reason)
+		}
 	}
 
 	var capturedPayloads []db.JobPayload
 	if !runDryRun {
+		pendingSubmission.update("capturing_payload", "", 0)
 		endPayloadCapture := rec.Phase("payload", "capturing immutable input artifacts")
-		capturedPayloads, err = captureRunPayloads(context.Background(), payloadDeclarations)
+		donorJobID := int64(0)
+		if fromJob != nil {
+			donorJobID = fromJob.ID
+		}
+		capturedPayloads, err = resolveRunPayloads(context.Background(), database, donorJobID, payloadDeclarations, cmd.ErrOrStderr())
 		endPayloadCapture()
 		if err != nil {
 			return err
@@ -1485,6 +2207,14 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 
 	if !edgeSubmit && runIdempotencyKey != "" {
+		fenced, fenceErr := db.IsSubmitTokenFenced(database, submitToken)
+		if fenceErr != nil {
+			return fmt.Errorf("check idempotency key fence: %w", fenceErr)
+		}
+		if fenced {
+			recordRejection("idempotency_key_fenced", db.ErrSubmitTokenFenced)
+			return refuseFencedRun(cmd, fmt.Errorf("idempotency key %q: %w", runIdempotencyKey, db.ErrSubmitTokenFenced))
+		}
 		if existingID, ok, lookupErr := db.FindJobIDBySubmitToken(database, submitToken); lookupErr != nil {
 			return fmt.Errorf("look up idempotency key: %w", lookupErr)
 		} else if ok {
@@ -1495,6 +2225,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			if getErr != nil {
 				return fmt.Errorf("read idempotent submission: %w", getErr)
 			}
+			pendingSubmission.update("admitted", "", existingID)
 			if runJSON {
 				return emitRunReceiptForJob(cmd, database, existing, "deduplicated", false, true, runIdempotencyKey)
 			}
@@ -1522,7 +2253,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 	if runDryRun {
 		endPlacement := rec.Phase("placement", "scoring hosts")
-		scores, err := placement.ScoreHostsWithPredictor(database, placementConstraints, nil, predict)
+		scores, err := placement.ScoreHostsWithPredictorAndR2(cmd.Context(), database, placementConstraints, nil, predict, placementR2Client)
 		endPlacement()
 		if err != nil {
 			return fmt.Errorf("placement scoring: %w", err)
@@ -1553,17 +2284,56 @@ func runRun(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	endSourcePin := rec.Phase("source", "pinning source snapshot")
 	var edgeSourceDigest string
 	var edgeSourceClosure []byte
-	if edgeSubmit {
-		sourceMeta, edgeSourceDigest, edgeSourceClosure, err = buildEdgeSourceClosure(localDir, runInputs)
+	var edgeSourceOrigins *edge.SourceOriginCapture
+	var publication *db.PublicationAdmissionMetadata
+	pinPrefix := "pin source snapshot"
+	if sourceReuse != nil {
+		// Reuse adopts the recorded closure: no capture, hashing, or upload
+		// of the current tree, and no replacement of the recorded pin. The
+		// adopted closure keeps the EXACT SELECTED source attempt's
+		// publication refs and completeness — never a different attempt's
+		// latest-job metadata, and never a fresh capture of the materialized
+		// view. A legacy record without evidence stays unknown (nil). Only
+		// explicitly supplied external capture tokens are added below.
+		pinPrefix = "reuse source closure"
+		endSourceReuse := rec.Phase("source", "reusing recorded source closure")
+		sourceMeta, err = sourceReuse.admit(cmd.ErrOrStderr(), runInputs, command)
+		endSourceReuse()
+		publication = sourceReuse.publication
+		// Nothing below inspects the materialized view.
+		sourceReuse.cleanup()
 	} else {
-		sourceMeta, err = pinRunSourceSnapshotFunc(context.Background(), localDir, runInputs, []string{command})
+		endSourcePin := rec.Phase("source", "pinning source snapshot")
+		if edgeSubmit {
+			sourceMeta, edgeSourceDigest, edgeSourceClosure, edgeSourceOrigins, err = buildEdgeSourceClosure(cmd.Context(), localDir, runInputs)
+			if err == nil {
+				publication = &db.PublicationAdmissionMetadata{OriginsKnown: true}
+			}
+		} else {
+			sourceMeta, publication, err = pinRunSourceSnapshotFunc(context.Background(), database, localDir, runInputs, []string{command})
+		}
+		endSourcePin()
 	}
-	endSourcePin()
 	if err != nil {
-		return fmt.Errorf("pin source snapshot: %w", err)
+		pinErr := fmt.Errorf("%s: %w", pinPrefix, err)
+		recordRejection("source_pin_failed", pinErr)
+		if runJSON {
+			if emitErr := emitRunReceipt(cmd, runSubmissionReceipt{
+				PlacementDecision: "not_accepted",
+				SelectedHost:      host,
+				IdempotencyKey:    runIdempotencyKey,
+				Rejection:         newRunRejection("source_pin_failed", pinErr),
+			}); emitErr != nil {
+				return emitErr
+			}
+		}
+		return pinErr
+	}
+	publication, err = mergePublicationCaptureTokens(publication, runPublicationCaptureTokens)
+	if err != nil {
+		return err
 	}
 	var agentMetadata *db.JobAgentMetadata
 	if len(requiredCapabilities) > 0 {
@@ -1594,31 +2364,40 @@ func runRun(cmd *cobra.Command, args []string) error {
 			Produces:         runProduces,
 			Needs:            resolvedNeeds,
 			Disk:             diskMeta,
+			Attributes:       runAttributes,
 			Metadata: &db.JobMetadata{
 				Source:                      sourceMeta,
 				Agent:                       agentMetadata,
 				SubmissionNonce:             submissionNonce,
 				WallTimeSeconds:             effectiveWallTimeSeconds,
+				AllocationCheckpoint:        effectiveAllocationCheckpoint,
 				GPUIdleTimeoutSeconds:       effectiveGPUIdleTimeoutSeconds,
 				StdoutSilenceTimeoutSeconds: effectiveStdoutSilenceTimeoutSeconds,
+				InputsReplacedByCLI:         inputsReplacedByCLI,
+				AutoInputsSuppressed:        runNoAutoInputs,
+				DuplicateRunRisk:            effectiveDuplicateRunRisk,
 			},
 			CLIOverrides:     cliOverrides,
 			MaxComputeCap:    persistMaxComputeCap,
 			SubmitToken:      submitToken,
 			SubmitterSession: runSubmitterSession,
+			Publication:      publication,
 		})
 	}
 
 	if edgeSubmit {
+		if err := rejectEdgeSecretImports(runSecretImports); err != nil {
+			return err
+		}
 		return submitEdgeJob(cmd.Context(), cmd.OutOrStdout(), activeEdgeSubmit, cfg,
-			buildRunQueueParams(host), edgeSourceDigest, edgeSourceClosure)
+			buildRunQueueParams(host), edgeSourceDigest, edgeSourceClosure, edgeSourceOrigins)
 	}
 
 	// Route through local placement for non-draft, non-dependency submissions.
 	// Auto-placement records jobs first and lets the daemon/autopilot do slow
 	// live probes and dispatch. It may choose an on-prem host from recent DB
 	// observations, but never contacts SSH on the submit path.
-	if !runDraft && runAfter == 0 && runAfterAny == 0 {
+	if !runDraft && len(runAfter) == 0 && len(runAfterAny) == 0 {
 		var placementResult *placement.PlacementResult
 		var placementPlan *placement.PlacementPlan
 		autoPlacementPendingReason := blockreason.ReasonPlacementPending
@@ -1627,7 +2406,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		if host == "" {
 			if fastAutoSubmit {
 				endPlacement := rec.Phase("placement", "checking recent host state")
-				plan, recent, err := evaluateRecentOnPremPlacement(database, placementConstraints)
+				plan, recent, err := evaluateRecentOnPremPlacementWithR2(cmd.Context(), database, placementConstraints, placementR2Client)
 				endPlacement()
 				if err != nil {
 					return err
@@ -1649,12 +2428,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 					}
 				}
 			} else {
-				sources := []placement.CandidateSource{&placement.OnPremSource{}, &campaign.ReuseSource{}}
+				sources := []placement.CandidateSource{&placement.OnPremSource{R2Client: placementR2Client}, &campaign.ReuseSource{}}
 				if runIfOnline {
-					sources = []placement.CandidateSource{&placement.OnPremSource{}}
+					sources = []placement.CandidateSource{&placement.OnPremSource{R2Client: placementR2Client}}
 				}
 				endPlacement := rec.Phase("placement", "evaluating placement")
-				plan, err := evaluateRunPlacementFunc(placement.EvaluateRequest{
+				plan, err := evaluateRunPlacementFunc(cmd.Context(), placement.EvaluateRequest{
 					Constraints: placementConstraints,
 					Predictor:   predict,
 					Sources:     sources,
@@ -1662,6 +2441,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 				})
 				endPlacement()
 				if err != nil {
+					if runIfOnline {
+						recordRejection("placement_evaluation_failed", err)
+					}
 					if runIfOnline && runJSON {
 						_ = emitRunReceipt(cmd, runSubmissionReceipt{
 							PlacementDecision: "not_accepted",
@@ -1695,6 +2477,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		if runIfOnline {
 			if host == "" {
 				err := fmt.Errorf("no eligible inventory host is online; no job was created")
+				recordRejection("no_eligible_online_host", err)
 				if runJSON {
 					_ = emitRunReceipt(cmd, runSubmissionReceipt{
 						PlacementDecision: "not_accepted",
@@ -1706,9 +2489,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 				return err
 			}
 			if spec := inventory.FindHost(host); spec != nil {
-				verdict := placement.CheckHostConstraintsWithActiveJobs(database, *spec, placementConstraints)
+				verdict := placement.CheckHostConstraintsWithActiveJobs(cmd.Context(), database, *spec, placementConstraints)
 				if !verdict.Eligible {
 					err := fmt.Errorf("host %s cannot accept the job: %s; no job was created", host, strings.Join(verdict.Messages(), "; "))
+					recordRejection("host_constraints_unsatisfied", err)
 					if runJSON {
 						_ = emitRunReceipt(cmd, runSubmissionReceipt{
 							PlacementDecision: "not_accepted",
@@ -1723,6 +2507,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			}
 			if !placement.ProbeHosts([]string{host}, 5*time.Second)[host] {
 				err := fmt.Errorf("host %s is offline; no job was created", host)
+				recordRejection("host_offline", err)
 				if runJSON {
 					_ = emitRunReceipt(cmd, runSubmissionReceipt{
 						PlacementDecision: "not_accepted",
@@ -1752,17 +2537,35 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 
 		endSubmit := rec.Phase("submit", "submitting job")
-		jobID, err := recordAndPlaceRunRequest(cmd.Context(), database, params, nil, recordQueuedJobMutationFunc)
+		admissionStarted = true
+		var jobID int64
+		secretImportTxn, err := admitWithSecretImports(runSecretImports, func() error {
+			var recordErr error
+			jobID, recordErr = recordAndPlaceRunRequest(cmd.Context(), database, params, nil, recordQueuedJobMutationFunc)
+			return recordErr
+		})
 		endSubmit()
 		if err != nil {
-			return fmt.Errorf("submit job: %w", err)
+			return refuseAdmission(fmt.Errorf("submit job: %w", err))
 		}
+		defer func() {
+			if commitErr := secretImportTxn.Commit(); commitErr != nil {
+				slog.Warn("failed to release secret import lock", "error", commitErr)
+			}
+		}()
 		if submissionNonce != "" {
 			recorded, getErr := db.GetJobByID(database, jobID)
 			if getErr != nil {
 				return fmt.Errorf("read idempotent submission: %w", getErr)
 			}
+			if recorded == nil {
+				return fmt.Errorf("job %d disappeared after idempotent admission; submission status unknown", jobID)
+			}
 			if recorded.Metadata == nil || recorded.Metadata.SubmissionNonce != submissionNonce {
+				if rollbackErr := secretImportTxn.Rollback(); rollbackErr != nil {
+					return fmt.Errorf("restore env-sourced secrets after idempotent deduplication: %w", rollbackErr)
+				}
+				pendingSubmission.update("admitted", "", jobID)
 				if runJSON {
 					return emitRunReceiptForJob(cmd, database, recorded, "deduplicated", false, true, runIdempotencyKey)
 				}
@@ -1770,6 +2573,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 				return nil
 			}
 		}
+		pendingSubmission.update("admitted", "", jobID)
 		recordRunPlacementTelemetry(database, cfg, jobID, "run", "fast", placementPlan, placementResult, predict)
 
 		// Store placement telemetry if auto-placement was used
@@ -1784,7 +2588,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			if spec := inventory.FindHost(host); spec != nil {
 				admittedConstraints := placementConstraints
 				admittedConstraints.SelfJobID = jobID
-				verdict := placement.CheckHostConstraintsWithActiveJobs(database, *spec, admittedConstraints)
+				verdict := placement.CheckHostConstraintsWithActiveJobs(cmd.Context(), database, *spec, admittedConstraints)
 				if !verdict.Eligible {
 					// The admission bookkeeping lost the race, so no
 					// dispatch was attempted: the record is fresh and
@@ -1792,7 +2596,13 @@ func runRun(cmd *cobra.Command, args []string) error {
 					if deleteErr := db.DeleteQueuedJobIfNeverStarted(database, jobID); deleteErr != nil {
 						return fmt.Errorf("capability admission failed and cleanup of %s failed: %v", ids.FormatJobID(jobID), deleteErr)
 					}
+					if rollbackErr := secretImportTxn.Rollback(); rollbackErr != nil {
+						return fmt.Errorf("restore env-sourced secrets after admission cleanup: %w", rollbackErr)
+					}
+					pendingSubmission.undoAdmission(jobID)
+					pendingSubmission.resolve()
 					err := fmt.Errorf("host %s lost the admission race: %s; no job was created", host, strings.Join(verdict.Messages(), "; "))
+					recordRejection("admission_race_lost", err)
 					if runJSON {
 						_ = emitRunReceipt(cmd, runSubmissionReceipt{
 							PlacementDecision: "not_accepted",
@@ -1810,7 +2620,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 				Timeout: 10 * time.Second,
 				Logger:  ops.NewSilentSyncLogger(),
 			}, func(h string) (bool, error) {
-				return ensureQueueRunnerStarted(h)
+				return ensureQueueRunnerStartedWithDatabase(database, h)
 			})
 			endSync()
 			job, getErr := db.GetJobByID(database, jobID)
@@ -1827,6 +2637,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 					fmt.Fprintf(cmd.ErrOrStderr(), "Note: job %s dispatched and started before the receipt check; keeping it\n", ids.FormatJobID(jobID))
 				} else if deleteErr != nil {
 					return fmt.Errorf("immediate dispatch failed and cleanup of %s failed: %v (sync: %v)", ids.FormatJobID(jobID), deleteErr, syncErr)
+				} else {
+					if rollbackErr := secretImportTxn.Rollback(); rollbackErr != nil {
+						return fmt.Errorf("restore env-sourced secrets after dispatch cleanup: %w", rollbackErr)
+					}
+					pendingSubmission.undoAdmission(jobID)
+					pendingSubmission.resolve()
 				}
 			}
 			if !accepted {
@@ -1845,12 +2661,15 @@ func runRun(cmd *cobra.Command, args []string) error {
 				// host that did not queue the job: both are evidence about the
 				// host rather than about our deadline.
 				if unobserved && job != nil {
+					if commitErr := secretImportTxn.Commit(); commitErr != nil {
+						return fmt.Errorf("release secret import lock: %w", commitErr)
+					}
 					ensureDaemonForWork(os.Stderr)
 					if runJSON {
-						return emitRunReceiptForJob(cmd, database, job, "queued", false, false, runIdempotencyKey)
+						return finishReceipt(emitRunReceiptForJob(cmd, database, job, "queued", false, false, runIdempotencyKey))
 					}
 					fmt.Fprintf(cmd.OutOrStdout(), "Job %s queued on %s; immediate dispatch was not acknowledged within the budget, the daemon will complete it\n", ids.FormatJobID(jobID), host)
-					return nil
+					return finishReceipt(nil)
 				}
 				code := "dispatch_not_acknowledged"
 				var err error
@@ -1860,6 +2679,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 				} else {
 					err = fmt.Errorf("immediate dispatch to %s was not acknowledged; no job was created (contacted=%t)", host, syncResult.HostContacted)
 				}
+				recordRejection(code, err)
 				if runJSON {
 					_ = emitRunReceipt(cmd, runSubmissionReceipt{
 						PlacementDecision: "not_accepted",
@@ -1871,20 +2691,29 @@ func runRun(cmd *cobra.Command, args []string) error {
 				}
 				return err
 			}
+			if commitErr := secretImportTxn.Commit(); commitErr != nil {
+				return fmt.Errorf("release secret import lock: %w", commitErr)
+			}
 			ensureDaemonForWork(os.Stderr)
 			if runJSON {
-				return emitRunReceiptForJob(cmd, database, job, "accepted_immediately", true, false, runIdempotencyKey)
+				return finishReceipt(emitRunReceiptForJob(cmd, database, job, "accepted_immediately", true, false, runIdempotencyKey))
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Job %s accepted immediately on %s\n", ids.FormatJobID(jobID), host)
+			if err := pendingSubmission.receiptDelivered(receiptOutput); err != nil {
+				return err
+			}
 			if runWait {
 				rec.PrintSummary()
-				return waitForQueuedJobCompletion(database, jobID, false)
+				return waitForRunJobCompletionFunc(cmd.Context(), database, jobID, false)
 			}
 			if runFollow {
 				rec.PrintSummary()
-				return followQueuedJob(database, jobID, host, false)
+				return followRunJobFunc(cmd.Context(), database, jobID, host, false)
 			}
 			return nil
+		}
+		if commitErr := secretImportTxn.Commit(); commitErr != nil {
+			return fmt.Errorf("release secret import lock: %w", commitErr)
 		}
 
 		if host == "" {
@@ -1895,9 +2724,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 			if accepted {
 				if runJSON {
 					job, _ := db.GetJobByID(database, jobID)
-					return emitRunReceiptForJob(cmd, database, job, "accepted_immediately", true, false, runIdempotencyKey)
+					return finishReceipt(emitRunReceiptForJob(cmd, database, job, "accepted_immediately", true, false, runIdempotencyKey))
 				}
-				return nil
+				return finishReceipt(nil)
 			}
 			reasons := []string{autoPlacementPendingReason}
 			if err := db.SetJobPlacementReasons(database, jobID, reasons); err != nil {
@@ -1906,10 +2735,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 			ensureDaemonForWork(os.Stderr)
 			if runJSON {
 				job, _ := db.GetJobByID(database, jobID)
-				return emitRunReceiptForJob(cmd, database, job, "queued", false, false, runIdempotencyKey)
+				return finishReceipt(emitRunReceiptForJob(cmd, database, job, "queued", false, false, runIdempotencyKey))
 			}
-			printAutoPlacementPending(cmd.OutOrStdout(), database, jobID, autoPlacementPendingReason)
-			return nil
+			printAutoPlacementPending(cmd.Context(), cmd.OutOrStdout(), database, jobID, autoPlacementPendingReason)
+			return finishReceipt(nil)
 		}
 
 		w := cmd.OutOrStdout()
@@ -1941,7 +2770,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			fmt.Fprintln(w)
 		}
 		if !runJSON {
-			printRunSubmissionExpectation(w, database, jobID)
+			printRunSubmissionExpectation(cmd.Context(), w, database, jobID)
 			printSubmissionPreview(w, placementResult)
 			fmt.Fprintln(w)
 			fmt.Fprintf(w, "  Working dir: %s\n", workingDir)
@@ -1958,8 +2787,8 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 		// Push explicit-host jobs immediately. Auto-placed jobs intentionally
 		// leave dispatch to the daemon so submission avoids live SSH probes.
-		deferred := autoPlacedFromDB
-		if autoPlacedFromDB {
+		deferred := autoPlacedFromDB || localityHostChosen
+		if deferred {
 			rec.Event("sync deferred — daemon will dispatch selected host")
 		} else {
 			deferred = !syncHostWithProgress(database, host, runNoSync, rec)
@@ -1972,7 +2801,11 @@ func runRun(cmd *cobra.Command, args []string) error {
 			if acceptedImmediately {
 				decision = "accepted_immediately"
 			}
-			return emitRunReceiptForJob(cmd, database, job, decision, acceptedImmediately, false, runIdempotencyKey)
+			return finishReceipt(emitRunReceiptForJob(cmd, database, job, decision, acceptedImmediately, false, runIdempotencyKey))
+		}
+
+		if err := pendingSubmission.receiptDelivered(receiptOutput); err != nil {
+			return err
 		}
 
 		// wait/follow handlers call os.Exit, which would bypass the deferred
@@ -1980,11 +2813,11 @@ func runRun(cmd *cobra.Command, args []string) error {
 		// the wait begins. PrintSummary is idempotent.
 		if runWait {
 			rec.PrintSummary()
-			return waitForQueuedJobCompletion(database, jobID, deferred)
+			return waitForRunJobCompletionFunc(cmd.Context(), database, jobID, deferred)
 		}
 		if runFollow {
 			rec.PrintSummary()
-			return followQueuedJob(database, jobID, host, deferred)
+			return followRunJobFunc(cmd.Context(), database, jobID, host, deferred)
 		}
 		return nil
 	}
@@ -1997,11 +2830,13 @@ func runRun(cmd *cobra.Command, args []string) error {
 			Host:                        host,
 			WorkingDir:                  workingDir,
 			Command:                     command,
+			SetupPolicy:                 runSetupPolicy,
 			Description:                 runDescription,
 			ProjectName:                 projectName,
 			SubmitterSession:            runSubmitterSession,
 			EnvVars:                     runEnvVars,
 			Tags:                        runTags,
+			SecretImports:               runSecretImports,
 			GPU:                         gpu,
 			GPUClass:                    gpuClass,
 			GPUMemGB:                    resolvedGPUMemGB,
@@ -2017,9 +2852,15 @@ func runRun(cmd *cobra.Command, args []string) error {
 			Needs:                       resolvedNeeds,
 			Disk:                        diskMeta,
 			Source:                      sourceMeta,
+			Publication:                 publication,
+			Attributes:                  runAttributes,
 			WallTimeSeconds:             effectiveWallTimeSeconds,
+			AllocationCheckpoint:        effectiveAllocationCheckpoint,
 			GPUIdleTimeoutSeconds:       effectiveGPUIdleTimeoutSeconds,
 			StdoutSilenceTimeoutSeconds: effectiveStdoutSilenceTimeoutSeconds,
+			InputsReplacedByCLI:         inputsReplacedByCLI,
+			AutoInputsSuppressed:        runNoAutoInputs,
+			DuplicateRunRisk:            effectiveDuplicateRunRisk,
 		})
 	}
 
@@ -2027,10 +2868,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 	var placementResult *placement.PlacementResult
 	if host == "" {
 		endPlacement := rec.Phase("placement", "evaluating placement")
-		plan, err := placement.Evaluate(placement.EvaluateRequest{
+		plan, err := placement.Evaluate(cmd.Context(), placement.EvaluateRequest{
 			Constraints: placementConstraints,
 			Predictor:   predict,
-			Sources:     []placement.CandidateSource{&placement.OnPremSource{}},
+			Sources:     []placement.CandidateSource{buildRunDependencyOnPremSource(placementR2Client)},
 			Database:    database,
 		})
 		endPlacement()
@@ -2050,21 +2891,70 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if host == "" {
 		params := buildRunQueueParams("")
 		endSubmit := rec.Phase("submit", "recording unplaced job")
-		jobID, err := recordQueuedJobSingleWriter(database, params)
+		admissionStarted = true
+		var jobID int64
+		secretImportTxn, err := admitWithSecretImports(runSecretImports, func() error {
+			var recordErr error
+			jobID, recordErr = recordQueuedJobSingleWriter(database, params)
+			return recordErr
+		})
 		endSubmit()
 		if err != nil {
-			return fmt.Errorf("record unplaced job: %w", err)
+			return refuseAdmission(fmt.Errorf("record unplaced job: %w", err))
 		}
+		defer func() {
+			if commitErr := secretImportTxn.Commit(); commitErr != nil {
+				slog.Warn("failed to release secret import lock", "error", commitErr)
+			}
+		}()
+		// A concurrent submission under the same key wins the record and this
+		// invocation is deduplicated onto its job: report that, and leave the
+		// winner's placement telemetry and reasons alone.
+		if submissionNonce != "" {
+			recorded, getErr := db.GetJobByID(database, jobID)
+			if getErr != nil {
+				return fmt.Errorf("read idempotent submission: %w", getErr)
+			}
+			if recorded == nil {
+				return fmt.Errorf("job %d disappeared after idempotent admission; submission status unknown", jobID)
+			}
+			if recorded.Metadata == nil || recorded.Metadata.SubmissionNonce != submissionNonce {
+				if rollbackErr := secretImportTxn.Rollback(); rollbackErr != nil {
+					return fmt.Errorf("restore env-sourced secrets after idempotent deduplication: %w", rollbackErr)
+				}
+				pendingSubmission.update("admitted", "", jobID)
+				if err := requireRunPayloadMatch(database, jobID, capturedPayloads); err != nil {
+					return err
+				}
+				if runJSON {
+					return emitRunReceiptForJob(cmd, database, recorded, "deduplicated", false, true, runIdempotencyKey)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Job %s already exists for idempotency key %q\n", ids.FormatJobID(jobID), runIdempotencyKey)
+				return nil
+			}
+		}
+		if commitErr := secretImportTxn.Commit(); commitErr != nil {
+			return fmt.Errorf("release secret import lock: %w", commitErr)
+		}
+		pendingSubmission.update("admitted", "", jobID)
 		recordRunPlacementTelemetry(database, cfg, jobID, "run", "cheap", nil, placementResult, predict)
-		if reasons, reasonErr := placement.ExplainUnplaced(database, placementConstraints); reasonErr != nil {
+		if reasons, reasonErr := placement.ExplainUnplaced(cmd.Context(), database, placementConstraints); reasonErr != nil {
 			slog.Warn("failed to explain unplaced job", "job_id", jobID, "error", reasonErr)
 		} else if err := db.SetJobPlacementReasons(database, jobID, reasons); err != nil {
 			slog.Warn("failed to save unplaced reasons", "job_id", jobID, "error", err)
 		}
+		// wb297: every successful dependent admission returns the created
+		// identity. The rental-hint message below is advisory and
+		// config-gated, so the recorded job ID is reported unconditionally,
+		// matching the placed dependent and automatic unplaced paths.
+		if runJSON {
+			return finishReceipt(emitAdmittedRunReceipt(cmd, database, jobID, runIdempotencyKey))
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Job %s recorded (unplaced — awaiting placement)\n", ids.FormatJobID(jobID))
 		if cfg.ShowRentalHints {
 			printUnplacedJobMessage(cmd.OutOrStdout(), jobID, placementConstraints, placementResult)
 		}
-		return nil
+		return finishReceipt(nil)
 	}
 
 	oplog.Log(oplog.OpCLICommand, oplog.WithHost(host), oplog.WithDetailf("run mode=queue cmd=%s", command))
@@ -2074,26 +2964,53 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 
 	// Handle --after/--depends-on and --after-any dependencies (always uses remote queue)
-	if runAfter > 0 || runAfterAny > 0 {
+	if len(runAfter) > 0 || len(runAfterAny) > 0 {
+		// Dependency admissions join the idempotency contract: a retry under
+		// the same key returns the recorded job instead of queueing a
+		// duplicate, and a fenced key is refused before anything is queued.
+		// The state read is one statement so a concurrent admission plus
+		// fence is never split into a stale "absent and unfenced" answer;
+		// the record itself re-checks both under the write lock through the
+		// submit token passed to queueJob below.
+		if runIdempotencyKey != "" {
+			state, stateErr := db.LookupSubmitTokenState(database, submitToken)
+			if stateErr != nil {
+				return fmt.Errorf("look up idempotency key: %w", stateErr)
+			}
+			if state.Fenced {
+				recordRejection("idempotency_key_fenced", db.ErrSubmitTokenFenced)
+				return refuseFencedRun(cmd, fmt.Errorf("idempotency key %q: %w", runIdempotencyKey, db.ErrSubmitTokenFenced))
+			}
+			if state.Found {
+				pendingSubmission.update("admitted", "", state.JobID)
+				if err := requireRunPayloadMatch(database, state.JobID, capturedPayloads); err != nil {
+					return err
+				}
+				if runJSON {
+					existing, getErr := db.GetJobByID(database, state.JobID)
+					if getErr != nil {
+						return fmt.Errorf("read idempotent submission: %w", getErr)
+					}
+					if existing == nil {
+						return fmt.Errorf("job %d disappeared after idempotent admission; submission status unknown", state.JobID)
+					}
+					return emitRunReceiptForJob(cmd, database, existing, "deduplicated", false, true, runIdempotencyKey)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Job %s already exists for idempotency key %q\n", ids.FormatJobID(state.JobID), runIdempotencyKey)
+				return nil
+			}
+		}
 		deps := []queueDependency{}
 		cloudAfter := []db.JobDependencyRef{}
-		waitType := "succeeds"
-		afterID := runAfter
-		if runAfterAny > 0 {
-			afterID = runAfterAny
-			waitType = "completes"
-			localDep, cloudDep, err := resolveDependencyForTarget(database, afterID, host, true)
-			if err != nil {
-				return err
-			}
-			if localDep != nil {
-				deps = append(deps, *localDep)
-			}
-			if cloudDep != nil {
-				cloudAfter = append(cloudAfter, *cloudDep)
-			}
-		} else if runAfter > 0 {
-			localDep, cloudDep, err := resolveDependencyForTarget(database, afterID, host, false)
+		waitType := "succeed"
+		afterIDs := runAfter
+		allowFailure := len(runAfterAny) > 0
+		if allowFailure {
+			afterIDs = runAfterAny
+			waitType = "complete"
+		}
+		for _, afterID := range afterIDs {
+			localDep, cloudDep, err := resolveDependencyForTarget(database, afterID, host, allowFailure)
 			if err != nil {
 				return err
 			}
@@ -2105,6 +3022,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 			}
 		}
 		endSubmit := rec.Phase("submit", "queueing dependent job")
+		// queueJob includes validation and recording but does not expose a
+		// commit outcome on error. Treat an opaque error conservatively, not
+		// as proof of rejection (nor is a subsequent lookup miss proof).
+		admissionStarted = true
 		res, err := queueJob(database, queueJobOptions{
 			Host:                        host,
 			WorkingDir:                  workingDir,
@@ -2113,6 +3034,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			Project:                     projectName,
 			SubmitterSession:            runSubmitterSession,
 			EnvVars:                     runEnvVars,
+			SecretImports:               runSecretImports,
 			Tags:                        runTags,
 			GPU:                         gpu,
 			GPUClass:                    gpuClass,
@@ -2120,6 +3042,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			GPUMemMaxGB:                 resolvedGPUMemMaxGB,
 			CPUCores:                    runCPUCores,
 			CPUMemGB:                    db.EffectiveCPUMemGB(runCPUMem, runCPUMemStrict),
+			HostMemGB:                   runHostMem,
 			Interconnect:                runInterconnect,
 			Platform:                    runPlatform,
 			Dependencies:                deps,
@@ -2137,30 +3060,89 @@ func runRun(cmd *cobra.Command, args []string) error {
 			GPUMemStrict:                true, // GPUMemGB is already resolved above; avoid re-applying headroom.
 			Disk:                        diskMeta,
 			Source:                      sourceMeta,
+			Publication:                 publication,
+			Attributes:                  runAttributes,
 			WallTimeSeconds:             effectiveWallTimeSeconds,
+			AllocationCheckpoint:        effectiveAllocationCheckpoint,
 			GPUIdleTimeoutSeconds:       effectiveGPUIdleTimeoutSeconds,
 			StdoutSilenceTimeoutSeconds: effectiveStdoutSilenceTimeoutSeconds,
+			InputsReplacedByCLI:         inputsReplacedByCLI,
+			AutoInputsSuppressed:        runNoAutoInputs,
+			DuplicateRunRisk:            effectiveDuplicateRunRisk,
 			CLIOverrides:                cliOverrides,
+			WarningWriter:               cmd.ErrOrStderr(),
 			MaxComputeCap:               persistMaxComputeCap,
+			SubmitToken:                 submitToken,
+			SubmissionNonce:             submissionNonce,
 		})
 		endSubmit()
 		if err != nil {
-			return fmt.Errorf("queue job: %w", err)
+			return refuseAdmission(fmt.Errorf("queue job: %w", err))
 		}
 		jobID := res.JobID
-		fmt.Printf("Job %s added to queue on %s, will run after job %s %s\n\n", ids.FormatJobID(jobID), host, ids.FormatJobID(afterID), waitType)
-		fmt.Printf("  Working dir: %s\n", workingDir)
-		fmt.Printf("  Command: %s\n", command)
+		defer func() {
+			if commitErr := res.secretImports.Commit(); commitErr != nil {
+				slog.Warn("failed to release secret import lock", "error", commitErr)
+			}
+		}()
+		// A concurrent submission under the same key wins the record and this
+		// invocation is deduplicated onto its job; report that instead of
+		// claiming a new admission.
+		if submissionNonce != "" {
+			recorded, getErr := db.GetJobByID(database, jobID)
+			if getErr != nil {
+				return fmt.Errorf("read idempotent submission: %w", getErr)
+			}
+			if recorded == nil {
+				return fmt.Errorf("job %d disappeared after idempotent admission; submission status unknown", jobID)
+			}
+			if recorded.Metadata == nil || recorded.Metadata.SubmissionNonce != submissionNonce {
+				if rollbackErr := res.secretImports.Rollback(); rollbackErr != nil {
+					return fmt.Errorf("restore env-sourced secrets after idempotent deduplication: %w", rollbackErr)
+				}
+				pendingSubmission.update("admitted", "", jobID)
+				if err := requireRunPayloadMatch(database, jobID, capturedPayloads); err != nil {
+					return err
+				}
+				if runJSON {
+					return emitRunReceiptForJob(cmd, database, recorded, "deduplicated", false, true, runIdempotencyKey)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Job %s already exists for idempotency key %q\n", ids.FormatJobID(jobID), runIdempotencyKey)
+				return nil
+			}
+		}
+		if commitErr := res.secretImports.Commit(); commitErr != nil {
+			return fmt.Errorf("release secret import lock: %w", commitErr)
+		}
+		pendingSubmission.update("admitted", "", jobID)
+		if runJSON {
+			// Acknowledge ledger admission before attempting remote dispatch.
+			if err := finishReceipt(emitAdmittedRunReceipt(cmd, database, jobID, runIdempotencyKey)); err != nil {
+				return err
+			}
+			syncHostWithProgress(database, host, runNoSync, rec)
+			return nil
+		}
+		w := cmd.OutOrStdout()
+		fmt.Fprintf(w, "Job %s added to queue on %s; waiting for", ids.FormatJobID(jobID), host)
+		for _, afterID := range afterIDs {
+			fmt.Fprintf(w, " %s", ids.FormatJobID(afterID))
+		}
+		fmt.Fprintf(w, " to %s\n\n", waitType)
+		fmt.Fprintf(w, "  Working dir: %s\n", workingDir)
+		fmt.Fprintf(w, "  Command: %s\n", command)
 		if runDescription != "" {
-			fmt.Printf("  Description: %s\n", runDescription)
+			fmt.Fprintf(w, "  Description: %s\n", runDescription)
 		}
 		if len(runEnvVars) > 0 {
-			fmt.Printf("  Env vars: %s\n", formatEnvVarsForDisplay(runEnvVars))
+			fmt.Fprintf(w, "  Env vars: %s\n", formatEnvVarsForDisplay(runEnvVars))
 		}
-		printDiskPreview(os.Stdout, diskMeta)
-		printSourceRootsPreview(os.Stdout, sourceMeta, remoteSourceRootForPreview(workingDir, host))
-		fmt.Printf("  After job: %d (%s)\n", afterID, waitType)
-		if err := printRunPayloadReceipt(os.Stdout, database, jobID); err != nil {
+		printDiskPreview(w, diskMeta)
+		printSourceRootsPreview(w, sourceMeta, remoteSourceRootForPreview(workingDir, host))
+		if err := printRunPayloadReceipt(w, database, jobID); err != nil {
+			return err
+		}
+		if err := finishReceipt(nil); err != nil {
 			return err
 		}
 
@@ -2203,7 +3185,11 @@ func normalizeInterconnect(value string) (string, error) {
 	return v, nil
 }
 
-func evaluateRecentOnPremPlacement(database *sql.DB, constraints placement.Constraints) (*placement.PlacementPlan, bool, error) {
+func evaluateRecentOnPremPlacement(ctx context.Context, database *sql.DB, constraints placement.Constraints) (*placement.PlacementPlan, bool, error) {
+	return evaluateRecentOnPremPlacementWithR2(ctx, database, constraints, nil)
+}
+
+func evaluateRecentOnPremPlacementWithR2(ctx context.Context, database *sql.DB, constraints placement.Constraints, r2Client *r2.Client) (*placement.PlacementPlan, bool, error) {
 	if db.HasRentalTag(constraints.Tags) || constraints.Provider != "" {
 		return &placement.PlacementPlan{Unplaced: true}, true, nil
 	}
@@ -2215,7 +3201,7 @@ func evaluateRecentOnPremPlacement(database *sql.DB, constraints placement.Const
 	if err != nil || !recent {
 		return nil, recent, err
 	}
-	scores, err := placement.ScoreHostsWithPredictor(database, constraints, metrics, nil)
+	scores, err := placement.ScoreHostsWithPredictorAndR2(ctx, database, constraints, metrics, nil, r2Client)
 	if err != nil {
 		return nil, true, err
 	}
@@ -2256,10 +3242,10 @@ func shouldValidateRentalJobImage(host string, tags []string, draft, dryRun bool
 	return host == "" || db.IsLaunchHost(host)
 }
 
-func printAutoPlacementPending(w io.Writer, database *sql.DB, jobID int64, reason string) {
+func printAutoPlacementPending(ctx context.Context, w io.Writer, database *sql.DB, jobID int64, reason string) {
 	if runNoWait {
 		fmt.Fprintf(w, "Job #%d accepted; placement pending (%s)\n", jobID, reason)
-		printRunSubmissionExpectation(w, database, jobID)
+		printRunSubmissionExpectation(ctx, w, database, jobID)
 		return
 	}
 	if placed := waitForAutoPlacement(database, jobID, runAutoPlacementWaitTimeout); placed != nil {
@@ -2275,14 +3261,14 @@ func printAutoPlacementPending(w io.Writer, database *sql.DB, jobID int64, reaso
 		default:
 			fmt.Fprintf(w, "Job #%d accepted; placement pending (%s)\n", jobID, reason)
 		}
-		printRunSubmissionExpectation(w, database, jobID)
+		printRunSubmissionExpectation(ctx, w, database, jobID)
 		return
 	}
 	fmt.Fprintf(w, "Job #%d accepted; placement pending (%s)\n", jobID, reason)
-	printRunSubmissionExpectation(w, database, jobID)
+	printRunSubmissionExpectation(ctx, w, database, jobID)
 }
 
-func printRunSubmissionExpectation(w io.Writer, database *sql.DB, jobID int64) {
+func printRunSubmissionExpectation(ctx context.Context, w io.Writer, database *sql.DB, jobID int64) {
 	if w == nil || database == nil || jobID <= 0 {
 		return
 	}
@@ -2290,7 +3276,7 @@ func printRunSubmissionExpectation(w io.Writer, database *sql.DB, jobID int64) {
 	if err != nil || job == nil {
 		return
 	}
-	for _, line := range queuedExpectationLines(database, job) {
+	for _, line := range queuedExpectationLines(ctx, database, job) {
 		switch line.Label {
 		case "Normal range", "Action":
 			fmt.Fprintf(w, "  %s: %s\n", line.Label, line.Value)
@@ -2302,7 +3288,7 @@ func printRunSubmissionExpectation(w io.Writer, database *sql.DB, jobID int64) {
 }
 
 func printRunPayloadReceipt(w io.Writer, database *sql.DB, jobID int64) error {
-	payloads, err := db.ListJobPayloads(database, jobID)
+	payloads, err := db.ListJobPayloads(context.Background(), database, jobID)
 	if err != nil {
 		return fmt.Errorf("read payloads for job %s: %w", ids.FormatJobID(jobID), err)
 	}
@@ -2380,34 +3366,75 @@ func printDiskPreview(w io.Writer, disk *db.JobDiskMetadata) {
 	}
 }
 
-func buildJobSourceMetadata(localDir string, inputs []string, commands []string) (*db.JobSourceMetadata, error) {
+// buildJobSourceMetadata pins the submit-time source manifest for a new job.
+// The multi-origin capture reads live source only under capture publication-use
+// holds bound to jobIDs (nil for new unbound submissions); a held matching
+// fence refuses the pin, and with it the submission. Once the last original
+// read completes, the holds are sealed into durable capture references that
+// the manifest carries as its publication provenance.
+func buildJobSourceMetadata(ctx context.Context, database *sql.DB, localDir string, inputs []string, commands []string) (*db.JobSourceMetadata, *db.PublicationAdmissionMetadata, error) {
 	if localDir == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
-	manifest, tmpPaths, err := srcsync.BuildCloudSourceManifestForInputsAndCommands(localDir, inputs, commands)
+	manifest, tmpPaths, err := srcsync.BuildCloudSourceManifestForInputsAndCommands(ctx, database, localDir, inputs, commands)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, tmpPath := range tmpPaths {
 		_ = os.Remove(tmpPath)
 	}
-	return jobSourceMetadataFromManifest(manifest, false), nil
+	return jobSourceMetadataFromManifest(manifest, false), manifest.Publication, nil
 }
 
-func buildEdgeSourceClosure(localDir string, inputs []string) (*db.JobSourceMetadata, string, []byte, error) {
-	snapshot, err := srcsync.BuildSourceSnapshot(localDir, inputs)
+// mergePublicationCaptureTokens folds explicitly supplied external original
+// origin proofs into the submission's publication admission metadata. The
+// tokens are opaque: run carries them exactly as supplied alongside the
+// native source capture references, and the store — not this flag — decides
+// whether each sealed reference is known, bound, and unwithdrawn. Supplied
+// tokens add declared origins; they cannot establish missing native closure
+// coverage, so the native record's completeness is preserved exactly: a
+// complete native capture stays complete, and an unknown or mixed one stays
+// unknown rather than becoming an empty known set. An empty token is a usage
+// error, and old packet or root names are never accepted as proof.
+func mergePublicationCaptureTokens(publication *db.PublicationAdmissionMetadata, tokens []string) (*db.PublicationAdmissionMetadata, error) {
+	var supplied []db.PublicationCaptureRef
+	for _, token := range tokens {
+		token = strings.TrimSpace(token)
+		if token == "" {
+			return nil, fmt.Errorf("--publication-capture-token must be a non-empty opaque capture token")
+		}
+		supplied = append(supplied, db.PublicationCaptureRef{Token: token})
+	}
+	if len(supplied) == 0 {
+		return publication, nil
+	}
+	merged := &db.PublicationAdmissionMetadata{}
+	if publication != nil {
+		merged.OriginsKnown = publication.OriginsKnown
+		merged.Captures = append(merged.Captures, publication.Captures...)
+	}
+	merged.Captures = append(merged.Captures, supplied...)
+	return merged, nil
+}
+
+// buildEdgeSourceClosure captures foreign physical source without opening a
+// local ledger. Its complete origin list travels inside the signed payload,
+// bound to the exact closure digest; only the hub can issue admission tokens.
+func buildEdgeSourceClosure(ctx context.Context, localDir string, inputs []string) (*db.JobSourceMetadata, string, []byte, *edge.SourceOriginCapture, error) {
+	snapshot, origins, err := srcsync.BuildForeignSourceSnapshot(ctx, localDir, inputs)
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", nil, nil, err
 	}
 	defer snapshot.Cleanup()
+	localDir = origins[0].Root
 	tarPath, rootHash, err := srcsync.CreateSourceTarball(snapshot.Dir)
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", nil, nil, err
 	}
 	defer os.Remove(tarPath)
 	body, err := os.ReadFile(tarPath)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("read source closure: %w", err)
+		return nil, "", nil, nil, fmt.Errorf("read source closure: %w", err)
 	}
 	sum := sha256.Sum256(body)
 	contentDigest := "sha256:" + hex.EncodeToString(sum[:])
@@ -2418,7 +3445,7 @@ func buildEdgeSourceClosure(localDir string, inputs []string) (*db.JobSourceMeta
 		R2Key:         r2Key,
 	}})
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("identify source closure: %w", err)
+		return nil, "", nil, nil, fmt.Errorf("identify source closure: %w", err)
 	}
 	root := db.JobSourceRootMetadata{
 		LocalPath:     localDir,
@@ -2441,16 +3468,20 @@ func buildEdgeSourceClosure(localDir string, inputs []string) (*db.JobSourceMeta
 			}},
 		},
 	}
-	return meta, contentDigest, body, nil
+	capture := &edge.SourceOriginCapture{SourceDigest: contentDigest}
+	for _, origin := range origins {
+		capture.Origins = append(capture.Origins, edge.SourceOrigin{Root: origin.Root, Paths: origin.Paths})
+	}
+	return meta, contentDigest, body, capture, nil
 }
 
-func pinRunSourceSnapshot(ctx context.Context, localDir string, inputs []string, commands []string) (*db.JobSourceMetadata, error) {
+func pinRunSourceSnapshot(ctx context.Context, database *sql.DB, localDir string, inputs []string, commands []string) (*db.JobSourceMetadata, *db.PublicationAdmissionMetadata, error) {
 	if localDir == "" {
-		return nil, fmt.Errorf("working directory cannot be resolved to a local source directory")
+		return nil, nil, fmt.Errorf("working directory cannot be resolved to a local source directory; use --directory with a local project directory")
 	}
 	client, err := newR2ClientFromConfig()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// No flat wall-clock cap here: a fixed budget cannot bound a phase whose
 	// duration is set by payload size and link speed, and a 10-minute one
@@ -2458,11 +3489,11 @@ func pinRunSourceSnapshot(ctx context.Context, localDir string, inputs []string,
 	// the phases it can size — a stall watchdog per object and a
 	// size-derived total — so a slow link finishes and a wedged one fails
 	// by name.
-	result, err := srcsync.UploadCloudSourceRootsToR2WithProgressForInputsAndCommands(ctx, client, localDir, inputs, commands, nil)
+	result, err := srcsync.UploadCloudSourceRootsToR2WithProgressForInputsAndCommands(ctx, database, nil, client, localDir, inputs, commands, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return jobSourceMetadataFromManifest(result.Manifest, true), nil
+	return jobSourceMetadataFromManifest(result.Manifest, true), result.Manifest.Publication, nil
 }
 
 func jobSourceMetadataFromManifest(manifest srcsync.SourceManifest, pinned bool) *db.JobSourceMetadata {
@@ -2518,7 +3549,9 @@ func remoteSourceRootForPreview(workingDir, host string) string {
 		if local == "" {
 			return workingDir
 		}
-		return "/workspace/" + filepath.Base(local)
+		// The physical run is not known at submission; each attempt gets
+		// its own tree under the rental attempts dir.
+		return filepath.Join(cloud.RentalAttemptsDir, "job-<id>-run-<run>", filepath.Base(local))
 	}
 	return workingDir
 }
@@ -2573,6 +3606,13 @@ func printJobSourceMetadata(w io.Writer, source *db.JobSourceMetadata) {
 		closureHash = source.Pin.Hash
 	}
 	fmt.Fprintf(w, "Source closure: %s (%s)\n", shortHash(closureHash), identityKind)
+	if origin := source.ReusedFrom; origin != nil {
+		if origin.AttemptNumber > 0 {
+			fmt.Fprintf(w, "Reused from:    %s attempt #%d\n", ids.FormatJobID(origin.JobID), origin.AttemptNumber)
+		} else {
+			fmt.Fprintf(w, "Reused from:    %s (submitted record)\n", ids.FormatJobID(origin.JobID))
+		}
+	}
 	if source.Execution != nil {
 		fmt.Fprintf(w, "Dispatch mode:  %s\n", source.Execution.DispatchMode)
 		fmt.Fprintf(w, "Agent verification: %s", source.Execution.Verification)
@@ -3419,15 +4459,30 @@ func bestEffortAutoDetectedInputs(finalInputs, autoDetectedInputs, explicitInput
 // malformed values. --cpu-reserve and --cpu are not in conflict here: a
 // percent allotment can only be set after submission (weft describe), not on
 // this command.
-func validateRunResourceFlags(cpuCores, cpuMem, cpuReserve int) error {
+func validateRunResourceFlags(cpuCores, cpuMem, cpuReserve, hostMem int) error {
 	if cpuCores < 0 {
 		return fmt.Errorf("--cpu-cores must be >= 1")
 	}
 	if cpuMem < 0 {
 		return fmt.Errorf("--cpu-mem must be >= 1")
 	}
+	if hostMem < 0 {
+		return fmt.Errorf("--host-mem must be >= 0")
+	}
 	if cpuReserve < 0 {
 		return fmt.Errorf("--cpu-reserve must be >= 0")
+	}
+	return nil
+}
+
+// validateRunInterpreterScope rejects only commands whose runner-owned CUDA
+// environment probe would otherwise be required but cannot be scoped safely.
+func validateRunInterpreterScope(workingDir, command string, scriptMeta *dataloc.ScriptMeta, setupPolicy string, envVars []string, cpuOnly, requestsGPU bool) error {
+	if cpuOnly || !requestsGPU || !runner.ShouldRunTorchPreflight(workingDir, command, scriptMeta, setupPolicy, envVars) {
+		return nil
+	}
+	if _, err := dataloc.PythonInterpreterCommandPrefix(command); err != nil {
+		return fmt.Errorf("Python interpreter scope admission: %w", err)
 	}
 	return nil
 }
@@ -3451,12 +4506,12 @@ func intPtrOrNil(v int) *int {
 }
 
 func buildRunDependencies() []queueDependency {
-	var deps []queueDependency
-	if runAfter > 0 {
-		deps = append(deps, queueDependency{JobID: runAfter})
+	deps := make([]queueDependency, 0, len(runAfter)+len(runAfterAny))
+	for _, jobID := range runAfter {
+		deps = append(deps, queueDependency{JobID: jobID})
 	}
-	if runAfterAny > 0 {
-		deps = append(deps, queueDependency{JobID: runAfterAny, AllowFailure: true})
+	for _, jobID := range runAfterAny {
+		deps = append(deps, queueDependency{JobID: jobID, AllowFailure: true})
 	}
 	return deps
 }
@@ -3519,7 +4574,7 @@ func syncHostQuietly(database *sql.DB, host string, noSync bool) bool {
 		Timeout: 10 * time.Second,
 		Logger:  ops.NewSilentSyncLogger(),
 	}, func(h string) (bool, error) {
-		return ensureQueueRunnerStarted(h)
+		return ensureQueueRunnerStartedWithDatabase(database, h)
 	})
 	return syncResult.HostContacted
 }

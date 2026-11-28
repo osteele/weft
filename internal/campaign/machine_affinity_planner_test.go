@@ -73,7 +73,7 @@ func TestAutoPlannerDoesNotPlacePinnedJobOnWrongMachine(t *testing.T) {
 	}
 
 	plan, err := BuildAutoPlacementPlanWithOptions(
-		database, nil, nil, []*db.Job{job}, nil, nil, nil, nil, 0, options,
+		t.Context(), database, nil, nil, []*db.Job{job}, nil, nil, nil, nil, 0, options,
 	)
 	if err != nil {
 		t.Fatalf("BuildAutoPlacementPlanWithOptions: %v", err)

@@ -160,6 +160,10 @@ func InstanceDiskCapFailure(instanceID int64) string {
 	return fmt.Sprintf("instance/%d/disk-cap-failure.json", instanceID)
 }
 
+func InstanceGPUProbe(instanceID int64) string {
+	return fmt.Sprintf("instance/%d/gpu-probe.json", instanceID)
+}
+
 func InstanceDriverFailure(instanceID int64) string {
 	return fmt.Sprintf("instance/%d/driver-failure.json", instanceID)
 }
@@ -188,8 +192,37 @@ func InstanceOnStartStage(instanceID int64) string {
 	return fmt.Sprintf("instance/%d/onstart-stage", instanceID)
 }
 
+// InstanceLaunchRequested is written before provider creation. Its R2 write
+// time dates a launch for the external reaper without consulting the database.
+func InstanceLaunchRequested(instanceID int64) string {
+	return fmt.Sprintf("instance/%d/launch-requested", instanceID)
+}
+
+// InstanceStartupAccepted authorizes only the accepted provider instance to
+// start work. Its body is "<provider>:<provider-instance-id>".
+func InstanceStartupAccepted(instanceID int64) string {
+	return fmt.Sprintf("instance/%d/startup-accepted", instanceID)
+}
+
 func InstanceTerminationIntent(instanceID int64) string {
 	return fmt.Sprintf("instance/%d/termination-intent.json", instanceID)
+}
+
+// InstanceStartupTracePointer is written by the launcher after a provider
+// create attempt succeeds. Its body is the R2 key of that attempt's startup
+// trace object, so failed or retried create attempts never overwrite the
+// trace attribution of the attempt that actually produced an instance.
+// Last-write-wins: only the winning attempt's pointer survives.
+func InstanceStartupTracePointer(instanceID int64) string {
+	return fmt.Sprintf("instance/%d/startup-trace", instanceID)
+}
+
+// InstanceStartupTrace is the per-create-attempt startup trace object
+// (weft-startup-trace/v1 JSONL, <= 32KiB). The trace ID is a launch-scoped
+// nonce allocated per create attempt, so a failed attempt's trace cannot
+// overwrite the current attempt's.
+func InstanceStartupTrace(instanceID int64, traceID string) string {
+	return fmt.Sprintf("instance/%d/startup-trace-%s.jsonl", instanceID, traceID)
 }
 
 // InstanceUploadFailure is written by the agent when an instance-wide

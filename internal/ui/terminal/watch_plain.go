@@ -155,7 +155,7 @@ func watchAllPlain(database *sql.DB, cfg *config.Config, opts WatchPlainOptions)
 
 	step := func(now time.Time) (WatchPlainStep, error) {
 		performFastSync(database, false)
-		snapshot, err := loadWatchSystemSnapshot(database, cfg, reconciler, true, previousLaunchIDs)
+		snapshot, err := loadWatchSystemSnapshot(ctx, database, cfg, reconciler, true, previousLaunchIDs)
 		if err != nil {
 			return WatchPlainStep{}, err
 		}
@@ -188,7 +188,10 @@ func flattenSystemSnapshotJobs(snapshot watchSystemSnapshot) []*db.Job {
 	return DedupeJobsByID(all...)
 }
 
-func loadWatchSystemSnapshot(database *sql.DB, cfg *config.Config, reconciler *campaign.Reconciler, refresh bool, previousLaunchIDs []int64) (watchSystemSnapshot, error) {
+// loadWatchSystemSnapshot reads one plain-watch system snapshot. ctx is the
+// owning watch session's context: the unplaced-job hydration re-resolves
+// producer declarations, so a torn-down session stops the reads.
+func loadWatchSystemSnapshot(ctx context.Context, database *sql.DB, cfg *config.Config, reconciler *campaign.Reconciler, refresh bool, previousLaunchIDs []int64) (watchSystemSnapshot, error) {
 	cloudDegraded := false
 	cloudReason := ""
 	if refresh {
@@ -237,11 +240,11 @@ func loadWatchSystemSnapshot(database *sql.DB, cfg *config.Config, reconciler *c
 	}
 	queueblock.Apply(onPremJobs, queueblock.Fetch(onPremJobs, 5*time.Second))
 
-	unplacedJobs, err := db.ListUnplacedJobs(database)
+	unplacedJobs, err := db.ListUnplacedJobs(ctx, database)
 	if err != nil {
 		return watchSystemSnapshot{}, fmt.Errorf("list unplaced jobs: %w", err)
 	}
-	orchestration.HydrateUnplacedBlockedReasons(database, unplacedJobs)
+	orchestration.HydrateUnplacedBlockedReasons(ctx, database, unplacedJobs)
 
 	return watchSystemSnapshot{
 		Launches:        cloudInstances,
@@ -428,7 +431,7 @@ func formatUnplacedJobsSection(jobs []*db.Job) string {
 		for _, job := range jobs {
 			b.WriteString(fmt.Sprintf("  #%d  %s  %s  %s\n",
 				job.ID,
-				campaign.JobProjectLabel(job),
+				displayProjectName(job),
 				truncate(job.EffectiveDescription(), 32),
 				formatWatchGPUConstraint(job),
 			))
@@ -518,7 +521,7 @@ func watchJobsPlain(database *sql.DB, jobIDs []int64, opts WatchPlainOptions) er
 					if i > 0 {
 						fmt.Fprintln(stdout, "---")
 					}
-					printJobStatus(database, job, false)
+					printJobStatus(ctx, database, job, false)
 				}
 				return nil
 			},
@@ -568,7 +571,9 @@ func syncWatchedJobHostsQuiet(database *sql.DB, jobIDs []int64) []string {
 		warnings = append(warnings, hostWarnings...)
 	}
 	if needsRentalSync {
-		syncRentalJobsStatus(database)
+		if _, err := syncRentalJobsStatus(database); err != nil {
+			warnings = append(warnings, fmt.Sprintf("rental cloud status sync failed: %v", err))
+		}
 	}
 
 	slog.SetDefault(prev)

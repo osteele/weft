@@ -1,17 +1,21 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/osteele/weft/internal/artifacts"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/dataloc"
@@ -71,7 +75,7 @@ func TestRecordEarlyJobFailureWritesReasonAndUploadsResults(t *testing.T) {
 	logDir := t.TempDir()
 	jobID := int64(77)
 	runID := int64(88)
-	reason := db.FailureReasonCloudAfterFailed
+	reason := db.FailureReasonArtifactStageFailed
 
 	prevUpload := uploadJobResultsForAgent
 	prevPut := r2PutForAgent
@@ -97,8 +101,8 @@ func TestRecordEarlyJobFailureWritesReasonAndUploadsResults(t *testing.T) {
 		if err := json.Unmarshal(data, &rec); err != nil {
 			t.Fatalf("parse completion before upload: %v", err)
 		}
-		if rec.ExitCode != 1 || rec.FailureReason != reason {
-			t.Fatalf("completion before upload = exit %d reason %q", rec.ExitCode, rec.FailureReason)
+		if rec.RunID != runID || rec.ExitCode != 1 || rec.FailureReason != reason {
+			t.Fatalf("completion before upload = run %d exit %d reason %q; want run %d exit 1 reason %q", rec.RunID, rec.ExitCode, rec.FailureReason, runID, reason)
 		}
 		uploaded = true
 		return runner.UploadSummary{Status: "ok"}
@@ -122,13 +126,24 @@ func TestRecordEarlyJobFailureWritesReasonAndUploadsResults(t *testing.T) {
 		cloud.AgentJob{ID: jobID, RunID: runID},
 		reason,
 		1,
+		nil,
 	)
 
 	if !uploaded {
 		t.Fatal("results upload was not invoked")
 	}
-	if want := r2keys.JobAttemptComplete(jobID, runID); markerKey != want || markerContent != "1" {
-		t.Fatalf("marker = %q content %q, want %q content 1", markerKey, markerContent, want)
+	if want := r2keys.JobAttemptComplete(jobID, runID); markerKey != want {
+		t.Fatalf("marker key = %q, want exact attempt key %q", markerKey, want)
+	}
+	marker, err := db.ParseJobCompletionMarker([]byte(markerContent))
+	if err != nil {
+		t.Fatalf("parse attempt completion marker: %v", err)
+	}
+	if marker.RunID != runID || marker.ExitCode != 1 {
+		t.Fatalf("attempt marker = %+v; want run %d with nonzero exit", marker, runID)
+	}
+	if got := runner.ReadFailureReasonFile(runner.NewJobPaths(logDir, jobID).FailureReason); got != reason {
+		t.Fatalf("consumer-visible failure reason = %q, want %q", got, reason)
 	}
 }
 
@@ -159,26 +174,6 @@ func TestCanRunSlottedJobsConcurrentlyRequiresSlotFlag(t *testing.T) {
 	}
 	if canRunSlottedJobsConcurrently(jobs) {
 		t.Fatal("plain device-pinned jobs must not imply packed slot concurrency")
-	}
-}
-
-func TestCanRunSlottedJobsConcurrentlyRejectsCloudAfterPeer(t *testing.T) {
-	jobs := []cloud.AgentJob{
-		{ID: 1, SlotGPU: true, GPU: "0", GPUCount: 1},
-		{ID: 2, SlotGPU: true, GPU: "1", GPUCount: 1, CloudAfter: []cloud.CloudAfterRef{{JobID: 1, RunID: 101}}},
-	}
-	if canRunSlottedJobsConcurrently(jobs) {
-		t.Fatal("CloudAfter refs within the slot set must stay on the sequential path")
-	}
-}
-
-func TestCanRunSlottedJobsConcurrentlyAllowsCloudAfterOutsideSet(t *testing.T) {
-	jobs := []cloud.AgentJob{
-		{ID: 1, SlotGPU: true, GPU: "0", GPUCount: 1},
-		{ID: 2, SlotGPU: true, GPU: "1", GPUCount: 1, CloudAfter: []cloud.CloudAfterRef{{JobID: 99, RunID: 101}}},
-	}
-	if !canRunSlottedJobsConcurrently(jobs) {
-		t.Fatal("CloudAfter refs outside the slot set should not block concurrent slots")
 	}
 }
 
@@ -330,7 +325,7 @@ func TestRecordPrewarmFailureWritesMachineReason(t *testing.T) {
 		infraFailure:  true,
 	}
 
-	exitCode := recordPrewarmFailure(jobSequenceConfig{LogDir: logDir}, job, prewarm)
+	exitCode := recordPrewarmFailure(jobSequenceConfig{LogDir: logDir}, job, prewarm, nil)
 	if exitCode != 1 {
 		t.Fatalf("recordPrewarmFailure exit code = %d, want 1", exitCode)
 	}
@@ -364,7 +359,7 @@ func TestRecordPrewarmFailureUsesGenericTokenAndLogsError(t *testing.T) {
 		exitInfo: runner.ExitInfo{ExitCode: 1},
 		err:      errors.New("hf prewarm failed exit 1: exit status 1"),
 	}
-	recordPrewarmFailure(jobSequenceConfig{LogDir: logDir}, job, prewarm)
+	recordPrewarmFailure(jobSequenceConfig{LogDir: logDir}, job, prewarm, nil)
 	paths := runner.NewJobPaths(logDir, job.ID)
 	if got := runner.ReadFailureReasonFile(paths.FailureReason); got != db.FailureReasonPrewarmFailed {
 		t.Fatalf("failure reason = %q, want %q", got, db.FailureReasonPrewarmFailed)
@@ -417,6 +412,37 @@ func TestSingleJobConfigForAgentJobPreservesArtifactMetadata(t *testing.T) {
 		if slices.Contains(got.Job.Env, forbidden) {
 			t.Fatalf("env should not force %q: %v", forbidden, got.Job.Env)
 		}
+	}
+}
+
+func TestAgentJobRemainingBudgetRecordsActualTimeoutCause(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rentalCap  time.Duration
+		wantReason string
+	}{
+		{"rental remaining budget", time.Hour, runner.FailureReasonRentalLifetimeTimeout},
+		{"ordinary execution timer", 0, runner.FailureReasonRunTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			cfg := jobSequenceConfig{MaxTime: tc.rentalCap, StartTime: time.Now(), LogDir: t.TempDir()}
+			job := cloud.AgentJob{ID: 901, Command: "printf launched > execution-started; sleep 30"}
+			runConfig := singleJobConfigForAgentJob(job, cfg, workDir, 500*time.Millisecond)
+			runConfig.SkipProbes = true
+			runConfig.SampleInterval = 50 * time.Millisecond
+			if _, err := runner.RunSingleJob(context.Background(), runConfig); err != nil {
+				t.Fatalf("RunSingleJob: %v", err)
+			}
+			started, err := os.ReadFile(filepath.Join(workDir, "execution-started"))
+			if err != nil || string(started) != "launched" {
+				t.Fatalf("command did not enter execution before timeout: marker=%q error=%v", started, err)
+			}
+			path := runner.NewJobPaths(cfg.LogDir, job.ID).FailureReason
+			if got := runner.ReadFailureReasonFile(path); got != tc.wantReason {
+				t.Fatalf("recorded failure reason = %q, want %q", got, tc.wantReason)
+			}
+		})
 	}
 }
 
@@ -649,6 +675,17 @@ func TestOrderJobsForSetupOverlap_PriorityBeatsSetupWeight(t *testing.T) {
 	}
 }
 
+func TestOrderJobsForSetupOverlap_RotatesHedgeOrderAtEqualPriority(t *testing.T) {
+	jobs := []cloud.AgentJob{
+		{ID: 1, Command: "echo one", Dir: t.TempDir(), CohortID: 7, SpeculativeOrder: 2},
+		{ID: 2, Command: "echo two", Dir: t.TempDir(), CohortID: 7, SpeculativeOrder: 1},
+	}
+	got := orderJobsForSetupOverlap(jobs)
+	if got[0].ID != 2 || got[1].ID != 1 {
+		t.Fatalf("order = [%d,%d], want hedge rank order [2,1]", got[0].ID, got[1].ID)
+	}
+}
+
 func TestOrderJobsForSetupOverlap_PreservesOriginalOrderAsTieBreaker(t *testing.T) {
 	jobs := []cloud.AgentJob{
 		{ID: 1, Command: "echo one", Dir: t.TempDir()},
@@ -707,7 +744,7 @@ func TestHFDownloadScriptDownloadsModelsAndDatasets(t *testing.T) {
 		"hf_download 'dataset' 'org/data'",
 		// FR1: model downloads skip redundant native checkpoints; datasets don't.
 		"--exclude 'original/*'",
-		`ignore_patterns=["original/*"]`,
+		`ignore_patterns=["original/*", `,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("script missing %q:\n%s", want, script)
@@ -741,12 +778,14 @@ func TestRunSetupPrewarmBestEffortHFFailureWarnsAndContinues(t *testing.T) {
 	}
 }
 
-func TestRunSetupPrewarmWallTimeIsFatalWithoutRentalTermination(t *testing.T) {
+func TestRunSetupPrewarmHFDownloadDoesNotConsumeWallBudget(t *testing.T) {
 	restore := stubPrewarmRunner(t, func(_ string, _ int64, _ string, _ []string, _ runner.JobPaths, timeout time.Duration) (runner.ExitInfo, error) {
-		if timeout <= 0 || timeout >= time.Second {
-			t.Fatalf("prewarm timeout = %v, want remaining wall budget", timeout)
+		if timeout <= 0 || timeout < time.Second {
+			t.Fatalf("HF prewarm timeout = %v, want setup timeout rather than exhausted wall budget", timeout)
 		}
-		return runner.ExitInfo{ExitCode: 124}, errors.New("timed out")
+		// Simulate an HF transfer that takes longer than the job's wall time.
+		time.Sleep(1100 * time.Millisecond)
+		return runner.ExitInfo{ExitCode: 0}, nil
 	})
 	defer restore()
 
@@ -757,12 +796,9 @@ func TestRunSetupPrewarmWallTimeIsFatalWithoutRentalTermination(t *testing.T) {
 		Inputs:          []string{"hf:org/explicit"},
 		WallTimeSeconds: 1,
 	}
-	result := runSetupPrewarm(job, jobSequenceConfig{}, t.TempDir(), false, time.Now().Add(-500*time.Millisecond))
-	if result.failureReason != db.FailureReasonWallTimeout || result.exitInfo.ExitCode != 124 {
-		t.Fatalf("prewarm result = %+v, want wall timeout", result)
-	}
-	if prewarmShouldTerminateAsInfra(result) {
-		t.Fatal("user wall deadline must not terminate the rental as infrastructure failure")
+	result := runSetupPrewarm(job, jobSequenceConfig{}, t.TempDir(), false, time.Now().Add(-2*time.Second))
+	if !result.ok || result.hfDownloadDuration < time.Second {
+		t.Fatalf("prewarm result = %+v, want successful HF staging lasting longer than wall budget", result)
 	}
 	if weight := setupWeight(job); weight != 0 {
 		t.Fatalf("setupWeight = %d, want 0 so wall-bounded jobs do not prewarm before their attempt", weight)
@@ -837,7 +873,7 @@ func TestRunJobSequenceSourceRecoveryFailurePreventsCommand(t *testing.T) {
 		graceR2List = prevList
 		r2PutForAgent = prevPut
 	})
-	graceR2List = func(_ string, _ string) ([]string, error) { return nil, nil }
+	graceR2List = func(_ context.Context, _ string, _ string) ([]string, error) { return nil, nil }
 	r2PutForAgent = func(_, _, _ string) error { return nil }
 
 	commandMarker := filepath.Join(t.TempDir(), "command-ran")
@@ -870,6 +906,116 @@ func TestRunJobSequenceSourceRecoveryFailurePreventsCommand(t *testing.T) {
 	}
 }
 
+// TestRunJobSequenceSourceRecoveryFailureReportsStagingPhase asserts the
+// staging:<job> phase is reported before source recovery runs, so a recovery
+// failure for job N≥2 still leaves the pre-command phase named (ADRs
+// PreCommandStall / RentalSelfSupervision: source recovery and artifact
+// staging must not run under the previous job's phase), and that the
+// abandoned job leaves a non-stall phase behind for the on-instance
+// supervisor, which bounds staging:<job> as a stall phase.
+func TestRunJobSequenceSourceRecoveryFailureReportsStagingPhase(t *testing.T) {
+	objectDir := t.TempDir()
+	installFakeRcloneForSourceTarballs(t, objectDir)
+	resetSourceUpdateState(t)
+
+	workDir := filepath.Join(t.TempDir(), "workspace", "project")
+	sourceKey := "sources/source.tar.gz"
+	writeTestTarGz(t, sourceCachePath(sourceKey), map[string]string{"main.py": "print('ok')\n"})
+	missingHash := contentSHA256("missing job blob")
+	missingKey := "assets/" + missingHash
+	sources.recordWithBlobs(workDir, sourceKey, []controlplane.SourceBlob{{
+		R2Key: missingKey, RelPath: "data/job.bin", SHA256: missingHash,
+	}})
+
+	prevList := graceR2List
+	prevPut := r2PutForAgent
+	t.Cleanup(func() {
+		graceR2List = prevList
+		r2PutForAgent = prevPut
+	})
+	graceR2List = func(_ context.Context, _ string, _ string) ([]string, error) { return nil, nil }
+	r2PutForAgent = func(_, _, _ string) error { return nil }
+
+	job := cloud.AgentJob{
+		ID: 83, RunID: 830, Dir: workDir,
+		Command:      "true",
+		SourceMounts: []cloud.SourceMount{{RemoteDir: workDir, R2Key: sourceKey}},
+	}
+	var phases []string
+	result := runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+		R2Bucket: "",
+		LogDir:   t.TempDir(), StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+		OnPhase: func(phase string) { phases = append(phases, phase) },
+	})
+	if !result.AnyFailed || !result.AnyInfraFailed || result.StartedJobCount != 0 {
+		t.Fatalf("job sequence result = %+v, want source recovery failure before start", result)
+	}
+	if !slices.Contains(phases, "staging:83") {
+		t.Fatalf("phases = %v, want staging:83 reported before source recovery", phases)
+	}
+	if slices.Contains(phases, "setup:83") {
+		t.Fatalf("phases = %v, want no setup:83 before the .started marker", phases)
+	}
+	stagingIdx := slices.Index(phases, "staging:83")
+	if !slices.Contains(phases[stagingIdx+1:], "ready_for_next_job") || phases[len(phases)-1] != "ready_for_next_job" {
+		t.Fatalf("phases = %v, want ready_for_next_job left after the abandoned job", phases)
+	}
+}
+
+// A cloud artifact staging failure abandons the job before its command
+// runs. The sequence must leave a non-stall phase behind: staging:<job> is
+// a stall phase for the on-instance supervisor, and without the recovery
+// write a following grace period (or the next sequence) would inherit it
+// and eventually be destroyed by PhaseStall.
+func TestRunJobSequenceStagingFailureLeavesNonStallPhase(t *testing.T) {
+	resetSourceUpdateState(t)
+	prevList := graceR2List
+	prevPut := r2PutForAgent
+	prevCopy := copyCloudNeedFromR2Func
+	t.Cleanup(func() {
+		graceR2List = prevList
+		r2PutForAgent = prevPut
+		copyCloudNeedFromR2Func = prevCopy
+	})
+	graceR2List = func(_ context.Context, _ string, _ string) ([]string, error) { return nil, nil }
+	r2PutForAgent = func(_, _, _ string) error { return nil }
+	t.Setenv("HOME", t.TempDir())
+	copyCloudNeedFromR2Func = func(_ context.Context, _, _, _ string) error {
+		return errors.New("r2: object not found")
+	}
+
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "main.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sources.recordWithBlobs(workDir, "sources/staging-fail.tar.gz", nil)
+	job := cloud.AgentJob{
+		ID: 85, RunID: 850, Dir: workDir, Command: "true",
+		CloudNeeds: []cloud.CloudNeed{{
+			Spec: "output/model.pt:85", Path: "output/model.pt",
+			R2Key: "jobs/85/runs/850/artifacts/files/output/model.pt",
+		}},
+	}
+	var phases []string
+	result := runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+		LogDir: t.TempDir(), StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+		OnPhase: func(phase string) { phases = append(phases, phase) },
+	})
+	if !result.AnyFailed || result.StartedJobCount != 0 {
+		t.Fatalf("job sequence result = %+v, want staging failure before start", result)
+	}
+	if !slices.Contains(phases, "staging:85") {
+		t.Fatalf("phases = %v, want staging:85 reported before staging", phases)
+	}
+	if slices.Contains(phases, "setup:85") {
+		t.Fatalf("phases = %v, want no setup:85 before the .started marker", phases)
+	}
+	stagingIdx := slices.Index(phases, "staging:85")
+	if !slices.Contains(phases[stagingIdx+1:], "ready_for_next_job") || phases[len(phases)-1] != "ready_for_next_job" {
+		t.Fatalf("phases = %v, want ready_for_next_job left after the abandoned job", phases)
+	}
+}
+
 func TestRunSetupPrewarmExplicitHFFailureRemainsFatal(t *testing.T) {
 	restore := stubPrewarmRunner(t, func(script string, jobID int64, workDir string, env []string, paths runner.JobPaths, timeout time.Duration) (runner.ExitInfo, error) {
 		return runner.ExitInfo{ExitCode: 1}, errors.New("download failed")
@@ -888,6 +1034,185 @@ func TestRunSetupPrewarmExplicitHFFailureRemainsFatal(t *testing.T) {
 	}
 	if !result.infraFailure {
 		t.Fatalf("explicit HF prewarm failure should remain infra, got result: %+v", result)
+	}
+}
+
+// A gated, private, renamed, or misspelled HF repo fails identically on any
+// rental: the prewarm failure is the job's fault (input_unavailable), not
+// infrastructure, even though the user command never started.
+func TestRunSetupPrewarmGatedRepoIsJobAttributed(t *testing.T) {
+	restore := stubPrewarmRunner(t, func(_ string, _ int64, _ string, _ []string, paths runner.JobPaths, _ time.Duration) (runner.ExitInfo, error) {
+		appendPrewarmStatus(paths.Log, "huggingface_hub.utils._errors.GatedRepoError: 401 Client Error: Unauthorized for url: https://huggingface.co/api/models/org/gated\n")
+		return runner.ExitInfo{ExitCode: 1}, errors.New("download failed")
+	})
+	defer restore()
+
+	result := runSetupPrewarm(cloud.AgentJob{
+		ID:      74,
+		RunID:   1,
+		Command: "python train.py",
+		Inputs:  []string{"hf:org/gated"},
+	}, jobSequenceConfig{}, t.TempDir(), false, time.Time{})
+
+	if result.ok {
+		t.Fatal("gated HF prewarm failure should be fatal")
+	}
+	if result.infraFailure {
+		t.Fatalf("gated HF prewarm failure should be job-attributed, not infra, got result: %+v", result)
+	}
+	if result.failureReason != db.FailureReasonInputUnavailable {
+		t.Fatalf("failure reason = %q, want %q", result.failureReason, db.FailureReasonInputUnavailable)
+	}
+}
+
+// End to end at the job-sequence level: a gated-model prewarm failure must
+// fail the job without terminating the rental as infrastructure — the
+// reconciler only requeues jobs from infra-terminated rentals, so a
+// job-attributed prewarm failure must not self-destruct the instance.
+func TestRunJobSequenceGatedHFPrewarmDoesNotTerminateRental(t *testing.T) {
+	objectDir := t.TempDir()
+	installFakeRcloneForSourceTarballs(t, objectDir)
+	resetSourceUpdateState(t)
+
+	workDir := filepath.Join(t.TempDir(), "workspace", "project")
+	sourceKey := "sources/gated-prewarm.tar.gz"
+	writeTestTarGz(t, sourceCachePath(sourceKey), map[string]string{"main.py": "print('ok')\n"})
+	sources.recordWithBlobs(workDir, sourceKey, nil)
+
+	prevList := graceR2List
+	prevPut := r2PutForAgent
+	t.Cleanup(func() {
+		graceR2List = prevList
+		r2PutForAgent = prevPut
+	})
+	graceR2List = func(_ context.Context, _ string, _ string) ([]string, error) { return nil, nil }
+	r2PutForAgent = func(_, _, _ string) error { return nil }
+
+	restore := stubPrewarmRunner(t, func(_ string, _ int64, _ string, _ []string, paths runner.JobPaths, _ time.Duration) (runner.ExitInfo, error) {
+		appendPrewarmStatus(paths.Log, "huggingface_hub.utils._errors.GatedRepoError: 401 Client Error: Unauthorized for url: https://huggingface.co/api/models/org/gated\n")
+		return runner.ExitInfo{ExitCode: 1}, errors.New("download failed")
+	})
+	defer restore()
+
+	prevMarkerDir := supervisorMarkerDir
+	supervisorMarkerDir = t.TempDir()
+	t.Cleanup(func() { supervisorMarkerDir = prevMarkerDir })
+
+	commandMarker := filepath.Join(t.TempDir(), "command-ran")
+	selfDestructMarker := filepath.Join(supervisorMarkerDir, supervisorSelfDestructMarker)
+	job := cloud.AgentJob{
+		ID: 84, RunID: 840, Dir: workDir,
+		Command:      fmt.Sprintf("printf ran > %q", commandMarker),
+		Inputs:       []string{"hf:org/gated"},
+		SourceMounts: []cloud.SourceMount{{RemoteDir: workDir, R2Key: sourceKey}},
+	}
+	logDir := t.TempDir()
+	result := runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+		R2Bucket:          "",
+		LogDir:            logDir,
+		StartTime:         time.Now(),
+		DisableJobPolling: true, SkipWorkdirDeletion: true,
+		SelfDestructCmd: fmt.Sprintf("printf destructed > %q", selfDestructMarker),
+	})
+	// StartedJobCount counts the .started marker, which is written before
+	// the prewarm runs; the command-not-run guarantee is the command marker.
+	if !result.AnyFailed || result.AnyInfraFailed || !slices.Contains(result.FailedJobs, job.ID) {
+		t.Fatalf("job sequence result = %+v, want job-attributed prewarm failure without infra termination", result)
+	}
+	if _, err := os.Stat(commandMarker); !os.IsNotExist(err) {
+		t.Fatalf("command marker stat error = %v, want command not run", err)
+	}
+	if _, err := os.Stat(selfDestructMarker); !os.IsNotExist(err) {
+		t.Fatalf("self-destruct marker stat error = %v, want rental not terminated as infra", err)
+	}
+	reason := runner.ReadFailureReasonFile(runner.NewJobPaths(logDir, job.ID).FailureReason)
+	if reason != db.FailureReasonInputUnavailable {
+		t.Fatalf("failure reason = %q, want %q", reason, db.FailureReasonInputUnavailable)
+	}
+}
+
+// Infrastructure prewarm failures must reach the sequence's publication
+// barrier before the caller tears down the rental. Later jobs stay unrun.
+func TestRunJobSequenceHFPrewarmPublishesBeforeRetirement(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HF_TOKEN", "")
+	resetSourceUpdateState(t)
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "main.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sources.recordWithBlobs(workDir, "sources/prewarm-publication.tar.gz", nil)
+	objects := t.TempDir()
+	binDir := t.TempDir()
+	// External commands are local fixtures; the generated prewarm shell,
+	// process runner, failure recorder and publication queue all run.
+	for name, script := range map[string]string{
+		"hf": "#!/bin/sh\necho 'fixture: Hub connection refused' >&2\nexit 1\n",
+		"rclone": `#!/bin/sh
+set -eu
+if [ "$1" = copy ]; then
+  while [ "$#" -gt 2 ]; do shift; done
+  dest="$TEST_OBJECTS/${2#r2:}"
+  mkdir -p "$dest"
+  cp -R "$1/." "$dest/"
+fi
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TEST_OBJECTS", objects)
+	prevList, prevPut, prevBackoff := graceR2List, r2PutForAgent, hfPrewarmBackoffFunc
+	prevMarkerDir := supervisorMarkerDir
+	t.Cleanup(func() {
+		graceR2List, r2PutForAgent, hfPrewarmBackoffFunc = prevList, prevPut, prevBackoff
+		supervisorMarkerDir = prevMarkerDir
+	})
+	graceR2List = func(_ context.Context, _ string, _ string) ([]string, error) { return nil, nil }
+	r2PutForAgent = func(string, string, string) error { return nil }
+	hfPrewarmBackoffFunc = func(int) time.Duration { return 0 }
+	supervisorMarkerDir = t.TempDir()
+	commandMarker := filepath.Join(t.TempDir(), "command-ran")
+	destructMarker := filepath.Join(t.TempDir(), "destroyed")
+	job := cloud.AgentJob{
+		ID: 85, RunID: 850, Dir: workDir, Priority: 1,
+		Command: fmt.Sprintf("touch %q", commandMarker), Inputs: []string{"hf:org/model"},
+	}
+	next := cloud.AgentJob{ID: 86, RunID: 860, Dir: workDir, Command: job.Command}
+	result := runJobSequence([]cloud.AgentJob{job, next}, jobSequenceConfig{
+		LogDir: t.TempDir(), StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+		SelfDestructCmd: fmt.Sprintf("touch %q", destructMarker),
+	})
+	if !result.AnyInfraFailed || !result.AnyFailed || result.StartedJobCount != 1 {
+		t.Errorf("result = %+v, want one infrastructure-failed job", result)
+	}
+	if _, err := os.Stat(commandMarker); !os.IsNotExist(err) {
+		t.Errorf("user command ran after failed staging: %v", err)
+	}
+	if _, err := os.Stat(destructMarker); !os.IsNotExist(err) {
+		t.Errorf("sequence destroyed rental before caller-owned teardown: %v", err)
+	}
+	logPath := filepath.Join(objects, r2keys.JobAttemptResultsPrefix(job.ID, job.RunID), filepath.Base(runner.NewJobPaths("", job.ID).Log))
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("published prewarm log: %v", err)
+	}
+	if strings.Count(string(data), "fixture: Hub connection refused") != hfPrewarmMaxAttempts {
+		t.Fatalf("published log must preserve every attempt's stderr:\n%s", data)
+	}
+	completionPath := filepath.Join(filepath.Dir(logPath), filepath.Base(runner.NewJobPaths("", job.ID).Completion))
+	data, err = os.ReadFile(completionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var completion runner.CompletionRecord
+	if err := json.Unmarshal(data, &completion); err != nil {
+		t.Fatal(err)
+	}
+	if completion.ExitCode != 1 || completion.FailureReason != db.FailureReasonInfraPrewarmDownloadFailed {
+		t.Fatalf("published completion = %+v", completion)
 	}
 }
 
@@ -926,7 +1251,7 @@ func stubPrewarmRunner(t *testing.T, fn func(string, int64, string, []string, ru
 	oldRunner := runSetupCommand
 	oldBackoff := hfPrewarmBackoffFunc
 	oldProbe := probeCacheSizesForEnv
-	runSetupCommand = func(script string, jobID int64, workDir string, env []string, paths runner.JobPaths, timeout, _ time.Duration) (runner.ExitInfo, error) {
+	runSetupCommand = func(_ context.Context, script string, jobID int64, workDir string, env []string, paths runner.JobPaths, timeout, _ time.Duration, _ runner.SetupProgressProbe, _ func() time.Time, _ string) (runner.ExitInfo, error) {
 		return fn(script, jobID, workDir, env, paths, timeout)
 	}
 	hfPrewarmBackoffFunc = func(int) time.Duration { return 0 }
@@ -953,7 +1278,7 @@ func TestHFPrewarmMeasuresSuccessfulCacheGrowth(t *testing.T) {
 	job := cloud.AgentJob{ID: 6264, Command: "echo hi", Dir: t.TempDir(), Inputs: []string{"hf:org/model"}}
 	assets := []dataloc.DataAsset{{Kind: dataloc.AssetHFModel, ID: "org/model"}}
 
-	result := runHFDownloadPrewarm(job, jobSequenceConfig{Provider: "vastai"}, job.Dir, nil, assets, runner.NewJobPaths(t.TempDir(), job.ID), time.Time{})
+	result := runHFDownloadPrewarm(context.Background(), job, jobSequenceConfig{Provider: "vastai"}, job.Dir, nil, assets, runner.NewJobPaths(t.TempDir(), job.ID), time.Time{}, nil)
 	if !result.ok {
 		t.Fatalf("prewarm failed: %v", result.err)
 	}
@@ -1003,7 +1328,7 @@ func TestHFPrewarmStallXetFallback(t *testing.T) {
 			paths := runner.NewJobPaths(t.TempDir(), job.ID)
 			assets := []dataloc.DataAsset{{Kind: dataloc.AssetHFModel, ID: "org/model"}}
 
-			res := runHFDownloadPrewarm(job, jobSequenceConfig{Provider: "vastai"}, dir, nil, assets, paths, time.Time{})
+			res := runHFDownloadPrewarm(context.Background(), job, jobSequenceConfig{Provider: "vastai"}, dir, nil, assets, paths, time.Time{}, nil)
 			if !res.ok {
 				t.Fatalf("prewarm should have succeeded on the retry, got err=%v", res.err)
 			}
@@ -1014,32 +1339,6 @@ func TestHFPrewarmStallXetFallback(t *testing.T) {
 				t.Fatalf("retry disabled xet = %v, want %v; env = %v", got, tt.wantXetDisabled, envs[1])
 			}
 		})
-	}
-}
-
-// The prewarm must arm the stall watch; a zero stall timeout would restore the
-// unbounded hang wb74 was about.
-func TestHFPrewarmPassesStallTimeout(t *testing.T) {
-	var gotStall time.Duration
-	oldRunner := runSetupCommand
-	oldProbe := probeCacheSizesForEnv
-	runSetupCommand = func(_ string, _ int64, _ string, _ []string, _ runner.JobPaths, _, stallTimeout time.Duration) (runner.ExitInfo, error) {
-		gotStall = stallTimeout
-		return runner.ExitInfo{}, nil
-	}
-	probeCacheSizesForEnv = func([]string) runner.CacheProbe { return runner.CacheProbe{} }
-	defer func() {
-		runSetupCommand = oldRunner
-		probeCacheSizesForEnv = oldProbe
-	}()
-
-	dir := t.TempDir()
-	job := cloud.AgentJob{ID: 6263, Command: "echo hi", Dir: dir, Inputs: []string{"hf:org/model"}}
-	assets := []dataloc.DataAsset{{Kind: dataloc.AssetHFModel, ID: "org/model"}}
-
-	runHFDownloadPrewarm(job, jobSequenceConfig{Provider: "vastai"}, dir, nil, assets, runner.NewJobPaths(t.TempDir(), job.ID), time.Time{})
-	if gotStall != hfPrewarmStallTimeout {
-		t.Fatalf("stall timeout passed to the runner = %s, want %s", gotStall, hfPrewarmStallTimeout)
 	}
 }
 
@@ -1060,6 +1359,10 @@ func TestSnapshotLogDir_IncludesLogFiles(t *testing.T) {
 
 	logFile := filepath.Join(logDir, "wj42.log")
 	jsonFile := filepath.Join(logDir, "wj42.completion.json")
+	hostTelemetryFile := filepath.Join(logDir, "42.host-telemetry.jsonl")
+	if err := os.WriteFile(hostTelemetryFile, []byte("{\"version\":1}\n"), 0o644); err != nil {
+		t.Fatalf("write host telemetry file: %v", err)
+	}
 	if err := os.WriteFile(logFile, []byte("line 1\n"), 0o644); err != nil {
 		t.Fatalf("write log file: %v", err)
 	}
@@ -1079,16 +1382,20 @@ func TestSnapshotLogDir_IncludesLogFiles(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(snapshot, "wj42.completion.json")); err != nil {
 		t.Fatalf("expected completion file in snapshot: %v", err)
 	}
+	if got, err := os.ReadFile(filepath.Join(snapshot, "42.host-telemetry.jsonl")); err != nil || string(got) != "{\"version\":1}\n" {
+		t.Fatalf("host telemetry snapshot = %q, %v", got, err)
+	}
 }
 
 func TestSnapshotInventoryJobLogDir_ExcludesOtherJobsAndArchivedAttempts(t *testing.T) {
 	logDir := t.TempDir()
 	for name, content := range map[string]string{
-		"42.log":               "current log\n",
-		"42.completion.json":   `{"exit_code":0}`,
-		"42-1.log":             "older attempt\n",
-		"41.log":               "other job\n",
-		"agent-operations.log": "shared diagnostics\n",
+		"42.log":                  "current log\n",
+		"42.completion.json":      `{"exit_code":0}`,
+		"42.host-telemetry.jsonl": "{\"version\":1}\n",
+		"42-1.log":                "older attempt\n",
+		"41.log":                  "other job\n",
+		"agent-operations.log":    "shared diagnostics\n",
 	} {
 		if err := os.WriteFile(filepath.Join(logDir, name), []byte(content), 0o644); err != nil {
 			t.Fatalf("write %s: %v", name, err)
@@ -1109,7 +1416,7 @@ func TestSnapshotInventoryJobLogDir_ExcludesOtherJobsAndArchivedAttempts(t *test
 	for _, entry := range entries {
 		names = append(names, entry.Name())
 	}
-	want := []string{"42.completion.json", "42.log"}
+	want := []string{"42.completion.json", "42.host-telemetry.jsonl", "42.log"}
 	if !reflect.DeepEqual(names, want) {
 		t.Fatalf("snapshot files = %v, want %v", names, want)
 	}
@@ -1189,7 +1496,7 @@ func TestEnsureFailureArtifacts_WritesStubsWhenMissing(t *testing.T) {
 	paths := runner.NewJobPaths(logDir, jobID)
 
 	runErr := errors.New("start process: exec: \"missing-bin\": no such file")
-	ensureFailureArtifacts(logDir, jobID, runner.ExitInfo{ExitCode: 0}, runErr)
+	ensureFailureArtifacts(logDir, jobID, 1099, runner.ExitInfo{ExitCode: 0}, runErr)
 
 	reason := runner.ReadFailureReasonFile(paths.FailureReason)
 	if reason != db.FailureReasonError {
@@ -1214,6 +1521,9 @@ func TestEnsureFailureArtifacts_WritesStubsWhenMissing(t *testing.T) {
 	if rec.ExitCode != 1 {
 		t.Errorf("exit_code = %d, want 1", rec.ExitCode)
 	}
+	if rec.RunID != 1099 {
+		t.Errorf("run_id = %d, want current attempt 1099", rec.RunID)
+	}
 	if rec.FailureReason == "" {
 		t.Error("expected FailureReason to be populated in completion.json")
 	}
@@ -1232,7 +1542,7 @@ func TestEnsureFailureArtifacts_LeavesExistingArtifactsAlone(t *testing.T) {
 		t.Fatalf("seed completion: %v", err)
 	}
 
-	ensureFailureArtifacts(logDir, jobID, runner.ExitInfo{ExitCode: 137}, nil)
+	ensureFailureArtifacts(logDir, jobID, 1100, runner.ExitInfo{ExitCode: 137}, nil)
 
 	if got := runner.ReadFailureReasonFile(paths.FailureReason); got != db.FailureReasonOOM {
 		t.Errorf("failure_reason was overwritten: got %q", got)
@@ -1251,7 +1561,7 @@ func TestEnsureFailureArtifacts_NoOpOnSuccess(t *testing.T) {
 	jobID := int64(101)
 	paths := runner.NewJobPaths(logDir, jobID)
 
-	ensureFailureArtifacts(logDir, jobID, runner.ExitInfo{ExitCode: 0}, nil)
+	ensureFailureArtifacts(logDir, jobID, 1101, runner.ExitInfo{ExitCode: 0}, nil)
 
 	if _, err := os.Stat(paths.FailureReason); !os.IsNotExist(err) {
 		t.Errorf("failure_reason should not exist on success, got err=%v", err)
@@ -1353,4 +1663,441 @@ func TestSingleJobConfigForAgentJob_JobWatchdogOverride(t *testing.T) {
 			t.Fatalf("timeouts = %s/%s, want 8m/12m", got.GPUIdleTimeout, got.StdoutSilenceTimeout)
 		}
 	})
+}
+
+func TestBenchmarkCloudSequenceAdmissionDeadlines(t *testing.T) {
+	// A long-lived OS wait prevents a synctest bubble from advancing time.
+	// Replace only the external power assertion; benchmark admission and
+	// deadline handling still execute through the real runner and sequence.
+	previousSleepHelper := runner.SleepAssertionHelperStart
+	t.Cleanup(func() { runner.SleepAssertionHelperStart = previousSleepHelper })
+	runner.SleepAssertionHelperStart = func() (*exec.Cmd, error) {
+		return nil, errors.New("OS idle-sleep assertions unavailable in virtual-clock fixture")
+	}
+	for _, tc := range []struct {
+		name       string
+		tag        string
+		wallTime   int
+		wantInfra  bool
+		wantReason string
+	}{
+		{name: "legacy tag wall expiry preserves next job", tag: "benchmark", wallTime: 3, wantReason: db.FailureReasonWallTimeout},
+		{name: "canonical tag wall expiry preserves next job", tag: db.TagBenchmark, wallTime: 3, wantReason: db.FailureReasonWallTimeout},
+		{name: "setup expiry retires occupied rental", tag: db.TagBenchmark, wantInfra: true, wantReason: db.FailureReasonInfraGPUOccupied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Keep fakes and files alive until every goroutine in the bubble exits.
+			caseT := t
+			synctest.Test(t, func(t *testing.T) {
+				caseT.Setenv("HOME", caseT.TempDir())
+				installRetainedPublicationFakes(caseT)
+				resultUpload := uploadJobResultsForAgent
+				reasons := make(chan string, 1)
+				uploadJobResultsForAgent = func(bucket string, jobID, runID int64, snapshot string) runner.UploadSummary {
+					if jobID == 96 {
+						reasons <- runner.ReadFailureReasonFile(runner.NewJobPaths(snapshot, jobID).FailureReason)
+					}
+					return resultUpload(bucket, jobID, runID, snapshot)
+				}
+				resetSourceUpdateState(caseT)
+				bin := caseT.TempDir()
+				script := `#!/bin/sh
+case "$1" in
+  --query-gpu=index) echo 0 ;;
+  --query-gpu=index,name,memory.used,memory.total) echo '0, NVIDIA A100-SXM4-80GB, 100, 81920' ;;
+  --query-gpu=index,memory.used,memory.total) echo '0, 100, 81920' ;;
+  --query-gpu=index,utilization.gpu) echo '0, 0' ;;
+  --query-gpu=index,uuid) echo '0, GPU-test' ;;
+  --query-compute-apps=gpu_uuid,pid,used_memory) echo 'GPU-test, 1234, 100' ;;
+  *) exit 1 ;;
+esac
+`
+				if err := os.WriteFile(filepath.Join(bin, "nvidia-smi"), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				// The virtual setup hour includes background R2 polls. Consume stdin
+				// with shell builtins so each fake transfer needs only one subprocess.
+				if err := os.WriteFile(filepath.Join(bin, "rclone"), []byte("#!/bin/sh\nwhile IFS= read -r line; do :; done\nexit 0\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				caseT.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+				caseT.Setenv("WEFT_BENCHMARK_SAMPLES", "1")
+				caseT.Setenv("WEFT_BENCHMARK_INTERVAL", "1")
+				if tc.wantInfra {
+					// Bound real telemetry subprocesses during the hour-long virtual setup budget.
+					caseT.Setenv("WEFT_BENCHMARK_INTERVAL", "60")
+				}
+				prevList := graceR2List
+				caseT.Cleanup(func() { graceR2List = prevList })
+				graceR2List = func(_ context.Context, _, _ string) ([]string, error) { return nil, nil }
+				workDir := caseT.TempDir()
+				if err := os.WriteFile(filepath.Join(workDir, "main.py"), []byte("print('ok')\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				sources.recordWithBlobs(workDir, "sources/benchmark-gate.tar.gz", nil)
+				marker := filepath.Join(workDir, "command-ran")
+				nextMarker := filepath.Join(workDir, "next-command-ran")
+				jobs := []cloud.AgentJob{
+					{ID: 96, RunID: 960, Dir: workDir, Command: fmt.Sprintf("touch %q", marker), Tags: []string{tc.tag}, GPUClass: "a100", GPU: "0", GPUCount: 1, UsesGPU: true, WallTimeSeconds: tc.wallTime},
+					{ID: 97, RunID: 970, Dir: workDir, Command: fmt.Sprintf("touch %q", nextMarker)},
+				}
+				logDir := caseT.TempDir()
+				var instanceID int64
+				var assertPendingIndexed func()
+				if tc.wantInfra {
+					caseT.Setenv("XDG_STATE_HOME", caseT.TempDir())
+					instanceID = 9952
+					store := installFakeGraceStore(caseT)
+					pending := cloud.AgentJob{ID: 98, RunID: 980, Command: "touch must-not-run"}
+					pending.Dir = attemptProjectDir(caseT.TempDir(), pending)
+					if err := os.MkdirAll(pending.Dir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(pending.Dir, "input.txt"), []byte("original accepted source"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					sources.recordWithBlobs(pending.Dir, "sources/pending-retirement.tar.gz", nil)
+					store.putJobsRequest(t, instanceID, "before-retirement", pinnedJobsRequest(pending, pending.Dir, "sources/pending-retirement.tar.gz"))
+					assertPendingIndexed = func() {
+						store.requireAccepted(t, instanceID, "before-retirement")
+						if _, err := os.Stat(filepath.Join(pending.Dir, "must-not-run")); !os.IsNotExist(err) {
+							t.Fatalf("accepted pending command executed during retirement: %v", err)
+						}
+						if _, err := os.Stat(runner.NewJobPaths(logDir, pending.ID).Status); !os.IsNotExist(err) {
+							t.Fatalf("unstarted accepted attempt acquired terminal execution evidence: %v", err)
+						}
+					}
+				}
+				result := runJobSequence(jobs, jobSequenceConfig{
+					Provider: "vastai", InstanceID: instanceID, LogDir: logDir, StartTime: time.Now(), DisableJobPolling: !tc.wantInfra, SkipWorkdirDeletion: true,
+				})
+				if assertPendingIndexed != nil {
+					assertPendingIndexed()
+					if result.CompletionManifest == nil {
+						t.Fatal("retirement omitted the instance completion manifest")
+					}
+					found := false
+					for _, entry := range result.CompletionManifest.Jobs {
+						if entry.JobID == 98 {
+							found = true
+							if entry.ExitCode != -1 || entry.UploadStatus != "unknown" {
+								t.Fatalf("unstarted accepted job was given a synthetic outcome: %+v", entry)
+							}
+						}
+					}
+					if !found {
+						t.Fatal("retirement discarded the already-acknowledged pending job")
+					}
+				}
+				wantStarted := 2
+				if tc.wantInfra {
+					wantStarted = 1
+				}
+				if result.AnyInfraFailed != tc.wantInfra || !result.AnyFailed || result.StartedJobCount != wantStarted {
+					t.Fatalf("sequence result=%+v", result)
+				}
+				if _, err := os.Stat(marker); !os.IsNotExist(err) {
+					t.Fatalf("benchmark command started despite occupied GPU: %v", err)
+				}
+				_, nextErr := os.Stat(nextMarker)
+				if tc.wantInfra && !os.IsNotExist(nextErr) {
+					t.Fatalf("next command admitted on occupied rental: %v", nextErr)
+				}
+				if !tc.wantInfra && nextErr != nil {
+					t.Fatalf("next CPU command did not run after wall expiry: %v", nextErr)
+				}
+				if tc.wantInfra && runner.ReadFailureReasonFile(runner.NewJobPaths(logDir, 96).FailureReason) != tc.wantReason {
+					t.Fatal("occupied-rental diagnostic logs were not retained")
+				}
+				select {
+				case reason := <-reasons:
+					if reason != tc.wantReason {
+						t.Fatalf("published failure reason=%q, want %q", reason, tc.wantReason)
+					}
+				default:
+					t.Fatal("benchmark failure was not published")
+				}
+				wantTermination := db.TerminationReasonJobFailure
+				if tc.wantInfra {
+					wantTermination = db.TerminationReasonInfraFailure
+				}
+				status, reason := terminalOutcomeForSequence(result)
+				if status != db.LaunchStatusFailed || reason != wantTermination {
+					t.Fatalf("rental outcome=(%s,%s), want (%s,%s)", status, reason, db.LaunchStatusFailed, wantTermination)
+				}
+			})
+		})
+	}
+}
+
+// wb205 review: the retention policy must be wired off at the actual rental
+// constructor callsites in runJobSequence (sequential and slotted). Through
+// those callsites a real publication-edge failure must finalize as a terminal
+// failed publication with no retained pending drain — no parked descriptor,
+// no retained custody, nothing rewritten to pending — while the command
+// itself succeeds. Mutating the retention argument at either callsite fails
+// the matching subtest.
+func TestRunJobSequenceRentalPublicationFailureFinalizesTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		slotted bool
+	}{{"sequential", false}, {"slotted", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			fakes := installRetainedPublicationFakes(t)
+			fakes.failUploads.Store(true)
+			prevList := graceR2List
+			t.Cleanup(func() { graceR2List = prevList })
+			graceR2List = func(_ context.Context, _, _ string) ([]string, error) { return nil, nil }
+			if tc.slotted {
+				fakeTwoGPUSlotHost(t)
+			}
+			const instanceID = int64(4242)
+			scope := fmt.Sprintf("instance-%d", instanceID)
+
+			type rentalJob struct {
+				jobID, runID int64
+				artifact     string
+			}
+			var jobs []cloud.AgentJob
+			var rental []rentalJob
+			gpus := []string{"0", "1"}
+			specs := []struct {
+				jobID, runID int64
+			}{{int64(940001), int64(720001)}, {int64(940002), int64(720002)}}
+			if !tc.slotted {
+				specs = specs[:1]
+			}
+			for i, spec := range specs {
+				rel := fmt.Sprintf(".agent-execution/offload/rental-%s-%d.json", tc.name, spec.jobID)
+				if err := artifacts.WriteManifestFile(runner.ExpandTilde(artifacts.RemoteManifestPath(spec.jobID)), artifacts.Manifest{
+					JobID: spec.jobID, Artifacts: []artifacts.ArtifactSpec{{Name: "result", Path: rel}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				workDir := t.TempDir()
+				script := "#!/bin/sh\nmkdir -p .agent-execution/offload\nprintf rental > " + fmt.Sprintf("%q", rel) + "\n"
+				if err := os.WriteFile(filepath.Join(workDir, "produce.sh"), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				registerSourceMounts([]cloud.SourceMount{{RemoteDir: workDir, R2Key: fmt.Sprintf("sources/rental-%d.tar.gz", spec.jobID)}})
+				job := cloud.AgentJob{
+					ID: spec.jobID, RunID: spec.runID, Dir: workDir,
+					Command: "./produce.sh",
+				}
+				if tc.slotted {
+					job.SlotGPU = true
+					job.GPU = gpus[i]
+					job.GPUCount = 1
+				}
+				jobs = append(jobs, job)
+				rental = append(rental, rentalJob{spec.jobID, spec.runID, filepath.Join(job.Dir, filepath.FromSlash(rel))})
+			}
+
+			state := &publicationState{}
+			result := runJobSequence(jobs, jobSequenceConfig{
+				R2Bucket: "bucket", InstanceID: instanceID, LogDir: t.TempDir(),
+				StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+				PublicationState: state,
+			})
+			if result.AnyFailed || result.AnyCanceled || result.StartedJobCount != len(rental) {
+				t.Fatalf("sequence result = %+v; the commands must run and exit 0 — the publication failure is post-job", result)
+			}
+			for _, r := range rental {
+				if _, err := os.Stat(r.artifact); err != nil {
+					t.Fatalf("job %d artifact missing after the failed pass: %v", r.jobID, err)
+				}
+				report := fakes.lastReport(t, r.jobID, r.runID)
+				if report.Facets.DrainState != runner.PublicationFailed || report.Facets.DrainCompletedAtUnix == nil ||
+					report.Facets.RequiredArtifactsState != runner.PublicationFailed {
+					t.Fatalf("job %d facets = %+v; the rental failed pass must be terminal failed, not pending", r.jobID, report.Facets)
+				}
+				if len(report.Artifacts) != 1 || report.Artifacts[0].State != runner.PublicationFailed {
+					t.Fatalf("job %d artifacts = %+v; a non-retaining rental must not rewrite the failed transfer to pending", r.jobID, report.Artifacts)
+				}
+			}
+			// A per-job report can include another slotted job's live bytes.
+			// The shared counter reaches zero only after the sequence drains.
+			if snapshot := state.get(); snapshot.RetainedBytes == nil || *snapshot.RetainedBytes != 0 {
+				t.Fatalf("terminal rental snapshot = %+v; want known zero retained bytes", snapshot)
+			}
+			if entries, err := os.ReadDir(publicationDescriptorDir(scope)); !errors.Is(err, os.ErrNotExist) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("rental descriptor scope %s holds %v; a non-retaining rental must not persist descriptors or retained custody", scope, entries)
+				}
+			}
+		})
+	}
+}
+
+func TestRunJobSequenceFailedAttemptMarkerSurvivesPublicationDrain(t *testing.T) {
+	for _, prewarm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prewarm=%t", prewarm), func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			fakes := installRetainedPublicationFakes(t)
+			prevList := graceR2List
+			t.Cleanup(func() { graceR2List = prevList })
+			graceR2List = func(_ context.Context, _, _ string) ([]string, error) { return nil, nil }
+			workDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(workDir, "fail.sh"), []byte("#!/bin/sh\nexit 7\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			registerSourceMounts([]cloud.SourceMount{{RemoteDir: workDir, R2Key: "sources/failed-attempt.tar.gz"}})
+			job := cloud.AgentJob{ID: 940003, RunID: 720003, Dir: workDir, Command: "./fail.sh"}
+			wantExitCode := 7
+			if prewarm {
+				job.Inputs = []string{"hf:org/gated"}
+				wantExitCode = 1
+				restore := stubPrewarmRunner(t, func(_ string, _ int64, _ string, _ []string, paths runner.JobPaths, _ time.Duration) (runner.ExitInfo, error) {
+					appendPrewarmStatus(paths.Log, "GatedRepoError: 401 Client Error: Unauthorized\n")
+					return runner.ExitInfo{ExitCode: 1}, errors.New("download failed")
+				})
+				defer restore()
+			}
+			result := runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+				R2Bucket: "bucket", InstanceID: 4243, LogDir: t.TempDir(),
+				StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+			})
+			if !result.AnyFailed || !slices.Contains(result.FailedJobs, job.ID) {
+				t.Fatalf("sequence result = %+v, want failed attempt", result)
+			}
+			markers := fakes.putsFor(r2keys.JobAttemptComplete(job.ID, job.RunID))
+			if len(markers) == 0 {
+				t.Fatal("no attempt completion marker was published")
+			}
+			for i, content := range markers {
+				marker, err := db.ParseJobCompletionMarker([]byte(content))
+				if err != nil {
+					t.Fatalf("parse completion marker %d: %v", i, err)
+				}
+				if marker.RunID != job.RunID {
+					t.Fatalf("marker %d run_id = %d, want exact run %d", i, marker.RunID, job.RunID)
+				}
+			}
+			final, err := db.ParseJobCompletionMarker([]byte(markers[len(markers)-1]))
+			if err != nil {
+				t.Fatalf("parse final completion marker: %v", err)
+			}
+			if final.ExitCode != wantExitCode {
+				t.Fatalf("final completion exit_code = %d, want factual process exit %d after publication drain", final.ExitCode, wantExitCode)
+			}
+		})
+	}
+}
+
+// fakeTwoGPUSlotHost puts a two-GPU nvidia-smi on PATH so the slotted
+// sequence passes its GPU-shape preflight on a host without real GPUs.
+func fakeTwoGPUSlotHost(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	script := `#!/bin/sh
+case "$1" in
+  --query-gpu=index) printf '0\n1\n' ;;
+  --query-gpu=index,name,memory.used,memory.total) printf '0, NVIDIA A100, 100, 81920\n1, NVIDIA A100, 100, 81920\n' ;;
+  --query-gpu=index,memory.used,memory.total) printf '0, 100, 81920\n1, 100, 81920\n' ;;
+  --query-gpu=index,utilization.gpu) printf '0, 0\n1, 0\n' ;;
+  --query-gpu=index,uuid) printf '0, GPU-a\n1, GPU-b\n' ;;
+  --query-compute-apps=gpu_uuid,pid,used_memory) printf 'GPU-a, 1234, 100\nGPU-b, 1234, 100\n' ;;
+  *) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "nvidia-smi"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func configureStagingRegressionHooks(t *testing.T, copyFn func(context.Context, string, string, string) error) {
+	t.Helper()
+	prevList, prevPut, prevCopy := graceR2List, r2PutForAgent, copyCloudNeedFromR2Func
+	t.Cleanup(func() {
+		graceR2List, r2PutForAgent, copyCloudNeedFromR2Func = prevList, prevPut, prevCopy
+	})
+	graceR2List = func(_ context.Context, _ string, _ string) ([]string, error) { return nil, nil }
+	r2PutForAgent = func(string, string, string) error { return nil }
+	copyCloudNeedFromR2Func = copyFn
+}
+
+func prepareCloudAgentStagingSource(t *testing.T, job *cloud.AgentJob, workDir string) {
+	t.Helper()
+	tarballDir := t.TempDir()
+	const key = "sources/staging-regression.tar.gz"
+	writeSourceTarball(t, tarballDir, filepath.Base(key), map[string]string{"source.txt": "pinned\n"})
+	installSourceObjectRclone(t, tarballDir)
+	resetSourceUpdateState(t)
+	if err := applySourceUpdate("", controlplane.SourceUpdate{RemoteDir: workDir, R2Key: key}); err != nil {
+		t.Fatal(err)
+	}
+	job.SourceMounts = []cloud.SourceMount{{RemoteDir: workDir, R2Key: key}}
+}
+
+func TestCloudAgentStagingDoesNotConsumeJobWallTime(t *testing.T) {
+	configureStagingRegressionHooks(t, func(ctx context.Context, _, _, target string) error {
+		select {
+		case <-time.After(1200 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return os.WriteFile(target, []byte("staged"), 0o644)
+	})
+	workDir := t.TempDir()
+	marker := filepath.Join(workDir, "command-ran")
+	job := cloud.AgentJob{
+		ID: 991, RunID: 9911, Dir: workDir, WallTimeSeconds: 1,
+		Command:    fmt.Sprintf("printf ran > %q; sleep 0.2", marker),
+		CloudNeeds: []cloud.CloudNeed{{Spec: "output/input.bin:1", Path: "input.bin", R2Key: "object/input"}},
+	}
+	prepareCloudAgentStagingSource(t, &job, workDir)
+	logDir := t.TempDir()
+	result := runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+		R2Bucket: "bucket", LogDir: logDir, StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+	})
+	if result.StartedJobCount != 1 || result.AnyFailed {
+		t.Fatalf("job sequence result = %+v, want command execution after staging", result)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("command did not start after cloud-agent staging: %v", err)
+	}
+	if got := runner.ReadFailureReasonFile(runner.NewJobPaths(logDir, job.ID).FailureReason); got == runner.FailureReasonWallTimeout {
+		t.Fatalf("cloud staging consumed job wall-time budget: %q", got)
+	}
+}
+
+func TestCloudAgentStagingDeadlineFailsBeforeCommandStarts(t *testing.T) {
+	previous := cloudAgentStagingTimeout
+	cloudAgentStagingTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { cloudAgentStagingTimeout = previous })
+	configureStagingRegressionHooks(t, func(ctx context.Context, _, _, _ string) error {
+		select {
+		case <-time.After(200 * time.Millisecond):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	workDir := t.TempDir()
+	marker := filepath.Join(workDir, "command-ran")
+	job := cloud.AgentJob{
+		ID: 992, RunID: 9921, Dir: workDir,
+		Command:    fmt.Sprintf("touch %q", marker),
+		CloudNeeds: []cloud.CloudNeed{{Spec: "output/input.bin:1", Path: "input.bin", R2Key: "object/never-finishes"}},
+	}
+	prepareCloudAgentStagingSource(t, &job, workDir)
+	logDir := t.TempDir()
+	result := runJobSequence([]cloud.AgentJob{job}, jobSequenceConfig{
+		R2Bucket: "bucket", LogDir: logDir, StartTime: time.Now(), DisableJobPolling: true, SkipWorkdirDeletion: true,
+	})
+	if !result.AnyFailed || result.StartedJobCount != 0 {
+		t.Fatalf("job sequence result = %+v, want failure before command start", result)
+	}
+	if got := runner.ReadFailureReasonFile(runner.NewJobPaths(logDir, job.ID).FailureReason); got != db.FailureReasonStagingTimeout {
+		t.Fatalf("failure reason = %q, want %q", got, db.FailureReasonStagingTimeout)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("command started after cloud-agent staging deadline (stat error %v)", err)
+	}
 }

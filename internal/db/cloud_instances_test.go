@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -91,6 +92,56 @@ func TestGetLaunchJobsIncludingAttempts(t *testing.T) {
 	}
 	if jobsIncl[0].ID != 1 {
 		t.Fatalf("GetLaunchJobsIncludingAttempts: got job ID %d, want 1", jobsIncl[0].ID)
+	}
+}
+
+func TestCloseLaunchAttemptsPreservesReadyCompletedAttempt(t *testing.T) {
+	database := setupTestDB(t)
+	launchID, err := CreateLaunch(database, &Launch{Status: LaunchStatusRunning, Provider: "vastai", GPUSpec: "A40"})
+	if err != nil {
+		t.Fatalf("CreateLaunch: %v", err)
+	}
+	insertTestJob(t, database, 175295, "collect", "/tmp", StatusRunning)
+	if err := SetJobLaunchID(database, 175295, launchID); err != nil {
+		t.Fatalf("SetJobLaunchID: %v", err)
+	}
+	if err := MarkQueuedJobRunning(database, 175295); err != nil {
+		t.Fatalf("MarkQueuedJobRunning: %v", err)
+	}
+	var attemptID int64
+	if err := database.QueryRow(`SELECT latest_run_id FROM job_status WHERE id = ?`, 175295).Scan(&attemptID); err != nil {
+		t.Fatalf("latest attempt: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET exit_code = 0 WHERE id = ?`, attemptID); err != nil {
+		t.Fatalf("record successful completion evidence: %v", err)
+	}
+	readyAt := time.Now().Unix()
+	if _, err := UpsertAttemptPublicationState(database, &AttemptPublicationState{
+		AttemptID: attemptID, JobID: 175295, Sequence: 3, ObservedAt: readyAt,
+		ExecutionState: PublicationExecutionComplete, ExecutionCompletedAt: &readyAt,
+		RequiredArtifactsState: PublicationStateReady, RequiredArtifactsReadyAt: &readyAt,
+		DrainState: PublicationStateReady, DrainCompletedAt: &readyAt,
+	}); err != nil {
+		t.Fatalf("UpsertAttemptPublicationState: %v", err)
+	}
+
+	if err := CloseLaunchAttempts(database, launchID, AttemptOutcomeOrphaned); err != nil {
+		t.Fatalf("CloseLaunchAttempts: %v", err)
+	}
+	var status, outcome string
+	var endTime sql.NullInt64
+	if err := database.QueryRow(`SELECT status, COALESCE(cloud_outcome, ''), end_time FROM job_attempts WHERE id = ?`, attemptID).Scan(&status, &outcome, &endTime); err != nil {
+		t.Fatalf("read attempt: %v", err)
+	}
+	if status != StatusRunning || outcome != "" || endTime.Valid {
+		t.Fatalf("ready completed attempt rewritten: status=%q outcome=%q end=%v", status, outcome, endTime)
+	}
+	var jobStatus string
+	if err := database.QueryRow(`SELECT status FROM job_status WHERE id = ?`, 175295).Scan(&jobStatus); err != nil {
+		t.Fatalf("read job status: %v", err)
+	}
+	if jobStatus != StatusRunning {
+		t.Fatalf("job status = %q, want running (must not requeue published success)", jobStatus)
 	}
 }
 
@@ -726,7 +777,7 @@ func TestLaunchPausedSeconds(t *testing.T) {
 		{"running", "stopped", -60 * time.Second},
 	}
 	for _, s := range steps {
-		if err := RecordProviderStatus(database, id, now.Add(s.offset), s.old, s.new); err != nil {
+		if err := RecordProviderStatus(context.Background(), database, id, now.Add(s.offset), s.old, s.new); err != nil {
 			t.Fatalf("RecordProviderStatus: %v", err)
 		}
 	}
@@ -759,7 +810,7 @@ func TestLastProviderStatusTransitionTime(t *testing.T) {
 	// One transition → its observed_at.
 	now := time.Now()
 	t1 := now.Add(-5 * time.Minute)
-	if err := RecordProviderStatus(database, id, t1, "created", "running"); err != nil {
+	if err := RecordProviderStatus(context.Background(), database, id, t1, "created", "running"); err != nil {
 		t.Fatalf("RecordProviderStatus: %v", err)
 	}
 	got, err = LastProviderStatusTransitionTime(database, id)
@@ -772,7 +823,7 @@ func TestLastProviderStatusTransitionTime(t *testing.T) {
 
 	// Two transitions → most recent.
 	t2 := now.Add(-1 * time.Minute)
-	if err := RecordProviderStatus(database, id, t2, "running", "offline"); err != nil {
+	if err := RecordProviderStatus(context.Background(), database, id, t2, "running", "offline"); err != nil {
 		t.Fatalf("RecordProviderStatus: %v", err)
 	}
 	got, err = LastProviderStatusTransitionTime(database, id)
@@ -796,8 +847,8 @@ func TestValidateReservedPlacementTags_BenchmarkPreemptibleRejected(t *testing.T
 	if err := validateReservedPlacementTags([]string{TagPreemptible}); err != nil {
 		t.Errorf("preemptible alone should be valid: %v", err)
 	}
-	if err := validateReservedPlacementTags([]string{"benchmark", TagPreemptible}); err != nil {
-		t.Errorf("legacy benchmark label should not be treated as benchmark isolation: %v", err)
+	if err := validateReservedPlacementTags([]string{"benchmark", TagPreemptible}); err == nil {
+		t.Error("benchmark alias must reject preemptible placement")
 	}
 }
 
@@ -976,6 +1027,32 @@ func TestUpdateLaunchInstanceMetadataStoresRunpodMachineMetadata(t *testing.T) {
 	}
 	if got.DataCenter != "US-KS-2" {
 		t.Fatalf("DataCenter = %q, want US-KS-2", got.DataCenter)
+	}
+}
+
+func TestRunpodReadbackPreservesHourlyRateAfterExit(t *testing.T) {
+	database := setupTestDB(t)
+	id, err := CreateLaunch(database, &Launch{Status: LaunchStatusRunning, Provider: "runpod", CostPerHourCents: 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status string
+		rate   float64
+		want   int
+	}{
+		{"running", 0.75, 75}, {"exited", 0, 75}, {"terminated", 0, 75}, {"running", 0, 75},
+	} {
+		if err := UpdateLaunchInstanceMetadata(database, id, &cloud.Instance{Provider: cloud.ProviderRunpod, Status: tc.status, CostPerHour: tc.rate}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := GetLaunch(database, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.CostPerHourCents != tc.want {
+			t.Fatalf("status %s: cost = %d, want %d", tc.status, got.CostPerHourCents, tc.want)
+		}
 	}
 }
 
@@ -1511,55 +1588,6 @@ func TestCloseLaunchAttempts_CompletedEndTimeZeroRequeues(t *testing.T) {
 	}
 }
 
-func TestRepairCompletedCloudAttemptsWithoutEvidence(t *testing.T) {
-	database := setupTestDB(t)
-
-	instanceID, err := CreateLaunch(database, &Launch{
-		Status:   LaunchStatusCompleted,
-		Provider: "vastai",
-		GPUSpec:  "RTX 4090",
-	})
-	if err != nil {
-		t.Fatalf("CreateLaunch: %v", err)
-	}
-	insertTestJob(t, database, 1, "echo done", "/tmp", StatusCompleted, withLaunch(instanceID))
-	if _, err := database.Exec(
-		`UPDATE job_attempts
-		    SET status = ?, cloud_outcome = ?, exit_code = 0,
-		        start_time = NULL, end_time = ?, last_synced_status = ?
-		  WHERE job_id = ?`,
-		StatusCompleted, AttemptOutcomeCompleted, time.Now().Unix(), StatusCompleted, 1,
-	); err != nil {
-		t.Fatalf("poison attempt: %v", err)
-	}
-
-	if err := repairCompletedCloudAttemptsWithoutEvidence(database); err != nil {
-		t.Fatalf("repairCompletedCloudAttemptsWithoutEvidence: %v", err)
-	}
-
-	job, err := GetJobByID(database, 1)
-	if err != nil {
-		t.Fatalf("GetJobByID: %v", err)
-	}
-	if job.Status != StatusQueued {
-		t.Fatalf("job status = %q, want %q", job.Status, StatusQueued)
-	}
-	if job.ExitCode != nil {
-		t.Fatalf("job exit_code = %v, want nil", job.ExitCode)
-	}
-
-	var outcome string
-	if err := database.QueryRow(
-		`SELECT COALESCE(cloud_outcome, '') FROM job_attempts WHERE job_id = ? ORDER BY attempt_number ASC LIMIT 1`,
-		1,
-	).Scan(&outcome); err != nil {
-		t.Fatalf("query cloud_outcome: %v", err)
-	}
-	if outcome != AttemptOutcomeOrphaned {
-		t.Fatalf("cloud_outcome = %q, want %q", outcome, AttemptOutcomeOrphaned)
-	}
-}
-
 func TestResetLaunchJobs_PreservesCanceledJobs(t *testing.T) {
 	database := setupTestDB(t)
 
@@ -1618,6 +1646,105 @@ func TestResetLaunchJobs_PreservesCanceledJobs(t *testing.T) {
 	// The job_status view shows the latest attempt's cloud_instance_id.
 	if resetJob.Host != "" {
 		t.Fatalf("reset job host = %q, want empty", resetJob.Host)
+	}
+}
+
+func TestResetLaunchJobs_CurrentAttemptMembership(t *testing.T) {
+	database := setupTestDB(t)
+	resetID, err := CreateLaunch(database, &Launch{
+		Status:            LaunchStatusFailed,
+		Provider:          "vastai",
+		TerminationReason: TerminationReasonProviderFailure,
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch(reset): %v", err)
+	}
+	otherID, err := CreateLaunch(database, &Launch{Status: LaunchStatusRunning, Provider: "vastai"})
+	if err != nil {
+		t.Fatalf("CreateLaunch(other): %v", err)
+	}
+	resetTargetID, err := ensureExecutionTargetForAttempt(database, "", &resetID)
+	if err != nil {
+		t.Fatalf("create reset target: %v", err)
+	}
+	otherTargetID, err := ensureExecutionTargetForAttempt(database, "", &otherID)
+	if err != nil {
+		t.Fatalf("create other target: %v", err)
+	}
+
+	for _, jobID := range []int64{1, 2, 3, 4} {
+		insertTestJob(t, database, jobID, "echo membership", "/tmp", StatusRunning, withLaunch(resetID))
+	}
+	// Jobs 1/3 use attempt launch IDs; jobs 2/4 use target-only bindings.
+	if _, err := database.Exec(`UPDATE job_attempts SET target_id = NULL WHERE job_id IN (1, 3)`); err != nil {
+		t.Fatalf("set attempt-only bindings: %v", err)
+	}
+	if _, err := database.Exec(
+		`UPDATE job_attempts SET launch_id = NULL, target_id = ? WHERE job_id IN (2, 4)`,
+		resetTargetID,
+	); err != nil {
+		t.Fatalf("set target-only bindings: %v", err)
+	}
+	// Jobs 3/4 have historical membership on the failed launch, but their
+	// current attempts belong to another live launch through either binding.
+	now := time.Now().Unix()
+	if _, err := database.Exec(
+		`UPDATE job_attempts SET status = ?, end_time = ?, exit_code = 0 WHERE job_id IN (3, 4)`,
+		StatusCompleted, now,
+	); err != nil {
+		t.Fatalf("close historical attempts: %v", err)
+	}
+	if _, err := database.Exec(
+		`INSERT INTO job_attempts (job_id, attempt_number, target_id, status, start_time, queued_at)
+		 VALUES (3, 2, ?, ?, ?, ?)`,
+		otherTargetID, StatusRunning, now, now,
+	); err != nil {
+		t.Fatalf("insert current target-only attempt: %v", err)
+	}
+	if _, err := database.Exec(
+		`INSERT INTO job_attempts (job_id, attempt_number, launch_id, status, start_time, queued_at)
+		 VALUES (4, 2, ?, ?, ?, ?)`,
+		otherID, StatusRunning, now, now,
+	); err != nil {
+		t.Fatalf("insert current attempt-only binding: %v", err)
+	}
+
+	for _, jobID := range []int64{1, 2, 3, 4} {
+		job, err := GetJobByID(database, jobID)
+		if err != nil {
+			t.Fatalf("GetJobByID(%d) before reset: %v", jobID, err)
+		}
+		wantLaunch := resetID
+		if jobID >= 3 {
+			wantLaunch = otherID
+		}
+		if job.LaunchID == nil || *job.LaunchID != wantLaunch {
+			t.Fatalf("job %d before reset: status=%q launch=%v, want launch %d",
+				jobID, job.Status, job.LaunchID, wantLaunch)
+		}
+	}
+
+	n, err := ResetLaunchJobs(database, resetID, AttemptOutcomeOrphaned)
+	if err != nil {
+		t.Fatalf("ResetLaunchJobs: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("reset count = %d, want 2 current members", n)
+	}
+	for _, jobID := range []int64{1, 2, 3, 4} {
+		job, err := GetJobByID(database, jobID)
+		if err != nil {
+			t.Fatalf("GetJobByID(%d) after reset: %v", jobID, err)
+		}
+		if jobID <= 2 {
+			if job.Status != StatusQueued || job.LaunchID != nil {
+				t.Fatalf("reset job %d: status=%q launch=%v, want queued and unplaced",
+					jobID, job.Status, job.LaunchID)
+			}
+		} else if job.Status != StatusRunning || job.LaunchID == nil || *job.LaunchID != otherID {
+			t.Fatalf("historical member %d: status=%q launch=%v, want running on %d",
+				jobID, job.Status, job.LaunchID, otherID)
+		}
 	}
 }
 
@@ -2038,7 +2165,7 @@ func TestFailedMoveTargetMachineIDs_ReturnsNoStartFailures(t *testing.T) {
 	}
 }
 
-func TestFailedTorchPreflightMachineIDs(t *testing.T) {
+func TestFailedGPUAdmissionMachineIDs(t *testing.T) {
 	database := setupTestDB(t)
 
 	jobID, err := RecordQueuedWithGPU(database, "", "/tmp/project", "python train.py", "torch job", "l40s")
@@ -2049,9 +2176,17 @@ func TestFailedTorchPreflightMachineIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch bad: %v", err)
 	}
+	occupiedLaunch, err := CreateLaunch(database, &Launch{Status: LaunchStatusFailed, Provider: "vastai", MachineID: "occupied-machine"})
+	if err != nil {
+		t.Fatalf("CreateLaunch occupied: %v", err)
+	}
 	goodLaunch, err := CreateLaunch(database, &Launch{Status: LaunchStatusFailed, Provider: "vastai", MachineID: "good-machine"})
 	if err != nil {
 		t.Fatalf("CreateLaunch good: %v", err)
+	}
+	unclassifiedLaunch, err := CreateLaunch(database, &Launch{Status: LaunchStatusFailed, Provider: "vastai", MachineID: "unclassified-machine"})
+	if err != nil {
+		t.Fatalf("CreateLaunch unclassified: %v", err)
 	}
 	if _, err := CreateAttempt(database, jobID, "", &badLaunch, StatusFailed); err != nil {
 		t.Fatalf("CreateAttempt bad: %v", err)
@@ -2062,6 +2197,15 @@ func TestFailedTorchPreflightMachineIDs(t *testing.T) {
 	); err != nil {
 		t.Fatalf("mark bad preflight: %v", err)
 	}
+	if _, err := CreateAttempt(database, jobID, "", &occupiedLaunch, StatusFailed); err != nil {
+		t.Fatalf("CreateAttempt occupied: %v", err)
+	}
+	if _, err := database.Exec(
+		`UPDATE job_attempts SET failure_reason = ? WHERE job_id = ? AND launch_id = ?`,
+		FailureReasonInfraGPUOccupied, jobID, occupiedLaunch,
+	); err != nil {
+		t.Fatalf("mark occupied preflight: %v", err)
+	}
 	if _, err := CreateAttempt(database, jobID, "", &goodLaunch, StatusFailed); err != nil {
 		t.Fatalf("CreateAttempt good: %v", err)
 	}
@@ -2071,16 +2215,31 @@ func TestFailedTorchPreflightMachineIDs(t *testing.T) {
 	); err != nil {
 		t.Fatalf("mark good non-preflight failure: %v", err)
 	}
+	if _, err := CreateAttempt(database, jobID, "", &unclassifiedLaunch, StatusFailed); err != nil {
+		t.Fatalf("CreateAttempt unclassified: %v", err)
+	}
+	if _, err := database.Exec(
+		`UPDATE job_attempts SET failure_reason = ? WHERE job_id = ? AND launch_id = ?`,
+		FailureReasonGPUPreflightFailed, jobID, unclassifiedLaunch,
+	); err != nil {
+		t.Fatalf("mark unclassified preflight: %v", err)
+	}
 
-	got, err := FailedTorchPreflightMachineIDs(database, jobID)
+	got, err := FailedGPUAdmissionMachineIDs(database, jobID)
 	if err != nil {
-		t.Fatalf("FailedTorchPreflightMachineIDs: %v", err)
+		t.Fatalf("FailedGPUAdmissionMachineIDs: %v", err)
 	}
 	if _, ok := got["vastai/bad-machine"]; !ok {
 		t.Fatalf("missing bad-machine exclusion: %#v", got)
 	}
+	if _, ok := got["vastai/occupied-machine"]; !ok {
+		t.Fatalf("missing occupied-machine exclusion: %#v", got)
+	}
 	if _, ok := got["vastai/good-machine"]; ok {
 		t.Fatalf("unexpected non-preflight machine exclusion: %#v", got)
+	}
+	if _, ok := got["vastai/unclassified-machine"]; ok {
+		t.Fatalf("unexpected gpu_preflight_failed machine exclusion: %#v", got)
 	}
 }
 
@@ -2200,12 +2359,94 @@ func TestGetActiveLaunchJobCounts_OnlyCountsNonTerminalJobs(t *testing.T) {
 		insertTestJob(t, database, stmt.id, "echo test", "/tmp", stmt.status, withLaunch(instanceID))
 	}
 
-	counts, err := GetActiveLaunchJobCounts(database)
+	counts, err := GetActiveLaunchJobCounts(t.Context(), database, []int64{instanceID})
 	if err != nil {
 		t.Fatalf("GetActiveLaunchJobCounts: %v", err)
 	}
 	if counts[instanceID] != 2 {
 		t.Fatalf("active count = %d, want 2", counts[instanceID])
+	}
+}
+
+func TestGetActiveLaunchJobCounts_CanonicalTargetScope(t *testing.T) {
+	database := setupTestDB(t)
+	a, err := CreateLaunch(database, &Launch{Status: LaunchStatusRunning, Provider: "vastai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := CreateLaunch(database, &Launch{Status: LaunchStatusRunning, Provider: "runpod"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncExecutionTargets(database); err != nil {
+		t.Fatal(err)
+	}
+	var targetA, targetB int64
+	for launchID, target := range map[int64]*int64{a: &targetA, b: &targetB} {
+		if err := database.QueryRow(`SELECT id FROM execution_targets WHERE kind = 'rental_instance' AND launch_id = ?`, launchID).Scan(target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id := int64(1); id <= 7; id++ {
+		state := StatusQueued
+		if id == 6 {
+			state = StatusDraft
+		}
+		insertTestJob(t, database, id, "true", t.TempDir(), state, withLaunch(a))
+	}
+	for _, jobID := range []int64{1, 2} {
+		if _, err := database.Exec(`UPDATE job_attempts SET target_id = ? WHERE job_id = ?`, targetA, jobID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A historical A assignment must not count a job whose current attempt is B.
+	now := time.Now().Unix()
+	if _, err := database.Exec(`UPDATE job_attempts SET status = 'completed', end_time = ?, exit_code = 0 WHERE job_id = 3`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`INSERT INTO job_attempts(job_id, attempt_number, target_id, status, queued_at) VALUES(3, 2, ?, 'queued', ?)`, targetB, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET launch_id = NULL WHERE job_id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET target_id = NULL WHERE job_id = 4`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET tombstoned = 1 WHERE id = 5`); err != nil {
+		t.Fatal(err)
+	}
+	inventoryTarget, err := database.Exec(`INSERT INTO execution_targets(kind, host, status, created_at, updated_at) VALUES ('inventory_host', 'host-count-scope', 'ready', 1, 1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventoryTargetID, err := inventoryTarget.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET target_id = ?, launch_id = NULL, host = '' WHERE job_id = 7`, inventoryTargetID); err != nil {
+		t.Fatal(err)
+	}
+	counts, err := GetActiveLaunchJobCounts(t.Context(), database, []int64{a, a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(counts) != 1 || counts[a] != 3 {
+		t.Fatalf("counts=%v; want only launch %d with its three canonical/legacy assignments", counts, a)
+	}
+	counts, err = GetActiveLaunchJobCounts(t.Context(), database, nil)
+	if err != nil || len(counts) != 0 {
+		t.Fatalf("empty scope returned counts=%v error=%v", counts, err)
+	}
+}
+
+func TestGetActiveLaunchJobCounts_CancellationIsUnknown(t *testing.T) {
+	database := setupTestDB(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	counts, err := GetActiveLaunchJobCounts(ctx, database, []int64{1})
+	if counts != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled count returned counts=%v error=%v; want unknown, not confirmed zero", counts, err)
 	}
 }
 
@@ -2535,7 +2776,7 @@ func TestNormalizeTerminalLaunchJobs_DoesNotAutoRequeueInfraFailureOverBudget(t 
 	}
 }
 
-func TestNormalizeTerminalLaunchJobs_CappedTorchPreflightAnnotatesFailure(t *testing.T) {
+func TestNormalizeTerminalLaunchJobs_CappedTorchFailuresPreserveLaterOutcome(t *testing.T) {
 	database := setupTestDB(t)
 
 	instanceID, err := CreateLaunch(database, &Launch{
@@ -2591,8 +2832,33 @@ func TestNormalizeTerminalLaunchJobs_CappedTorchPreflightAnnotatesFailure(t *tes
 	if job.Status != StatusFailed {
 		t.Fatalf("job status = %q, want failed", job.Status)
 	}
-	if !strings.Contains(job.ErrorMessage, "3 instances failed torch preflight") {
-		t.Fatalf("error message = %q, want capped torch preflight explanation", job.ErrorMessage)
+	var attempts int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id = 1`).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != AutoRequeueMaxInfraFailureAttempts {
+		t.Fatalf("retry cap changed physical history: attempts=%d", attempts)
+	}
+	laterLaunch, err := CreateLaunch(database, &Launch{Status: LaunchStatusFailed, Provider: "runpod"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const userError = "scientific apparatus rejected its input"
+	if _, err := database.Exec(`
+		INSERT INTO job_attempts(job_id, attempt_number, launch_id, status, queued_at, start_time, end_time, exit_code, failure_reason, error_message)
+		VALUES(1, ?, ?, ?, ?, ?, ?, 1, 'user_error', ?)`,
+		AutoRequeueMaxInfraFailureAttempts+1, laterLaunch, StatusFailed, now, now+1, now+2, userError); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NormalizeTerminalLaunchJobs(database, currentLaunch); err != nil {
+		t.Fatal(err)
+	}
+	job, err = GetJobByID(database, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != StatusFailed || job.FailureReason != "user_error" || job.ErrorMessage != userError {
+		t.Fatalf("old infrastructure history overwrote the later scientific outcome: %+v", job)
 	}
 }
 
@@ -4224,5 +4490,567 @@ func TestConsecutiveInterruptibleOrphans(t *testing.T) {
 				t.Errorf("ConsecutiveInterruptibleOrphans = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// Every termination reason weft writes must pass the launches CHECK
+// constraint. UpdateLaunchStatus errors are often discarded at call sites, so
+// a reason missing from the CHECK fails silently (spend_cap_reached did).
+func TestEveryTerminationReasonPassesLaunchesCheck(t *testing.T) {
+	database := SetupTestDB(t)
+	for _, reason := range []string{
+		TerminationReasonCompleted, TerminationReasonProviderFailure, TerminationReasonJobFailure,
+		TerminationReasonDiskFull, TerminationReasonInfraFailure, TerminationReasonBootstrapTimeout,
+		TerminationReasonCancelled, TerminationReasonPhaseStall, TerminationReasonSpendCapReached,
+		TerminationReasonPreempted, TerminationReasonUnknown, TerminationReasonWeftBug,
+		TerminationReasonProviderTimeout, TerminationReasonOfferUnavailable, TerminationReasonUploadStall,
+		TerminationReasonAccountCreditExhausted, TerminationReasonInvalidRequest,
+	} {
+		id, err := CreateLaunch(database, &Launch{Status: LaunchStatusRunning})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := UpdateLaunchStatus(database, id, LaunchStatusFailed, reason, "test"); err != nil {
+			t.Errorf("termination reason %q rejected: %v", reason, err)
+		}
+	}
+}
+
+func TestSetJobLaunchID_ActivatesDraftSubmission(t *testing.T) {
+	database := setupTestDB(t)
+	launchID, err := CreateLaunch(database, &Launch{Status: LaunchStatusRunning, Provider: "vastai"})
+	if err != nil {
+		t.Fatalf("CreateLaunch: %v", err)
+	}
+	jobID, err := RecordQueued(database, "", t.TempDir(), "echo test", "draft job")
+	if err != nil {
+		t.Fatalf("RecordQueued: %v", err)
+	}
+	if err := SetRequestedStatus(database, jobID, StatusDraft); err != nil {
+		t.Fatalf("SetRequestedStatus: %v", err)
+	}
+	if err := SetJobLaunchID(database, jobID, launchID); err != nil {
+		t.Fatalf("SetJobLaunchID: %v", err)
+	}
+	job, err := GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	if job.Status != StatusQueued {
+		t.Fatalf("job status = %q, want %q after explicit submission", job.Status, StatusQueued)
+	}
+}
+
+func TestSetJobLaunchID_RejectsCanceledOrKilledJob(t *testing.T) {
+	database := setupTestDB(t)
+
+	launchID, err := CreateLaunch(database, &Launch{
+		Status:   LaunchStatusRunning,
+		Provider: "vastai",
+		GPUSpec:  "RTX3090",
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch: %v", err)
+	}
+
+	// 1. Canceled job via SetRequestedStatus
+	canceledJobID, err := RecordQueued(database, "", t.TempDir(), "echo test", "canceled job")
+	if err != nil {
+		t.Fatalf("RecordQueued: %v", err)
+	}
+	if err := SetRequestedStatus(database, canceledJobID, StatusCanceled); err != nil {
+		t.Fatalf("SetRequestedStatus: %v", err)
+	}
+	err = SetJobLaunchID(database, canceledJobID, launchID)
+	if !errors.Is(err, ErrJobCanceled) {
+		t.Fatalf("SetJobLaunchID on canceled job: want ErrJobCanceled, got %v", err)
+	}
+	// Verify requested_status was not overwritten to NULL
+	job, err := GetJobByID(database, canceledJobID)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	if job.Status != StatusCanceled {
+		t.Fatalf("job status = %q, want %q", job.Status, StatusCanceled)
+	}
+
+	// 2. Killed job via SetKillRequestedStatus
+	killedJobID, err := RecordQueued(database, "", t.TempDir(), "echo test", "killed job")
+	if err != nil {
+		t.Fatalf("RecordQueued: %v", err)
+	}
+	if err := SetKillRequestedStatus(database, killedJobID, "test-user", "stopped", time.Now().Unix()); err != nil {
+		t.Fatalf("SetKillRequestedStatus: %v", err)
+	}
+	err = SetJobLaunchID(database, killedJobID, launchID)
+	if !errors.Is(err, ErrJobCanceled) {
+		t.Fatalf("SetJobLaunchID on killed job: want ErrJobCanceled, got %v", err)
+	}
+}
+
+func TestResetLaunchJobs_DoesNotResurrectCanceledJob(t *testing.T) {
+	database := setupTestDB(t)
+
+	launchID, err := CreateLaunch(database, &Launch{
+		Status:   LaunchStatusRunning,
+		Provider: "runpod",
+		GPUSpec:  "RTX4090",
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch: %v", err)
+	}
+
+	jobID, err := RecordQueued(database, "", t.TempDir(), "echo test", "test job")
+	if err != nil {
+		t.Fatalf("RecordQueued: %v", err)
+	}
+	if err := SetJobLaunchID(database, jobID, launchID); err != nil {
+		t.Fatalf("SetJobLaunchID: %v", err)
+	}
+
+	// User cancels job while launch is running
+	if err := SetRequestedStatus(database, jobID, StatusCanceled); err != nil {
+		t.Fatalf("SetRequestedStatus: %v", err)
+	}
+
+	// Launch fails with provider failure / infra failure
+	resetCount, err := ApplyLaunchTerminalTransition(database, launchID, LaunchTerminalTransition{
+		Status:            LaunchStatusFailed,
+		TerminationReason: TerminationReasonOfferUnavailable,
+		ResetJobs:         true,
+		AttemptOutcome:    AttemptOutcomeFailed,
+	})
+	if err != nil {
+		t.Fatalf("ApplyLaunchTerminalTransition: %v", err)
+	}
+	if resetCount != 0 {
+		t.Fatalf("resetCount = %d, want 0 (canceled job should not be reset)", resetCount)
+	}
+
+	// Verify job remains canceled and was not requeued
+	job, err := GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	if job.Status != StatusCanceled {
+		t.Fatalf("job status = %q, want %q", job.Status, StatusCanceled)
+	}
+
+	// Verify the attempt was closed
+	var openAttempts int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id = ? AND end_time IS NULL`, jobID).Scan(&openAttempts); err != nil {
+		t.Fatalf("count open attempts: %v", err)
+	}
+	if openAttempts != 0 {
+		t.Fatalf("open attempts = %d, want 0", openAttempts)
+	}
+}
+
+func TestLaunchLiveStateDestroyingDoesNotResurrectCanceledJob(t *testing.T) {
+	database := setupTestDB(t)
+
+	ci := &Launch{Status: LaunchStatusRunning, Provider: "vastai", GPUSpec: "RTX3090"}
+	instanceID, err := CreateLaunch(database, ci)
+	if err != nil {
+		t.Fatalf("CreateLaunch: %v", err)
+	}
+
+	insertTestJob(t, database, 10, "echo hello", "/tmp", StatusQueued)
+	if err := SetJobLaunchID(database, 10, instanceID); err != nil {
+		t.Fatalf("SetJobLaunchID: %v", err)
+	}
+
+	// User cancels the job
+	if err := SetRequestedStatus(database, 10, StatusCanceled); err != nil {
+		t.Fatalf("SetRequestedStatus: %v", err)
+	}
+
+	if _, err := UpsertLaunchLiveState(database, LaunchLiveState{
+		LaunchID:      instanceID,
+		InstancePhase: "destroying",
+	}); err != nil {
+		t.Fatalf("UpsertLaunchLiveState: %v", err)
+	}
+
+	job, err := GetJobByID(database, 10)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	if job.Status != StatusCanceled {
+		t.Fatalf("job status = %q, want %q", job.Status, StatusCanceled)
+	}
+}
+
+// TestGetLaunchJobsIncludingAttemptsKeepsAttemptFactsPerInstance walks one job
+// through three instances and verifies each instance's membership query still
+// reports the attempt that actually ran there. Historical rows must keep their
+// own attempt id, timing, and outcome instead of inheriting the newest
+// execution's terminal data, the current instance must see the live attempt,
+// and jobs placed only on another instance must never leak into the result.
+func TestGetLaunchJobsIncludingAttemptsKeepsAttemptFactsPerInstance(t *testing.T) {
+	database := setupTestDB(t)
+
+	newInstance := func(provider string) int64 {
+		t.Helper()
+		id, err := CreateLaunch(database, &Launch{
+			Status:   LaunchStatusRunning,
+			Provider: provider,
+			GPUSpec:  "RTX 4090",
+		})
+		if err != nil {
+			t.Fatalf("CreateLaunch(%s): %v", provider, err)
+		}
+		return id
+	}
+	firstInstance := newInstance("vastai")
+	secondInstance := newInstance("runpod")
+	thirdInstance := newInstance("vastai")
+
+	insertTestJob(t, database, 610, "python train.py", "/tmp", StatusQueued)
+	insertTestJob(t, database, 611, "python eval.py", "/tmp", StatusQueued)
+
+	// 610 runs on the first instance and is orphaned with it.
+	if err := SetJobLaunchID(database, 610, firstInstance); err != nil {
+		t.Fatalf("SetJobLaunchID(first): %v", err)
+	}
+	if err := MarkQueuedJobRunning(database, 610); err != nil {
+		t.Fatalf("MarkQueuedJobRunning(first): %v", err)
+	}
+	if _, err := ResetLaunchJobs(database, firstInstance, AttemptOutcomeOrphaned); err != nil {
+		t.Fatalf("ResetLaunchJobs(first): %v", err)
+	}
+	var firstAttemptID, firstAttemptEnd int64
+	if err := database.QueryRow(
+		`SELECT id, end_time FROM job_attempts WHERE job_id = ? AND launch_id = ?`,
+		610, firstInstance,
+	).Scan(&firstAttemptID, &firstAttemptEnd); err != nil {
+		t.Fatalf("query first attempt: %v", err)
+	}
+
+	// 610 runs on the second instance and fails there: the run exits non-zero,
+	// and the instance reset records the failed outcome on the closed attempt.
+	if err := SetJobLaunchID(database, 610, secondInstance); err != nil {
+		t.Fatalf("SetJobLaunchID(second): %v", err)
+	}
+	if err := MarkQueuedJobRunning(database, 610); err != nil {
+		t.Fatalf("MarkQueuedJobRunning(second): %v", err)
+	}
+	if _, err := ResetLaunchJobs(database, secondInstance, AttemptOutcomeFailed); err != nil {
+		t.Fatalf("ResetLaunchJobs(second): %v", err)
+	}
+	if _, err := database.Exec(
+		`UPDATE job_attempts SET exit_code = 1 WHERE job_id = ? AND launch_id = ?`,
+		610, secondInstance,
+	); err != nil {
+		t.Fatalf("record second attempt exit code: %v", err)
+	}
+	var secondAttemptID, secondAttemptEnd int64
+	if err := database.QueryRow(
+		`SELECT id, end_time FROM job_attempts WHERE job_id = ? AND launch_id = ?`,
+		610, secondInstance,
+	).Scan(&secondAttemptID, &secondAttemptEnd); err != nil {
+		t.Fatalf("query second attempt: %v", err)
+	}
+
+	// The third instance is 610's current home; 611 only ever lives here.
+	if err := SetJobLaunchID(database, 610, thirdInstance); err != nil {
+		t.Fatalf("SetJobLaunchID(third): %v", err)
+	}
+	if err := MarkQueuedJobRunning(database, 610); err != nil {
+		t.Fatalf("MarkQueuedJobRunning(third): %v", err)
+	}
+	if err := SetJobLaunchID(database, 611, thirdInstance); err != nil {
+		t.Fatalf("SetJobLaunchID(611): %v", err)
+	}
+	var thirdAttemptID int64
+	if err := database.QueryRow(
+		`SELECT id FROM job_attempts WHERE job_id = ? AND launch_id = ? AND end_time IS NULL`,
+		610, thirdInstance,
+	).Scan(&thirdAttemptID); err != nil {
+		t.Fatalf("query third attempt: %v", err)
+	}
+
+	// First instance: historical-only row carrying that instance's own facts.
+	jobs, err := GetLaunchJobsIncludingAttempts(database, firstInstance)
+	if err != nil {
+		t.Fatalf("GetLaunchJobsIncludingAttempts(first): %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("first instance: got %d jobs, want 1", len(jobs))
+	}
+	got := jobs[0]
+	if got.ID != 610 {
+		t.Fatalf("first instance: job ID = %d, want 610", got.ID)
+	}
+	if got.LaunchID == nil || *got.LaunchID != firstInstance {
+		t.Fatalf("first instance: membership launch = %v, want %d", got.LaunchID, firstInstance)
+	}
+	if got.Status != StatusQueued {
+		t.Fatalf("first instance: orphaned display status = %q, want %q", got.Status, StatusQueued)
+	}
+	if got.EndTime == nil || *got.EndTime != firstAttemptEnd {
+		t.Fatalf("first instance: EndTime = %v, want first attempt end %d", got.EndTime, firstAttemptEnd)
+	}
+	if got.ExitCode != nil {
+		t.Fatalf("first instance: ExitCode = %v, want nil", *got.ExitCode)
+	}
+	if got.LatestRunID == nil || *got.LatestRunID != firstAttemptID {
+		t.Fatalf("first instance: LatestRunID = %v, want first attempt %d", got.LatestRunID, firstAttemptID)
+	}
+
+	// Second instance: historical row reflecting the failed outcome there.
+	jobs, err = GetLaunchJobsIncludingAttempts(database, secondInstance)
+	if err != nil {
+		t.Fatalf("GetLaunchJobsIncludingAttempts(second): %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("second instance: got %d jobs, want 1", len(jobs))
+	}
+	got = jobs[0]
+	if got.ID != 610 {
+		t.Fatalf("second instance: job ID = %d, want 610", got.ID)
+	}
+	if got.LaunchID == nil || *got.LaunchID != secondInstance {
+		t.Fatalf("second instance: membership launch = %v, want %d", got.LaunchID, secondInstance)
+	}
+	if got.Status != StatusFailed {
+		t.Fatalf("second instance: failed display status = %q, want %q", got.Status, StatusFailed)
+	}
+	if got.EndTime == nil || *got.EndTime != secondAttemptEnd {
+		t.Fatalf("second instance: EndTime = %v, want second attempt end %d", got.EndTime, secondAttemptEnd)
+	}
+	if got.ExitCode == nil || *got.ExitCode != 1 {
+		t.Fatalf("second instance: ExitCode = %v, want 1", got.ExitCode)
+	}
+	if got.LatestRunID == nil || *got.LatestRunID != secondAttemptID {
+		t.Fatalf("second instance: LatestRunID = %v, want second attempt %d", got.LatestRunID, secondAttemptID)
+	}
+
+	// Third instance: current rows in id order with the live attempt's facts.
+	jobs, err = GetLaunchJobsIncludingAttempts(database, thirdInstance)
+	if err != nil {
+		t.Fatalf("GetLaunchJobsIncludingAttempts(third): %v", err)
+	}
+	if len(jobs) != 2 {
+		t.Fatalf("third instance: got %d jobs, want 2", len(jobs))
+	}
+	if jobs[0].ID != 610 || jobs[1].ID != 611 {
+		t.Fatalf("third instance: job order = [%d %d], want [610 611]", jobs[0].ID, jobs[1].ID)
+	}
+	current := jobs[0]
+	if current.LaunchID == nil || *current.LaunchID != thirdInstance {
+		t.Fatalf("third instance: membership launch = %v, want %d", current.LaunchID, thirdInstance)
+	}
+	if current.Status != StatusRunning {
+		t.Fatalf("third instance: status = %q, want %q", current.Status, StatusRunning)
+	}
+	if current.StartTime <= 0 {
+		t.Fatalf("third instance: StartTime = %d, want live attempt start", current.StartTime)
+	}
+	if current.EndTime != nil {
+		t.Fatalf("third instance: EndTime = %v, want nil for open attempt", *current.EndTime)
+	}
+	if current.LatestRunID == nil || *current.LatestRunID != thirdAttemptID {
+		t.Fatalf("third instance: LatestRunID = %v, want third attempt %d", current.LatestRunID, thirdAttemptID)
+	}
+	if jobs[1].Status != StatusQueued {
+		t.Fatalf("third instance: job 611 status = %q, want %q", jobs[1].Status, StatusQueued)
+	}
+}
+
+// TestGetLaunchJobsIncludingAttemptsPrefersMoveTargetOverHistoricalMembership
+// covers a job that qualifies for two membership rows on the same instance: a
+// closed attempt from an earlier placement there, plus an open move intent
+// whose target attempt now points back at it. The move-target row outranks the
+// historical row, so the query must return the job exactly once carrying the
+// target attempt's identity, and the source instance must keep its own
+// authoritative current row.
+func TestGetLaunchJobsIncludingAttemptsPrefersMoveTargetOverHistoricalMembership(t *testing.T) {
+	database := setupTestDB(t)
+
+	previous, err := CreateLaunch(database, &Launch{
+		Status:   LaunchStatusRunning,
+		Provider: "vastai",
+		GPUSpec:  "A100",
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch(previous): %v", err)
+	}
+	source, err := CreateLaunch(database, &Launch{
+		Status:   LaunchStatusRunning,
+		Provider: "runpod",
+		GPUSpec:  "A100",
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch(source): %v", err)
+	}
+
+	insertTestJob(t, database, 620, "python train.py", "/tmp", StatusQueued)
+
+	// An earlier placement on `previous` that ended: historical membership.
+	if err := SetJobLaunchID(database, 620, previous); err != nil {
+		t.Fatalf("SetJobLaunchID(previous): %v", err)
+	}
+	if err := MarkQueuedJobRunning(database, 620); err != nil {
+		t.Fatalf("MarkQueuedJobRunning(previous): %v", err)
+	}
+	if _, err := ResetLaunchJobs(database, previous, AttemptOutcomeOrphaned); err != nil {
+		t.Fatalf("ResetLaunchJobs(previous): %v", err)
+	}
+
+	// The job now lives on `source`; an open move sends it back to `previous`.
+	if err := SetJobLaunchID(database, 620, source); err != nil {
+		t.Fatalf("SetJobLaunchID(source): %v", err)
+	}
+	var liveAttemptID int64
+	if err := database.QueryRow(
+		`SELECT id FROM job_attempts WHERE job_id = ? AND launch_id = ? AND end_time IS NULL`,
+		620, source,
+	).Scan(&liveAttemptID); err != nil {
+		t.Fatalf("query live attempt: %v", err)
+	}
+	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
+		JobID:          620,
+		TargetKind:     MoveTargetExisting,
+		TargetLaunchID: &previous,
+	})
+	if err != nil {
+		t.Fatalf("CreateMoveIntent: %v", err)
+	}
+	targetAttempt, err := CreateMoveTargetAttempt(database, intent.ID, 620, "", &previous, StatusQueued)
+	if err != nil {
+		t.Fatalf("CreateMoveTargetAttempt: %v", err)
+	}
+
+	// Move target: one row, not a duplicate, and it is the move-target
+	// membership (rank 1) rather than the historical row (rank 2) — the row
+	// must reference the target attempt, not the earlier placement or the
+	// newer attempt running on the source.
+	jobs, err := GetLaunchJobsIncludingAttempts(database, previous)
+	if err != nil {
+		t.Fatalf("GetLaunchJobsIncludingAttempts(previous): %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("move target: got %d jobs, want 1", len(jobs))
+	}
+	got := jobs[0]
+	if got.ID != 620 {
+		t.Fatalf("move target: job ID = %d, want 620", got.ID)
+	}
+	if got.LaunchID == nil || *got.LaunchID != previous {
+		t.Fatalf("move target: membership launch = %v, want %d", got.LaunchID, previous)
+	}
+	if got.Status != StatusQueued {
+		t.Fatalf("move target: status = %q, want %q", got.Status, StatusQueued)
+	}
+	if got.LatestRunID == nil || *got.LatestRunID != targetAttempt {
+		t.Fatalf("move target: LatestRunID = %v, want target attempt %d", got.LatestRunID, targetAttempt)
+	}
+	if got.StartTime != 0 || got.EndTime != nil {
+		t.Fatalf("move target: timing = (%d, %v), want unset target attempt timing", got.StartTime, got.EndTime)
+	}
+
+	// Source instance: the still-authoritative attempt keeps it current there,
+	// and the hidden move-target attempt must not hijack the row.
+	jobs, err = GetLaunchJobsIncludingAttempts(database, source)
+	if err != nil {
+		t.Fatalf("GetLaunchJobsIncludingAttempts(source): %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("source: got %d jobs, want 1", len(jobs))
+	}
+	got = jobs[0]
+	if got.ID != 620 {
+		t.Fatalf("source: job ID = %d, want 620", got.ID)
+	}
+	if got.LaunchID == nil || *got.LaunchID != source {
+		t.Fatalf("source: membership launch = %v, want %d", got.LaunchID, source)
+	}
+	if got.LatestRunID == nil || *got.LatestRunID != liveAttemptID {
+		t.Fatalf("source: LatestRunID = %v, want live attempt %d", got.LatestRunID, liveAttemptID)
+	}
+}
+
+// TestGetLaunchJobsIncludingAttemptsExcludesTombstonedAttemptHistory verifies
+// tombstone handling on top of the attempt-based membership path: a tombstoned
+// job stays hidden from both its historical and current instances, and an
+// instance with no attempt rows at all returns an empty result.
+func TestGetLaunchJobsIncludingAttemptsExcludesTombstonedAttemptHistory(t *testing.T) {
+	database := setupTestDB(t)
+
+	historicalInstance, err := CreateLaunch(database, &Launch{
+		Status:   LaunchStatusRunning,
+		Provider: "vastai",
+		GPUSpec:  "RTX 4090",
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch(historical): %v", err)
+	}
+	currentInstance, err := CreateLaunch(database, &Launch{
+		Status:   LaunchStatusRunning,
+		Provider: "runpod",
+		GPUSpec:  "RTX 4090",
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch(current): %v", err)
+	}
+
+	insertTestJob(t, database, 630, "python train.py", "/tmp", StatusQueued)
+	if err := SetJobLaunchID(database, 630, historicalInstance); err != nil {
+		t.Fatalf("SetJobLaunchID(historical): %v", err)
+	}
+	if err := MarkQueuedJobRunning(database, 630); err != nil {
+		t.Fatalf("MarkQueuedJobRunning: %v", err)
+	}
+	if _, err := ResetLaunchJobs(database, historicalInstance, AttemptOutcomeOrphaned); err != nil {
+		t.Fatalf("ResetLaunchJobs(historical): %v", err)
+	}
+	if err := SetJobLaunchID(database, 630, currentInstance); err != nil {
+		t.Fatalf("SetJobLaunchID(current): %v", err)
+	}
+
+	jobs, err := GetLaunchJobsIncludingAttempts(database, historicalInstance)
+	if err != nil {
+		t.Fatalf("GetLaunchJobsIncludingAttempts(historical): %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("before tombstone: got %d jobs on historical instance, want 1", len(jobs))
+	}
+
+	if _, err := database.Exec(`UPDATE jobs SET tombstoned = 1 WHERE id = ?`, 630); err != nil {
+		t.Fatalf("tombstone job: %v", err)
+	}
+
+	jobs, err = GetLaunchJobsIncludingAttempts(database, historicalInstance)
+	if err != nil {
+		t.Fatalf("GetLaunchJobsIncludingAttempts(historical) after tombstone: %v", err)
+	}
+	if len(jobs) != 0 {
+		t.Fatalf("after tombstone: got %d jobs on historical instance, want 0", len(jobs))
+	}
+
+	jobs, err = GetLaunchJobsIncludingAttempts(database, currentInstance)
+	if err != nil {
+		t.Fatalf("GetLaunchJobsIncludingAttempts(current) after tombstone: %v", err)
+	}
+	if len(jobs) != 0 {
+		t.Fatalf("after tombstone: got %d jobs on current instance, want 0", len(jobs))
+	}
+
+	// An instance with no attempt rows at all returns an empty result.
+	emptyInstance, err := CreateLaunch(database, &Launch{
+		Status:   LaunchStatusRunning,
+		Provider: "vastai",
+		GPUSpec:  "A40",
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch(empty): %v", err)
+	}
+	jobs, err = GetLaunchJobsIncludingAttempts(database, emptyInstance)
+	if err != nil {
+		t.Fatalf("GetLaunchJobsIncludingAttempts(empty): %v", err)
+	}
+	if len(jobs) != 0 {
+		t.Fatalf("empty instance: got %d jobs, want 0", len(jobs))
 	}
 }

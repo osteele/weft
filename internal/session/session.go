@@ -81,6 +81,11 @@ func SimpleTelemetryFile(jobID int64) string {
 	return fmt.Sprintf("%s/%d.telemetry.jsonl", LogDir, jobID)
 }
 
+// SimpleHostTelemetryFile returns the independently sampled host JSONL stream.
+func SimpleHostTelemetryFile(jobID int64) string {
+	return fmt.Sprintf("%s/%d.host-telemetry.jsonl", LogDir, jobID)
+}
+
 // TimeseriesFilePattern returns a glob pattern to find timeseries files for a job ID
 func TimeseriesFilePattern(jobID int64) string {
 	return fmt.Sprintf("%s/%d*.timeseries.jsonl", LogDir, jobID)
@@ -113,7 +118,7 @@ func ArchiveCommand(jobID int64) string {
 		while %s; do
 			seq=$((seq+1))
 		done
-		for ext in log status meta pid samples rusage timeseries.jsonl telemetry.jsonl kill_reason heartbeat completion.json; do
+		for ext in log status meta pid samples rusage timeseries.jsonl telemetry.jsonl host-telemetry.jsonl kill_reason heartbeat completion.json; do
 			f="%s/%d.$ext"
 			if [ -f "$f" ]; then
 				mv "$f" "%s/%d-$seq.$ext"

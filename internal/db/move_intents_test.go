@@ -87,6 +87,43 @@ func TestCreateMoveIntent_NewWithoutTargetLaunch(t *testing.T) {
 	}
 }
 
+func TestCreateMoveIntent_UnplacedProducerSource(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		unplace func(*sql.DB, int64) error
+	}{
+		{name: "reset", unplace: ResetJobToUnplaced},
+		{name: "manual unplace", unplace: MoveQueuedJobToUnplaced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := SetupTestDB(t)
+			insertTestJob(t, database, 100, "echo source", "/tmp", StatusQueued, withHost("host-alpha"))
+			if err := tc.unplace(database, 100); err != nil {
+				t.Fatal(err)
+			}
+			job, err := GetJobByID(database, 100)
+			if err != nil || job == nil || !job.IsUnplacedQueued() {
+				t.Fatalf("producer did not leave an unplaced queued job: %+v, %v", job, err)
+			}
+			sourceID, err := GetLatestAttemptID(database, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent, err := CreateMoveIntent(database, CreateMoveIntentParams{JobID: 100, TargetKind: MoveTargetNew})
+			if err != nil {
+				t.Fatalf("unplaced job cannot open move-to-new: %v", err)
+			}
+			if intent.State != MoveIntentStateOpen || intent.SourceAttemptID == nil || *intent.SourceAttemptID != sourceID || intent.SourceLaunchID != nil {
+				t.Fatalf("unplaced source authority was not preserved: %+v", intent)
+			}
+			stop, err := GetMoveInventorySourceStop(database, intent.ID)
+			if err != nil || stop != nil {
+				t.Fatalf("known unplaced source became an unknown inventory source: %+v, %v", stop, err)
+			}
+		})
+	}
+}
+
 func TestCreateMoveIntent_NewIgnoresTerminalLaunchSourceAttempt(t *testing.T) {
 	database := SetupTestDB(t)
 	src, err := CreateLaunch(database, &Launch{Status: LaunchStatusFailed})
@@ -112,7 +149,7 @@ func TestCreateMoveIntent_NewIgnoresTerminalLaunchSourceAttempt(t *testing.T) {
 
 func TestCreateMoveIntent_HostTarget(t *testing.T) {
 	database := SetupTestDB(t)
-	insertTestJob(t, database, 77, "echo hi", "/tmp", StatusQueued)
+	insertTestJob(t, database, 77, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 
 	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 		JobID:      77,
@@ -145,7 +182,7 @@ func TestCreateMoveIntent_RejectsExistingWithoutTargetLaunch(t *testing.T) {
 
 func TestCreateMoveIntent_RejectsSecondOpenIntentForSameJob(t *testing.T) {
 	database := SetupTestDB(t)
-	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 
 	target := mustCreateLaunch(t, database)
 	if _, err := CreateMoveIntent(database, CreateMoveIntentParams{
@@ -164,7 +201,7 @@ func TestCreateMoveIntent_RejectsSecondOpenIntentForSameJob(t *testing.T) {
 
 func TestCreateMoveIntent_AllowsNewIntentAfterPriorResolved(t *testing.T) {
 	database := SetupTestDB(t)
-	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 
 	target := mustCreateLaunch(t, database)
 	first, err := CreateMoveIntent(database, CreateMoveIntentParams{
@@ -185,9 +222,142 @@ func TestCreateMoveIntent_AllowsNewIntentAfterPriorResolved(t *testing.T) {
 	}
 }
 
+func TestCreateMoveIntent_QueuedUnplacedRetryWithClosedHistoryCanCommit(t *testing.T) {
+	database := SetupTestDB(t)
+	jobID, err := RecordQueued(database, "host-alpha", "/tmp", "echo hi", "retry")
+	if err != nil {
+		t.Fatalf("RecordQueued: %v", err)
+	}
+	oldAttemptID, err := GetLatestAttemptID(database, jobID)
+	if err != nil {
+		t.Fatalf("GetLatestAttemptID: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET status = ?, end_time = ?, cloud_outcome = 'canceled' WHERE id = ?`, StatusCanceled, time.Now().Unix(), oldAttemptID); err != nil {
+		t.Fatalf("close historical attempt: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET requested_status = ?, placement_host = NULL WHERE id = ?`, StatusQueued, jobID); err != nil {
+		t.Fatalf("authorize queued retry: %v", err)
+	}
+
+	target := mustCreateLaunch(t, database)
+	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
+		JobID: jobID, TargetKind: MoveTargetExisting, TargetLaunchID: &target,
+	})
+	if err != nil {
+		t.Fatalf("CreateMoveIntent: %v", err)
+	}
+	if intent.State != MoveIntentStateOpen || intent.SourceAttemptID != nil || intent.SourceLaunchID != nil {
+		t.Fatalf("source-free retry intent = %+v, want open with no historical source", intent)
+	}
+	targetAttemptID, err := CreateMoveTargetAttempt(database, intent.ID, jobID, "", &target, StatusQueued)
+	if err != nil {
+		t.Fatalf("CreateMoveTargetAttempt: %v", err)
+	}
+	if err := ResolveMoveIntent(database, intent.ID, MoveIntentStateConfirmed, "accepted"); err != nil {
+		t.Fatalf("ResolveMoveIntent: %v", err)
+	}
+	authoritative, err := GetAuthoritativeAttemptID(database, jobID)
+	if err != nil {
+		t.Fatalf("GetAuthoritativeAttemptID: %v", err)
+	}
+	if authoritative != targetAttemptID {
+		t.Fatalf("authoritative attempt = %d, want destination %d", authoritative, targetAttemptID)
+	}
+	var attemptCount int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id = ?`, jobID).Scan(&attemptCount); err != nil {
+		t.Fatalf("count attempts: %v", err)
+	}
+	if attemptCount != 2 {
+		t.Fatalf("attempt count = %d, want historical plus destination (2)", attemptCount)
+	}
+}
+
+func TestCreateMoveIntent_SourceFreeRequiresQueuedRetryAuthority(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     string
+		tombstoned bool
+	}{
+		{name: "canceled", status: StatusCanceled},
+		{name: "draft", status: StatusDraft},
+		{name: "tombstoned queued", status: StatusQueued, tombstoned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := SetupTestDB(t)
+			insertTestJob(t, database, 901, "echo hi", "/tmp", StatusQueued)
+			_, err := database.Exec(`UPDATE jobs SET requested_status = ?, tombstoned = ? WHERE id = 901`, tc.status, tc.tombstoned)
+			if err != nil {
+				t.Fatalf("set job authority: %v", err)
+			}
+			if _, err := database.Exec(`UPDATE job_attempts SET status='canceled',end_time=? WHERE job_id=901`, time.Now().Unix()); err != nil {
+				t.Fatal(err)
+			}
+			intent, err := CreateMoveIntent(database, CreateMoveIntentParams{JobID: 901, TargetKind: MoveTargetNew})
+			if err != nil {
+				t.Fatalf("CreateMoveIntent: %v", err)
+			}
+			if intent.State != MoveIntentStateObsoleted {
+				t.Fatalf("state = %q, want obsoleted without retry authority", intent.State)
+			}
+		})
+	}
+}
+
+func TestCreateMoveIntent_QueuedStatusDoesNotOverrideOpenUnknownSource(t *testing.T) {
+	database := SetupTestDB(t)
+	insertTestJob(t, database, 902, "echo hi", "/tmp", StatusQueued)
+	// A still-open attempt on a terminal/unknown launch is not proof that the
+	// source is gone. Queued intent cannot turn it into a second execution.
+	launch := mustCreateLaunch(t, database)
+	if _, err := database.Exec(`UPDATE launches SET status = 'completed' WHERE id = ?`, launch); err != nil {
+		t.Fatalf("make source ownership unknown: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET launch_id=? WHERE job_id=902`, launch); err != nil {
+		t.Fatalf("attach open source: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET requested_status = 'queued' WHERE id = 902`); err != nil {
+		t.Fatalf("record explicit queued authority: %v", err)
+	}
+	var status string
+	if err := database.QueryRow(`SELECT status FROM job_status WHERE id = 902`).Scan(&status); err != nil {
+		t.Fatalf("read source status: %v", err)
+	}
+	if status != StatusQueued {
+		t.Fatalf("source status = %q, want queued before ownership fence", status)
+	}
+	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{JobID: 902, TargetKind: MoveTargetNew})
+	if err != nil {
+		t.Fatalf("CreateMoveIntent: %v", err)
+	}
+	if intent.State != MoveIntentStateObsoleted {
+		t.Fatalf("state = %q, want obsoleted for open unknown source", intent.State)
+	}
+}
+
+func TestCreateMoveIntent_CompletedSourceCannotReuseStaleQueuedRequest(t *testing.T) {
+	database := SetupTestDB(t)
+	jobID, err := RecordQueued(database, "host-alpha", "/tmp", "echo hi", "complete")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET requested_status='queued' WHERE id=?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET status='completed',exit_code=0,end_time=? WHERE job_id=?`, time.Now().Unix(), jobID); err != nil {
+		t.Fatal(err)
+	}
+	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{JobID: jobID, TargetKind: MoveTargetNew})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intent.State != MoveIntentStateObsoleted {
+		t.Fatalf("completed attempt regained execution authority from stale queued request: %+v", intent)
+	}
+}
+
 func TestResolveMoveIntent_SetsResolutionAndTime(t *testing.T) {
 	database := SetupTestDB(t)
-	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 
 	target := mustCreateLaunch(t, database)
 	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
@@ -217,7 +387,7 @@ func TestResolveMoveIntent_SetsResolutionAndTime(t *testing.T) {
 
 func TestResolveMoveIntent_NoOpOnAlreadyResolved(t *testing.T) {
 	database := SetupTestDB(t)
-	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 
 	target := mustCreateLaunch(t, database)
 	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
@@ -326,7 +496,7 @@ func TestResolveMoveIntentConfirmedWithTargetAttemptAbandonsSource(t *testing.T)
 
 func TestUpdateMoveIntentTargetLaunch(t *testing.T) {
 	database := SetupTestDB(t)
-	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 
 	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 		JobID: 100, TargetKind: MoveTargetNew, TargetGPUName: "RTX 4090",
@@ -349,9 +519,9 @@ func TestUpdateMoveIntentTargetLaunch(t *testing.T) {
 
 func TestConfirmOpenMoveIntentsForTargetLaunch(t *testing.T) {
 	database := SetupTestDB(t)
-	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
-	insertTestJob(t, database, 200, "echo hi", "/tmp", StatusQueued)
-	insertTestJob(t, database, 300, "echo hi", "/tmp", StatusQueued)
+	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
+	insertTestJob(t, database, 200, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
+	insertTestJob(t, database, 300, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 	target := mustCreateLaunch(t, database)
 	other := mustCreateLaunch(t, database)
 
@@ -405,9 +575,9 @@ func TestConfirmOpenMoveIntentsForTargetLaunch(t *testing.T) {
 
 func TestJobIDsWithOpenMoveIntents(t *testing.T) {
 	database := SetupTestDB(t)
-	insertTestJob(t, database, 100, "j1", "/tmp", StatusQueued)
-	insertTestJob(t, database, 200, "j2", "/tmp", StatusQueued)
-	insertTestJob(t, database, 300, "j3", "/tmp", StatusQueued)
+	insertTestJob(t, database, 100, "j1", "/tmp", StatusQueued, withHost("host-alpha"))
+	insertTestJob(t, database, 200, "j2", "/tmp", StatusQueued, withHost("host-alpha"))
+	insertTestJob(t, database, 300, "j3", "/tmp", StatusQueued, withHost("host-alpha"))
 
 	target := mustCreateLaunch(t, database)
 	if _, err := CreateMoveIntent(database, CreateMoveIntentParams{
@@ -444,9 +614,9 @@ func TestJobIDsWithOpenMoveIntents(t *testing.T) {
 
 func TestJobIDsWithRecentFailedMoveIntents(t *testing.T) {
 	database := SetupTestDB(t)
-	insertTestJob(t, database, 100, "j1", "/tmp", StatusQueued)
-	insertTestJob(t, database, 200, "j2", "/tmp", StatusQueued)
-	insertTestJob(t, database, 300, "j3", "/tmp", StatusQueued)
+	insertTestJob(t, database, 100, "j1", "/tmp", StatusQueued, withHost("host-alpha"))
+	insertTestJob(t, database, 200, "j2", "/tmp", StatusQueued, withHost("host-alpha"))
+	insertTestJob(t, database, 300, "j3", "/tmp", StatusQueued, withHost("host-alpha"))
 	target := mustCreateLaunch(t, database)
 
 	resolve := func(jobID int64, resolution string, resolvedAt time.Time) {
@@ -501,7 +671,7 @@ func TestJobIDsWithRecentFailedMoveIntents(t *testing.T) {
 // cannot silently bypass the cooldown.
 func TestJobIDsWithRecentFailedMoveIntents_CountsRetryExhaustion(t *testing.T) {
 	database := SetupTestDB(t)
-	insertTestJob(t, database, 100, "j1", "/tmp", StatusQueued)
+	insertTestJob(t, database, 100, "j1", "/tmp", StatusQueued, withHost("host-alpha"))
 	target := mustCreateLaunch(t, database)
 	now := time.Now()
 
@@ -538,7 +708,7 @@ func TestJobIDsWithRecentFailedMoveIntents_CountsRetryExhaustion(t *testing.T) {
 func TestPruneMoveIntents(t *testing.T) {
 	t.Run("stale new target without launch", func(t *testing.T) {
 		database := SetupTestDB(t)
-		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 		intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 			JobID:       100,
 			TargetKind:  MoveTargetNew,
@@ -569,7 +739,7 @@ func TestPruneMoveIntents(t *testing.T) {
 
 	t.Run("keeps retryable stale new target without launch", func(t *testing.T) {
 		database := SetupTestDB(t)
-		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 		intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 			JobID:       100,
 			TargetKind:  MoveTargetNew,
@@ -593,7 +763,7 @@ func TestPruneMoveIntents(t *testing.T) {
 
 	t.Run("reaps old retryable stale new target without launch", func(t *testing.T) {
 		database := SetupTestDB(t)
-		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 		intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 			JobID:        100,
 			TargetKind:   MoveTargetNew,
@@ -628,7 +798,7 @@ func TestPruneMoveIntents(t *testing.T) {
 
 	t.Run("keeps fresh unlaunched move", func(t *testing.T) {
 		database := SetupTestDB(t)
-		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 		intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 			JobID:      100,
 			TargetKind: MoveTargetNew,
@@ -655,7 +825,7 @@ func TestPruneMoveIntents(t *testing.T) {
 
 	t.Run("keeps live target launch", func(t *testing.T) {
 		database := SetupTestDB(t)
-		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 		target := mustCreateLaunch(t, database)
 		intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 			JobID:          100,
@@ -681,7 +851,7 @@ func TestPruneMoveIntents(t *testing.T) {
 
 	t.Run("keeps retryable terminal target launch", func(t *testing.T) {
 		database := SetupTestDB(t)
-		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 		target, err := CreateLaunch(database, &Launch{Status: LaunchStatusFailed})
 		if err != nil {
 			t.Fatalf("CreateLaunch: %v", err)
@@ -1198,7 +1368,7 @@ func TestListAbandonedMoveTargetCancelAttempts(t *testing.T) {
 
 func TestAttachMoveIntentTargetLaunch(t *testing.T) {
 	database := SetupTestDB(t)
-	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+	insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 
 	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 		JobID:       100,

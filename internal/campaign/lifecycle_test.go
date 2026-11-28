@@ -5,16 +5,22 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/instanceintent"
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/retrypolicy"
+	"github.com/osteele/weft/internal/secrets"
 	weftsync "github.com/osteele/weft/internal/sync"
 )
 
@@ -36,9 +42,47 @@ func TestLaunchInstanceRejectsOfferOutsideJobAuthorizedTargets(t *testing.T) {
 	group := InstanceGroup{Jobs: []*db.Job{{ID: 42, EdgeAuthorizedTargets: []string{"host-alpha"}}}}
 	offer := cloud.Offer{Provider: cloud.ProviderVastai, ProviderID: "outside-grant", GPUName: "A100"}
 
-	_, err := LaunchInstance(nil, nil, nil, nil, group, offer, LaunchOpts{}, cloud.R2Config{}, cloud.CreateOpts{}, R2Assets{}, nil, nil, nil)
+	_, err := LaunchInstance(context.Background(), nil, nil, nil, nil, group, offer, LaunchOpts{}, cloud.R2Config{}, cloud.CreateOpts{}, R2Assets{}, nil, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "outside the jobs' authenticated execution targets") {
 		t.Fatalf("LaunchInstance error = %v, want authenticated-target rejection", err)
+	}
+}
+func TestLaunchInstanceRejectsOfferBelowIndividualJobMemoryFloor(t *testing.T) {
+	mem := 40
+	group := InstanceGroup{Jobs: []*db.Job{{ID: 42, GPUMemGB: &mem}}}
+	offer := cloud.Offer{
+		Provider: cloud.ProviderVastai, ProviderID: "undersized", GPUName: "A100",
+		GPUMemGB: 32, NumGPUs: 1,
+	}
+	_, err := LaunchInstance(context.Background(), nil, nil, nil, nil, group, offer, LaunchOpts{}, cloud.R2Config{}, cloud.CreateOpts{}, R2Assets{}, nil, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "cannot run job") {
+		t.Fatalf("LaunchInstance error = %v, want per-job GPU-memory rejection", err)
+	}
+}
+
+func TestCreateInstanceWithReplacementRejectsUndersizedReplacement(t *testing.T) {
+	mem := 40
+	group := InstanceGroup{Jobs: []*db.Job{{ID: 42, GPUMemGB: &mem}}}
+	calls := 0
+	client := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		CreateInstanceFunc: func(string, cloud.CreateOpts) (*cloud.Instance, error) {
+			calls++
+			return nil, fmt.Errorf("%w: first offer sold out", cloud.ErrOfferUnavailable)
+		},
+	}
+	first := cloud.Offer{Provider: cloud.ProviderVastai, ProviderID: "first", GPUName: "A100", GPUMemGB: 80, NumGPUs: 1}
+	_, _, _, err := createInstanceWithReplacement(client, func(cloud.Provider) cloud.Client { return client }, group, first, cloud.CreateOpts{},
+		func(string) {}, nil, nil,
+		func(map[string]struct{}) (*cloud.Offer, error) {
+			next := cloud.Offer{Provider: cloud.ProviderVastai, ProviderID: "small", GPUName: "A100", GPUMemGB: 32, NumGPUs: 1}
+			return &next, nil
+		}, nil)
+	if err == nil || !strings.Contains(err.Error(), "cannot run job") {
+		t.Fatalf("replacement error = %v, want undersized GPU rejection", err)
+	}
+	if calls != 1 {
+		t.Fatalf("provider create calls = %d, want 1 (replacement rejected before provisioning)", calls)
 	}
 }
 
@@ -81,46 +125,14 @@ func TestApplyGroupCreateRequirements_RunpodCloudType(t *testing.T) {
 	}
 }
 
-func TestAddRunpodAPIKeyEnvUsesConfigBackedResolver(t *testing.T) {
-	orig := runpodAPIKeyForLaunch
-	t.Cleanup(func() { runpodAPIKeyForLaunch = orig })
-	runpodAPIKeyForLaunch = func() (string, error) {
-		return "from-config", nil
+func TestDistinctMachineRunpodV2RejectsBeforeCreate(t *testing.T) {
+	err := validateDistinctMachineOffers([]cloud.Offer{{Provider: cloud.ProviderRunpod, ProviderID: "NVIDIA GeForce RTX 4090"}})
+	if err == nil || !strings.Contains(err.Error(), "v2 does not expose physical machine identity") {
+		t.Fatalf("RunPod distinct-machine offer: %v", err)
 	}
-
-	env := map[string]string{}
-	addRunpodAPIKeyEnv(env, 123)
-
-	if env["RUNPOD_API_KEY"] != "from-config" {
-		t.Fatalf("RUNPOD_API_KEY = %q, want from-config", env["RUNPOD_API_KEY"])
-	}
-}
-
-func TestCreateInstanceWithReplacement_PreservesExplicitGPUCount(t *testing.T) {
-	var gotGPUCount int
-	client := &cloud.MockClient{
-		ProviderVal: cloud.ProviderVastai,
-		CreateInstanceFunc: func(_ string, opts cloud.CreateOpts) (*cloud.Instance, error) {
-			gotGPUCount = opts.GPUCount
-			return &cloud.Instance{ProviderID: "inst-1"}, nil
-		},
-	}
-
-	_, _, _, err := createInstanceWithReplacement(
-		client,
-		func(cloud.Provider) cloud.Client { return client },
-		InstanceGroup{NumGPUs: 2},
-		cloud.Offer{ProviderID: "offer-1", NumGPUs: 1},
-		cloud.CreateOpts{GPUCount: 2},
-		func(string) {},
-		nil,
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("createInstanceWithReplacement: %v", err)
-	}
-	if gotGPUCount != 2 {
-		t.Fatalf("GPUCount = %d, want explicit group count 2", gotGPUCount)
+	_, err = DistinctMachineClients([]cloud.Client{&cloud.MockClient{ProviderVal: cloud.ProviderRunpod}})
+	if err == nil || !strings.Contains(err.Error(), "v2 does not expose physical machine identity") {
+		t.Fatalf("RunPod distinct-machine clients: %v", err)
 	}
 }
 
@@ -142,22 +154,29 @@ func TestAssignAgentGPUSlots(t *testing.T) {
 
 func TestSlottedLaunchUsesPerJobRemoteDirsAndSources(t *testing.T) {
 	local := t.TempDir()
+	run10, run11 := int64(100), int64(110)
 	group := InstanceGroup{
 		SlotGPUs: true,
 		Jobs: []*db.Job{
-			{ID: 10, WorkingDir: local},
-			{ID: 11, WorkingDir: local},
+			{ID: 10, WorkingDir: local, LatestRunID: &run10},
+			{ID: 11, WorkingDir: local, LatestRunID: &run11},
 		},
 	}
-	localToRemote := map[string]string{local: baseRemoteDirForLocal(local)}
 
-	dir10 := remoteDirForLaunchAgentJob(group, group.Jobs[0], localToRemote)
-	dir11 := remoteDirForLaunchAgentJob(group, group.Jobs[1], localToRemote)
+	dir10, err := remoteDirForAttempt(group.Jobs[0])
+	if err != nil {
+		t.Fatalf("remoteDirForAttempt job 10: %v", err)
+	}
+	dir11, err := remoteDirForAttempt(group.Jobs[1])
+	if err != nil {
+		t.Fatalf("remoteDirForAttempt job 11: %v", err)
+	}
 	if dir10 == dir11 {
 		t.Fatalf("slotted jobs share remote dir %q", dir10)
 	}
+	remoteDirs := map[int64]string{10: dir10, 11: dir11}
 
-	sources := sourceMappingsForLaunch(group, localToRemote, nil, nil, map[string]string{local: "sources/src.tar.gz"})
+	sources := sourceMappingsForLaunch(group, remoteDirs, nil, nil, map[string]string{local: "sources/src.tar.gz"})
 	if len(sources) != 2 {
 		t.Fatalf("source mappings = %d, want 2", len(sources))
 	}
@@ -173,8 +192,16 @@ func TestLaunchInstanceRejectsOfferBelowGroupGPUCount(t *testing.T) {
 	database := setupTestDB(t)
 	defer database.Close()
 
-	client := &cloud.MockClient{ProviderVal: cloud.ProviderVastai}
+	createCalls := 0
+	client := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		CreateInstanceFunc: func(string, cloud.CreateOpts) (*cloud.Instance, error) {
+			createCalls++
+			return &cloud.Instance{ProviderID: "unexpected"}, nil
+		},
+	}
 	_, err := LaunchInstance(
+		context.Background(),
 		client, nil, database, nil,
 		InstanceGroup{GPUClass: "A100", GPUMemGB: 80, NumGPUs: 2},
 		cloud.Offer{ProviderID: "one-gpu", GPUName: "A100 SXM4", GPUMemGB: 80, NumGPUs: 1},
@@ -189,8 +216,8 @@ func TestLaunchInstanceRejectsOfferBelowGroupGPUCount(t *testing.T) {
 	if err == nil {
 		t.Fatal("LaunchInstance unexpectedly accepted one-GPU offer for two-GPU group")
 	}
-	if !strings.Contains(err.Error(), "offer GPU count insufficient: need=2 offer=1") {
-		t.Fatalf("error = %v, want GPU count insufficiency", err)
+	if createCalls != 0 {
+		t.Fatalf("created %d rentals from an ineligible one-GPU offer", createCalls)
 	}
 }
 
@@ -199,6 +226,7 @@ func TestLaunchInstanceRejectsExternalJobBeforeCreatingRental(t *testing.T) {
 	defer database.Close()
 	job := &db.Job{ID: 101, Backend: db.BackendSkyPilot, Status: db.StatusQueued, Command: "python train.py"}
 	_, err := LaunchInstance(
+		context.Background(),
 		&cloud.MockClient{ProviderVal: cloud.ProviderVastai}, nil, database, nil,
 		InstanceGroup{GPUClass: "A100", GPUMemGB: 80, Jobs: []*db.Job{job}},
 		cloud.Offer{ProviderID: "offer", Provider: cloud.ProviderVastai, GPUName: "A100", GPUMemGB: 80, NumGPUs: 1},
@@ -360,6 +388,7 @@ func TestLaunchInstanceNilR2Client(t *testing.T) {
 	}
 
 	_, err := LaunchInstance(
+		context.Background(),
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{},
 		r2Cfg, createOpts,
@@ -389,7 +418,7 @@ func TestLaunchInstanceCreateFails(t *testing.T) {
 	mockClient := &cloud.MockClient{
 		ProviderVal: cloud.ProviderVastai,
 		CreateInstanceFunc: func(offerID string, opts cloud.CreateOpts) (*cloud.Instance, error) {
-			return nil, errInsufficientBalance
+			return nil, &cloud.CreateError{Disposition: cloud.CreateAllocationNone, Err: errInsufficientBalance}
 		},
 	}
 
@@ -405,22 +434,23 @@ func TestLaunchInstanceCreateFails(t *testing.T) {
 		Jobs:     []*db.Job{job},
 	}
 
-	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai}
+	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1}
 	r2Cfg := cloud.R2Config{Bucket: "test", AccountID: "test"}
 	createOpts := cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"}
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, '/tmp', ?, ?, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, '/tmp', ?, ?, ?, 0, 'queued')`,
 		job.ID, group.GPUClass, group.GPUMemGB, job.Command,
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
 
 	instanceID, err := LaunchInstance(
+		context.Background(),
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{},
 		r2Cfg, createOpts,
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(phase string) {},
 		nil,
@@ -491,22 +521,23 @@ func TestLaunchInstanceCreateTimesOutMarksProviderTimeout(t *testing.T) {
 		GPUMemGB: 24,
 		Jobs:     []*db.Job{job},
 	}
-	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai}
+	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1}
 	r2Cfg := cloud.R2Config{Bucket: "test", AccountID: "test"}
 	createOpts := cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"}
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, '/tmp', ?, ?, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, '/tmp', ?, ?, ?, 0, 'queued')`,
 		job.ID, group.GPUClass, group.GPUMemGB, job.Command,
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
 
 	instanceID, err := LaunchInstance(
+		context.Background(),
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{},
 		r2Cfg, createOpts,
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(phase string) {},
 		nil,
@@ -565,17 +596,41 @@ func TestLaunchInstanceRunpodDistinctMachineConflictHoldsBlocker(t *testing.T) {
 		Jobs:     []*db.Job{job},
 	}
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, '/tmp', ?, ?, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, '/tmp', ?, ?, ?, 0, 'queued')`,
 		job.ID, group.GPUClass, group.GPUMemGB, job.Command,
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
 
+	store := newBootstrapTestStore(t, "")
+	var traceKey string
 	var destroyed []string
 	mockClient := &cloud.MockClient{
 		ProviderVal: cloud.ProviderRunpod,
 		CreateInstanceFunc: func(offerID string, opts cloud.CreateOpts) (*cloud.Instance, error) {
+			// Model an instance retaining its trace before a later admission
+			// check rejects it. This exercises the launch entry point, not the
+			// pointer publication helper in isolation.
+			target, err := url.Parse(opts.EnvVars[cloud.StartupTraceURLEnvVar])
+			if err != nil {
+				return nil, err
+			}
+			traceKey = strings.TrimPrefix(target.Path, "/test/")
+			body := fmt.Sprintf(`{"schema":"weft-startup-trace/v1","kind":"header","launch_id":%s,"provider":"runpod","instance_id":"pod-duplicate","trace_id":"%s"}`,
+				opts.EnvVars[cloud.StartupTraceLaunchIDEnvVar], opts.EnvVars[cloud.StartupTraceIDEnvVar])
+			request, err := http.NewRequest(http.MethodPut, target.String(), strings.NewReader(body))
+			if err != nil {
+				return nil, err
+			}
+			response, err := (&http.Client{Timeout: 2 * time.Second}).Do(request)
+			if err != nil {
+				return nil, err
+			}
+			response.Body.Close()
+			if response.StatusCode != http.StatusOK {
+				return nil, fmt.Errorf("trace upload status %d", response.StatusCode)
+			}
 			return &cloud.Instance{
 				ProviderID: "pod-duplicate",
 				Provider:   cloud.ProviderRunpod,
@@ -598,12 +653,13 @@ func TestLaunchInstanceRunpodDistinctMachineConflictHoldsBlocker(t *testing.T) {
 	}
 
 	instanceID, err := LaunchInstance(
+		context.Background(),
 		mockClient, []cloud.Client{mockClient}, database, &campaignID, group,
 		cloud.Offer{ProviderID: "L4", Provider: cloud.ProviderRunpod, GPUName: "L4", GPUMemGB: 24},
 		LaunchOpts{DistinctMachines: true},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: store.client},
 		nil,
 		func(string) {},
 		nil,
@@ -634,6 +690,17 @@ func TestLaunchInstanceRunpodDistinctMachineConflictHoldsBlocker(t *testing.T) {
 	if ci.EffectiveProviderID() != "pod-duplicate" || ci.MachineID != "machine-1" {
 		t.Fatalf("provider/machine = %q/%q, want pod-duplicate/machine-1", ci.EffectiveProviderID(), ci.MachineID)
 	}
+	pointer := string(store.object(controlplane.InstanceStartupTracePointer(instanceID)))
+	if pointer != traceKey {
+		t.Fatalf("post-create rejection lost its trace: pointer %q, uploaded object %q", pointer, traceKey)
+	}
+	trace, err := cloud.ParseStartupTrace(store.object(pointer))
+	if err != nil {
+		t.Fatalf("retained post-create trace unreadable: %v", err)
+	}
+	if err := cloud.ValidateStartupTraceIdentity(trace, instanceID, ci.Provider, ci.EffectiveProviderID()); err != nil {
+		t.Fatalf("retained trace belongs to another attempt: %v", err)
+	}
 	resetJob, err := db.GetJobByID(database, job.ID)
 	if err != nil {
 		t.Fatalf("GetJobByID: %v", err)
@@ -659,8 +726,8 @@ func TestLaunchInstanceRunpodDriverCompatibilityRejectsOldDriver(t *testing.T) {
 		Jobs:             []*db.Job{job},
 	}
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, '/tmp', ?, ?, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, '/tmp', ?, ?, ?, 0, 'queued')`,
 		job.ID, group.GPUClass, group.GPUMemGB, job.Command,
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
@@ -693,14 +760,16 @@ func TestLaunchInstanceRunpodDriverCompatibilityRejectsOldDriver(t *testing.T) {
 		},
 		probeOutput: "550.127.05\n",
 	}
+	store := newBootstrapTestStore(t, "")
 
 	instanceID, err := LaunchInstance(
+		context.Background(),
 		client, []cloud.Client{client}, database, nil, group,
 		cloud.Offer{ProviderID: "L4", Provider: cloud.ProviderRunpod, GPUName: "NVIDIA L4", GPUMemGB: 24},
 		LaunchOpts{},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: store.client},
 		nil,
 		func(string) {},
 		nil,
@@ -731,8 +800,17 @@ func TestLaunchInstanceRunpodDriverCompatibilityRejectsOldDriver(t *testing.T) {
 	if ci.Status != db.LaunchStatusFailed {
 		t.Fatalf("status = %q, want failed", ci.Status)
 	}
-	if ci.TerminationReason != db.TerminationReasonInfraFailure {
-		t.Fatalf("termination reason = %q, want infra_failure", ci.TerminationReason)
+	if ci.TerminationReason != db.TerminationReasonWeftBug {
+		t.Fatalf("termination reason = %q, want weft_bug", ci.TerminationReason)
+	}
+	if ci.TerminationIntent == nil || ci.TerminationIntent.TerminationReason != db.TerminationReasonWeftBug {
+		t.Fatalf("destroy intent = %#v, want weft_bug", ci.TerminationIntent)
+	}
+	if ci.GPUProbe == nil || ci.GPUProbe.Status != "ok" || ci.GPUProbe.DriverVersion != "550.127.05" {
+		t.Fatalf("GPU probe = %#v, want observed RunPod driver", ci.GPUProbe)
+	}
+	if !strings.Contains(string(store.object(controlplane.InstanceGPUProbe(instanceID))), `"driver_version":"550.127.05"`) {
+		t.Fatal("rejected pod GPU probe not published to R2")
 	}
 	if ci.EffectiveProviderID() != "pod-old-driver" || ci.MachineID != "machine-old" {
 		t.Fatalf("provider/machine = %q/%q, want pod-old-driver/machine-old", ci.EffectiveProviderID(), ci.MachineID)
@@ -741,8 +819,8 @@ func TestLaunchInstanceRunpodDriverCompatibilityRejectsOldDriver(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetLaunchLiveState: %v", err)
 	}
-	if state == nil || state.InstancePhase != phaseDriverTooOld {
-		t.Fatalf("instance phase = %#v, want %q", state, phaseDriverTooOld)
+	if state == nil || state.InstancePhase != "placement-defect:driver-too-old" {
+		t.Fatalf("instance phase = %#v, want placement-defect:driver-too-old", state)
 	}
 	resetJob, err := db.GetJobByID(database, job.ID)
 	if err != nil {
@@ -776,8 +854,8 @@ func TestLaunchInstanceRunpodDriverCompatibilityHoldsBlockerForReplan(t *testing
 		Jobs:             []*db.Job{job},
 	}
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, '/tmp', ?, ?, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, '/tmp', ?, ?, ?, 0, 'queued')`,
 		job.ID, group.GPUClass, group.GPUMemGB, job.Command,
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
@@ -812,12 +890,13 @@ func TestLaunchInstanceRunpodDriverCompatibilityHoldsBlockerForReplan(t *testing
 	}
 
 	instanceID, err := LaunchInstance(
+		context.Background(),
 		client, []cloud.Client{client}, database, nil, group,
 		cloud.Offer{ProviderID: "L4", Provider: cloud.ProviderRunpod, GPUName: "NVIDIA L4", GPUMemGB: 24},
 		LaunchOpts{holdRunpodDriverBlockers: true},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(string) {},
 		nil,
@@ -844,6 +923,9 @@ func TestLaunchInstanceRunpodDriverCompatibilityHoldsBlockerForReplan(t *testing
 	}
 	if !ci.Cordoned || !strings.Contains(ci.CordonReason, "below required major 570") {
 		t.Fatalf("cordon = %v %q, want driver rejection reason", ci.Cordoned, ci.CordonReason)
+	}
+	if ci.GPUProbe == nil || ci.GPUProbe.Status != "ok" || ci.GPUProbe.DriverVersion != "550.127.05" {
+		t.Fatalf("held blocker GPU probe = %#v, want observed driver", ci.GPUProbe)
 	}
 	resetJob, err := db.GetJobByID(database, job.ID)
 	if err != nil {
@@ -876,12 +958,12 @@ func TestLaunchInstanceRegistersInstanceBeforeProviderCreateCompletes(t *testing
 		GPUMemGB: 24,
 		Jobs:     []*db.Job{job},
 	}
-	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai}
+	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1}
 	r2Cfg := cloud.R2Config{Bucket: "test", AccountID: "test"}
 	createOpts := cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"}
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, '/tmp', ?, ?, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, '/tmp', ?, ?, ?, 0, 'queued')`,
 		job.ID, group.GPUClass, group.GPUMemGB, job.Command,
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
@@ -891,10 +973,11 @@ func TestLaunchInstanceRegistersInstanceBeforeProviderCreateCompletes(t *testing
 	var callbackJobLaunch sql.NullInt64
 	var callbackJobHost string
 	instanceID, err := LaunchInstance(
+		context.Background(),
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{},
 		r2Cfg, createOpts,
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(string) {},
 		func(registeredID int64) {
@@ -962,17 +1045,18 @@ func TestLaunchInstanceRecordsOfferGPUMemory(t *testing.T) {
 	r2Cfg := cloud.R2Config{Bucket: "test", AccountID: "test"}
 	createOpts := cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"}
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, '/tmp', ?, ?, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, '/tmp', ?, ?, ?, 0, 'queued')`,
 		job.ID, group.GPUClass, group.GPUMemGB, job.Command,
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
 
 	instanceID, err := LaunchInstance(
+		context.Background(),
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{}, r2Cfg, createOpts,
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil, func(string) {}, nil,
 	)
 	if err == nil || !errors.Is(err, errStop) {
@@ -1026,19 +1110,20 @@ func TestLaunchInstanceRecomputesDiskFloor(t *testing.T) {
 		GPUMemGB:   24,
 	}
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, ?, ?, ?, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, ?, ?, ?, ?, 0, 'queued')`,
 		job.ID, job.WorkingDir, group.GPUClass, group.GPUMemGB, job.Command,
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
 
 	instanceID, err := LaunchInstance(
+		context.Background(),
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04", DiskGB: 50},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil, func(string) {}, nil,
 	)
 	if err == nil || !errors.Is(err, errStop) {
@@ -1088,8 +1173,8 @@ func TestLaunchCampaign_AutoFailsOnFirstRegistrationTimeout(t *testing.T) {
 	defer database.Close()
 
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, '/tmp', ?, ?, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, '/tmp', ?, ?, ?, 0, 'queued')`,
 		101, "RTX_4090", 24, "python train.py",
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
@@ -1112,6 +1197,7 @@ func TestLaunchCampaign_AutoFailsOnFirstRegistrationTimeout(t *testing.T) {
 		ProviderID:  "offer-1",
 		GPUName:     "RTX_4090",
 		NumGPUs:     1,
+		GPUMemGB:    24,
 		CostPerHour: 0.5,
 		DataCenter:  "us-east",
 	}
@@ -1177,8 +1263,8 @@ func TestLaunchCampaign_AutoFailsOnFirstRegistrationTimeout(t *testing.T) {
 
 func TestCreateInstanceWithReplacementRetriesUnavailableOffer(t *testing.T) {
 	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24}
-	initialOffer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, CostPerHour: 1.00}
-	replacement := cloud.Offer{ProviderID: "1001", Provider: cloud.ProviderVastai, CostPerHour: 1.20}
+	initialOffer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 1.00}
+	replacement := cloud.Offer{ProviderID: "1001", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 1.20}
 
 	var createCalls []string
 	var updatedOffer cloud.Offer
@@ -1194,8 +1280,7 @@ func TestCreateInstanceWithReplacementRetriesUnavailableOffer(t *testing.T) {
 		},
 	}
 
-	inst, finalOffer, _, err := createInstanceWithReplacement(
-		mockClient,
+	inst, finalOffer, _, err := createInstanceWithReplacement(mockClient,
 		nil,
 		group,
 		initialOffer,
@@ -1205,13 +1290,13 @@ func TestCreateInstanceWithReplacementRetriesUnavailableOffer(t *testing.T) {
 			updatedOffer = offer
 			return nil
 		},
+		nil,
 		func(excludeKeys map[string]struct{}) (*cloud.Offer, error) {
 			if _, ok := excludeKeys[initialOffer.Key()]; !ok {
 				t.Fatalf("exclude set should contain initial offer key %s", initialOffer.Key())
 			}
 			return &replacement, nil
-		},
-	)
+		}, nil)
 	if err != nil {
 		t.Fatalf("createInstanceWithReplacement: %v", err)
 	}
@@ -1240,8 +1325,8 @@ func TestCreateInstanceWithReplacementRejectsReplacementAboveJobRateCap(t *testi
 			CLIResourceOverrides: &db.CLIResourceOverrides{MaxHourlyRateCents: &capCents},
 		}},
 	}
-	initialOffer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, CostPerHour: 1.00}
-	replacement := cloud.Offer{ProviderID: "1001", Provider: cloud.ProviderVastai, CostPerHour: 1.20}
+	initialOffer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 1.00}
+	replacement := cloud.Offer{ProviderID: "1001", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 1.20}
 	createCalls := 0
 	metadataUpdates := 0
 	client := &cloud.MockClient{
@@ -1252,16 +1337,15 @@ func TestCreateInstanceWithReplacementRejectsReplacementAboveJobRateCap(t *testi
 		},
 	}
 
-	_, _, _, err := createInstanceWithReplacement(
-		client,
+	_, _, _, err := createInstanceWithReplacement(client,
 		nil,
 		group,
 		initialOffer,
 		cloud.CreateOpts{},
 		func(string) {},
 		func(cloud.Offer) error { metadataUpdates++; return nil },
-		func(map[string]struct{}) (*cloud.Offer, error) { return &replacement, nil },
-	)
+		nil,
+		func(map[string]struct{}) (*cloud.Offer, error) { return &replacement, nil }, nil)
 	if err == nil || !strings.Contains(err.Error(), "exceeds job max-hourly-rate") {
 		t.Fatalf("error = %v, want hourly-rate rejection", err)
 	}
@@ -1275,8 +1359,8 @@ func TestCreateInstanceWithReplacementRejectsReplacementAboveJobRateCap(t *testi
 
 func TestCreateInstanceWithReplacementRetriesUnavailableRunpodOffer(t *testing.T) {
 	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24}
-	initialOffer := cloud.Offer{ProviderID: "RTX4090", Provider: cloud.ProviderRunpod, CostPerHour: 0.80}
-	replacement := cloud.Offer{ProviderID: "RTX4090-B", Provider: cloud.ProviderRunpod, CostPerHour: 0.90}
+	initialOffer := cloud.Offer{ProviderID: "RTX4090", Provider: cloud.ProviderRunpod, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 0.80}
+	replacement := cloud.Offer{ProviderID: "RTX4090-B", Provider: cloud.ProviderRunpod, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 0.90}
 
 	var createCalls []string
 	mockClient := &cloud.MockClient{
@@ -1290,16 +1374,15 @@ func TestCreateInstanceWithReplacementRetriesUnavailableRunpodOffer(t *testing.T
 		},
 	}
 
-	inst, finalOffer, _, err := createInstanceWithReplacement(
-		mockClient,
+	inst, finalOffer, _, err := createInstanceWithReplacement(mockClient,
 		nil,
 		group,
 		initialOffer,
 		cloud.CreateOpts{},
 		func(string) {},
 		nil,
-		func(map[string]struct{}) (*cloud.Offer, error) { return &replacement, nil },
-	)
+		nil,
+		func(map[string]struct{}) (*cloud.Offer, error) { return &replacement, nil }, nil)
 	if err != nil {
 		t.Fatalf("createInstanceWithReplacement: %v", err)
 	}
@@ -1316,7 +1399,7 @@ func TestCreateInstanceWithReplacementRetriesUnavailableRunpodOffer(t *testing.T
 
 func TestCreateInstanceWithReplacementNoReplacementOffer(t *testing.T) {
 	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24}
-	initialOffer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, CostPerHour: 1.00}
+	initialOffer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 1.00}
 
 	var replacementCalled bool
 	mockClient := &cloud.MockClient{
@@ -1326,8 +1409,7 @@ func TestCreateInstanceWithReplacementNoReplacementOffer(t *testing.T) {
 		},
 	}
 
-	_, _, _, err := createInstanceWithReplacement(
-		mockClient,
+	_, _, _, err := createInstanceWithReplacement(mockClient,
 		nil,
 		group,
 		initialOffer,
@@ -1337,11 +1419,11 @@ func TestCreateInstanceWithReplacementNoReplacementOffer(t *testing.T) {
 			t.Fatal("metadata update should not be called")
 			return nil
 		},
+		nil,
 		func(map[string]struct{}) (*cloud.Offer, error) {
 			replacementCalled = true
 			return nil, nil
-		},
-	)
+		}, nil)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -1355,7 +1437,7 @@ func TestCreateInstanceWithReplacementNoReplacementOffer(t *testing.T) {
 
 func TestCreateInstanceWithReplacementDoesNotRetryGenericError(t *testing.T) {
 	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24}
-	initialOffer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, CostPerHour: 1.00}
+	initialOffer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 1.00}
 
 	errInsufficientBalance := errors.New("API error: insufficient balance")
 	replacementCalled := false
@@ -1366,19 +1448,18 @@ func TestCreateInstanceWithReplacementDoesNotRetryGenericError(t *testing.T) {
 		},
 	}
 
-	_, _, _, err := createInstanceWithReplacement(
-		mockClient,
+	_, _, _, err := createInstanceWithReplacement(mockClient,
 		nil,
 		group,
 		initialOffer,
 		cloud.CreateOpts{},
 		func(string) {},
 		nil,
+		nil,
 		func(map[string]struct{}) (*cloud.Offer, error) {
 			replacementCalled = true
 			return nil, nil
-		},
-	)
+		}, nil)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -1393,9 +1474,9 @@ func TestCreateInstanceWithReplacementDoesNotRetryGenericError(t *testing.T) {
 func TestCreateInstanceWithReplacementRetriesProviderRejected(t *testing.T) {
 	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24}
 	offers := []cloud.Offer{
-		{ProviderID: "offer-1", Provider: cloud.ProviderVastai, CostPerHour: 1.00},
-		{ProviderID: "offer-2", Provider: cloud.ProviderVastai, CostPerHour: 1.10},
-		{ProviderID: "offer-3", Provider: cloud.ProviderVastai, CostPerHour: 1.15},
+		{ProviderID: "offer-1", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 1.00},
+		{ProviderID: "offer-2", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 1.10},
+		{ProviderID: "offer-3", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 1.15},
 	}
 
 	var createCalls []string
@@ -1411,13 +1492,13 @@ func TestCreateInstanceWithReplacementRetriesProviderRejected(t *testing.T) {
 	}
 
 	replacementIdx := 0
-	inst, finalOffer, _, err := createInstanceWithReplacement(
-		mockClient,
+	inst, finalOffer, _, err := createInstanceWithReplacement(mockClient,
 		nil,
 		group,
 		offers[0],
 		cloud.CreateOpts{},
 		func(string) {},
+		nil,
 		nil,
 		func(excludeKeys map[string]struct{}) (*cloud.Offer, error) {
 			replacementIdx++
@@ -1425,8 +1506,7 @@ func TestCreateInstanceWithReplacementRetriesProviderRejected(t *testing.T) {
 				return nil, nil
 			}
 			return &offers[replacementIdx], nil
-		},
-	)
+		}, nil)
 	if err != nil {
 		t.Fatalf("expected success after retries, got: %v", err)
 	}
@@ -1443,7 +1523,7 @@ func TestCreateInstanceWithReplacementRetriesProviderRejected(t *testing.T) {
 
 func TestCreateInstanceWithReplacementExhaustsAttempts(t *testing.T) {
 	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24}
-	initialOffer := cloud.Offer{ProviderID: "offer-1", Provider: cloud.ProviderVastai, CostPerHour: 1.00}
+	initialOffer := cloud.Offer{ProviderID: "offer-1", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 1.00}
 
 	offerIdx := 1
 	var createCalls int
@@ -1455,13 +1535,13 @@ func TestCreateInstanceWithReplacementExhaustsAttempts(t *testing.T) {
 		},
 	}
 
-	_, _, _, err := createInstanceWithReplacement(
-		mockClient,
+	_, _, _, err := createInstanceWithReplacement(mockClient,
 		nil,
 		group,
 		initialOffer,
 		cloud.CreateOpts{},
 		func(string) {},
+		nil,
 		nil,
 		func(map[string]struct{}) (*cloud.Offer, error) {
 			offerIdx++
@@ -1469,9 +1549,11 @@ func TestCreateInstanceWithReplacementExhaustsAttempts(t *testing.T) {
 				ProviderID:  fmt.Sprintf("offer-%d", offerIdx),
 				Provider:    cloud.ProviderVastai,
 				CostPerHour: 1.00,
+				GPUName:     "RTX 4090",
+				GPUMemGB:    24,
+				NumGPUs:     1,
 			}, nil
-		},
-	)
+		}, nil)
 	if err == nil {
 		t.Fatal("expected error after exhausting attempts")
 	}
@@ -1488,8 +1570,8 @@ func TestCreateInstanceWithReplacementExhaustsAttempts(t *testing.T) {
 // caller's downstream ShowInstance / DestroyInstance route correctly.
 func TestCreateInstanceWithReplacementSwapsClientOnCrossProviderOffer(t *testing.T) {
 	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24}
-	initialOffer := cloud.Offer{ProviderID: "RTX4090", Provider: cloud.ProviderRunpod, CostPerHour: 0.40}
-	crossProvider := cloud.Offer{ProviderID: "8765", Provider: cloud.ProviderVastai, CostPerHour: 0.45}
+	initialOffer := cloud.Offer{ProviderID: "RTX4090", Provider: cloud.ProviderRunpod, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 0.40}
+	crossProvider := cloud.Offer{ProviderID: "8765", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 0.45}
 
 	var runpodCalls, vastaiCalls []string
 	runpodClient := &cloud.MockClient{
@@ -1516,16 +1598,15 @@ func TestCreateInstanceWithReplacementSwapsClientOnCrossProviderOffer(t *testing
 		return nil
 	}
 
-	inst, finalOffer, finalClient, err := createInstanceWithReplacement(
-		runpodClient,
+	inst, finalOffer, finalClient, err := createInstanceWithReplacement(runpodClient,
 		lookup,
 		group,
 		initialOffer,
 		cloud.CreateOpts{},
 		func(string) {},
 		nil,
-		func(map[string]struct{}) (*cloud.Offer, error) { return &crossProvider, nil },
-	)
+		nil,
+		func(map[string]struct{}) (*cloud.Offer, error) { return &crossProvider, nil }, nil)
 	if err != nil {
 		t.Fatalf("createInstanceWithReplacement: %v", err)
 	}
@@ -1554,8 +1635,8 @@ func TestCreateInstanceWithReplacementSwapsClientOnCrossProviderOffer(t *testing
 // ID, which would burn an attempt and surface a confusing provider error.
 func TestCreateInstanceWithReplacementRejectsCrossProviderWhenLookupMissing(t *testing.T) {
 	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24}
-	initialOffer := cloud.Offer{ProviderID: "RTX4090", Provider: cloud.ProviderRunpod, CostPerHour: 0.40}
-	crossProvider := cloud.Offer{ProviderID: "8765", Provider: cloud.ProviderVastai, CostPerHour: 0.45}
+	initialOffer := cloud.Offer{ProviderID: "RTX4090", Provider: cloud.ProviderRunpod, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 0.40}
+	crossProvider := cloud.Offer{ProviderID: "8765", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 0.45}
 
 	mockClient := &cloud.MockClient{
 		ProviderVal: cloud.ProviderRunpod,
@@ -1564,16 +1645,15 @@ func TestCreateInstanceWithReplacementRejectsCrossProviderWhenLookupMissing(t *t
 		},
 	}
 
-	_, _, _, err := createInstanceWithReplacement(
-		mockClient,
+	_, _, _, err := createInstanceWithReplacement(mockClient,
 		nil, // no lookup supplied — replacement must NOT be applied
 		group,
 		initialOffer,
 		cloud.CreateOpts{},
 		func(string) {},
 		nil,
-		func(map[string]struct{}) (*cloud.Offer, error) { return &crossProvider, nil },
-	)
+		nil,
+		func(map[string]struct{}) (*cloud.Offer, error) { return &crossProvider, nil }, nil)
 	if err == nil {
 		t.Fatal("expected error when replacement is from another provider but lookup is nil")
 	}
@@ -1615,7 +1695,7 @@ func TestRunGroupLaunchWithReplan_SecondChainSucceedsAfterFirstExhausted(t *test
 	}
 
 	freshCalls := 0
-	fetchFresh := func() (*cloud.Offer, error) {
+	fetchFresh := func(_ map[string]struct{}) (*cloud.Offer, error) {
 		freshCalls++
 		return &freshOffer, nil
 	}
@@ -1684,7 +1764,7 @@ func TestRunGroupLaunchWithReplan_BothChainsExhaustBubblesUpFinalError(t *testin
 		launchCalls = append(launchCalls, o)
 		return 0, chainErrs[len(launchCalls)-1]
 	}
-	fetchFresh := func() (*cloud.Offer, error) { return &freshOffer, nil }
+	fetchFresh := func(_ map[string]struct{}) (*cloud.Offer, error) { return &freshOffer, nil }
 	lookup := func(cloud.Provider) cloud.Client { return client }
 
 	_, _, _, err := runGroupLaunchWithReplan(
@@ -1716,7 +1796,7 @@ func TestRunGroupLaunchWithReplan_NonRetryableErrorSkipsReplan(t *testing.T) {
 		return 0, fmt.Errorf("create instance: %w", cloud.ErrAccountCreditExhausted)
 	}
 	freshCalls := 0
-	fetchFresh := func() (*cloud.Offer, error) {
+	fetchFresh := func(_ map[string]struct{}) (*cloud.Offer, error) {
 		freshCalls++
 		return &initialOffer, nil
 	}
@@ -1753,7 +1833,7 @@ func TestRunGroupLaunchWithReplan_NoFreshOfferAvailableSurfacesChainError(t *tes
 		launchCalls++
 		return 0, fmt.Errorf("first chain: %w", cloud.ErrOfferUnavailable)
 	}
-	fetchFresh := func() (*cloud.Offer, error) { return nil, nil }
+	fetchFresh := func(_ map[string]struct{}) (*cloud.Offer, error) { return nil, nil }
 	lookup := func(cloud.Provider) cloud.Client { return client }
 
 	_, _, _, err := runGroupLaunchWithReplan(
@@ -1775,6 +1855,67 @@ func TestRunGroupLaunchWithReplan_NoFreshOfferAvailableSurfacesChainError(t *tes
 // runGroupLaunchWithReplan must turn into a LaunchEventGroupReplan event
 // with the chain numbers parsed, so the TUI ("chain N/M" badge) and
 // move.go formatter can render it without scraping raw strings.
+func TestRunGroupLaunchWithReplan_ExcludesConfirmedSoldOutOnly(t *testing.T) {
+	client := &cloud.MockClient{ProviderVal: cloud.ProviderRunpod}
+	x := cloud.Offer{ProviderID: "X", Provider: cloud.ProviderRunpod}
+	y := cloud.Offer{ProviderID: "Y", Provider: cloud.ProviderRunpod}
+	t.Run("confirmed sold out selects next candidate", func(t *testing.T) {
+		var launched []string
+		launch := func(_ cloud.Client, offer cloud.Offer) (int64, error) {
+			launched = append(launched, offer.ProviderID)
+			if offer.ProviderID == "X" {
+				return 0, &cloud.CreateError{Disposition: cloud.CreateAllocationNone, Err: cloud.ErrOfferUnavailable}
+			}
+			return 17, nil
+		}
+		fresh := func(excluded map[string]struct{}) (*cloud.Offer, error) {
+			if _, ok := excluded[x.Key()]; !ok {
+				t.Fatalf("fresh search did not exclude sold-out X: %v", excluded)
+			}
+			// Catalog order has X first; emulate filtering before ranking.
+			candidates := []cloud.Offer{x, y}
+			for _, candidate := range candidates {
+				if _, skip := excluded[candidate.Key()]; !skip {
+					return &candidate, nil
+				}
+			}
+			return nil, ErrNoReplacementOffer
+		}
+		_, final, _, err := runGroupLaunchWithReplan(x, client, 1, launch, fresh, func(cloud.Provider) cloud.Client { return client }, nil)
+		if err != nil || final.ProviderID != "Y" || len(launched) != 2 {
+			t.Fatalf("final=%s launched=%v err=%v", final.ProviderID, launched, err)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "timeout", err: cloud.ErrProviderCommandTimeout},
+		{name: "unknown outcome", err: &cloud.CreateError{Disposition: cloud.CreateAllocationUnknown, Err: cloud.ErrProviderRejected}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			launches := 0
+			launch := func(_ cloud.Client, _ cloud.Offer) (int64, error) {
+				launches++
+				if launches == 1 {
+					return 0, tc.err
+				}
+				return 18, nil
+			}
+			fresh := func(excluded map[string]struct{}) (*cloud.Offer, error) {
+				if _, ok := excluded[x.Key()]; ok {
+					t.Fatalf("uncertain failure excluded X")
+				}
+				return &x, nil
+			}
+			_, _, _, err := runGroupLaunchWithReplan(x, client, 1, launch, fresh, func(cloud.Provider) cloud.Client { return client }, nil)
+			if err != nil || launches != 2 {
+				t.Fatalf("launches=%d err=%v", launches, err)
+			}
+		})
+	}
+}
+
 func TestClassifyLaunchGroupPhaseEvent_ReplanProgressBecomesGroupReplan(t *testing.T) {
 	group := InstanceGroup{GPUClass: "RTX_4090"}
 	event := classifyLaunchGroupPhaseEvent(group, "replanning with fresh offer (chain 2/3)")
@@ -1803,8 +1944,8 @@ func TestLaunchInstanceMoveTargetClaimKeepsSourceAuthoritative(t *testing.T) {
 
 	job := &db.Job{ID: 201, Status: db.StatusQueued, Command: "python train.py"}
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, '/tmp', 'RTX_4090', 24, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, '/tmp', 'RTX_4090', 24, ?, 0, 'queued')`,
 		job.ID, job.Command,
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
@@ -1825,10 +1966,9 @@ func TestLaunchInstanceMoveTargetClaimKeepsSourceAuthoritative(t *testing.T) {
 		},
 	}
 	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24, Jobs: []*db.Job{job}}
-	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai}
+	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1}
 
-	// Stub the cancel-attempts sender so the test doesn't try to PutObject
-	// against an empty stub r2.Client. The new protocol must not send this
+	// Record cancel-attempt requests. The move protocol must not send this
 	// marker before the target has accepted the job.
 	prevSendCancel := sendGraceCancelAttempts
 	t.Cleanup(func() { sendGraceCancelAttempts = prevSendCancel })
@@ -1850,11 +1990,12 @@ func TestLaunchInstanceMoveTargetClaimKeepsSourceAuthoritative(t *testing.T) {
 	}
 
 	dst, err := LaunchInstance(
+		context.Background(),
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{MoveTargetClaim: true},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(string) {},
 		nil,
@@ -2073,7 +2214,7 @@ func TestLaunchInstanceProviderIDRecordFailureResetsJobs(t *testing.T) {
 			}, nil
 		},
 		ShowInstanceFunc: func(string) (*cloud.Instance, error) {
-			return nil, errors.New("readback unavailable in test")
+			return nil, cloud.ErrInstanceNotFound
 		},
 		DestroyInstanceFunc: func(instanceID string) error {
 			destroyedProviderID = instanceID
@@ -2091,12 +2232,12 @@ func TestLaunchInstanceProviderIDRecordFailureResetsJobs(t *testing.T) {
 		GPUMemGB: 24,
 		Jobs:     []*db.Job{job},
 	}
-	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai}
+	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 0.50}
 	r2Cfg := cloud.R2Config{Bucket: "test", AccountID: "test"}
 	createOpts := cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"}
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, '/tmp', ?, ?, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, '/tmp', ?, ?, ?, 0, 'queued')`,
 		job.ID, group.GPUClass, group.GPUMemGB, job.Command,
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
@@ -2112,10 +2253,11 @@ func TestLaunchInstanceProviderIDRecordFailureResetsJobs(t *testing.T) {
 	}
 
 	instanceID, err := LaunchInstance(
+		context.Background(),
 		mockClient, nil, database, nil, group, offer,
 		LaunchOpts{},
 		r2Cfg, createOpts,
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(phase string) {},
 		nil,
@@ -2158,54 +2300,329 @@ func TestLaunchInstanceProviderIDRecordFailureResetsJobs(t *testing.T) {
 	if attempts[0].Outcome != db.AttemptOutcomeOrphaned {
 		t.Fatalf("attempt outcome = %q, want %q", attempts[0].Outcome, db.AttemptOutcomeOrphaned)
 	}
+	if ci.LaunchedAt != nil || ci.TerminationIntent == nil || ci.TerminationIntent.EffectiveState() != instanceintent.StateSucceeded || ci.EffectiveProviderID() != destroyedProviderID {
+		t.Fatalf("provider-column recovery did not retain pre-acceptance teardown evidence: %+v", ci)
+	}
+	creates, err := db.ListRentalCreateAttempts(database, db.RentalCreateAttemptFilter{LaunchID: instanceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(creates) != 1 {
+		t.Fatalf("destroyed allocation receipt lost or duplicated: %+v", creates)
+	}
+	primary := creates[0]
+	if primary.BudgetID != 0 || primary.ProviderInstanceID != destroyedProviderID || primary.State != db.RentalAttemptGone || primary.DestroySucceededAt.IsZero() || primary.AbsentObservedAt.IsZero() || primary.ProvisionalMicros == nil {
+		t.Fatalf("destroyed unbudgeted primary allocation lacks its exact canonical settlement: %+v", primary)
+	}
 }
 
-// Campaign launches carry per-launch weft/i<id> labels, not campaign-scoped
-// ones: the orphan sweep resolves the label to the exact owning launch, so
-// mid-create instances are recognized and create-retry duplicates reaped
-// precisely (see shouldDestroyUnrecordedWeftInstance).
-func TestLaunchInstance_LabelsInstancePerLaunchEvenInCampaign(t *testing.T) {
+// TestSupervisorSettingsForLaunch_LearnedOnly verifies the manifest carries
+// the learned setup-survival terminate threshold, never the unlearned
+// default, and derives the lifetime bound from the launch time budget.
+func TestSupervisorSettingsForLaunch_LearnedOnly(t *testing.T) {
+	job := &db.Job{ID: 42, Command: setupSurvivalTestCommand, WorkingDir: setupSurvivalTestWorkdir}
+	group := InstanceGroup{Jobs: []*db.Job{job}}
+
+	t.Run("no history sends no setup threshold", func(t *testing.T) {
+		database := setupTestDB(t)
+		defer database.Close()
+		s := supervisorSettingsForLaunch(database, group, LaunchOpts{MaxTimeSeconds: 3600, GracePeriodSeconds: 300})
+		if s.SetupStallSeconds != 0 {
+			t.Errorf("SetupStallSeconds = %d, want 0 (unlearned default must not be sent)", s.SetupStallSeconds)
+		}
+		if want := 3600 + 300 + cloud.SupervisorDrainAllowanceSeconds; s.MaxLifetimeSeconds != want {
+			t.Errorf("MaxLifetimeSeconds = %d, want %d (budget + grace + drain allowance)", s.MaxLifetimeSeconds, want)
+		}
+	})
+
+	t.Run("learned threshold is sent", func(t *testing.T) {
+		database := setupTestDB(t)
+		defer database.Close()
+		insertSetupSurvivalFixture(t, database)
+		s := supervisorSettingsForLaunch(database, group, LaunchOpts{})
+		if s.SetupStallSeconds != 600 {
+			t.Errorf("SetupStallSeconds = %d, want 600 (learned 10m terminate)", s.SetupStallSeconds)
+		}
+		if s.MaxLifetimeSeconds != 0 {
+			t.Errorf("MaxLifetimeSeconds = %d, want 0 without a time budget", s.MaxLifetimeSeconds)
+		}
+	})
+}
+
+// wb-breaker 2026-10-02: four RunPod sell-outs for one job in 90s tripped the
+// infra-failure breaker. A create where every offer was gone made no rental:
+// it is offer_unavailable with a cancelled attempt, which the breaker's
+// orphan and infra tallies do not count.
+func TestLaunchInstanceOfferSoldOutIsNotInfrastructure(t *testing.T) {
 	database := setupTestDB(t)
 	defer database.Close()
 
-	var gotLabel string
+	soldOut := fmt.Errorf("%w: pod create --gpu-id: failed to create pod: graphql error: There are no longer any instances available", cloud.ErrOfferUnavailable)
 	mockClient := &cloud.MockClient{
-		ProviderVal: cloud.ProviderVastai,
-		CreateInstanceFunc: func(offerID string, opts cloud.CreateOpts) (*cloud.Instance, error) {
-			gotLabel = opts.Label
-			return nil, errors.New("stop after label assignment")
+		ProviderVal: cloud.ProviderRunpod,
+		CreateInstanceFunc: func(string, cloud.CreateOpts) (*cloud.Instance, error) {
+			return nil, &cloud.CreateError{Disposition: cloud.CreateAllocationNone, Err: soldOut}
 		},
 	}
-
-	campaignID, err := db.CreateCampaign(database, &db.Campaign{Status: db.CampaignStatusRunning})
-	if err != nil {
-		t.Fatalf("create campaign: %v", err)
-	}
-	job := &db.Job{ID: 101, Status: db.StatusQueued, Command: "python train.py"}
-	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24, Jobs: []*db.Job{job}}
+	job := &db.Job{ID: 103, Status: db.StatusQueued, Command: "python train.py"}
+	group := InstanceGroup{GPUClass: "A100-PCIE", GPUMemGB: 80, Jobs: []*db.Job{job}}
 	if _, err := database.Exec(
-		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned)
-		 VALUES (?, '/tmp', ?, ?, ?, 0)`,
+		`INSERT INTO jobs (id, working_dir, gpu_class, gpu_mem_gb, command, tombstoned, requested_status)
+		 VALUES (?, '/tmp', ?, ?, ?, 0, 'queued')`,
 		job.ID, group.GPUClass, group.GPUMemGB, job.Command,
 	); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
-	offer := cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai}
 
-	launchID, err := LaunchInstance(
-		mockClient, nil, database, &campaignID, group, offer,
+	instanceID, err := LaunchInstance(
+		context.Background(),
+		mockClient, nil, database, nil, group,
+		cloud.Offer{ProviderID: "999", Provider: cloud.ProviderRunpod, GPUName: "A100 PCIE", GPUMemGB: 80, NumGPUs: 1},
 		LaunchOpts{},
 		cloud.R2Config{Bucket: "test", AccountID: "test"},
 		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
-		R2Assets{Client: &r2.Client{}},
+		R2Assets{Client: newBootstrapTestStore(t, "").client},
 		nil,
 		func(string) {},
 		nil,
 	)
 	if err == nil {
-		t.Fatal("expected create failure from mock")
+		t.Fatal("expected error, got nil")
 	}
-	if want := launchProviderLabel(launchID); gotLabel != want {
-		t.Fatalf("create label = %q, want %q", gotLabel, want)
+	ci, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatalf("get launch: %v", err)
+	}
+	if ci.Status != db.LaunchStatusFailed || ci.TerminationReason != db.TerminationReasonOfferUnavailable {
+		t.Fatalf("launch = %s/%s, want failed/%s", ci.Status, ci.TerminationReason, db.TerminationReasonOfferUnavailable)
+	}
+	if db.IsInfrastructureTermination(ci.TerminationReason) {
+		t.Fatal("offer sell-out counted as an infrastructure termination")
+	}
+	if !db.IsRetryableTermination(ci) {
+		t.Fatal("offer sell-out is not retryable")
+	}
+	attempts, err := db.GetLaunchAttempts(database, job.ID)
+	if err != nil {
+		t.Fatalf("get attempts: %v", err)
+	}
+	if len(attempts) != 1 || attempts[0].Outcome != db.AttemptOutcomeCancelled {
+		t.Fatalf("attempts = %+v, want one cancelled attempt", attempts)
+	}
+}
+
+// Rejections after a rental existed also wrap ErrOfferUnavailable to steer the
+// replacement loop; they remain infrastructure failures.
+func TestOfferSoldOutBeforeCreateExcludesPostCreateRejections(t *testing.T) {
+	if !offerSoldOutBeforeCreate(fmt.Errorf("%w: gone", cloud.ErrOfferUnavailable)) {
+		t.Fatal("plain sell-out not recognized")
+	}
+	for _, err := range []error{
+		fmt.Errorf("replacement exhausted: %w", &distinctMachinePostCreateConflictError{ProviderID: "p1", MachineKey: "m1"}),
+		fmt.Errorf("replacement exhausted: %w", &postCreateDriverCompatibilityError{ProviderID: "p2", RequiredMajor: 570, ActualMajor: 535}),
+		cloud.ErrProviderCommandTimeout,
+		errors.New("insufficient balance"),
+	} {
+		if offerSoldOutBeforeCreate(err) {
+			t.Fatalf("%v classified as a pre-create sell-out", err)
+		}
+	}
+}
+
+// A job referencing a secret the store does not have fails the same way on
+// every rental: the launch ends invalid_request and the job fails instead of
+// being requeued, which would retry forever.
+func TestLaunchInstanceMissingSecretFailsJobWithoutRequeue(t *testing.T) {
+	t.Setenv("WEFT_SECRET_BACKEND", "file")
+	t.Setenv("WEFT_SECRET_STORE", filepath.Join(t.TempDir(), "secrets.json"))
+	database := setupTestDB(t)
+	defer database.Close()
+
+	created := false
+	mockClient := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		CreateInstanceFunc: func(string, cloud.CreateOpts) (*cloud.Instance, error) {
+			created = true
+			return nil, errors.New("must not create")
+		},
+	}
+	workDir := t.TempDir()
+	jobID, err := db.RecordQueuedWithGPU(database, "", workDir, "python train.py", "secret job", "")
+	if err != nil {
+		t.Fatalf("record job: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET env_vars = ? WHERE id = ?`, `["HF_TOKEN=secret:missing-token"]`, jobID); err != nil {
+		t.Fatalf("set env: %v", err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job == nil {
+		t.Fatalf("get job: %v", err)
+	}
+	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24, Jobs: []*db.Job{job}}
+
+	instanceID, err := LaunchInstance(
+		context.Background(),
+		mockClient, nil, database, nil, group,
+		cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1},
+		LaunchOpts{},
+		cloud.R2Config{Bucket: "test", AccountID: "test"},
+		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
+		R2Assets{Client: &r2.Client{}},
+		nil, func(string) {}, nil,
+	)
+	if err == nil || !errors.Is(err, secrets.ErrNotFound) {
+		t.Fatalf("err = %v, want a missing-secret error", err)
+	}
+	if created {
+		t.Fatal("provider create ran for a job that can never start")
+	}
+	ci, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatalf("get launch: %v", err)
+	}
+	if ci.Status != db.LaunchStatusFailed || ci.TerminationReason != db.TerminationReasonInvalidRequest {
+		t.Fatalf("launch = %s/%s, want failed/%s", ci.Status, ci.TerminationReason, db.TerminationReasonInvalidRequest)
+	}
+	after, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job after: %v", err)
+	}
+	if after.Status != db.StatusFailed {
+		t.Fatalf("job status = %s, want failed (not requeued)", after.Status)
+	}
+}
+
+func TestLaunchInstanceCanceledJobDoesNotClaimOrProvision(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+
+	created := false
+	mockClient := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		CreateInstanceFunc: func(offerID string, opts cloud.CreateOpts) (*cloud.Instance, error) {
+			created = true
+			return &cloud.Instance{ProviderID: "p1", Status: cloud.ProviderStatusRunning}, nil
+		},
+	}
+
+	jobID, err := db.RecordQueued(database, "", t.TempDir(), "echo hello", "test")
+	if err != nil {
+		t.Fatalf("record queued: %v", err)
+	}
+	// Cancel the job before launch claims it
+	if err := db.SetRequestedStatus(database, jobID, db.StatusCanceled); err != nil {
+		t.Fatalf("set requested status: %v", err)
+	}
+
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+
+	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24, Jobs: []*db.Job{job}}
+
+	_, err = LaunchInstance(
+		context.Background(),
+		mockClient, nil, database, nil, group,
+		cloud.Offer{ProviderID: "999", Provider: cloud.ProviderVastai, GPUName: "RTX 4090", GPUMemGB: 24, NumGPUs: 1},
+		LaunchOpts{},
+		cloud.R2Config{Bucket: "test", AccountID: "test"},
+		cloud.CreateOpts{Image: "nvidia/cuda:12.2-devel-ubuntu22.04"},
+		R2Assets{Client: &r2.Client{}},
+		nil, func(string) {}, nil,
+	)
+	if err == nil {
+		t.Fatal("expected LaunchInstance to fail when all jobs are canceled, got nil")
+	}
+	if created {
+		t.Fatal("provider create ran for an empty launch")
+	}
+
+	afterJob, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job after: %v", err)
+	}
+	if afterJob.EffectiveStatus() != db.StatusCanceled {
+		t.Fatalf("job status = %s, want %s", afterJob.EffectiveStatus(), db.StatusCanceled)
+	}
+	if afterJob.LaunchID != nil {
+		t.Fatalf("canceled job acquired a rental target: launch=%v", afterJob.LaunchID)
+	}
+}
+
+func TestLaunchInstanceUsesBatchDeadlineBeforeProviderCreate(t *testing.T) {
+	testHedgeBatchCreateFailure(t, false)
+}
+
+func TestFailedHedgeCreateDoesNotRetireReservedSibling(t *testing.T) {
+	testHedgeBatchCreateFailure(t, true)
+}
+
+func testHedgeBatchCreateFailure(t *testing.T, ordered bool) {
+	t.Helper()
+	// Concurrent launches exercise the production WAL and lock-wait policy.
+	// The lightweight fixture uses journal_mode=OFF with no busy timeout.
+	database := db.SetupTestDBWithOpen(t)
+	defer database.Close()
+	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp", "echo hedge-safe", "hedge deadline", "nvidia")
+	if err != nil {
+		t.Fatalf("queue job: %v", err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job == nil {
+		t.Fatalf("load job: %v", err)
+	}
+	group := InstanceGroup{GPUClass: "RTX_4090", GPUMemGB: 24, Jobs: []*db.Job{job}}
+	offer := func(id, machine string) cloud.Offer {
+		return cloud.Offer{
+			ProviderID: id, Provider: cloud.ProviderVastai, MachineID: machine,
+			GPUName: "RTX_4090", GPUMemGB: 24, NumGPUs: 1, CostPerHour: 0.2,
+		}
+	}
+	createCalls := atomic.Int32{}
+	createErr := errors.New("injected provider create failure")
+	client := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		CreateInstanceFunc: func(string, cloud.CreateOpts) (*cloud.Instance, error) {
+			createCalls.Add(1)
+			return nil, createErr
+		},
+	}
+	store := newBootstrapTestStore(t, "")
+	batch := newHedgeLaunchBatch(database, store.client, []*db.Job{job}, 2, time.Now().Add(10*time.Minute))
+	r2Cfg := cloud.R2Config{AccountID: "test-account", AccessKeyID: "test-key", SecretAccessKey: "test-secret", Bucket: "test"}
+	createOpts := cloud.CreateOpts{Image: "nvidia/cuda:12.4.1-runtime-ubuntu22.04", DiskGB: 50, SSHEnabled: true}
+	var firstSlotFinished chan struct{}
+	if ordered {
+		firstSlotFinished = make(chan struct{})
+	}
+	results := launchHedgeCandidates([]cloud.Offer{offer("offer-a", "machine-a"), offer("offer-b", "machine-b")}, func(slot int, candidate cloud.Offer) (int64, error) {
+		if ordered && slot == 0 {
+			defer close(firstSlotFinished)
+		}
+		progress := func(stage string) {
+			if ordered && slot == 1 && stage == "uploading bootstrap" {
+				<-firstSlotFinished
+			}
+		}
+		opts := LaunchOpts{hedgeBatch: batch, hedgeSlot: slot}
+		id, launchErr := LaunchInstance(
+			context.Background(),
+			client, []cloud.Client{client}, database, nil, cloneHedgeGroup(group), candidate, opts,
+			r2Cfg, createOpts, R2Assets{Client: store.client, AgentR2Key: "agents/test-version/linux-amd64"},
+			nil, progress, nil,
+		)
+		if launchErr != nil {
+			batch.abortUnregistered(slot, launchErr)
+		}
+		return id, launchErr
+	})
+	if got := createCalls.Load(); got != 2 {
+		t.Errorf("provider create calls = %d, want both attempts to reach provider create (deadline must come from hedge batch)", got)
+	}
+	for _, result := range results {
+		if !errors.Is(result.Err, createErr) {
+			t.Errorf("slot %d error = %v, want injected provider create failure", result.Slot, result.Err)
+		}
 	}
 }

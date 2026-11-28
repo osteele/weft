@@ -52,7 +52,7 @@ func Handler(ctx context.Context, database *sql.DB, req daemonapi.MutationReques
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("decode %s payload: %w", req.Op, err)
 		}
-		if err := setJobTagDirect(database, payload.JobID, payload.Tag, payload.Present); err != nil {
+		if err := db.SetJobTagContext(ctx, database, payload.JobID, payload.Tag, payload.Present); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -101,7 +101,7 @@ func findSubmittedJobByToken(database *sql.DB, token string, submitted []db.JobP
 	if err != nil || !ok {
 		return 0, false
 	}
-	existing, err := db.ListJobPayloads(database, jobID)
+	existing, err := db.ListJobPayloads(context.Background(), database, jobID)
 	if err != nil || len(existing) != len(submitted) {
 		return 0, false
 	}
@@ -126,16 +126,11 @@ func SetJobTag(ctx context.Context, database *sql.DB, jobID int64, tag string, p
 	payload := SetJobTagRequest{JobID: jobID, Tag: tag, Present: present}
 	used, err := tryDaemonMutation(ctx, OpSetJobTag, payload, nil)
 	if used {
+		// A daemon error may follow an accepted write; report it instead of
+		// repeating the mutation directly.
 		return err
 	}
-	return setJobTagDirect(database, jobID, tag, present)
-}
-
-func setJobTagDirect(database *sql.DB, jobID int64, tag string, present bool) error {
-	if present {
-		return db.AddJobTag(database, jobID, tag)
-	}
-	return db.RemoveJobTag(database, jobID, tag)
+	return db.SetJobTagContext(ctx, database, jobID, tag, present)
 }
 
 func tryDaemonMutation(ctx context.Context, op string, payload any, result any) (bool, error) {

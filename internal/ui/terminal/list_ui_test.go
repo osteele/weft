@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -241,7 +242,7 @@ func TestListTUIProjectFilterPromptAppliesFilter(t *testing.T) {
 		return []*db.Job{{ID: 42, Host: "studio", Status: db.StatusCompleted, Project: projectFilter, Description: "job"}}, nil
 	}
 
-	m := listTUIModel{database: db.SetupTestDB(t), width: 100, height: 12}
+	m := listTUIModel{ctx: t.Context(), database: db.SetupTestDB(t), width: 100, height: 12}
 	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
 	m = next.(listTUIModel)
 	if cmd == nil {
@@ -571,6 +572,7 @@ func TestListTUIPruneAutoBlockReasonsDropsStaleRunRateHeadroom(t *testing.T) {
 	}
 	m := listTUIModel{
 		database:               database,
+		ctx:                    t.Context(),
 		autoRunRateTargetCents: 350,
 		autoPersistentBlocked:  "run-rate headroom exhausted ($1.51/hr free, this group needs $2.29/hr)",
 		autoPersistentBlockedN: 1,
@@ -601,6 +603,7 @@ func TestListTUIPruneAutoBlockReasonsDropsStaleRunRateSegment(t *testing.T) {
 	reason := "run-rate headroom exhausted ($0.41/hr free, this group needs $2.69/hr); reuse blocked: wi2814 RTX 3090 24GB: GPU class mismatch"
 	m := listTUIModel{
 		database:               database,
+		ctx:                    t.Context(),
 		autoRunRateTargetCents: 350,
 		autoPersistentBlocked:  reason,
 		autoPersistentBlockedN: 1,
@@ -648,6 +651,7 @@ func TestListTUIPruneAutoBlockReasonsKeepsCurrentRunRateHeadroom(t *testing.T) {
 	reason := "run-rate headroom exhausted ($1.51/hr free, this group needs $2.29/hr)"
 	m := listTUIModel{
 		database:               database,
+		ctx:                    t.Context(),
 		autoRunRateTargetCents: 350,
 		autoPersistentBlocked:  reason,
 		autoPersistentBlockedN: 1,
@@ -687,6 +691,7 @@ func TestListTUIPrunesPersistedStaleRunRateHeadroom(t *testing.T) {
 	}
 	m := listTUIModel{
 		database:               database,
+		ctx:                    t.Context(),
 		autoRunRateTargetCents: 350,
 	}
 
@@ -727,6 +732,7 @@ func TestListTUIPrunesPersistedStaleRunRateSegment(t *testing.T) {
 	}
 	m := listTUIModel{
 		database:               database,
+		ctx:                    t.Context(),
 		autoRunRateTargetCents: 350,
 	}
 
@@ -766,6 +772,7 @@ func TestListTUIKeepsPersistedCurrentRunRateHeadroom(t *testing.T) {
 	}
 	m := listTUIModel{
 		database:               database,
+		ctx:                    t.Context(),
 		autoRunRateTargetCents: 350,
 	}
 
@@ -860,7 +867,7 @@ func TestGroupedJobsWithAutoReasonsUsesPersistedPlacementReason(t *testing.T) {
 	}
 
 	line := m.groupedAutoPilotStatusText(0)
-	if !strings.Contains(line, "Auto-pilot: blocked") || !strings.Contains(line, "no offers from providers") {
+	if !strings.Contains(line, "Autopilot: blocked") || !strings.Contains(line, "no offers from providers") {
 		t.Fatalf("auto-pilot line = %q, want persisted block reason", line)
 	}
 }
@@ -883,10 +890,10 @@ func TestGroupedAutoPilotStatusTextDoesNotGlobalBlockMixedQueue(t *testing.T) {
 
 	line := m.groupedAutoPilotStatusText(0)
 
-	if strings.Contains(line, "Auto-pilot: blocked") {
+	if strings.Contains(line, "Autopilot: blocked") {
 		t.Fatalf("auto-pilot line = %q, mixed wait/block queue must keep monitoring", line)
 	}
-	if !strings.Contains(line, "Auto-pilot: monitoring") {
+	if !strings.Contains(line, "Autopilot: monitoring") {
 		t.Fatalf("auto-pilot line = %q, want monitoring for mixed wait/block queue", line)
 	}
 	if strings.Contains(line, "3 jobs blocked") {
@@ -909,10 +916,10 @@ func TestGroupedAutoPilotStatusTextActiveDaemonPassBeatsBlockedSummary(t *testin
 
 	line := m.groupedAutoPilotStatusText(0)
 
-	if !strings.Contains(line, "Auto-pilot: evaluating") {
+	if !strings.Contains(line, "Autopilot: evaluating") {
 		t.Fatalf("auto-pilot line = %q, want active daemon pass to render evaluating", line)
 	}
-	if strings.Contains(line, "Auto-pilot: blocked") {
+	if strings.Contains(line, "Autopilot: blocked") {
 		t.Fatalf("auto-pilot line = %q, stale blocked summary must not beat active pass", line)
 	}
 }
@@ -995,18 +1002,18 @@ func TestGroupedControlsTextShowsDisabledAutoState(t *testing.T) {
 	m := listTUIModel{
 		groupedByStatus: true,
 		autopilotPaused: true,
-		width:           100,
+		width:           400,
 		height:          20,
 		jobs:            []*db.Job{{ID: 202, Status: db.StatusQueued, Description: "queued"}},
 	}
 	m.rebuildGroupedRows()
 
-	line := m.groupedControlsText(true)
-	if !strings.Contains(line, "(OFF)") {
-		t.Fatalf("controls line = %q, want auto state OFF", line)
+	line := m.groupedControlsText(true, m.width)
+	if !strings.Contains(line, "(off)") {
+		t.Fatalf("controls line = %q, want auto state off", line)
 	}
-	if strings.Contains(line, "(ON)") {
-		t.Fatalf("controls line = %q, want OFF not ON", line)
+	if strings.Contains(line, "(on)") {
+		t.Fatalf("controls line = %q, want off not on", line)
 	}
 }
 
@@ -1237,7 +1244,7 @@ func TestListTUIGroupedViewShowsBudgetPromptAfterDollarKey(t *testing.T) {
 		t.Fatal("expected $ to activate the budget input")
 	}
 	out := stripANSI(got.View())
-	if !strings.Contains(out, "Auto-pilot budget") {
+	if !strings.Contains(out, "Autopilot budget") {
 		t.Fatalf("expected budget panel header in view after $, got:\n%s", out)
 	}
 	if !strings.Contains(out, "Hourly target") || !strings.Contains(out, "Daily cap") || !strings.Contains(out, "Reset runaway breaker") {
@@ -1260,14 +1267,14 @@ func TestListTUIGroupedViewShowsStatusAndControlsOnSeparateLines(t *testing.T) {
 		jobs: []*db.Job{
 			{ID: 733, Status: db.StatusQueued, Description: "retry pending", Project: "proj"},
 		},
-		statusMessage: "Auto-pilot failed: submit jobs to instance control plane: get object grace/686/acks/17755648...",
+		statusMessage: "Autopilot failed: submit jobs to instance control plane: get object grace/686/acks/17755648...",
 	}
 
 	out := stripANSI(m.View())
-	if strings.Contains(out, "Auto-pilot failed:") {
+	if strings.Contains(out, "Autopilot failed:") {
 		t.Fatalf("expected auto-pilot message to be rendered only in the dedicated auto line, got:\n%s", out)
 	}
-	if !strings.Contains(out, "A:auto (ON)") {
+	if !strings.Contains(out, "A:autopilot (on)") {
 		t.Fatalf("expected controls line with auto state, got:\n%s", out)
 	}
 	if !strings.Contains(out, "q:quit") {
@@ -1288,11 +1295,11 @@ func TestListTUIGroupedViewKeepsControlsVisibleWhenStatusIsLong(t *testing.T) {
 		jobs: []*db.Job{
 			{ID: 733, Status: db.StatusQueued, Description: "retry pending", Project: "proj"},
 		},
-		statusMessage: "Auto-pilot failed: no cloud providers available: vastai: vastai CLI availability check failed: timeout",
+		statusMessage: "Autopilot failed: no cloud providers available: vastai: vastai CLI availability check failed: timeout",
 	}
 
 	out := stripANSI(m.View())
-	if !strings.Contains(out, "A:auto (ON)") || !strings.Contains(out, "q:quit") {
+	if !strings.Contains(out, "A:autopilot (on)") || !strings.Contains(out, "q:quit") {
 		t.Fatalf("expected controls line to remain visible even with long status, got:\n%s", out)
 	}
 }
@@ -1464,7 +1471,7 @@ func TestListTUIInstanceHealthFooterToken(t *testing.T) {
 	if strings.Contains(out, "Recent failed instances") {
 		t.Fatalf("interactive view must not render the inline section, got:\n%s", out)
 	}
-	for _, want := range []string{"Launch failures: 1 failed", "f:diagnose"} {
+	for _, want := range []string{"Launch failures: 1 failed", "f:instance failures"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected %q in one-line footer, got:\n%s", want, out)
 		}
@@ -1509,7 +1516,7 @@ func TestGroupedViewportCountsFailedInstanceRows(t *testing.T) {
 		t.Fatal("selectGroupedRowsForViewport returned no lines")
 	}
 	got := stripANSI(lines[0].text)
-	if !strings.HasPrefix(got, "Recent failed instances") || !strings.Contains(got, "(2):") {
+	if !strings.HasPrefix(got, "Recent failed instances") || !strings.Contains(got, "(2)") {
 		t.Fatalf("header = %q, want failed instance count of 2", got)
 	}
 	for _, line := range lines {
@@ -1547,7 +1554,7 @@ func TestListTUIInstanceFailuresOverlayContent(t *testing.T) {
 	// The one-line footer leads with the attention bucket (the dud); the
 	// recovered detail belongs in the overlay, not the footer.
 	footer := stripANSI(m.View())
-	if !strings.Contains(footer, "Launch failures: 1 dud") || !strings.Contains(footer, "f:diagnose") {
+	if !strings.Contains(footer, "Launch failures: 1 dud") || !strings.Contains(footer, "f:instance failures") {
 		t.Fatalf("footer should be a one-line dud token:\n%s", footer)
 	}
 	if strings.Contains(footer, "recovered") {
@@ -1657,6 +1664,35 @@ func TestListTUIGroupedViewOmitsStandaloneCampaignETA(t *testing.T) {
 	}
 }
 
+// The grouped title must count the jobs that actually land in a section.
+// The unprocessed status view drops canceled jobs before grouping, so a
+// canceled job in m.jobs must not inflate the title count.
+func TestListTUIGroupedTitleCountsJobsInSections(t *testing.T) {
+	m := listTUIModel{
+		groupedByStatus:        true,
+		groupedUnprocessedView: true,
+		width:                  100,
+		height:                 30,
+		title:                  "Jobs",
+		jobs: []*db.Job{
+			{ID: 7, Status: db.StatusRunning, Host: "cool30", Project: "proj", Description: "run", StartTime: time.Now().Add(-time.Minute).Unix()},
+			{ID: 8, Status: db.StatusCanceled, Project: "proj", Description: "canceled"},
+		},
+	}
+	m.rebuildGroupedRows()
+
+	if m.groupedJobCount != 1 {
+		t.Fatalf("groupedJobCount = %d, want 1 (canceled job excluded before grouping)", m.groupedJobCount)
+	}
+	out := stripANSI(m.View())
+	if !strings.Contains(out, "(1) • group:status") || strings.Contains(out, "(2) • group:status") {
+		t.Fatalf("title should count only jobs landing in a section:\n%s", out)
+	}
+	if strings.Contains(out, "wj8") {
+		t.Fatalf("canceled job should not render in the unprocessed view:\n%s", out)
+	}
+}
+
 func TestSelectGroupedRowsForViewport_EllidesSectionTailWithDots(t *testing.T) {
 	rows := buildGroupedStatusRows([]*db.Job{
 		{ID: 1, Status: db.StatusRunning, Host: "cool30", Description: "run 1", Project: "proj"},
@@ -1669,11 +1705,11 @@ func TestSelectGroupedRowsForViewport_EllidesSectionTailWithDots(t *testing.T) {
 	if len(lines) != 4 {
 		t.Fatalf("line count = %d, want 4", len(lines))
 	}
-	if lines[0].text != "Running (4):" {
+	if lines[0].text != "Running (4)" {
 		t.Fatalf("first line = %q, want Running header", lines[0].text)
 	}
-	if lines[3].text != "..." {
-		t.Fatalf("last line = %q, want %q", lines[3].text, "...")
+	if lines[3].text != "  … 2 more" {
+		t.Fatalf("last line = %q, want %q", lines[3].text, "  … 2 more")
 	}
 }
 
@@ -1830,6 +1866,77 @@ func TestSelectGroupedRowsForViewport_CursorRowAlwaysVisible(t *testing.T) {
 	}
 }
 
+// A section header is a cursor stop (enter toggles it). Arrowing from the
+// last row of one section onto the next section's header must keep that
+// header rendered as itself — selectable, highlighted, separated by its blank
+// line where the layout gives one — not abbreviate the section into an unselectable "Title (N)" summary.
+func TestSelectGroupedRowsForViewport_SelectedSectionHeaderStaysRendered(t *testing.T) {
+	rows := buildGroupedStatusRows(reportedGroupedJobs(), 120, nil, nil)
+	headers := []int{}
+	for i, row := range rows {
+		if row.isHeader {
+			headers = append(headers, i)
+		}
+	}
+	if len(headers) < 2 {
+		t.Fatalf("fixture needs 2+ sections, got %d", len(headers))
+	}
+	for _, budget := range []int{len(headers), 12, 20} {
+		for _, h := range headers {
+			lines := selectGroupedRowsForViewport(rows, budget, h)
+			if !viewportContains(lines, h) {
+				t.Fatalf("budget %d: selected header %q not rendered:\n%s", budget, rows[h].text, joinViewportText(lines))
+			}
+			if len(lines) > budget {
+				t.Fatalf("budget %d: viewport has %d lines", budget, len(lines))
+			}
+		}
+	}
+	last := headers[len(headers)-1]
+	lines := selectGroupedRowsForViewport(rows, 12, last)
+	for i, l := range lines {
+		if l.rowIdx != last {
+			continue
+		}
+		// Revealed (not a summary line), so the section's blank-separator rule
+		// applies as for any opened section.
+		if i+1 >= len(lines) || lines[i+1].rowIdx < 0 {
+			t.Fatalf("selected last header should reveal its first rows:\n%s", joinViewportText(lines))
+		}
+		return
+	}
+	t.Fatalf("selected last header missing:\n%s", joinViewportText(lines))
+}
+
+// The reported screen: Failed shown in full with the cursor on its last row,
+// Killed collapsed to a summary line below it. Only two abbreviated
+// neighbours pack tightly, so the blank separator above Killed must stay.
+func TestSelectGroupedRowsForViewport_SummaryAfterFullSectionKeepsBlank(t *testing.T) {
+	jobs := make([]*db.Job, 0, 17)
+	for i := 0; i < 12; i++ {
+		jobs = append(jobs, &db.Job{ID: int64(200 + i), Status: db.StatusFailed, Description: fmt.Sprintf("fail %d", i), Project: "proj"})
+	}
+	for i := 0; i < 5; i++ {
+		jobs = append(jobs, &db.Job{ID: int64(300 + i), Status: db.StatusKilled, Description: fmt.Sprintf("killed %d", i), Project: "proj"})
+	}
+	rows := buildGroupedStatusRows(jobs, 120, nil, nil)
+	cursor := groupedRowIndexForJob(rows, 200) // no end times, so Failed orders by ID descending: wj200 is last
+	lines := selectGroupedRowsForViewport(rows, 15, cursor)
+	text := joinViewportText(lines)
+	if len(lines) != 15 {
+		t.Fatalf("want the full 15-line budget used, got %d:\n%s", len(lines), text)
+	}
+	if got := strings.TrimSpace(lines[13].text); got != "" {
+		t.Fatalf("line above the collapsed Killed summary should be blank, got %q:\n%s", got, text)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(lines[14].text), "Killed (5)") {
+		t.Fatalf("last line should be the Killed summary:\n%s", text)
+	}
+	if !viewportContains(lines, cursor) {
+		t.Fatalf("cursor row not rendered:\n%s", text)
+	}
+}
+
 // TestSelectGroupedRowsForViewport_AnchorsWindowWithinSection verifies the cursor
 // section shows a window centered on the cursor with a leading "..." when the
 // window starts past the section head.
@@ -1853,7 +1960,7 @@ func TestSelectGroupedRowsForViewport_AnchorsWindowWithinSection(t *testing.T) {
 		if l.rowIdx == cursorRowIdx {
 			cursorLine = i
 		}
-		if firstEllipsis < 0 && strings.TrimSpace(l.text) == "..." {
+		if firstEllipsis < 0 && strings.HasPrefix(strings.TrimSpace(l.text), "…") {
 			firstEllipsis = i
 		}
 	}
@@ -1893,6 +2000,61 @@ func TestListTUIGroupedViewRevealsCursorInAbbreviatedSection(t *testing.T) {
 	out := stripANSI(m.View())
 	if !strings.Contains(out, "wj104") {
 		t.Fatalf("cursor job wj104 not visible in rendered view:\n%s", out)
+	}
+}
+
+func TestListTUIGroupedNavigationRevealsCompletedAfterHeaderInteraction(t *testing.T) {
+	resetProviderCreditWarningCacheForTest(t)
+	for _, tc := range []struct {
+		name  string
+		start groupedSelectionKey
+		key   tea.KeyType
+		want  groupedSelectionKey
+	}{
+		{"approach from above", groupedSelectionKey{kind: "section", name: "queued"}, tea.KeyDown, groupedSelectionKey{kind: "job", id: 50}},
+		{"enter from above", groupedSelectionKey{kind: "job", id: 50}, tea.KeyDown, groupedSelectionKey{kind: "section", name: "completions"}},
+		{"enter from below", groupedSelectionKey{kind: "section", name: "failures"}, tea.KeyUp, groupedSelectionKey{kind: "job", id: 104}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := listTUIModel{
+				title:           "Jobs",
+				groupedByStatus: true,
+				width:           120,
+				height:          26,
+				jobs:            reportedGroupedJobs(),
+			}
+			m.rebuildGroupedRows()
+			if !m.restoreGroupedSelection(groupedSelectionKey{kind: "section", name: "completions"}) {
+				t.Fatal("Completed header is not selectable")
+			}
+			next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+			m = next.(listTUIModel)
+			m.rebuildGroupedRows()
+			if !m.restoreGroupedSelection(tc.start) {
+				t.Fatalf("initial selection not found: %+v", tc.start)
+			}
+			next, _ = m.Update(tea.KeyMsg{Type: tc.key})
+			m = next.(listTUIModel)
+			if got := m.selectedGroupedSelectionKey(); got != tc.want {
+				t.Fatalf("selection = %+v, want %+v", got, tc.want)
+			}
+			if out := stripANSI(m.View()); !strings.Contains(out, "wj100") {
+				t.Fatalf("Completed jobs not revealed:\n%s", out)
+			}
+			if !m.restoreGroupedSelection(groupedSelectionKey{kind: "section", name: "completions"}) {
+				t.Fatal("Completed header lost after reveal")
+			}
+			for id := int64(100); id <= 104; id++ {
+				next, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+				m = next.(listTUIModel)
+				if job := m.selectedGroupedJob(); job == nil || job.ID != id {
+					t.Fatalf("down into Completed selected %+v, want wj%d", job, id)
+				}
+				if out := stripANSI(m.View()); !strings.Contains(out, fmt.Sprintf("wj%d", id)) {
+					t.Fatalf("selected Completed job not visible:\n%s", out)
+				}
+			}
+		})
 	}
 }
 
@@ -1962,7 +2124,7 @@ func TestSelectGroupedRowsForViewport_ReopensSmallCollapsedRunningSection(t *tes
 
 	lines := selectGroupedRowsForViewport(rows, 24, cursorRowIdx)
 	text := joinViewportText(lines)
-	for _, want := range []string{"Running (2):", "wj3382", "wj3384", "Unplaced (2):", "wj3385"} {
+	for _, want := range []string{"Running (2)", "wj3382", "wj3384", "Unplaced (2)", "wj3385"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("viewport should keep small running section visible; missing %q:\n%s", want, text)
 		}
@@ -2002,7 +2164,7 @@ func TestSelectGroupedRowsForViewport_PreservesSelectedSectionBeforeOtherSection
 	lines := selectGroupedRowsForViewport(rows, 24, cursorRowIdx)
 	text := joinViewportText(lines)
 	for _, want := range []string{
-		"Unplaced (9):",
+		"Unplaced (9)",
 		"blocked: prepare R2 assets",
 		"waiting: autopilot",
 		"wj3395",
@@ -2039,7 +2201,7 @@ func TestListTUIGroupedViewPinsFooterAtBottom(t *testing.T) {
 		t.Fatalf("last line = %q, want controls footer", lines[len(lines)-1])
 	}
 	// The auto-pilot status line sits directly above the controls footer.
-	if !strings.Contains(lines[len(lines)-2], "Auto-pilot:") {
+	if !strings.Contains(lines[len(lines)-2], "Autopilot:") {
 		t.Fatalf("expected auto-pilot status line above footer, got %q", lines[len(lines)-2])
 	}
 }
@@ -2048,6 +2210,7 @@ func TestListTUIGroupedViewPlacesSharedStatusAboveControls(t *testing.T) {
 	database := db.SetupTestDB(t)
 	m := listTUIModel{
 		database:        database,
+		ctx:             t.Context(),
 		groupedByStatus: true,
 		width:           90,
 		height:          12,
@@ -2055,7 +2218,7 @@ func TestListTUIGroupedViewPlacesSharedStatusAboveControls(t *testing.T) {
 		jobs: []*db.Job{
 			{ID: 733, Status: db.StatusQueued, Description: "retry pending", Project: "proj"},
 		},
-		statusMessage: "Auto-pilot: monitoring",
+		statusMessage: "Autopilot: monitoring",
 	}
 
 	// Seed shared-status cache: View() is async-refresh and would otherwise
@@ -2068,8 +2231,8 @@ func TestListTUIGroupedViewPlacesSharedStatusAboveControls(t *testing.T) {
 
 	out := stripANSI(m.View())
 	sharedIdx := strings.Index(out, "0 jobs running")
-	statusIdx := strings.Index(out, "Auto-pilot: monitoring")
-	controlsIdx := strings.Index(out, "A:auto (ON)")
+	statusIdx := strings.Index(out, "Autopilot: monitoring")
+	controlsIdx := strings.Index(out, "A:autopilot (on)")
 	if sharedIdx < 0 || statusIdx < 0 || controlsIdx < 0 {
 		t.Fatalf("missing grouped footer parts, got:\n%s", out)
 	}
@@ -2084,6 +2247,7 @@ func TestListTUIAutoPilotFailureSchedulesCooldown(t *testing.T) {
 		groupedByStatus: true,
 		autoInProgress:  true,
 		database:        db.SetupTestDB(t),
+		ctx:             t.Context(),
 		jobs: []*db.Job{
 			{ID: 1, Status: db.StatusQueued, Tags: []string{"rental"}},
 		},
@@ -2094,7 +2258,7 @@ func TestListTUIAutoPilotFailureSchedulesCooldown(t *testing.T) {
 	if got.autoInProgress {
 		t.Fatal("autoInProgress should be cleared after autopilot failure")
 	}
-	if !strings.Contains(got.statusMessage, "Auto-pilot failed: boom") {
+	if !strings.Contains(got.statusMessage, "Autopilot failed: boom") {
 		t.Fatalf("statusMessage = %q, want failure text", got.statusMessage)
 	}
 	if got.autoNextPassAt.IsZero() || time.Until(got.autoNextPassAt) <= 0 {
@@ -2121,6 +2285,7 @@ func TestListTUIAutoPilotUpgradeHandsOffWithoutRetry(t *testing.T) {
 		groupedByStatus: true,
 		autoInProgress:  true,
 		database:        db.SetupTestDB(t),
+		ctx:             t.Context(),
 		jobs: []*db.Job{
 			{ID: 1, Status: db.StatusQueued, Tags: []string{"rental"}},
 		},
@@ -2137,7 +2302,7 @@ func TestListTUIAutoPilotUpgradeHandsOffWithoutRetry(t *testing.T) {
 	if !got.autoUpgradePending {
 		t.Fatal("upgrade handoff should permanently stop this TUI's autopilot loop")
 	}
-	if got.statusMessage != "Auto-pilot handed off to upgraded Weft daemon" {
+	if got.statusMessage != "Autopilot handed off to upgraded Weft daemon" {
 		t.Fatalf("statusMessage = %q, want upgrade handoff", got.statusMessage)
 	}
 	if got.autoPersistentError != "" || got.lastAutoPilotErrorRaw != "" || len(got.autoBlockReasons) != 0 {
@@ -2156,6 +2321,7 @@ func TestListTUIBackgroundCloudSyncDedupesWhileInFlight(t *testing.T) {
 	m := listTUIModel{
 		pendingSyncHosts: make(map[string]struct{}),
 		database:         db.SetupTestDB(t),
+		ctx:              t.Context(),
 	}
 
 	cmds := []tea.Cmd{}
@@ -2197,6 +2363,7 @@ func TestListTUIAutoPilotOutcomeCooldowns(t *testing.T) {
 				groupedByStatus: true,
 				autoInProgress:  true,
 				database:        db.SetupTestDB(t),
+				ctx:             t.Context(),
 			}
 			start := time.Now()
 			next, _ := m.Update(tc.msg)
@@ -2218,6 +2385,7 @@ func TestListTUIResumeAutoPilotNowClearsCooldown(t *testing.T) {
 		return listTUIModel{
 			groupedByStatus: true,
 			database:        db.SetupTestDB(t),
+			ctx:             t.Context(),
 			autoNextPassAt:  time.Now().Add(30 * time.Second),
 		}
 	}
@@ -2230,6 +2398,7 @@ func TestListTUIResumeAutoPilotNowClearsCooldown(t *testing.T) {
 		m := listTUIModel{
 			groupedByStatus: true,
 			database:        database,
+			ctx:             t.Context(),
 			autopilotPaused: true,
 			autoNextPassAt:  time.Now().Add(30 * time.Second),
 		}
@@ -2282,6 +2451,7 @@ func TestListTUIRunawayResetClearsCachedBlockedRows(t *testing.T) {
 		groupedByStatus:        true,
 		groupedUnprocessedView: true,
 		database:               database,
+		ctx:                    t.Context(),
 		jobs:                   jobs,
 		width:                  120,
 		height:                 40,
@@ -2304,7 +2474,7 @@ func TestListTUIRunawayResetClearsCachedBlockedRows(t *testing.T) {
 	if got.autoPersistentBlocked != "" || got.autoPersistentBlockedN != 0 {
 		t.Fatalf("persistent blocked = %q/%d, want cleared", got.autoPersistentBlocked, got.autoPersistentBlockedN)
 	}
-	infos, err := campaign.LookupActiveRunawayBreakers(database)
+	infos, err := campaign.LookupActiveRunawayBreakers(context.Background(), database)
 	if err != nil {
 		t.Fatalf("runaway infos: %v", err)
 	}
@@ -2326,6 +2496,7 @@ func TestListTUIAutoPilotFailureClearsStaleBlockReasons(t *testing.T) {
 		groupedByStatus:     true,
 		autoInProgress:      true,
 		database:            db.SetupTestDB(t),
+		ctx:                 t.Context(),
 		jobs:                jobs,
 		width:               120,
 		height:              40,
@@ -2361,6 +2532,7 @@ func TestListTUIAutoPilotFailureSummarizesGraceAckError(t *testing.T) {
 		groupedByStatus: true,
 		autoInProgress:  true,
 		database:        db.SetupTestDB(t),
+		ctx:             t.Context(),
 	}
 
 	err := errors.New("submit jobs to instance control plane: get object grace/728/acks/1775574400000-728-123456.json: operation error S3: GetObject, https response error StatusCode: 404")
@@ -2389,6 +2561,7 @@ func TestListTUIAutoPilotFailureStoresRawErrorAndShowsNormalizedStatus(t *testin
 		groupedByStatus: true,
 		autoInProgress:  true,
 		database:        db.SetupTestDB(t),
+		ctx:             t.Context(),
 	}
 	err := errors.New("line one\n    line two")
 	next, _ := m.Update(listAutoPilotDoneMsg{err: err})
@@ -2440,7 +2613,7 @@ func TestListTUIGroupedKeyETogglesErrorDetailsPanel(t *testing.T) {
 		t.Fatal("expected error details panel to be enabled")
 	}
 	out := stripANSI(got.View())
-	if !strings.Contains(out, "Auto-pilot error details:") {
+	if !strings.Contains(out, "Autopilot error details:") {
 		t.Fatalf("expected details header in view, got:\n%s", out)
 	}
 	if !strings.Contains(out, "line one") || !strings.Contains(out, "  line two") {
@@ -2467,7 +2640,7 @@ func TestListTUIAutoPilotStatusUsesSingularInstanceWordingAndClass(t *testing.T)
 		launchedClass: "A100 80GB",
 	})
 	got := next.(listTUIModel)
-	if got.statusMessage != "Auto-pilot: launched 1 A100 80GB instance" {
+	if got.statusMessage != "Autopilot: launched 1 A100 80GB instance" {
 		t.Fatalf("statusMessage = %q", got.statusMessage)
 	}
 }
@@ -2479,7 +2652,7 @@ func TestListTUIAutoPilotStatusUsesPluralInstancesWording(t *testing.T) {
 
 	next, _ := m.Update(listAutoPilotDoneMsg{launched: 2})
 	got := next.(listTUIModel)
-	if got.statusMessage != "Auto-pilot: launched 2 instances" {
+	if got.statusMessage != "Autopilot: launched 2 instances" {
 		t.Fatalf("statusMessage = %q", got.statusMessage)
 	}
 }
@@ -2496,7 +2669,7 @@ func TestListTUIGroupedSelectionIncludesSectionHeaders(t *testing.T) {
 	}
 	m.rebuildGroupedRows()
 
-	// Section headers are cursor stops so enter/click can collapse them.
+	// Section headers are cursor stops for the viewport and section summary.
 	if len(m.groupedSelectableRows) != 3 {
 		t.Fatalf("selectable rows = %d, want 3 (1 header + 2 jobs)", len(m.groupedSelectableRows))
 	}
@@ -2507,7 +2680,7 @@ func TestListTUIGroupedSelectionIncludesSectionHeaders(t *testing.T) {
 
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyUp})
 	got := next.(listTUIModel)
-	if section := got.selectedCollapsibleSection(); section == "" {
+	if selection := got.selectedGroupedSelectionKey(); selection.kind != "section" {
 		t.Fatalf("after up the selection should be a section header, row = %d", got.selectedGroupedRow())
 	}
 
@@ -2552,7 +2725,7 @@ func TestListTUIGroupedRebuildPreservesSelectedJob(t *testing.T) {
 func TestListTUIGroupedControlsShowMoveForQueuedSelection(t *testing.T) {
 	m := listTUIModel{
 		groupedByStatus: true,
-		width:           100,
+		width:           400,
 		height:          20,
 		jobs: []*db.Job{
 			{ID: 202, Status: db.StatusQueued, Description: "queued"},
@@ -2560,7 +2733,7 @@ func TestListTUIGroupedControlsShowMoveForQueuedSelection(t *testing.T) {
 	}
 	m.rebuildGroupedRows()
 
-	line := m.groupedControlsText(true)
+	line := m.groupedControlsText(true, m.width)
 	if !strings.Contains(line, "x:kill/cancel") || !strings.Contains(line, "u:unplace") || !strings.Contains(line, "p:toggle processed") || !strings.Contains(line, "m:move") || !strings.Contains(line, "N:new for selected") {
 		t.Fatalf("controls line missing queued-job actions: %q", line)
 	}
@@ -2802,53 +2975,34 @@ func TestListTUIMouseClickSelectsGroupedJobRow(t *testing.T) {
 	}
 }
 
-func TestListTUIMouseClickTogglesGroupedSectionHeader(t *testing.T) {
+func TestListTUIMouseClickSelectsGroupedSectionHeader(t *testing.T) {
+	resetProviderCreditWarningCacheForTest(t)
 	m := listTUIModel{
 		title:           "Jobs",
 		groupedByStatus: true,
-		width:           100,
-		height:          20,
-		jobs: []*db.Job{
-			{ID: 101, Status: db.StatusRunning, Description: "running"},
-			{ID: 102, Status: db.StatusQueued, Description: "queued"},
-		},
+		width:           120,
+		height:          16,
+		jobs:            reportedGroupedJobs(),
 	}
 	m.rebuildGroupedRows()
-
-	// Y=1 is the Unplaced section header; clicking it collapses the section.
+	plan := m.buildGroupedScreenPlan()
+	y := planYForText(t, plan, "Completed (5)")
 	next, _ := m.Update(tea.MouseMsg{
 		Button: tea.MouseButtonLeft,
 		Action: tea.MouseActionPress,
-		Y:      1,
+		Y:      y,
 	})
 	got := next.(listTUIModel)
-	if !got.collapsedSections["unplaced"] {
-		t.Fatalf("header click should collapse the unplaced section, collapsed = %v", got.collapsedSections)
+	if selection := got.selectedGroupedSelectionKey(); selection.kind != "section" || selection.name != "completions" {
+		t.Fatalf("header click selected %+v, want Completed", selection)
 	}
-	for _, row := range got.groupedRows {
-		if row.job != nil {
-			t.Fatalf("collapsed section still shows job row: %+v", row)
-		}
+	if out := stripANSI(got.View()); !strings.Contains(out, "wj100") || !strings.Contains(out, "Section: Completed") {
+		t.Fatalf("header click must reveal Completed jobs and their summary:\n%s", out)
 	}
-
-	next, _ = got.Update(tea.MouseMsg{
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
-		Y:      1,
-	})
+	next, _ = got.Update(tea.KeyMsg{Type: tea.KeyDown})
 	got = next.(listTUIModel)
-	if got.collapsedSections["unplaced"] {
-		t.Fatalf("second header click should expand the unplaced section, collapsed = %v", got.collapsedSections)
-	}
-
-	next, _ = got.Update(tea.MouseMsg{
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
-		Y:      19,
-	})
-	got = next.(listTUIModel)
-	if len(got.collapsedSections) != 0 {
-		t.Fatalf("footer click must not change collapse state, collapsed = %v", got.collapsedSections)
+	if job := got.selectedGroupedJob(); job == nil || job.ID != 100 {
+		t.Fatalf("down from Completed selected %+v, want wj100", job)
 	}
 }
 
@@ -3420,6 +3574,33 @@ func TestListTUIFlatViewMarksSelectedRowWhenHostMatesActive(t *testing.T) {
 	}
 }
 
+// The host-mate marker overlays a row's first cell. That cell must be the
+// row's indent, not its placement glyph: a highlighted on-prem mate keeps ⌂.
+func TestListTUIGroupedViewHostMateMarkerKeepsPlacementGlyph(t *testing.T) {
+	m := listTUIModel{
+		title:           "Jobs",
+		groupedByStatus: true,
+		width:           100,
+		height:          20,
+		jobs: []*db.Job{
+			{ID: 101, Host: "cool30", Status: db.StatusRunning, Description: "selected", Tags: []string{db.TagInventory}},
+			{ID: 102, Host: "cool30", Status: db.StatusRunning, Description: "mate", Tags: []string{db.TagInventory}},
+		},
+	}
+	m.rebuildGroupedRows()
+
+	lines := strings.Split(stripANSI(m.View()), "\n")
+	for _, id := range []string{"wj101", "wj102"} {
+		line := lineContaining(t, lines, id)
+		if !strings.HasPrefix(line, hostMateMarker) {
+			t.Fatalf("%s should carry the host-mate marker, got %q", id, line)
+		}
+		if !strings.Contains(line, "⌂ "+id) {
+			t.Fatalf("%s lost its on-prem glyph under the host-mate marker, got %q", id, line)
+		}
+	}
+}
+
 func TestListTUIGroupedViewMarksSelectedRowWhenHostMatesActive(t *testing.T) {
 	m := listTUIModel{
 		title:           "Jobs",
@@ -3497,6 +3678,7 @@ func TestListTUIGroupedKeyPMarksSelectedJobProcessed(t *testing.T) {
 
 	m := listTUIModel{
 		database:        database,
+		ctx:             t.Context(),
 		groupedByStatus: true,
 		width:           100,
 		height:          20,
@@ -3548,6 +3730,7 @@ func TestListTUIGroupedKeyPTogglesSelectedJobProcessedOff(t *testing.T) {
 
 	m := listTUIModel{
 		database:        database,
+		ctx:             t.Context(),
 		groupedByStatus: true,
 		width:           100,
 		height:          20,
@@ -3945,7 +4128,7 @@ func TestListTUIHelpOverlayShowsGroupedActions(t *testing.T) {
 	if !strings.Contains(out, "m move selected") {
 		t.Fatalf("expected grouped move keybinding, got:\n%s", out)
 	}
-	if !strings.Contains(out, "e auto-pilot error details") {
+	if !strings.Contains(out, "e autopilot error details") {
 		t.Fatalf("expected grouped error-details keybinding, got:\n%s", out)
 	}
 }
@@ -3979,13 +4162,14 @@ func TestListTUIHelpOverlayUsesTwoColumnsOnShortWideTerminal(t *testing.T) {
 // autopilot reads has moved.
 func TestListTUIShouldRunAutoPilotPass(t *testing.T) {
 	database := db.SetupTestDB(t)
-	snapshot, err := orchestration.ReadWakeSnapshot(database)
+	snapshot, err := orchestration.ReadWakeSnapshot(t.Context(), database)
 	if err != nil {
 		t.Fatalf("ReadWakeSnapshot: %v", err)
 	}
 
 	t.Run("timer policy allows a pass", func(t *testing.T) {
 		m := listTUIModel{
+			ctx:               t.Context(),
 			database:          database,
 			autoTimerRunsPass: true,
 			autoLastPassAt:    time.Now(),
@@ -3997,7 +4181,7 @@ func TestListTUIShouldRunAutoPilotPass(t *testing.T) {
 	})
 
 	t.Run("first pass always runs", func(t *testing.T) {
-		m := listTUIModel{database: database}
+		m := listTUIModel{ctx: t.Context(), database: database}
 		if !m.shouldRunAutoPilotPass() {
 			t.Fatal("the first pass must run")
 		}
@@ -4005,6 +4189,7 @@ func TestListTUIShouldRunAutoPilotPass(t *testing.T) {
 
 	t.Run("unchanged state is skipped", func(t *testing.T) {
 		m := listTUIModel{
+			ctx:               t.Context(),
 			database:          database,
 			autoTimerRunsPass: false,
 			autoLastPassAt:    time.Now(),
@@ -4015,8 +4200,30 @@ func TestListTUIShouldRunAutoPilotPass(t *testing.T) {
 		}
 	})
 
+	// Quitting the TUI cancels its lifetime context. A read abandoned that
+	// way cannot show that nothing moved, so it must not suppress the pass
+	// the way an equal snapshot does, and it must not rebaseline.
+	t.Run("abandoned read is unknown state", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		m := listTUIModel{
+			ctx:               ctx,
+			database:          database,
+			autoTimerRunsPass: false,
+			autoLastPassAt:    time.Now(),
+			autoWakeSnapshot:  snapshot,
+		}
+		if !m.shouldRunAutoPilotPass() {
+			t.Fatal("a canceled wake read was treated as proof that nothing moved")
+		}
+		if m.autoWakeSnapshot != snapshot {
+			t.Fatalf("baseline = %+v after a canceled read, want it kept at %+v", m.autoWakeSnapshot, snapshot)
+		}
+	})
+
 	t.Run("moved state runs and rebaselines", func(t *testing.T) {
 		m := listTUIModel{
+			ctx:               t.Context(),
 			database:          database,
 			autoTimerRunsPass: false,
 			autoLastPassAt:    time.Now(),
@@ -4035,6 +4242,7 @@ func TestListTUIShouldRunAutoPilotPass(t *testing.T) {
 
 	t.Run("backstop runs despite unchanged state", func(t *testing.T) {
 		m := listTUIModel{
+			ctx:               t.Context(),
 			database:          database,
 			autoTimerRunsPass: false,
 			autoLastPassAt:    time.Now().Add(-orchestration.AutopilotQuietBackstop - time.Second),
@@ -4050,11 +4258,12 @@ func TestListTUIShouldRunAutoPilotPass(t *testing.T) {
 // tick must replan even though the database has not moved.
 func TestListTUIResumeAutoPilotNowOverridesSuppression(t *testing.T) {
 	database := db.SetupTestDB(t)
-	snapshot, err := orchestration.ReadWakeSnapshot(database)
+	snapshot, err := orchestration.ReadWakeSnapshot(t.Context(), database)
 	if err != nil {
 		t.Fatalf("ReadWakeSnapshot: %v", err)
 	}
 	m := listTUIModel{
+		ctx:               t.Context(),
 		database:          database,
 		autoTimerRunsPass: false,
 		autoLastPassAt:    time.Now(),

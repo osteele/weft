@@ -30,8 +30,38 @@ type UVManifestRef struct {
 type UVPackageRef struct {
 	Name           string `json:"name"`
 	Version        string `json:"version"`
-	SizeBytes      int64  `json:"size_bytes"`
 	InstalledBytes int64  `json:"installed_bytes,omitempty"`
+	// SizeBytes is the original wheel/download size when the producer could
+	// establish it through a supported public boundary, and absent otherwise.
+	// Older manifests recorded uv cache internals here; positive legacy
+	// values remain consumable as facts, and absence means unknown — never
+	// zero and never a re-labeled installed size.
+	SizeBytes *int64 `json:"size_bytes,omitempty"`
+}
+
+// knownEnvBytes returns the size evidence one package entry carries: the
+// installed size when present, else a positive legacy wheel size. A zero
+// result means unknown, never a measured zero.
+func (p UVPackageRef) knownEnvBytes() int64 {
+	if p.InstalledBytes > 0 {
+		return p.InstalledBytes
+	}
+	if p.SizeBytes != nil && *p.SizeBytes > 0 {
+		return *p.SizeBytes
+	}
+	return 0
+}
+
+// manifestHasKnownSizes reports whether any package entry carries size
+// evidence. A manifest whose entries are all unknown would estimate a
+// zero-byte environment, so callers treat it as missing.
+func manifestHasKnownSizes(packages []UVPackageRef) bool {
+	for _, p := range packages {
+		if p.knownEnvBytes() > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // CountLockfilePackages counts [[package]] blocks in a uv.lock TOML file.
@@ -74,8 +104,8 @@ func LockfileHash(sourceDirs []string) map[string]string {
 // ~/.cache/weft/uv-manifests/ and falling back to R2 when a client is provided.
 // Returns dir → manifest for each dir that has a matching cached or remote
 // manifest for the requested platform.
-func FetchUVManifests(r2Client *r2.Client, lockfileHashes map[string]string, platform string) map[string]*UVManifestRef {
-	if len(lockfileHashes) == 0 {
+func FetchUVManifests(ctx context.Context, r2Client *r2.Client, lockfileHashes map[string]string, platform string) map[string]*UVManifestRef {
+	if ctx.Err() != nil || len(lockfileHashes) == 0 {
 		return nil
 	}
 
@@ -88,7 +118,7 @@ func FetchUVManifests(r2Client *r2.Client, lockfileHashes map[string]string, pla
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			manifest := fetchOneManifest(r2Client, hash, platform, cacheBase)
+			manifest := fetchOneManifest(ctx, r2Client, hash, platform, cacheBase)
 			if manifest != nil {
 				mu.Lock()
 				result[dir] = manifest
@@ -100,19 +130,23 @@ func FetchUVManifests(r2Client *r2.Client, lockfileHashes map[string]string, pla
 	return result
 }
 
-func fetchOneManifest(r2Client *r2.Client, lockHash, platform, cacheBase string) *UVManifestRef {
+func fetchOneManifest(ctx context.Context, r2Client *r2.Client, lockHash, platform, cacheBase string) *UVManifestRef {
+	if ctx.Err() != nil {
+		return nil
+	}
 	// Strip "sha256:" prefix for the cache path
 	hashHex, _ := strings.CutPrefix(lockHash, "sha256:")
 
 	// Check local cache first. A non-empty manifest is content-addressable and
-	// safe to treat as immutable. Empty manifests (zero packages) can result
-	// from agent runs that did not populate the wheel cache; treat them as
-	// missing and remove so the next call can refetch.
+	// safe to treat as immutable. Manifests without usable size evidence
+	// (zero packages, or entries whose sizes are all unknown) can result from
+	// agent runs that measured nothing; treat them as missing and remove so
+	// the next call can refetch.
 	cachePath := filepath.Join(cacheBase, hashHex, platform+".json")
 	if data, err := os.ReadFile(cachePath); err == nil {
 		var m UVManifestRef
 		if json.Unmarshal(data, &m) == nil {
-			if len(m.Packages) > 0 {
+			if manifestHasKnownSizes(m.Packages) {
 				return &m
 			}
 			os.Remove(cachePath)
@@ -125,7 +159,7 @@ func fetchOneManifest(r2Client *r2.Client, lockHash, platform, cacheBase string)
 
 	// Fetch from R2
 	r2Key := dataplane.UVManifest(lockHash, platform)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	data, err := r2Client.GetObject(ctx, r2Key)
@@ -141,8 +175,8 @@ func fetchOneManifest(r2Client *r2.Client, lockHash, platform, cacheBase string)
 		slog.Warn("uv manifest parse failed", "component", "estimate", "r2_key", r2Key, "error", err)
 		return nil
 	}
-	if len(m.Packages) == 0 {
-		slog.Debug("skipping empty uv manifest", "component", "estimate", "r2_key", r2Key)
+	if !manifestHasKnownSizes(m.Packages) {
+		slog.Debug("skipping uv manifest without any known package size", "component", "estimate", "r2_key", r2Key)
 		return nil
 	}
 
@@ -154,9 +188,12 @@ func fetchOneManifest(r2Client *r2.Client, lockHash, platform, cacheBase string)
 }
 
 // EstimateUVSyncBytes computes the total bytes needed for a cold uv sync disk
-// footprint across all manifests. When installed_bytes is available, it is used
-// instead of wheel size. Packages are deduplicated by (name, version), so
-// shared dependencies are only counted once.
+// footprint across all manifests. Each package contributes its known size:
+// installed_bytes when present, else a positive legacy wheel size. Entries
+// with no known size contribute nothing here, and callers treat a manifest
+// whose entries are all unknown as missing so their conservative fallbacks
+// apply instead of a free zero-byte environment. Packages are deduplicated
+// by (name, version), so shared dependencies are only counted once.
 func EstimateUVSyncBytes(manifests map[string]*UVManifestRef) int64 {
 	type pkgKey struct{ name, version string }
 	seen := make(map[pkgKey]int64)
@@ -167,11 +204,7 @@ func EstimateUVSyncBytes(manifests map[string]*UVManifestRef) int64 {
 		}
 		for _, pkg := range m.Packages {
 			k := pkgKey{pkg.Name, pkg.Version}
-			sz := pkg.SizeBytes
-			if pkg.InstalledBytes > 0 {
-				sz = pkg.InstalledBytes
-			}
-			if sz > seen[k] {
+			if sz := pkg.knownEnvBytes(); sz > seen[k] {
 				seen[k] = sz
 			}
 		}

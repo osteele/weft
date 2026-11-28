@@ -22,6 +22,69 @@ laptop$ weft run --gpu-class a100 'uv run python train.py'
 # Auto-placed on atlas (gpu_class match, 2 queued jobs)
 ```
 
+## Copy job settings with `--from`
+
+`weft run --from <job-id>` copies a job's settings, but an auto-placed donor's
+current host is not a pin: the new job goes through normal placement, remains
+unplaced for the unplaced pool, or can be placed by autopilot. A donor submitted
+with an explicit `--host` passes that pin on to the copy. `--produces` is not
+inherited: each submission declares only the artifact paths it will publish. An explicit `--host`
+on the new command takes precedence.
+
+```bash
+weft run --from wj42                         # copy settings; place normally
+weft run --from wj42 --host atlas            # explicitly pin the new job
+```
+
+## Pre-submit checks
+
+`weft run`, `weft queue add`, and `weft sky submit` run pre-submit hooks and
+check command arguments against the source snapshot before creating a new job.
+Hooks are configured in the user config (`~/.config/weft/config.toml`) and
+optionally in the project `.weft.toml`:
+
+```toml
+[[submit.hooks]]
+id = "python-ruff"
+command = ["ruff", "check", "--select", "F", "--no-fix"]
+match = ["*.py", "**/*.py"]
+mode = "block"
+timeout = 60
+```
+
+User hooks run before project hooks. `match` patterns select entry scripts
+relative to the submission directory; an empty list runs the hook regardless.
+Hooks run in that directory and receive `WEFT_SUBMIT_DIR`,
+`WEFT_SUBMIT_COMMAND`, newline-separated `WEFT_SUBMIT_SCRIPTS`, and
+`WEFT_SUBMIT_PROJECT`. Exit 0 passes. Exit 3 means the check is unavailable and
+warns without blocking. Other non-zero statuses refuse submission in `block`
+mode; `warn` mode reports the output and continues. The idle timeout is
+multiplied by the machine's load per CPU (between one and six); timed-out checks
+are unknown, warn, and do not block.
+
+The built-in snapshot preflight finds existing relative command paths excluded
+from source sync (including `output/`, `outputs/`, and ignored paths). It
+refuses submission unless the path is declared with `--input`, `--needs`, or
+`[tool.weft] inputs`. `--no-verify` on those submission commands skips hooks and
+preflight; Weft records this bypass on the job. The command prints a notice when
+checks are skipped.
+
+Install the default Python checks with `weft hooks install python`. This installs
+`ruff check --select F` as a blocking hook and `ty check` as a warning hook.
+Python entrypoints under `$WEFT_PAYLOAD_DIR/<name>` or
+`${WEFT_PAYLOAD_DIR}/<name>` are checked against the local source captured by the
+matching `--payload <name>=<path>` declaration. An entrypoint without a matching
+explicit or inherited payload is refused. When `--from` inherits the matching
+payload, local hooks visibly skip that entrypoint because no local source path
+is declared for the inherited bytes; the inherited payload itself remains
+unchanged.
+
+The default `python-ty` hook skips standalone `uv run
+--no-project` and PEP 723 commands with a visible reason because it does not use
+their declared runtime environment; `python-ruff` still checks their resolved
+source file. Use `weft hooks list` to see configured hooks and whether they came
+from user or project config.
+
 ## Source sync: the working tree, not commits
 
 When you submit a job, weft tarballs the project's **working directory** and
@@ -42,28 +105,127 @@ Three consequences worth internalizing:
   or `jj restore` that moves files in or out of the working copy changes what
   the next sync captures. The git equivalents are `git checkout`,
   `git stash`, and `git restore`.
-- **Each submission pins its own cloud snapshot.** Before recording a job,
-  `weft run` hashes the working tree, uploads missing content-addressed source
-  objects, and stores the manifest with the job. Editing the tree after job A
-  is queued does not change job A. A later job B receives a new manifest.
-  Inventory dispatch still uses its rsync path; the stored cloud pin does not
-  change on-prem source synchronization.
+- **Each submission pins its own immutable source snapshot.** Before recording
+  a job, `weft run` hashes the working tree, uploads missing content-addressed
+  source objects, and stores the manifest with the job. Editing the tree after
+  job A is queued does not change job A. A later job B receives a new manifest.
+  Rental and non-Slurm inventory queue jobs execute that closure, including all
+  adjacent roots and diverted blobs, without consulting the live tree.
+
+Pinned jobs start in their materialized working directory. A leading literal
+`cd` naming the recorded working directory is omitted when followed by a
+same-shell sequential command, so a redundant absolute path cannot redirect
+execution into the live source tree. A deliberate `cd` to another directory
+remains part of the command; Weft does not translate that target into a source
+root.
+Rental source grouping and mount mapping use the recorded working directory,
+so a retained directory change runs once after materialization.
+
+`weft retry` retains the submitted source closure, command and project/script
+metadata, including inputs, outputs, environment, GPU and disk requirements.
+It works without the submitter's working directory. Explicit resource overrides
+remain effective. `weft retry wj123 --refresh-source` captures the current tree
+and re-reads project/script defaults. A missing or incomplete closure refuses a
+plain retry without changing the job. Slurm requires `--refresh-source` for its
+live-tree compatibility path.
+
+A refreshed closure is captured outside write transactions and published
+atomically to the admitted successor. Ended attempts retain the pin and
+execution verification recorded for their own run. Rejected or canceled
+admission changes no source history.
 
 The sync respects `.gitignore`, `.weftignore`, and `.weft.toml`
 `[sync] exclude_dirs`: ignored paths such as `cache/`, `build/`,
 `__pycache__/`, and `.venv/` are excluded from the tarball. Use `.weftignore`
 for trees that must stay in version control but should not ship to a job — a
-checked-in fixture corpus, a model file, a local database. It takes the same
-basename patterns as `.gitignore` (a leading `!` negation or a pattern
-containing `/` is skipped). On the remote host, extraction is additive —
+checked-in fixture corpus, a model file, a local database. Both files are
+read from the project root. A pattern without a slash matches a name at any
+depth; a pattern with a slash is anchored to the root, so `/agent` excludes a
+top-level `agent` binary but not `cmd/agent/`. Negation (`!`) and `**`
+patterns are skipped. On the remote host, extraction is additive —
 files already present that are not in the tarball are left untouched, so
 `.gitignore`'d caches written by prior jobs persist across syncs.
+
+Test fixtures, including root and nested `testdata/` directories, are source
+inputs and ship by default. Exclude a bulky fixture corpus explicitly in
+`.weftignore` or `[sync] exclude_dirs`; caches and virtual environments inside
+fixture trees still follow the normal exclusions.
 
 Run `weft sync inspect` to see exactly what the tarball will contain. When a
 job fails with `bash: <script>: No such file or directory` or a
 `ModuleNotFoundError` on a file you believe exists, check the working tree
 (`ls`, `jj status`, `git status`) before suspecting a sync bug — the usual
 cause is that the working copy was moved off the revision that holds the file.
+
+## Original-origin custody and the publication fence
+
+Every source read a submission performs is owned. Before the first byte is
+read, Weft registers a durable publication-use lease on the **canonical
+original root** — the symlink-resolved physical directory, never a display
+label or a copied packet's working directory — plus the positively known file
+scopes inside it. A user-authorized publication fence (`weft fence stop`,
+`weft fence status`, `weft fence release`) holds that same scope: while it is
+held, matching new admission is refused atomically, and genuinely unrelated
+work that positively declares its own origins stays admissible.
+
+### Sealed captures travel with the submission
+
+A submit-time capture does not merely copy bytes: once the last original read
+completes, every capture hold is **sealed** into a durable capture record that
+retains its canonical original root and file scope, and returns an opaque
+token. `weft run` and `weft queue add` carry those tokens with the submission,
+and the job row is admitted with that evidence in the same transaction that
+records it. Consequences worth internalizing:
+
+- **A sealed packet keeps its origins.** Submitting the captured closure later
+  from a private tmp directory or a different worktree does not turn it into
+  "unrelated" work — admission binds the sealed references, not the caller's
+  current directory.
+- **No proof is not an empty proof.** A submission without complete origin
+  evidence (legacy payloads, unknown roots) stays *unknown* during a fence; it
+  is never treated as positively unrelated. Unknown/unregistered origins are
+  never waived and jobs are never marked terminal merely for readiness.
+- **Retries and batches keep their origins.** Reusing an immutable closure for
+  a retry or another batch member reuses the recorded evidence; refreshed
+  retries seal a new capture and carry the fresh references.
+
+### Cooperative external readers: `weft fence use`
+
+External packet producers and other native readers take ownership through a
+long-lived stdio session:
+
+```bash
+weft fence use --project /code/titan --kind capture --json
+```
+
+The first stdout line is a `weft.publication-use/v1` receipt naming the
+canonical root, its file scopes, and the kind; the registration is durable
+before that line exists. The lifetime is strictly ordered: **begin reading →
+seal (capture only, once every original reader descendant has joined) →
+explicit close finishes the lease**. One-line JSON ops drive it:
+
+- `{"op":"seal"}` (capture only) — after **all reader descendants have
+  completed**, seals the original-root capture: it returns `state=sealed` with
+  `capture_ref.token`, the durable origin proof a later
+  `weft run --publication-capture-token TOKEN` supplies alongside native
+  captures. Sealing mints and retains the proof; it does **not** by itself
+  finish the session's read of the world — the lease is still yours until you
+  close it.
+- `{"op":"close"}` — explicitly finishes the lease, for reads and for captures
+  that already sealed. This is the only op that completes the session's
+  lifetime.
+- `{"op":"abort"}` — explicitly withdraws unfinished capture/read ownership,
+  once the caller has joined all readers. A capture aborted before sealing
+  mints no proof and can never later admit anything.
+
+**EOF after a seal alone is not explicit completion.** Ending the process
+another way — EOF, crash, kill — is *not* a close, whether it happens before
+or after sealing: the registration stays held as unknown, with no TTL and no
+PID-only absence proof. Resolve a retained registration explicitly (rerun the
+session and close or abort it, or `weft fence status`/`release` as an
+operator). Errors go to stderr or appear as typed refusal receipts; stdout
+carries protocol JSON only, and the frozen `weft fence stop` / `weft fence
+status` / `weft fence release` consumer contract is unchanged.
 
 ## Declaring data dependencies
 
@@ -82,12 +244,37 @@ host migration. Every attempt receives the same bytes at
 `$WEFT_PAYLOAD_DIR/config`. Payload names are safe single path components;
 duplicates, directories, missing files, and unreadable files are rejected.
 
+For a Python payload used as the script, place the interpreter's `--` before
+the variable-expanded script path:
+
+```bash
+laptop$ weft run --payload diag.py=./diag.py \
+  'uv run --locked python -u -- "$WEFT_PAYLOAD_DIR/diag.py"'
+```
+
+The same boundary applies to direct `python -u -- "$WEFT_PAYLOAD_DIR/diag.py"`
+invocations. Keep the job command single-quoted so the payload path expands on
+the execution host. The diagnostic `Python interpreter scope admission:
+cannot safely distinguish Python interpreter options from the workload` means
+the command does not provide a statically identifiable boundary before a
+variable-expanded workload path. Explicit `--` supplies that boundary while
+preserving interpreter options such as `-u`; it does not bypass scope admission.
+
 `weft info JOB` prints each payload's name, byte size, SHA-256 digest, and a
 retrieval command without printing its contents. Retrieve the original bytes
 with `weft artifact get JOB payload:config` or stream them with
 `weft artifact cat JOB payload:config`. Payloads are job-scoped input artifacts,
 not permanent named assets and not attempt-scoped outputs. Their byte sizes are
 included in rental disk estimates.
+
+When using `weft run --from JOB`, payloads are inherited if no `--payload`
+flags are supplied. Weft verifies each donor payload's stored size and SHA-256
+against its content-addressed R2 object, then records a new job association to
+the same immutable key; it neither reads the laptop's staging copy nor uploads
+the bytes again. The child's association retains that object independently of
+the donor's job row. If you pass any `--payload` flags, they replace the
+inherited set entirely. Missing or unverifiable donor payloads refuse the new
+submission.
 
 Jobs that need HuggingFace models, datasets, or other data assets should declare
 them with `--input`. Weft uses these declarations to:
@@ -114,12 +301,62 @@ before staging starts.
 Use the full Hub repo ID for model inputs; local shorthand aliases such as
 `hf:llama-3.1-8b` are rejected at submission with the canonical repo suggestion.
 
+When a job reads specific files from a model repository — not the whole
+repo — declare each file with `hf-file:[ORG/]REPO@<full-40-hex-commit>/path`:
+
+```
+laptop$ weft run \
+  --input hf-file:google/gemma-scope-9b-it-res@e86af97a5b6fbbccca28ab654f2fda1b0768f770/layer_9/width_16k/average_l0_88/params.npz \
+  --input hf-file:google/gemma-scope-9b-it-res@e86af97a5b6fbbccca28ab654f2fda1b0768f770/layer_20/width_16k/average_l0_91/params.npz \
+  -m "EXP: read pinned SAE params without downloading the repo" \
+  'uv run python train_sae.py'
+```
+
+The revision must be the complete 40-character commit hash — branches and
+tags can move, so they cannot pin an immutable file. Weft sizes the exact
+files from Hub metadata (three ~470 MB files count as ~1.4 GB, not the
+multi-GB whole-repo footprint), stages only the requested filenames at the
+pinned revision with `hf_hub_download(repo_id, filename, revision)` into
+the ordinary HF cache layout, and marks an input ready only after verifying
+that exact file on the host — a partial or whole-repo cache entry does not
+certify an `hf-file:` input. `hf:` / `hf-dataset:` continue to stage whole
+repositories and are unchanged.
+
+The Hub repository ID may be unqualified (`gpt2`) or namespaced
+(`openai-community/gpt2`). Weft preserves the supplied ID and its cache
+namespace: `models--gpt2` and `models--openai-community--gpt2` are distinct.
+One repository's cached files do not satisfy the other's exact-file inputs.
+
+Known zero-byte files are valid; missing size metadata and directories are
+errors, not zero-byte inputs. `weft data fetch --revision` cannot override an
+`hf-file:` revision, including an explicit `--revision main`.
+
+A file-only cache satisfies only its verified pinned files. It does not make
+the enclosing `hf:` repository ready: repository readiness requires a successful
+whole-repository download, not merely an existing snapshot directory. Staging
+individual files preserves an already-ready whole-repository cache.
+
+If the system Python cannot import the Hugging Face SDK, staging uses an isolated
+`uv` environment for `huggingface-hub[hf_xet]`, independent of the project's
+environment and uv indexes. This supports externally managed system Python
+installations without modifying the project's dependencies.
+
+Whole-repository prewarm checks for a reachable HF CLI or importable Python SDK.
+After `uv tool install`, it adds the directory reported by `uv tool dir --bin` to
+staging's `PATH` and verifies reachability before downloading. The uv tool
+environment stays separate from the project's dependencies.
+
 If the model is on atlas but not titan, Weft places the job on
 atlas. If neither host has it, Weft can download it before the job
 starts using `huggingface-cli`, after checking that the target HF cache volume
 has enough free space. When you want to warm a cache ahead of time or ensure a
 specific host has the asset, use `weft data fetch`; you do not need a separate
 prefetch job.
+
+HF cache downloads have a no-progress watchdog: a live download whose cache
+size stops growing past the stall deadline is terminated with exit code 124
+and a cache-lock diagnostic. A download that finishes during a progress check
+retains its own exit status instead of being reported as stalled.
 
 For declared `hf:` / `hf-dataset:` inputs on cloud rentals, Weft's staging
 download runs before the job command and is allowed to contact the Hub even if
@@ -226,9 +463,17 @@ rather than silently clamp it. If your job is being held up by an
 "anomalous historical disk reading" note, run `weft job anomalies` to see
 which prior job produced the bogus sample.
 
-Weft sets `TMPDIR` to a writable per-job directory under `output/tmp` when the
-environment does not already define it. Override it with `-e TMPDIR=...` only
-when a job needs a different scratch location.
+Weft gives each execution a fresh, owner-only scratch directory under a short
+system temporary root when its job environment does not define `TMPDIR`.
+The default leaves room for UUID-named Unix-domain sockets, is independent of
+the working directory, and is removed after execution succeeds or fails.
+Scratch is not a conventional output directory; write results intended for
+publication to `output/`, `outputs/`, or another declared output.
+
+An explicit `TMPDIR` from the job environment, `.env`, or direnv takes precedence,
+including an explicitly empty value. Weft does not create or remove a caller-owned
+directory. Use `-e TMPDIR=...` for a different scratch location, and keep the path
+short if the job creates Unix-domain sockets beneath it.
 
 ### Named assets — `asset:NAME`
 
@@ -256,12 +501,26 @@ laptop$ weft run --gpu a100 \
   'uv run python scripts/exp207_phase2_slicegpt_only.py'
 ```
 
+Machine-readable callers can pass `--json` to get a versioned
+`weft.data.publish.v1` receipt (asset name and ref, sha256, size, content
+type, R2 key, target path, and whether the bytes were uploaded or reused)
+instead of the human summary; see the command reference for the field
+contract.
+
 At launch time weft stages the asset into the consumer's working directory
 at the path recorded when you published (or the path given by
 `--target-path`). The consumer script reads it the same way it would in the
 producer's workspace.
 Submissions that reference an unpublished `asset:NAME` fail before the job is
 recorded; `asset:` takes the published name, not a workspace path.
+
+Name registration retries transient SQLite writer contention after the blob
+has been published. A publish reports success (and emits its JSON receipt) only
+after the name and target path are durably registered; non-contention errors
+are returned immediately. Canceling the command context stops contention
+retries and the publish fails without a success receipt. The content-addressed
+blob may already be present in R2 in either failure case, so retrying the same
+publish safely reuses it.
 
 **`asset:NAME` vs `checkpoint:NAME`.** `checkpoint:` is a placement-scoring
 hint that pins the consumer to a host where the file is already present
@@ -272,8 +531,9 @@ cool100) and you want to avoid re-copying it. Use `asset:` when the file is
 on your laptop, on a remote host but should become portable, or you want
 any-host availability.
 
-**`asset:NAME` vs `--needs path:<numeric-job-id>`.** Use `--needs` when the file is
-the output of another weft job — weft already auto-tracks files in
+**`asset:NAME` vs `--needs path:<version>`.** Use `--needs` with a numeric or
+`wj`-prefixed positive version when the file is the output of another weft job —
+weft already auto-tracks files in
 `output/` and pulls them from the producer's R2 artifacts. Use `asset:` for
 files you publish explicitly (no producer job).
 
@@ -316,11 +576,35 @@ Weft handles the cross-host rsync automatically. You declare what the
 job needs and what it produces; Weft figures out the rest.
 
 Jobs also auto-track files written under project-local `output/` or `outputs/`.
+Files staged for an artifact `--needs` dependency (including every member of a
+directory need) are not republished as outputs when their content is unchanged.
+If the job modifies staged bytes, the changed file is collected; an explicit
+`--output` or `[tool.weft].outputs` declaration always takes precedence. If
+Weft cannot establish the staged content identity, it keeps the candidate rather
+than silently dropping a possible output.
 Use repeated `--output` flags, or `[tool.weft].outputs` in script metadata, for
 additional output files or directories outside those conventional paths. For an
 exact versioned artifact edge between jobs, use `--produces PATH` on the
 producer and `--needs PATH:JOB_ID` on the consumer instead of embedding tarballs
 or large payloads in logs.
+
+To inspect and retrieve files from one specific run, use the recorded attempt
+number shown by `weft info <job> --all-attempts`:
+
+```bash
+weft artifact list wj23437 --attempt 2 --json
+weft artifact get wj23437 output/exp011-bank/results.jsonl \
+  --attempt 2 -o ./results.jsonl
+```
+
+The listing is read-only and includes each exact R2 key, size, SHA-256, and
+publication state. `--json` emits `weft.artifact.attempt-list.v1`. A missing
+attempt prefix or failed R2 listing is `unknown`, not an empty output set;
+objects without a ready publication are labeled `unpublished`. Listing does
+not mark outputs ready or create a publication report.
+
+When querying several jobs with `--json`, stdout contains one complete JSON
+object per line and no human-readable headers.
 
 ### Script metadata
 
@@ -354,10 +638,14 @@ Supported keys (all optional):
 | `interconnect` | string (`any`, `pcie`, `nvlink`, `nvlink-uniform`) | `--interconnect` |
 | `platform` | string (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`) | `--platform` |
 | `cpu-cores` | int             | `--cpu-cores`       |
+| `cpu-mem` | int or `">=NGB"` (GiB) | `--cpu-mem` |
+| `cpu-mem-strict` | bool | `--cpu-mem-strict` |
+| `host-mem` | int or `">=NGB"` (GiB) | `--host-mem` |
 | `disk` / `disk-gb` | int or `"NGB"` | `--disk`      |
 | `runtime-disk` / `runtime-disk-gb` | int or `"NGB"` | `--runtime-disk` |
 | `disk-max` / `disk-max-gb` | int or `"NGB"` | `--disk-max` |
 | `wall-time` | duration string | `--wall-time` |
+| `duplicate-run-risk` / `duplicate_run_risk` | string (`accept` or `avoid`) | `--duplicate-run-risk` |
 | `gpu-arch-max`   | string      | *(no CLI flag — overrides auto-inferred GPU arch upper bound; see below)* |
 | `inputs`    | list of strings  | `--input`           |
 | `outputs`   | list of strings  | `--output`          |
@@ -373,18 +661,55 @@ Supported keys (all optional):
 | `env`        | table of strings | `--env` (merged)           |
 | `pre-install` | string          | *(prepended to command)*   |
 
-CLI flags always override script metadata. Tags are additive (merged from both
-sources). This format is compatible with `uv`'s own PEP 723 support — you can
-declare both Python dependencies and weft resource requirements in the same
-block.
+CLI flags override script metadata; tags are additive (merged from both
+sources). `weft run --no-script-tags` opts out of newly inferred tags from the
+command script, including its `preemptible`/interruptible default, without
+removing explicit `--tag` values or system/client tags from other sources.
+The intent is recorded on the submission and retained by copies and retries;
+`--no-script-tags=false` restores normal metadata-tag merging.
+`--from` copies the source job's stored tags without reconstructing their
+origin. An explicit `--tag` replaces that copied set; combine `--tag=` with
+`--no-script-tags` to copy no stored tags and infer no new script tags.
+Inputs, outputs, environment, setup, UV options, and resource metadata retain
+their normal precedence. With `--from`, payloads are copied by immutable R2
+reference unless one or more explicit `--payload NAME=PATH` flags are supplied;
+that explicit list replaces the inherited payload set. Inherited donor objects are verified before admission, and a missing or
+unverifiable inherited payload refuses the copy rather than silently dropping
+it. An explicit payload replacement does not depend on the donor objects.
+For inputs, repeated CLI `--input` flags replace script-inferred
+inputs, while project-level `.weft.toml` inputs remain included. This lets a
+one-off run select a smaller model set without losing project data declarations.
+The replacement is recorded on the job at submission. Retries keep the
+submitted inputs unchanged; a later `--refresh-source` re-reads project and
+script declarations but honors the recorded replacement, so the replaced
+script inputs stay excluded while project inputs remain.
+`gpu = "cpu"` (or `gpu-class = "cpu"`) explicitly requests no GPU, the same as
+`--gpu cpu`. Declaring `gpus`, `gpu-mem`, `gpu-mem-max`, or a nonempty
+`CUDA_VISIBLE_DEVICES` alongside it is an error. A CLI `--gpu cpu` overrides
+every GPU key in the script. This format is compatible with `uv`'s own PEP 723
+support — you can declare both Python dependencies and weft resource requirements
+in the same block.
 
-`--wall-time` bounds one job attempt from runner setup through command exit on
-both inventory hosts and rentals. The timer includes environment setup and
-package installation. It is distinct from `--max-time`, which bounds the
+`cpu-mem` declares workload RAM, with 2 GiB of headroom unless
+`cpu-mem-strict = true`. `host-mem` declares a reported host-capacity floor
+without headroom or a workload reservation. Placement takes the larger of
+these independent requirements. For example, `host-mem = 64` and
+`cpu-mem = 16` require 64 GiB capacity and reserve 18 GiB workload RAM.
+An explicit `--host-mem 0` clears the capacity requirement even when the script
+declares it. See [memory floors and headroom](placement.md#memory-floors-and-headroom).
+
+`--wall-time` bounds setup and command execution on inventory hosts and rentals; input/source staging occurs before the wall clock starts. Staging is independently bounded to one hour per attempt. `weft info` reports the staging duration separately. It is distinct from `--max-time`, which bounds the
 lifetime of a rental instance and does not apply to inventory jobs. A wall-time
 expiry records `wall_timeout`; the job log prints `weft: command starting`
 immediately before launching the user command so a timeout before that marker is
 unambiguously pre-command work.
+
+`duplicate-run-risk = "avoid"` (or `"accept"`) sets this job's own
+duplicate-run-risk policy, overriding the global `[autopilot]
+duplicate_run_risk` for this job only. Use `avoid` for a script that must not
+run twice (it costs money or corrupts a result) and `accept` for one where
+waiting on a lost host costs more than a duplicate. Any other value is a
+submission error. See [Duplicate-run risk](placement.md#duplicate-run-risk).
 
 `runpod-cloud-type = "secure"` is a per-job RunPod placement override. It
 records the job as RunPod-bound and searches/creates RunPod secure-cloud pods
@@ -435,6 +760,30 @@ interruptible = true
 Use this only for jobs that are safe to resume/retry (for example, periodic
 checkpoint writes to declared output directories). The key `preemptible` and
 tag `preemptible` are accepted as synonyms.
+
+### Project display short names
+
+Long project names (`llm-performance-models`) can crowd the job list's capped
+project column. Either the project or the viewer can declare a short display
+name. In the project's `.weft.toml`:
+
+```toml
+[project]
+short_name = "augur"
+```
+
+or per viewer in `~/.config/weft/config.toml`:
+
+```toml
+[project_short_names]
+llm-performance-models = "augur"
+```
+
+The user config takes precedence over the project config, and either beats the
+real name. The job list's project column, grouped-status rows, and
+group-by-project headers show the short name, and the `--project` / TUI `/`
+filter matches either form. Display only: JSON/TSV output, the database, and
+job submission always use the real project name.
 
 #### `[tool.uv]` index settings
 
@@ -596,15 +945,86 @@ sets `vast-cap-add`, the new instance is launched with the union of requested
 capabilities. For safety, groups that request `vast-cap-add` are not placed on
 existing reusable instances with unknown launch capabilities.
 
-`[tool.weft]` metadata is applied when submitting a new job (`weft run`). During
-`weft retry`, weft re-reads script metadata and refreshes GPU defaults from it.
-Use `weft retry --gpu/--gpu-class/--gpu-mem/--gpu-mem-strict` when you want explicit overrides.
+`[tool.weft]` metadata is applied when submitting a new job (`weft run`). A
+retry reuses the submitted GPU requirements without reading the script again;
+`weft retry --refresh-source` re-reads the script block and re-applies its GPU
+defaults. Explicit `weft retry --gpu/--gpu-class/--gpu-mem/--gpu-mem-strict`
+flags win in either mode.
 
 **Setup environment ownership:** For a direct `uv run script.py` invocation,
-Weft recognizes the script's PEP 723 block and skips project-level `uv sync`
-automatically. That project environment cannot be imported by the script
-environment, so preparing it would only add setup time, disk use, and another
-failure path. The job log records why project setup was skipped.
+including forms such as `uv run --script --python VERSION path.py`, Weft
+recognizes the script's PEP 723 block and skips project-level `uv sync`
+automatically. The same applies when uv itself is pinned through
+`uv tool run --from uv==VERSION uv run ...`. A self-contained script resolves
+its own dependencies, so preparing the project environment adds setup time,
+disk use, and another failure path. The job log records why
+project setup was skipped. Compound, ambiguous, and project-importing commands
+keep project setup. So do tool launchers Weft cannot prove, such as another
+`--from` distribution, extra tool options, or a dynamic version.
+
+CUDA preflight follows the submitted Python interpreter and shell environment.
+Quoted interpreter paths, inline assignments, and `env` wrappers retain their
+environment selection. A direct uv script probe preserves the script metadata
+and lockfile without executing the script body or submitted preparation steps.
+Project uv probes receive the workload's post-setup run environment, including
+the image-managed no-sync policy. A uniquely attributable Python or uv step in
+a compound command is probed without running preceding neutral preparation
+or opening workload redirection targets. Multiple explicit Python stages can
+share a probe when each uses the identical `uv run --locked` interpreter and
+environment prefix, without shell redirections or intervening directory or
+environment changes. Preparation between shared stages must have literal
+arguments and cannot assign shell variables, including through `printf -v`.
+For example, `uv run --locked python check.py && uv run --locked python train.py`
+uses one project environment. Different interpreter prefixes, direct uv scripts,
+isolated environments, and other unproven multi-stage scopes are rejected
+rather than replaced by an ambient interpreter.
+
+**Image Torch reuse:** On a PyTorch image, project `uv sync` can reuse the
+image's installed Torch instead of reinstalling Torch and its NVIDIA runtime
+wheels. Reuse skips every image-provided package that `uv.lock` lists (`torch`,
+`torchvision`, `torchaudio`, `nvidia-*-cuNN` runtime libraries, `triton`), so
+Weft requires each of them to conform. It reuses the image only when:
+
+- the image interpreter satisfies the project's interpreter requests, and no
+  explicit `UV_PYTHON` or `UV_PROJECT_ENVIRONMENT` selects another interpreter
+  or environment;
+- `uv.lock` resolves each of those packages exactly once, for every platform,
+  and uv confirms offline that the lock is current for `pyproject.toml`;
+- for each of those packages, the image's installed distribution is the locked
+  release and build, and the lock identifies a supported publisher. Image
+  metadata records a name and version, not artifact provenance: reuse therefore
+  accepts only PyPI (`https://pypi.org/simple`, with files on
+  `https://files.pythonhosted.org/packages/`) or a canonical PyTorch CUDA index
+  (`https://download.pytorch.org/whl/cuNNN`, with files under
+  `https://download.pytorch.org/whl/cuNNN/` for that same variant). Private
+  registries/mirrors, nightly or variant-less indexes, direct URLs, local
+  wheels/projects, editable/virtual projects and git sources decline to normal
+  locked sync. A locked local label
+  such as `2.7.0+cu128` needs that exact label. A PyPI Torch-family version
+  such as `2.7.0` needs an image label naming the single CUDA variant the lock
+  implies through its wheel index or `nvidia-cuda-runtime-cuNN` version. Other
+  packages need the exact version;
+- the project `.venv`, started as the workload starts it, imports exactly those
+  image distributions. NVIDIA runtime ownership is established from each
+  distribution's RECORD, including its import namespace portions and native
+  library tree; unresolved files, symlinks/escapes, or an earlier conflicting
+  `nvidia/<library>` tree decline reuse. This checks code-only trees on
+  `PYTHONPATH` and in `.venv` even when they have no distribution metadata,
+  without executing package initializers. Unrelated children of the shared
+  `nvidia` namespace are harmless. A Torch already installed in `.venv`, a user
+  site, or `PYTHONPATH` would shadow the image.
+
+Anything else gets normal `uv sync` with the locked packages: a different
+version or build, a lock that resolves Torch per platform or is stale or
+unreadable, an image whose packages cannot be read, or a shadowing `.venv`.
+Weft does not fall back to a `pyproject.toml` pin or pick one of several
+locked Torch entries. The workload then keeps uv's normal run synchronization.
+Only a setup that applied reuse records it, and the workload gets
+`UV_NO_SYNC=1` only while that record matches its command and project files
+and `.venv` still imports the image packages. The job log records the compared
+versions or the reason reuse was declined or `UV_NO_SYNC` withheld. Weft never
+rewrites `uv.lock` to match the image. A direct PEP 723 script owns its
+environment and skips project setup, so this decision does not apply to it.
 
 Use `isolated = true` in `[tool.weft]` only as an explicit override for a
 self-contained command whose environment ownership Weft cannot infer. A script
@@ -632,6 +1052,31 @@ How it works:
 - Weft prints the inferred ceiling once at submission, e.g.
   `Inferred GPU arch ceiling: compute cap <= 9.0`.
 
+With `--setup none`, bare `python` commands use the ambient runtime, including
+the selected container image; the project's Torch pin does not describe that
+runtime. Explicit script architecture bounds and CUDA/driver floors still
+apply. `uv run` project environments, qualified interpreter paths, Python
+environment redirection, and unresolved shell scope retain project bounds.
+This includes `PATH`, `PYTHONPATH`, `PYTHONHOME`, `VIRTUAL_ENV`, or
+`UV_PROJECT_ENVIRONMENT` set through `--env` or `[tool.weft.env]`.
+Weft's automatic attempt-private environment paths enforce isolation; they do
+not count as user declarations of Python environment ownership. Setup,
+preflight probes, and the workload still receive those confinement settings.
+
+For a direct PEP 723 invocation, automatic bounds come from the script's own
+wheels. Explicit environment redirection can also expose the project wheels.
+In that case, both environments contribute: the stricter architecture ceiling
+and higher CUDA and architecture floors apply under either setup policy.
+
+Queued jobs re-resolve these inferred bounds without changing their identity
+or requiring a replacement submission.
+
+Clearing or replacing a recorded architecture ceiling requires readable
+script sources with valid metadata, or a confirmed absence of metadata in
+those sources. Missing, unreadable, malformed, or incomplete script metadata
+keeps the recorded ceiling; metadata refresh reports the error without
+overwriting the stored bounds.
+
 To override, set `gpu-arch-max` in `[tool.weft]`:
 
 | Value          | Effect                                                     |
@@ -658,6 +1103,13 @@ escape hatch.
 
 ### Avoiding GPU over-provisioning
 
+To select hardware without reserving all its VRAM, declare both
+`gpu = "nvidia>=24GB"` and `gpu-mem = 8` in `[tool.weft]`, or use
+`--gpu 'nvidia>=24GB' --gpu-mem 8` (illustrative workload budget only).
+The capacity selector checks total VRAM; workload reservation, including
+headroom unless strict, checks free VRAM. A lone `>=` selector retains its
+conservative live gate.
+
 The `gpu-mem` value is a **requested floor**. By default, weft adds a `+2GB`
 safety margin for placement and queue admission checks. For example,
 `gpu-mem = 8` is treated as an effective `10GB` requirement. Use strict mode
@@ -675,7 +1127,7 @@ A100 80GB host because their `gpu_ram` reports exactly 80GB. The known-
 hardware table lives in `internal/vastai/hardware_memory.go`.
 
 Memory inside a GPU selector is different. `gpu = "a100>=80GB"` or
-`--gpu a100>=80GB` means "use an A100-class GPU whose advertised capacity is at
+`--gpu 'a100>=80GB'` means "use an A100-class GPU whose advertised capacity is at
 least 80GB"; weft does not add `+2GB` to that hardware floor. Use separate
 `gpu-mem` / `--gpu-mem` when the number is the workload's expected VRAM use.
 
@@ -729,8 +1181,13 @@ idiom) will happily start using it. Three failure modes follow:
    paying GPU `$/hr` for code that never touches the GPU.
 
 The `cpu-intensive` tag does NOT prevent GPU placement on rentals — it only
-filters offers for adequate CPU cores (see [placement.md](placement.md)). To
-actually run on CPU, hide the GPU from the script:
+filters offers for adequate CPU cores (see [placement.md](placement.md)).
+Declaring `gpu = "cpu"` (or passing `--gpu cpu`) records the job with no GPU
+requirement. It gets no GPU class, no GPU memory reservation, and no GPU
+count, so CPU-only and Apple hosts stay eligible. It does not hide a GPU that
+the machine happens to have. A torch project's CUDA bounds still apply on
+NVIDIA hosts, because torch would use that GPU. To actually run on CPU, hide
+the GPU from the script:
 
 ```python
 # /// script
@@ -745,6 +1202,11 @@ An empty `CUDA_VISIBLE_DEVICES` makes `torch.cuda.is_available()` return
 `False`, so the standard auto-detect idiom falls through to CPU. This works
 regardless of which GPU the rental ships with — Pascal, Volta, or H100. The
 equivalent on the CLI is `--env CUDA_VISIBLE_DEVICES=`.
+
+The runner preserves that empty value and skips its Torch CUDA preflight.
+GPU placement constraints can still select rental hardware; they do not
+override explicit CPU execution. The `cpu-intensive` tag alone does not
+disable GPU assignment or the CUDA preflight.
 
 For a *one-off* CPU run inside a normally-GPU project, the CLI form is fine.
 For a script whose intent is permanently CPU-only, put it in PEP 723 so
@@ -811,9 +1273,11 @@ weft run --input local:data/conllu/ -- uv run python src/extract_representations
 rsync as extra paths — they bypass default sync excludes (like `cache/`). Use
 subdirectories rather than syncing an entire large `data/` tree.
 
-On restart (`weft job restart`), weft re-scans input/output metadata so updated
-`local:` declarations take effect without manual `--input` flags. GPU keys from
-`[tool.weft]` are also re-applied, and explicit retry flags still win.
+A retry (`weft job restart`) retains the submitted input/output declarations
+and GPU keys, reusing the recorded `local:` paths without re-reading the
+project. `--refresh-source` re-scans project and script metadata so updated
+`local:` declarations take effect without manual `--input` flags. Explicit
+retry resource flags take precedence in both modes.
 
 ### Checking data locality
 
@@ -842,6 +1306,19 @@ laptop$ weft data requests --host atlas
 ID  HOST   ASSET                           REVISION  STATUS     REQUESTED  SIZE
 17  atlas  hf:meta-llama/Meta-Llama-3-8B  main      completed  0s ago     15.2GB
 ```
+
+If the observing CLI exits before it confirms the download, inspect the recorded
+request rather than starting another fetch:
+
+```bash
+weft data requests reconcile 17 --json
+```
+
+Reconciliation uses the request's durable host/run binding. It completes only
+after a zero exit and verified cache readiness, or records a positively observed
+nonzero exit as failure. Unknown evidence leaves the request unchanged. Legacy
+requests without that binding stay unknown; matching a directory by time or
+process ID cannot establish ownership. This command does not launch a download.
 
 `localhost` is also supported as a fetch target when you want to populate the
 local machine's Hugging Face cache without going through SSH:
@@ -1125,8 +1602,8 @@ pip install vastai
 vastai set api-key YOUR_API_KEY
 
 # RunPod
-brew install runpodctl
-runpodctl doctor
+export RUNPOD_API_KEY=YOUR_API_KEY
+weft runpod doctor
 weft runpod setup
 ```
 
@@ -1404,9 +1881,12 @@ the consumer starts. `--produces` paths are uploaded to R2 with no size cap, so
 multi-GB checkpoints, representation pkls, etc. are supported as artifact
 edges.
 
-A `--needs` spec uses `path:<numeric-job-id>`. Rental and R2-pull consumers
-accept a file or a published, nonempty directory, for example
-`--needs output/checkpoint:1046`. A directory must have ready publication
+A `--needs` spec uses `path:<version>`, where the positive immutable version
+may be written as a numeric ID or a public `wj`-prefixed ID (for example,
+`--needs output/model.pt:1046` or `--needs output/model.pt:wj1046`). These spellings
+select the same version label; the prefix does not select another attempt.
+Rental and R2-pull consumers accept a file or a published, nonempty directory,
+for example `--needs output/checkpoint:1046`. A directory must have ready publication
 evidence for the producer attempt. With attempt-scoped publication evidence,
 an individually ready declared artifact is usable before the overall drain
 completes. Undeclared paths require a `ready` drain state. Weft stages a
@@ -1427,18 +1907,30 @@ Pending publication and unsuccessful storage lookups defer admission.
 These dependency rejections do not count as infrastructure failures or
 trip the runaway breaker.
 
-`--needs` resolves against the producer's recorded artifacts, not its live
-state. A rental producer that already completed (hours or days ago) works the
-same as one still running — weft looks up the job in the DB and stages the
-needed files from R2 before the consumer starts. You do **not** need
-`weft artifact get` + `--input local:` for this; reference the completed job
-by ID with `--needs path:<numeric-job-id>`.
+Rental consumers stage published producer artifacts through R2, including
+artifacts produced on inventory hosts. A completed producer remains
+addressable by `--needs path:<version>` (numeric or `wj`-prefixed) after its rental ends or its
+runtime directory is retired, provided the published bytes remain available.
+A producer on the same live rental uses a completion-gated shared-workdir
+reference instead; cross-instance consumers require producer completion and
+publication readiness.
 
-Caveat for on-prem (inventory) producers: staging reads from the producer
-host's filesystem, not R2. If the producer's on-disk artifacts have been
-cleaned up, a later `--needs` consumer can't find them. Run
-`weft artifact sync <job-id>` to restore them, or fall back to
-`weft artifact get` + `--input local:`.
+Inventory consumers pinned to their inventory producer's host read its
+filesystem. If those local artifacts have been cleaned up, retrieve the
+recorded output with `weft artifact get` and replace the dependency with an
+explicit `--input local:` snapshot rather than relying on a retired runtime.
+
+When a job retried, each attempt publishes its outputs under its own
+per-attempt keys. Unqualified `weft artifact get`/`cat` prefer the current
+attempt's ready publication over older or unattributed copies of the same
+path. A verified resident post-end current-run copy remains usable offline.
+An individually ready artifact stays retrievable even when the attempt's
+overall drain later failed. Retrieval reports provenance on stderr when it
+serves a superseded attempt because the current attempt has no copy.
+Pass `--attempt N` to retrieve
+exactly one recorded attempt's bytes; the selection is a strict fence and
+refuses rather than falling back to another attempt (attempt numbers match
+`weft log <job> --attempt`; list them with `weft info <job> --all-attempts`).
 
 ## Auto-placement across hosts
 

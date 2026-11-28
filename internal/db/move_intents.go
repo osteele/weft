@@ -40,6 +40,31 @@ type MoveIntent struct {
 	CreatedAt           int64
 	ResolvedAt          *int64
 	Resolution          string
+	// CutoverPolicy is the durable, never-inferred cutover policy chosen at
+	// creation. Legacy intents migrate as MoveCutoverManual.
+	CutoverPolicy MoveCutoverPolicy
+}
+
+// MoveCutoverPolicy distinguishes the explicit manual move protocol from the
+// cordon-driven automatic drain handoff. It is persisted on the intent and is
+// immutable once written (move_intents_cutover_policy_immutable).
+type MoveCutoverPolicy string
+
+const (
+	// MoveCutoverManual is the existing destination-first protocol: confirm
+	// on destination acceptance, then stop the source with an exact,
+	// kill-capable cancel_attempt.
+	MoveCutoverManual MoveCutoverPolicy = "manual"
+	// MoveCutoverAutomaticDrain is the inventory-to-inventory drain handoff:
+	// the destination is admitted HELD, the exact queued source is retired
+	// only conditionally by the receiver under the exact cordon generation,
+	// and authority moves only after positive retirement plus a current
+	// destination qualification (see automatic_moves.go).
+	MoveCutoverAutomaticDrain MoveCutoverPolicy = "automatic_drain"
+)
+
+func (p MoveCutoverPolicy) valid() bool {
+	return p == MoveCutoverManual || p == MoveCutoverAutomaticDrain
 }
 
 type MoveTargetKind string
@@ -77,12 +102,27 @@ type CreateMoveIntentParams struct {
 	TargetRequestAt     *int64
 	AttemptCount        int
 	MaxAttempts         int
+	// CutoverPolicy defaults to MoveCutoverManual when empty, preserving
+	// every existing caller.
+	CutoverPolicy MoveCutoverPolicy
+	// AutomaticHandoff is required for MoveCutoverAutomaticDrain and refused
+	// otherwise. It binds the handoff ledger to the exact source cordon
+	// generation and Main's validated original dual-placement admission.
+	AutomaticHandoff *AutomaticHandoffOpening
 }
 
 // CreateMoveIntent inserts a new open intent. Atomicity of the
 // "at most one open intent per job" property is enforced by the UNIQUE
 // partial index `idx_move_intents_open`; a uniqueness violation is
 // translated to ErrMoveIntentAlreadyOpen.
+//
+// An automatic-drain intent (CutoverPolicy MoveCutoverAutomaticDrain) opens
+// only for an exact still-queued, unstarted inventory source attempt whose
+// host holds the bound cordon generation, toward a different, uncordoned
+// inventory host. A source with any start evidence is refused with
+// ErrAutomaticMoveSourceStarted before any target admission. The intent and
+// its move_automatic_handoffs record (phase target_pending) are written in one
+// transaction.
 func CreateMoveIntent(database *sql.DB, p CreateMoveIntentParams) (*MoveIntent, error) {
 	if p.JobID <= 0 {
 		return nil, fmt.Errorf("invalid job id")
@@ -93,6 +133,21 @@ func CreateMoveIntent(database *sql.DB, p CreateMoveIntentParams) (*MoveIntent, 
 	targetHost := strings.TrimSpace(p.TargetHost)
 	if p.TargetKind == MoveTargetExisting && targetHost == "" && (p.TargetLaunchID == nil || *p.TargetLaunchID <= 0) {
 		return nil, fmt.Errorf("existing target requires target_launch_id or target_host")
+	}
+	policy := p.CutoverPolicy
+	if policy == "" {
+		policy = MoveCutoverManual
+	}
+	if !policy.valid() {
+		return nil, fmt.Errorf("invalid move cutover policy %q", policy)
+	}
+	if policy == MoveCutoverManual && p.AutomaticHandoff != nil {
+		return nil, fmt.Errorf("automatic handoff evidence requires the %s cutover policy", MoveCutoverAutomaticDrain)
+	}
+	if policy == MoveCutoverAutomaticDrain {
+		if err := validateAutomaticMoveOpeningParams(p, targetHost); err != nil {
+			return nil, err
+		}
 	}
 	now := time.Now().Unix()
 	attemptCount := p.AttemptCount
@@ -112,8 +167,9 @@ func CreateMoveIntent(database *sql.DB, p CreateMoveIntentParams) (*MoveIntent, 
 
 	var sourceAttemptID sql.NullInt64
 	var sourceLaunchID sql.NullInt64
+	var sourceHost sql.NullString
 	if err := tx.QueryRow(`
-		SELECT ja.id, ja.launch_id
+		SELECT ja.id, ja.launch_id, ja.host
 		  FROM job_attempts ja
 		  LEFT JOIN launches l ON l.id = ja.launch_id
 		 WHERE ja.job_id = ?
@@ -132,39 +188,81 @@ func CreateMoveIntent(database *sql.DB, p CreateMoveIntentParams) (*MoveIntent, 
 		 ORDER BY ja.attempt_number DESC, ja.id DESC
 		 LIMIT 1`,
 		p.JobID,
-	).Scan(&sourceAttemptID, &sourceLaunchID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	).Scan(&sourceAttemptID, &sourceLaunchID, &sourceHost); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("snapshot move source attempt: %w", err)
 	}
 
-	// Only open an intent when we actually bound it to a live source attempt.
-	// If the source disappeared between the caller's check and this transaction
-	// (e.g., the attempt became terminal/abandoned concurrently), create the
-	// intent already obsoleted so it never sits open with no valid source.
-	// An unplaced job with no attempts at all is the exception: the intent is
-	// the first speculative placement and has no source row yet.
-	state := string(MoveIntentStateOpen)
-	if !sourceAttemptID.Valid {
-		var attemptCount int64
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id = ?`, p.JobID).Scan(&attemptCount); err != nil {
-			return nil, fmt.Errorf("count job attempts: %w", err)
+	// Pin an inventory source's host before handoff. An explicitly unplaced
+	// source has no physical host; retain that observation separately from a
+	// legacy inventory source whose immutable host snapshot is missing.
+	var sourceInventoryHost string
+	var sourceUnplaced bool
+	if sourceAttemptID.Valid && !sourceLaunchID.Valid {
+		sourceInventoryHost = strings.TrimSpace(sourceHost.String)
+		if sourceInventoryHost == "" {
+			if sourceHost.String != "" {
+				return nil, fmt.Errorf("inventory source attempt %d has no host", sourceAttemptID.Int64)
+			}
+			sourceUnplaced = true
 		}
-		if attemptCount > 0 {
+	}
+
+	// Source-free and unplaced moves require explicit queued authority. Only
+	// the selected host-less source may remain open; another open attempt,
+	// including unknown ownership, still blocks this path.
+	state := string(MoveIntentStateOpen)
+	if !sourceAttemptID.Valid || sourceUnplaced {
+		var eligible bool
+		if err := tx.QueryRow(`
+			SELECT COALESCE(j.requested_status = 'queued', 0)
+			   AND js.status = 'queued'
+			   AND COALESCE(j.tombstoned, 0) = 0
+			   AND NOT EXISTS (
+			       SELECT 1 FROM job_attempts ja
+			        WHERE ja.job_id = j.id
+			          AND ja.end_time IS NULL
+			          AND ja.abandoned_at IS NULL
+			          AND ja.id IS NOT ?
+			   )
+			  FROM jobs j JOIN job_status js ON js.id = j.id
+			 WHERE j.id = ?`, nullableSQLInt64(sourceAttemptID), p.JobID).Scan(&eligible); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("check source-free move authority: %w", err)
+		}
+		if sourceUnplaced && !eligible {
+			return nil, fmt.Errorf("source attempt %d has no host and unplaced authority is not established", sourceAttemptID.Int64)
+		}
+		if !eligible {
 			state = string(MoveIntentStateObsoleted)
 		}
 	}
 
+	// Automatic handoff is refused, not obsoleted, when the source is not
+	// exact queued inventory custody: a known started source wins before any
+	// destination is admitted.
+	var admissionRecord []byte
+	if policy == MoveCutoverAutomaticDrain {
+		if sourceUnplaced || !sourceAttemptID.Valid || sourceLaunchID.Valid || sourceInventoryHost == "" {
+			return nil, fmt.Errorf("%w: automatic drain requires a pinned inventory source attempt", ErrAutomaticMoveSourceNotQueued)
+		}
+		record, err := checkAutomaticMoveOpeningTx(tx, p, sourceAttemptID.Int64, sourceInventoryHost, targetHost, time.Unix(now, 0))
+		if err != nil {
+			return nil, err
+		}
+		admissionRecord = record
+	}
+
 	res, err := tx.Exec(
 		`INSERT INTO move_intents (
-			job_id, source_attempt_id, source_launch_id,
+			job_id, source_attempt_id, source_launch_id, source_inventory_host, source_unplaced,
 			target_kind, target_launch_id, target_attempt_id, target_host, target_offer_provider, target_offer_id, target_gpu_name,
 			target_request_id, target_request_kind, target_request_created_at,
-			state, attempt_count, max_attempts, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.JobID, nullableSQLInt64(sourceAttemptID), nullableSQLInt64(sourceLaunchID),
+			state, attempt_count, max_attempts, created_at, cutover_policy
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.JobID, nullableSQLInt64(sourceAttemptID), nullableSQLInt64(sourceLaunchID), emptyToNull(sourceInventoryHost), sourceUnplaced,
 		string(p.TargetKind), nullableInt64(p.TargetLaunchID), nullableInt64(p.TargetAttemptID), emptyToNull(targetHost),
 		emptyToNull(p.TargetOfferProvider), emptyToNull(p.TargetOfferID), emptyToNull(p.TargetGPUName),
 		emptyToNull(p.TargetRequestID), emptyToNull(p.TargetRequestKind), nullableInt64(p.TargetRequestAt),
-		state, attemptCount, maxAttempts, now,
+		state, attemptCount, maxAttempts, now, string(policy),
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
@@ -175,6 +273,20 @@ func CreateMoveIntent(database *sql.DB, p CreateMoveIntentParams) (*MoveIntent, 
 	id, err := res.LastInsertId()
 	if err != nil {
 		return nil, err
+	}
+	if policy == MoveCutoverAutomaticDrain {
+		if _, err := tx.Exec(`
+			INSERT INTO move_automatic_handoffs (
+				intent_id, record_version, job_id, source_host, source_run_id, target_host,
+				source_policy_generation, phase, phase_changed_at, created_at,
+				admission_evidence, admission_expires_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, automaticMoveRecordVersion, p.JobID, sourceInventoryHost, sourceAttemptID.Int64, targetHost,
+			p.AutomaticHandoff.SourcePolicyGeneration, string(AutomaticMovePhaseTargetPending), now, now,
+			string(admissionRecord), p.AutomaticHandoff.Admission.ExpiresAt.Unix(),
+		); err != nil {
+			return nil, fmt.Errorf("record automatic move handoff: %w", err)
+		}
 	}
 
 	// Re-validate the source attempt after the insert. The snapshot read above
@@ -215,18 +327,35 @@ func CreateMoveIntent(database *sql.DB, p CreateMoveIntentParams) (*MoveIntent, 
 // are gone the intent no longer describes an executable move, and leaving it
 // open hides the job from the autopilot forever
 // (AutopilotIgnoresMovingJobs).
+//
+// An automatic-drain intent whose conditional source retirement is armed or
+// positively applied is never abandoned here: the held destination may be the
+// job's only accepted physical attempt. The requeue is refused with
+// ErrAutomaticMoveTargetRetained (and move_intents_automatic_cutover_guard
+// backs that refusal in SQL). Earlier automatic phases cancel like manual
+// intents; the handoff ledger follows the intent to 'canceled'.
 func resolveOpenMoveIntentAbandonedTx(db dbExecer, jobID, now int64, resolution string) error {
 	var intentID int64
 	var targetAttempt sql.NullInt64
+	var policy string
 	err := db.QueryRow(
-		`SELECT id, target_attempt_id FROM move_intents WHERE job_id = ? AND state = 'open' LIMIT 1`,
+		`SELECT id, target_attempt_id, cutover_policy FROM move_intents WHERE job_id = ? AND state = 'open' LIMIT 1`,
 		jobID,
-	).Scan(&intentID, &targetAttempt)
+	).Scan(&intentID, &targetAttempt, &policy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if MoveCutoverPolicy(policy) == MoveCutoverAutomaticDrain {
+		retained, phase, err := automaticMoveTargetRetainedTx(db, intentID)
+		if err != nil {
+			return err
+		}
+		if retained {
+			return fmt.Errorf("job %d move intent %d (%s): %w", jobID, intentID, phase, ErrAutomaticMoveTargetRetained)
+		}
 	}
 	if targetAttempt.Valid {
 		if err := AbandonAttempt(db, targetAttempt.Int64, AttemptAbandonedMoveDestinationRejected, &intentID); err != nil {
@@ -521,6 +650,12 @@ func ListOpenMoveIntentPendingTargetRequests(database *sql.DB, launchID int64) (
 // start an attempt the DB has already closed (the running-canceled-attempt
 // stall that terminated wi5141). The recency window bounds repeat sends; the
 // marker is idempotent on the agent side.
+//
+// Automatic-drain handoffs have inventory targets and are selected instead by
+// ListAutomaticMoveTargetCancellations, which (unlike this manual cloud
+// retraction) keeps a durable obligation and includes destinations that
+// already started, because automatic source-wins cancels the destination
+// unconditionally.
 func ListAbandonedMoveTargetCancelAttempts(database *sql.DB, launchID, sinceUnix int64) ([]int64, error) {
 	if launchID <= 0 {
 		return nil, nil
@@ -600,14 +735,21 @@ func ResolveMoveIntent(database *sql.DB, intentID int64, state MoveIntentState, 
 	}
 	var currentState string
 	var targetAttempt sql.NullInt64
+	var policy string
 	if err := database.QueryRow(
-		`SELECT state, target_attempt_id FROM move_intents WHERE id = ?`,
+		`SELECT state, target_attempt_id, cutover_policy FROM move_intents WHERE id = ?`,
 		intentID,
-	).Scan(&currentState, &targetAttempt); err != nil {
+	).Scan(&currentState, &targetAttempt, &policy); err != nil {
 		return err
 	}
 	if MoveIntentState(currentState) != MoveIntentStateOpen {
 		return nil
+	}
+	automatic := MoveCutoverPolicy(policy) == MoveCutoverAutomaticDrain
+	if automatic && state == MoveIntentStateConfirmed {
+		// Generic confirmation never cuts over an automatic handoff; only
+		// ConfirmAutomaticMoveCutover can, after positive retirement.
+		return fmt.Errorf("move intent %d: %w", intentID, ErrAutomaticMoveCutoverHeld)
 	}
 	if state == MoveIntentStateConfirmed && targetAttempt.Valid {
 		return ConfirmMoveTargetAccepted(database, intentID, resolution)
@@ -618,6 +760,15 @@ func ResolveMoveIntent(database *sql.DB, intentID int64, state MoveIntentState, 
 		return err
 	}
 	defer tx.Rollback()
+	if automatic && state == MoveIntentStateCanceled {
+		retained, phase, err := automaticMoveTargetRetainedTx(tx, intentID)
+		if err != nil {
+			return err
+		}
+		if retained {
+			return fmt.Errorf("cancel move intent %d (%s): %w", intentID, phase, ErrAutomaticMoveTargetRetained)
+		}
+	}
 	now := time.Now().Unix()
 	if targetAttempt.Valid {
 		reason := AttemptAbandonedMoveDestinationRejected
@@ -660,6 +811,7 @@ func ConfirmOpenMoveIntentsForTargetLaunch(database *sql.DB, launchID int64, res
 		  WHERE target_launch_id = ?
 		    AND state = ?
 		    AND target_request_id IS NULL
+		    AND cutover_policy = 'manual'
 		  ORDER BY id`,
 		launchID, string(MoveIntentStateOpen),
 	)
@@ -725,6 +877,15 @@ const MoveIntentResolutionStale = "stale: no non-terminal target launch (auto-pr
 // write sites and that query on these constants.
 const MoveIntentResolutionSuperseded = "superseded by explicit move"
 
+// MoveIntentResolutionAutomaticAdmissionExpired is written when an automatic
+// drain handoff's original admission qualification expired before source
+// retirement was armed.
+const MoveIntentResolutionAutomaticAdmissionExpired = "automatic handoff admission qualification expired before source retirement"
+
+// MoveIntentResolutionAutomaticSourceStarted is written when DB-visible
+// evidence shows an automatic handoff's pinned source started before cutover.
+const MoveIntentResolutionAutomaticSourceStarted = "automatic handoff source started before cutover; source wins"
+
 // MoveIntentRetryPruneAgeLimit bounds the move-to-new retry exemption in
 // PruneMoveIntents. Five launch attempts can consume roughly 75-100 minutes
 // when each one reaches its bootstrap timeout; two hours leaves room for the
@@ -741,10 +902,13 @@ func PruneMoveIntents(database *sql.DB, protectionWindow time.Duration) ([]Prune
 	now := time.Now()
 	cutoff := now.Add(-protectionWindow).Unix()
 	retryCutoff := now.Add(-MoveIntentRetryPruneAgeLimit).Unix()
+	// Automatic-drain intents have inventory targets (no target launch) and a
+	// lifecycle owned by their handoff ledger; launch staleness never applies.
 	const query = `
 		SELECT id, job_id, created_at
 		  FROM move_intents
 		 WHERE state = 'open'
+		   AND cutover_policy = 'manual'
 		   AND created_at < ?
 		   AND NOT (
 		         target_kind = ?
@@ -786,6 +950,28 @@ func PruneMoveIntents(database *sql.DB, protectionWindow time.Duration) ([]Prune
 		return nil, err
 	}
 
+	// An automatic handoff whose original admission qualification expired
+	// before source retirement was armed converges to canceled: the source is
+	// untouched and the held target is abandoned. Armed or positively retired
+	// handoffs are never selected here; they retain the target.
+	expired, err := scanMoveIntentOutcomeRepairs(database, `
+		SELECT mi.id, mi.job_id, mi.created_at, h.phase
+		  FROM move_intents mi
+		  JOIN move_automatic_handoffs h ON h.intent_id = mi.id
+		 WHERE mi.state = 'open'
+		   AND mi.cutover_policy = 'automatic_drain'
+		   AND h.phase IN ('target_pending', 'target_held', 'source_unknown')
+		   AND h.admission_expires_at <= ?
+		 ORDER BY mi.id`, MoveIntentStateCanceled,
+		func(string) string { return MoveIntentResolutionAutomaticAdmissionExpired },
+		now.Unix())
+	if err != nil {
+		return nil, fmt.Errorf("expire automatic move handoffs: %w", err)
+	}
+	for _, repair := range expired {
+		repairsByID[repair.ID] = repair
+	}
+
 	outcomeRepairs, err := listOpenMoveIntentOutcomeRepairs(database, retryCutoff)
 	if err != nil {
 		return nil, err
@@ -820,14 +1006,19 @@ func moveSourceWonResolution(status string) string {
 // when one intent matches several blocks the later block decides — source-won
 // (obsoleted) overrides both target outcomes.
 func listOpenMoveIntentOutcomeRepairs(database *sql.DB, retryCutoff int64) ([]PrunedMoveIntent, error) {
+	// Keep intents as the outer loop so attempt status indexes cannot turn
+	// cleanup into a scan of historical attempts before checking open intents.
 	const targetQuery = `
 		SELECT mi.id, mi.job_id, mi.created_at, ta.status
 		  FROM move_intents mi
-		  JOIN job_attempts ta ON ta.id = mi.target_attempt_id
+		 CROSS JOIN job_attempts ta ON ta.id = mi.target_attempt_id
 		 WHERE mi.state = 'open'
+		   AND mi.cutover_policy = 'manual'
 		   AND ta.end_time IS NOT NULL
 		   AND ta.status IN ` + moveOutcomeTerminalStatuses + `
 		 ORDER BY mi.id`
+	// An automatic target finishing first never confirms: automatic
+	// authority requires positive source retirement (ConfirmAutomaticMoveCutover).
 	repairs, err := scanMoveIntentOutcomeRepairs(database, targetQuery, MoveIntentStateConfirmed,
 		func(status string) string { return "target attempt finished first (status=" + status + ")" })
 	if err != nil {
@@ -839,8 +1030,9 @@ func listOpenMoveIntentOutcomeRepairs(database *sql.DB, retryCutoff int64) ([]Pr
 	const targetCanceledQuery = `
 		SELECT mi.id, mi.job_id, mi.created_at, ta.status
 		  FROM move_intents mi
-		  JOIN job_attempts ta ON ta.id = mi.target_attempt_id
+		 CROSS JOIN job_attempts ta ON ta.id = mi.target_attempt_id
 		 WHERE mi.state = 'open'
+		   AND mi.cutover_policy = 'manual'
 		   AND ta.end_time IS NOT NULL
 		   AND ta.status = 'canceled'
 		   AND NOT (
@@ -857,10 +1049,33 @@ func listOpenMoveIntentOutcomeRepairs(database *sql.DB, retryCutoff int64) ([]Pr
 	}
 	repairs = append(repairs, targetCanceledRepairs...)
 
+	// Automatic source-start-wins from DB-visible evidence (for example host
+	// sync recording the pinned source as started). A positively retired
+	// source is excluded: start evidence contradicting a retirement receipt is
+	// a conflict for Main, never a reason to discard the only accepted target.
+	automaticSourceStartedQuery := `
+		SELECT mi.id, mi.job_id, mi.created_at, sa.status
+		  FROM move_intents mi
+		  JOIN move_automatic_handoffs h ON h.intent_id = mi.id
+		 CROSS JOIN job_attempts sa ON sa.id = mi.source_attempt_id
+		 WHERE mi.state = 'open'
+		   AND mi.cutover_policy = 'automatic_drain'
+		   AND h.phase IN ('target_pending', 'target_held', 'retirement_armed', 'source_unknown')
+		   AND (` + automaticSourceStartedPredicate("sa") + `)
+		 ORDER BY mi.id`
+	automaticStartRepairs, err := scanMoveIntentOutcomeRepairs(database, automaticSourceStartedQuery, MoveIntentStateObsoleted,
+		func(status string) string {
+			return MoveIntentResolutionAutomaticSourceStarted + " (status=" + status + ")"
+		})
+	if err != nil {
+		return nil, err
+	}
+	repairs = append(repairs, automaticStartRepairs...)
+
 	const sourceQuery = `
 		SELECT mi.id, mi.job_id, mi.created_at, sa.status
 		  FROM move_intents mi
-		  JOIN job_attempts sa ON sa.id = mi.source_attempt_id
+		 CROSS JOIN job_attempts sa ON sa.id = mi.source_attempt_id
 		 WHERE mi.state = 'open'
 		   AND sa.end_time IS NOT NULL
 		   AND sa.status IN ` + moveOutcomeTerminalStatuses + `
@@ -874,7 +1089,7 @@ func listOpenMoveIntentOutcomeRepairs(database *sql.DB, retryCutoff int64) ([]Pr
 	const missingSourceQuery = `
 		SELECT mi.id, mi.job_id, mi.created_at, sa.status
 		  FROM move_intents mi
-		  JOIN job_attempts sa ON sa.id = (
+		 CROSS JOIN job_attempts sa ON sa.id = (
 		       SELECT ja.id
 		         FROM job_attempts ja
 		        WHERE ja.job_id = mi.job_id
@@ -921,7 +1136,7 @@ const moveIntentSelect = `SELECT
 	id, job_id, source_attempt_id, source_launch_id,
 	target_kind, target_launch_id, target_attempt_id, target_host, target_offer_provider, target_offer_id, target_gpu_name,
 	target_request_id, target_request_kind, target_request_created_at,
-	state, attempt_count, max_attempts, created_at, resolved_at, resolution
+	state, attempt_count, max_attempts, created_at, resolved_at, resolution, cutover_policy
 FROM move_intents`
 
 type moveIntentScanner interface {
@@ -933,13 +1148,13 @@ func scanMoveIntent(s moveIntentScanner) (*MoveIntent, error) {
 		mi                                                                                                                        MoveIntent
 		sourceAttempt, sourceLaunch, targetLaunch, targetAttempt, targetRequestCreatedAt, resolvedAt                              sql.NullInt64
 		targetHost, targetOfferProvider, targetOfferID, targetGPUName, targetRequestID, targetRequestKind, resolution, targetKind sql.NullString
-		stateStr                                                                                                                  string
+		stateStr, cutoverPolicy                                                                                                   string
 	)
 	err := s.Scan(
 		&mi.ID, &mi.JobID, &sourceAttempt, &sourceLaunch,
 		&targetKind, &targetLaunch, &targetAttempt, &targetHost, &targetOfferProvider, &targetOfferID, &targetGPUName,
 		&targetRequestID, &targetRequestKind, &targetRequestCreatedAt,
-		&stateStr, &mi.AttemptCount, &mi.MaxAttempts, &mi.CreatedAt, &resolvedAt, &resolution,
+		&stateStr, &mi.AttemptCount, &mi.MaxAttempts, &mi.CreatedAt, &resolvedAt, &resolution, &cutoverPolicy,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -974,6 +1189,7 @@ func scanMoveIntent(s moveIntentScanner) (*MoveIntent, error) {
 	mi.TargetRequestKind = targetRequestKind.String
 	mi.State = MoveIntentState(stateStr)
 	mi.Resolution = resolution.String
+	mi.CutoverPolicy = MoveCutoverPolicy(cutoverPolicy)
 	return &mi, nil
 }
 

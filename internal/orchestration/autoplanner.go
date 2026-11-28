@@ -1,30 +1,33 @@
 package orchestration
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
-	"strings"
-	"sync"
-	"time"
-
 	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
 )
 
 var autoPilotBuildCloudClients = BuildCloudClients
 
 func buildAutoPlacementPlan(
+	ctx context.Context,
 	database *sql.DB,
 	cfg *config.Config,
 	jobs []*db.Job,
 	reusable []campaign.InstanceCapacity,
 ) (campaign.AutoPlacementPlan, error) {
-	return buildAutoPlacementPlanWithOptions(database, cfg, jobs, reusable, campaign.AutoPlannerOptions(cfg))
+	return buildAutoPlacementPlanWithOptions(ctx, database, cfg, jobs, reusable, campaign.AutoPlannerOptions(cfg))
 }
 
 func buildAutoPlacementPlanWithOptions(
+	ctx context.Context,
 	database *sql.DB,
 	cfg *config.Config,
 	jobs []*db.Job,
@@ -46,6 +49,7 @@ func buildAutoPlacementPlanWithOptions(
 	overheadModel := buildOverheadModel(database)
 	survivalModel := buildSurvivalModel(database)
 	return campaign.BuildAutoPlacementPlanWithOptions(
+		ctx,
 		database,
 		cfg,
 		clients,
@@ -64,6 +68,35 @@ type autoPilotOfferSnapshotEntry struct {
 	fetchedAt time.Time
 }
 
+// autoPilotOfferPreparationTimeout bounds the offer snapshot's disk
+// estimation and candidate grouping.
+var autoPilotOfferPreparationTimeout = campaign.PlacementPreparationTimeout
+
+// autoPilotOfferQueueReadTimeout bounds the offer snapshot's queue reads. It
+// is separate from the preparation bound so a slow read cannot spend
+// estimation's budget, and finite so a read stalled waiting for a database
+// connection fails the snapshot and lets planning fall back to live offers.
+var autoPilotOfferQueueReadTimeout = campaign.PlacementPreparationTimeout
+
+// autoPilotPlannerOptions returns the pass's planner options, carrying the
+// cached offer snapshot when it is available. The snapshot only pre-fetches
+// offers: when it fails while the pass is still live, the pass plans with live
+// offers and runs its own bounded disk estimate, so a slow snapshot never
+// blocks inventory placement or rental planning. Cancellation of the pass
+// itself is still returned.
+func autoPilotPlannerOptions(ctx context.Context, database *sql.DB, cfg *config.Config, scopedJobs []*db.Job) (campaign.PlanOptions, error) {
+	options, err := buildAutoPilotCachedOfferOptions(ctx, database, cfg, scopedJobs)
+	if err == nil {
+		return options, nil
+	}
+	if ctx.Err() != nil {
+		return options, err
+	}
+	slog.Warn("autopilot offer snapshot unavailable; planning with live offers",
+		"component", "autopilot", "error", err)
+	return campaign.AutoPlannerOptions(cfg), nil
+}
+
 var autoPilotOfferSnapshotCache = struct {
 	sync.Mutex
 	entries map[string]autoPilotOfferSnapshotEntry
@@ -71,36 +104,48 @@ var autoPilotOfferSnapshotCache = struct {
 	entries: make(map[string]autoPilotOfferSnapshotEntry),
 }
 
-func buildAutoPilotCachedOfferOptions(database *sql.DB, cfg *config.Config, scopedJobs []*db.Job) campaign.PlanOptions {
+func buildAutoPilotCachedOfferOptions(ctx context.Context, database *sql.DB, cfg *config.Config, scopedJobs []*db.Job) (campaign.PlanOptions, error) {
 	options := campaign.AutoPlannerOptions(cfg)
-	raw := fetchAutoPilotOfferSnapshot(database, cfg, scopedJobs)
+	raw, err := fetchAutoPilotOfferSnapshot(ctx, database, cfg, scopedJobs)
+	if err != nil {
+		return options, err
+	}
 	if len(raw) == 0 {
-		return options
+		return options, nil
 	}
 	options.RawOffers = raw
 	options.CachedOffersOnly = true
-	return options
+	return options, nil
 }
 
-func fetchAutoPilotOfferSnapshot(database *sql.DB, cfg *config.Config, scopedJobs []*db.Job) []campaign.GroupRawOffers {
-	if database == nil || cfg == nil {
-		return nil
+func fetchAutoPilotOfferSnapshot(ctx context.Context, database *sql.DB, cfg *config.Config, scopedJobs []*db.Job) ([]campaign.GroupRawOffers, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	groups := autoPilotOfferSnapshotGroups(database, cfg, scopedJobs)
+	if database == nil || cfg == nil {
+		return nil, nil
+	}
+	groups, err := autoPilotOfferSnapshotGroups(ctx, database, cfg, scopedJobs)
+	if err != nil {
+		return nil, err
+	}
 	if len(groups) == 0 {
-		return nil
+		return nil, nil
 	}
 	minReliability := cfg.CampaignReliability()
 	ttl := cfg.AutopilotOfferSnapshotTTL()
-	if cached, ok := cachedAutoPilotRawOffers(groups, minReliability, ttl, true); ok {
-		return cached
+	if cached, ok := cachedAutoPilotRawOffers(groups, minReliability, ttl); ok {
+		return cached, nil
 	}
 
 	clients, err := autoPilotBuildCloudClients(cfg)
 	if err != nil || len(clients) == 0 {
-		return fallbackAutoPilotRawOffers(groups, minReliability, err)
+		return fallbackAutoPilotRawOffers(groups, minReliability, ttl, err), nil
 	}
 	raw := campaign.FetchGroupRawOffers(clients, groups, minReliability)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	now := time.Now()
 	autoPilotOfferSnapshotCache.Lock()
 	for _, groupRaw := range raw {
@@ -119,29 +164,32 @@ func fetchAutoPilotOfferSnapshot(database *sql.DB, cfg *config.Config, scopedJob
 		if raw[i].Err == nil {
 			continue
 		}
-		if cached, ok := cachedAutoPilotRawOffer(raw[i].Group, minReliability, false, ttl); ok {
+		if cached, ok := cachedAutoPilotRawOffer(raw[i].Group, minReliability, ttl); ok {
 			raw[i] = cached
 		} else {
 			raw[i].Err = fmt.Errorf("%w: %v", campaign.ErrOfferSnapshotUnavailable, raw[i].Err)
 		}
 	}
-	return raw
+	return raw, nil
 }
 
-func autoPilotOfferSnapshotGroups(database *sql.DB, cfg *config.Config, scopedJobs []*db.Job) []campaign.InstanceGroup {
+func autoPilotOfferSnapshotGroups(ctx context.Context, database *sql.DB, cfg *config.Config, scopedJobs []*db.Job) ([]campaign.InstanceGroup, error) {
 	scoped := make(map[int64]struct{}, len(scopedJobs))
 	for _, job := range scopedJobs {
 		if job != nil {
 			scoped[job.ID] = struct{}{}
 		}
 	}
-	movingJobs, err := db.JobIDsWithOpenMoveOrPlacementIntents(database)
+	readCtx, cancelRead := context.WithTimeout(ctx, autoPilotOfferQueueReadTimeout)
+	movingJobs, err := db.JobIDsWithOpenMoveOrPlacementIntents(readCtx, database)
 	if err != nil {
-		return nil
+		cancelRead()
+		return nil, fmt.Errorf("read active placement intents: %w", err)
 	}
-	unplacedJobs, err := db.ListUnplacedJobs(database)
+	unplacedJobs, err := db.ListUnplacedJobs(readCtx, database)
+	cancelRead()
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("read unplaced jobs: %w", err)
 	}
 	candidates := make([]*db.Job, 0, len(unplacedJobs))
 	for _, job := range unplacedJobs {
@@ -162,15 +210,36 @@ func autoPilotOfferSnapshotGroups(database *sql.DB, cfg *config.Config, scopedJo
 	groups = campaign.SplitGroupsByImage(database, groups)
 	groups = campaign.ApplyImageMetadataRequirements(cfg, groups)
 	campaign.ApplyBidLossEscalation(database, groups)
-	groups = campaign.EstimateGroupDisks(groups, database, nil)
-	return uniqueAutoPilotOfferSnapshotGroups(database, groups, cfg.CampaignReliability())
+	// The preparation bound covers disk estimation and candidate grouping, as
+	// it does in the planner: the queue reads above have their own bound and
+	// must not spend this budget.
+	ctx, cancel := context.WithTimeout(ctx, autoPilotOfferPreparationTimeout)
+	defer cancel()
+	diskSession := campaign.NewDiskEstimationSession(ctx, database, nil)
+	groups, err = diskSession.EstimateGroupDisks(groups)
+	if err != nil {
+		return nil, fmt.Errorf("estimate placement disk requirements: %w", err)
+	}
+	return uniqueAutoPilotOfferSnapshotGroups(ctx, diskSession, groups, cfg.CampaignReliability())
 }
 
-func uniqueAutoPilotOfferSnapshotGroups(database *sql.DB, groups []campaign.InstanceGroup, minReliability float64) []campaign.InstanceGroup {
-	candidates := make([]campaign.InstanceGroup, 0, len(groups)*3)
+func uniqueAutoPilotOfferSnapshotGroups(ctx context.Context, diskSession *campaign.DiskEstimationSession, groups []campaign.InstanceGroup, minReliability float64) ([]campaign.InstanceGroup, error) {
+	merged, packed, parallel, groupingErr := campaign.CandidateGroupings(groups, diskSession.DiskEstimator())
+	if groupingErr != nil {
+		slog.Warn("candidate disk estimate unavailable; retaining independently qualified groups",
+			"component", "disk", "error", groupingErr)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := diskSession.Err(); err != nil {
+		return nil, fmt.Errorf("candidate grouping disk requirements: %w", err)
+	}
+	candidates := make([]campaign.InstanceGroup, 0, len(groups)*4)
 	candidates = append(candidates, groups...)
-	candidates = append(candidates, campaign.MergeCompatibleGroupsWithDisk(groups, campaign.GroupDiskEstimator(database))...)
-	candidates = append(candidates, campaign.SplitToParallel(groups)...)
+	candidates = append(candidates, merged...)
+	candidates = append(candidates, packed...)
+	candidates = append(candidates, parallel...)
 
 	seen := make(map[string]struct{}, len(candidates))
 	out := make([]campaign.InstanceGroup, 0, len(candidates))
@@ -185,13 +254,13 @@ func uniqueAutoPilotOfferSnapshotGroups(database *sql.DB, groups []campaign.Inst
 		seen[key] = struct{}{}
 		out = append(out, group)
 	}
-	return out
+	return out, nil
 }
 
-func cachedAutoPilotRawOffers(groups []campaign.InstanceGroup, minReliability float64, ttl time.Duration, requireFresh bool) ([]campaign.GroupRawOffers, bool) {
+func cachedAutoPilotRawOffers(groups []campaign.InstanceGroup, minReliability float64, ttl time.Duration) ([]campaign.GroupRawOffers, bool) {
 	raw := make([]campaign.GroupRawOffers, 0, len(groups))
 	for _, group := range groups {
-		cached, ok := cachedAutoPilotRawOffer(group, minReliability, requireFresh, ttl)
+		cached, ok := cachedAutoPilotRawOffer(group, minReliability, ttl)
 		if !ok {
 			return nil, false
 		}
@@ -200,7 +269,7 @@ func cachedAutoPilotRawOffers(groups []campaign.InstanceGroup, minReliability fl
 	return raw, true
 }
 
-func cachedAutoPilotRawOffer(group campaign.InstanceGroup, minReliability float64, requireFresh bool, ttl time.Duration) (campaign.GroupRawOffers, bool) {
+func cachedAutoPilotRawOffer(group campaign.InstanceGroup, minReliability float64, ttl time.Duration) (campaign.GroupRawOffers, bool) {
 	key := campaign.GroupRawOfferCacheKey(group, minReliability)
 	autoPilotOfferSnapshotCache.Lock()
 	entry, ok := autoPilotOfferSnapshotCache.entries[key]
@@ -208,7 +277,7 @@ func cachedAutoPilotRawOffer(group campaign.InstanceGroup, minReliability float6
 	if !ok {
 		return campaign.GroupRawOffers{}, false
 	}
-	if requireFresh && time.Since(entry.fetchedAt) >= ttl {
+	if ttl <= 0 || time.Since(entry.fetchedAt) >= ttl {
 		return campaign.GroupRawOffers{}, false
 	}
 	raw := cloneGroupRawOffers(entry.raw)
@@ -216,10 +285,10 @@ func cachedAutoPilotRawOffer(group campaign.InstanceGroup, minReliability float6
 	return raw, true
 }
 
-func fallbackAutoPilotRawOffers(groups []campaign.InstanceGroup, minReliability float64, fetchErr error) []campaign.GroupRawOffers {
+func fallbackAutoPilotRawOffers(groups []campaign.InstanceGroup, minReliability float64, ttl time.Duration, fetchErr error) []campaign.GroupRawOffers {
 	raw := make([]campaign.GroupRawOffers, 0, len(groups))
 	for _, group := range groups {
-		if cached, ok := cachedAutoPilotRawOffer(group, minReliability, false, 0); ok {
+		if cached, ok := cachedAutoPilotRawOffer(group, minReliability, ttl); ok {
 			raw = append(raw, cached)
 			continue
 		}

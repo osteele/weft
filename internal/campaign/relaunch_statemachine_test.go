@@ -65,8 +65,7 @@ func TestRelaunchStateMachine_RandomCommands(t *testing.T) {
 			cmd := randomRelaunchCommand(rng, m)
 			desc := cmd.describe()
 			cmd.run(t, database, r, jobID, &now, client, m, rng)
-
-			m.observe(database, jobID)
+			m.observe(t, database, jobID)
 			checkRelaunchInvariants(t, database, jobID, client, m, i, step, desc, seed)
 		}
 	}
@@ -79,25 +78,32 @@ type relaunchModel struct {
 	attemptCount   int
 	activeLaunchID int64
 	jobPlaced      bool
-	terminal       bool // job has exhausted its retry budget and is unplaced
+	terminal       bool
 	destroyCount   int
 }
 
-// observe reads the current DB state and updates the model.
-func (m *relaunchModel) observe(database *sql.DB, jobID int64) {
-	attempts, _ := db.GetLaunchAttempts(database, jobID)
+// observe counts only attempts with real start_time when deciding whether an
+// orphan consumed retry budget; StartedAt is a display timestamp with fallback.
+func (m *relaunchModel) observe(t *testing.T, database *sql.DB, jobID int64) {
+	t.Helper()
+	attempts, err := db.ListAttempts(database, jobID)
+	if err != nil {
+		t.Fatalf("ListAttempts: %v", err)
+	}
 	m.attemptCount = 0
 	for _, a := range attempts {
-		if a.Outcome != db.AttemptOutcomeCancelled && a.Outcome != db.AttemptOutcomeSuperseded {
-			// Count attempts that have a real launch association, matching
-			// CountLaunchAttempts semantics.
-			if a.LaunchID != 0 && !(a.Outcome == db.AttemptOutcomeOrphaned && a.StartedAt == 0) {
-				m.attemptCount++
-			}
+		if a.LaunchID == nil || a.CloudOutcome == db.AttemptOutcomeSuperseded {
+			continue
 		}
+		if (a.CloudOutcome == db.AttemptOutcomeOrphaned || a.CloudOutcome == db.AttemptOutcomeCancelled) && a.StartTime == nil {
+			continue
+		}
+		m.attemptCount++
 	}
-
-	job, _ := db.GetJobByID(database, jobID)
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
 	if job != nil && job.LaunchID != nil {
 		m.activeLaunchID = *job.LaunchID
 		m.jobPlaced = true
@@ -105,7 +111,6 @@ func (m *relaunchModel) observe(database *sql.DB, jobID int64) {
 		m.activeLaunchID = 0
 		m.jobPlaced = false
 	}
-
 	m.terminal = m.attemptCount >= m.maxAttempts && !m.jobPlaced
 }
 
@@ -141,7 +146,7 @@ func setupRelaunchJob(t *testing.T, database *sql.DB) int64 {
 }
 
 func relaunchCmd(t *testing.T, database *sql.DB, r *Reconciler, jobID int64, now *time.Time, client *recordingMockClient, m *relaunchModel, rng *rand.Rand) {
-	result, err := RelaunchOrphanedJobs(RelaunchConfig{
+	result, err := RelaunchOrphanedJobs(context.Background(), RelaunchConfig{
 		Database:             database,
 		MaxAttempts:          m.maxAttempts,
 		IncludeFreshUnplaced: true,
@@ -282,6 +287,14 @@ func checkRelaunchInvariants(t *testing.T, database *sql.DB, jobID int64, client
 			iteration, step, m.attemptCount, m.maxAttempts, seed, desc)
 	}
 
+	count, err := db.CountLaunchAttempts(database, jobID)
+	if err != nil {
+		t.Fatalf("CountLaunchAttempts: %v", err)
+	}
+	if count != m.attemptCount {
+		t.Fatalf("retry count = %d, model count = %d", count, m.attemptCount)
+	}
+
 	launches, err := db.ListLaunches(database)
 	if err != nil {
 		t.Fatalf("iteration %d step %d: ListLaunches: %v\nseed=%d command=%s", iteration, step, err, seed, desc)
@@ -343,6 +356,40 @@ func checkRelaunchInvariants(t *testing.T, database *sql.DB, jobID int64, client
 	}
 }
 
+// A prestart orphan has no actual start_time and must leave a retry slot
+// available; display timestamps can fall back to queued_at and are unsuitable.
+func TestRelaunchStateMachine_PrestartOrphansPreserveBudget(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+	jobID := setupRelaunchJob(t, database)
+	client := &recordingMockClient{MockClient: &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		ShowInstanceFunc: func(string) (*cloud.Instance, error) {
+			return nil, cloud.ErrInstanceNotFound
+		},
+	}}
+	r := NewReconciler()
+	r.deadConfirmTime = -1
+	m := &relaunchModel{maxAttempts: 3}
+	now := time.Now()
+	rng := rand.New(rand.NewPCG(1, 0))
+	for range m.maxAttempts - 1 {
+		recordFailedAttempt(t, database, jobID)
+	}
+	for range m.maxAttempts + 1 {
+		spawnRunningCmd(t, database, r, jobID, &now, client, m, rng)
+		m.observe(t, database, jobID)
+		if !m.jobPlaced || m.attemptCount != m.maxAttempts {
+			t.Fatalf("remaining retry slot was not usable: %+v", m)
+		}
+		reconcileCmd(t, database, r, jobID, &now, client, m, rng)
+		m.observe(t, database, jobID)
+		if m.jobPlaced || m.attemptCount != m.maxAttempts-1 {
+			t.Fatalf("prestart orphan consumed retry budget or remained placed: %+v", m)
+		}
+	}
+}
+
 // TestRelaunchStateMachine_MaxAttemptsConvergence is a targeted regression
 // guard: after maxAttempts failed launches, RelaunchOrphanedJobs must skip the
 // job and never create another launch.
@@ -356,7 +403,7 @@ func TestRelaunchStateMachine_MaxAttemptsConvergence(t *testing.T) {
 		recordFailedAttempt(t, database, jobID)
 	}
 
-	result, err := RelaunchOrphanedJobs(RelaunchConfig{
+	result, err := RelaunchOrphanedJobs(context.Background(), RelaunchConfig{
 		Database:             database,
 		MaxAttempts:          maxAttempts,
 		IncludeFreshUnplaced: true,

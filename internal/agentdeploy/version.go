@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/ssh"
+	"github.com/osteele/weft/internal/sysload"
 )
 
 const (
@@ -132,13 +133,7 @@ func RecordInstalledAgentIdentity(version string, preparedTargets []string) erro
 	if err != nil {
 		return fmt.Errorf("locate weft executable: %w", err)
 	}
-	return recordInstalledAgentIdentityAt(
-		installedAgentIdentityPathForExecutable(executable),
-		executable,
-		version,
-		preparedTargets,
-		time.Now(),
-	)
+	return RecordPreparedIdentityForExecutable(executable, PreparedAgentIdentity{Version: version, Targets: preparedTargets})
 }
 
 func recordInstalledAgentIdentityAt(path, executable, version string, preparedTargets []string, recordedAt time.Time) error {
@@ -297,15 +292,14 @@ func LocalAgentSourceVersion() (string, error) {
 func resolveLocalAgentVersionForTarget(repoRoot string, rootErr error, executable string, executableErr error, target string) (string, error) {
 	if rootErr == nil {
 		if executableErr == nil && !pathWithinRoot(executable, repoRoot) {
-			identityPath := installedAgentIdentityPathForExecutable(executable)
-			version, identityErr := readInstalledAgentVersionForTarget(identityPath, executable, target)
+			version, identityErr := readInstalledAgentVersionForExecutable(executable, target)
 			if identityErr == nil {
 				return version, nil
 			}
 			slog.Debug(
 				"installed agent identity unavailable; using source checkout",
 				"component", "agentdeploy",
-				"path", identityPath,
+				"executable", executable,
 				"target", target,
 				"error", identityErr,
 			)
@@ -317,9 +311,15 @@ func resolveLocalAgentVersionForTarget(repoRoot string, rootErr error, executabl
 }
 
 func agentVersionFromRepoRoot(repoRoot string) (string, error) {
-	if version, err := localAgentSourceVersion(repoRoot); err == nil {
+	version, sourceErr := localAgentSourceVersion(repoRoot)
+	if sourceErr == nil {
 		return version, nil
 	}
+	// The fallback is weaker and can only judge revision deployments, so the
+	// reason the hash was unavailable must be visible where the resulting
+	// indeterminate deploy is diagnosed.
+	slog.Warn("source-hash agent identity unavailable; falling back to a revision identity",
+		"component", "agentdeploy", "repo_root", repoRoot, "error", sourceErr)
 
 	// A revision identity is marked so a later comparison can tell it apart
 	// from a source hash of the same tree rather than reading it as a
@@ -339,8 +339,7 @@ func installedAgentVersionFallbackForTarget(rootErr error, executable string, ex
 	if executableErr != nil {
 		return "", fmt.Errorf("%w; installed agent identity unavailable: %v", rootErr, executableErr)
 	}
-	identityPath := installedAgentIdentityPathForExecutable(executable)
-	version, identityErr := readInstalledAgentVersionForTarget(identityPath, executable, target)
+	version, identityErr := readInstalledAgentVersionForExecutable(executable, target)
 	if identityErr != nil {
 		return "", fmt.Errorf("%w; installed agent identity unavailable: %v", rootErr, identityErr)
 	}
@@ -358,6 +357,14 @@ func readInstalledAgentVersionForTarget(path, executable, target string) (string
 	return identity.AgentVersion, nil
 }
 
+func readInstalledAgentVersionForExecutable(executable, target string) (string, error) {
+	executable, err := canonicalExecutablePath(executable)
+	if err != nil {
+		return "", err
+	}
+	return readInstalledAgentVersionForTarget(installedAgentIdentityPathForExecutable(executable), executable, target)
+}
+
 func identityIncludesTarget(identity installedAgentIdentity, target string) bool {
 	for _, prepared := range identity.PreparedTargets {
 		if prepared == target {
@@ -372,11 +379,7 @@ func installedAgentIdentityForCurrentExecutableTarget(goos, goarch string) (stri
 	if err != nil {
 		return "", fmt.Errorf("locate weft executable: %w", err)
 	}
-	return readInstalledAgentVersionForTarget(
-		installedAgentIdentityPathForExecutable(executable),
-		executable,
-		goos+"-"+goarch,
-	)
+	return readInstalledAgentVersionForExecutable(executable, goos+"-"+goarch)
 }
 
 func pathWithinRoot(path, root string) bool {
@@ -416,15 +419,26 @@ func localCLISourceVersion(repoRoot, goos, goarch string) (string, error) {
 	return hashVersionFromFiles(repoRoot, files)
 }
 
+// goListIdleBudget is the go list time budget on an idle machine.
+const goListIdleBudget = 180 * time.Second
+
+// goListBudget returns the go list deadline for a machine running perCPU
+// runnable tasks per CPU.
+func goListBudget(perCPU float64) time.Duration {
+	return sysload.ScaleBudgetFor(goListIdleBudget, perCPU)
+}
+
 func agentSourceFiles(repoRoot string) ([]string, error) {
 	return sourceFilesForPackage(repoRoot, "./cmd/agent", "agent", "", "")
 }
 
 func sourceFilesForPackage(repoRoot, packagePattern, label, goos, goarch string) ([]string, error) {
-	// `go list -deps -json` can take 10–20s on a cold build cache. A short
-	// budget makes the source hash silently lose to a VCS fallback, which lets
-	// uncommitted changes inherit a stale deployed binary's version.
-	const goListTimeout = 60 * time.Second
+	// `go list -deps -json` can take tens of seconds even on a warm cache
+	// (measured 49s here), and several times that on this oversubscribed
+	// laptop. A budget it can miss makes the source hash lose to the VCS
+	// fallback, which lets uncommitted changes inherit a stale deployed
+	// binary's version, so the idle budget stretches with load.
+	goListTimeout := goListBudget(sysload.LoadPerCPU())
 	ctx, cancel := context.WithTimeout(context.Background(), goListTimeout)
 	defer cancel()
 

@@ -38,7 +38,10 @@ func setupInventoryR2(r *runner.Runner, r2Bucket string) {
 					oplog.WithDetail("inventory .started"), oplog.WithError(err))
 			}
 		})
-		return startLogUploader(r2Bucket, jobID, runID, logPath)
+		// The inventory runner owns this uploader's lifetime and stops it at
+		// job finish; there is no agent diagnostics budget here, so transfers
+		// run under the background context.
+		return startLogUploader(context.Background(), r2Bucket, jobID, runID, logPath)
 	}
 
 	r.OnJobFinish = func(jobID, runID int64, logDir string, exitCode int) {
@@ -47,10 +50,13 @@ func setupInventoryR2(r *runner.Runner, r2Bucket string) {
 				oplog.WithDetail("inventory .complete"), oplog.WithError(fmt.Errorf("missing run ID")))
 			return
 		}
-		// Write .complete marker with exit code. Post-job output/result
-		// uploads run through the shared post-job manager below, which also
-		// provides the same-workdir barrier before the next job starts.
-		if err := r2Put(r2Bucket, r2keys.JobAttemptComplete(jobID, runID), fmt.Sprintf("%d", exitCode)); err != nil {
+		// Publish the captured attempt result without coupling semantic status
+		// to output/result downloads.
+		data, err := jobAttemptCompletionMarker(logDir, jobID, runID, exitCode)
+		if err == nil {
+			err = r2Put(r2Bucket, r2keys.JobAttemptComplete(jobID, runID), string(data))
+		}
+		if err != nil {
 			oplog.Log(oplog.OpR2Put, oplog.WithJobID(jobID),
 				oplog.WithDetail("inventory .complete"), oplog.WithError(err))
 		}
@@ -71,24 +77,39 @@ type inventoryPostJobManager struct {
 func newInventoryPostJobManager(r2Bucket string) *inventoryPostJobManager {
 	return &inventoryPostJobManager{
 		r2Bucket: r2Bucket,
+		// The persistent inventory manager is the only construction with the
+		// explicit retention policy: its descriptors and retained custody
+		// outlive the process, so an incomplete publication can park for a
+		// bounded restart retry.
 		bgm: newBGWorkManagerForScope(
-			nil, true, defaultPublicationWorkers, defaultPublicationQueueCapacity, nil, "inventory",
+			nil, true, defaultPublicationWorkers, defaultPublicationQueueCapacity, nil, "inventory", true,
 		),
 	}
 }
 
-func (m *inventoryPostJobManager) WaitForWorkdir(workdir string) {
-	m.bgm.WaitForUploadsInWorkdir(runner.ExpandTilde(workdir))
+func (m *inventoryPostJobManager) WaitForWorkdir(workdir string) error {
+	return m.bgm.WaitForUploadsInWorkdir(runner.ExpandTilde(workdir))
 }
 
 func (m *inventoryPostJobManager) WaitForAll() {
 	m.bgm.Barrier()
 }
 
-func (m *inventoryPostJobManager) StartPostJob(capture runner.PostJobCapture) {
+func (m *inventoryPostJobManager) StartPostJob(ctx context.Context, capture runner.PostJobCapture) {
+	if ctx.Err() != nil {
+		return
+	}
 	if capture.RunID <= 0 {
 		oplog.Log(oplog.OpR2Copy, oplog.WithJobID(capture.JobID),
 			oplog.WithDetail("inventory post-job snapshot"), oplog.WithError(fmt.Errorf("missing run ID")))
+		return
+	}
+	// An attempt that already has a chain owns its log snapshot (the same
+	// job/run-keyed directory) and any retained custody. Re-snapshotting would
+	// overwrite those logs from the shared log directory, which may now hold a
+	// later attempt's files, and a rejected admission would delete them. A
+	// parked chain is requeued instead: recovery retries publication only.
+	if m.bgm.resumeKnownPublication(ctx, capture.JobID, capture.RunID) {
 		return
 	}
 	logSnapshot, err := snapshotInventoryJobLogDir(capture.LogDir, capture.JobID, capture.RunID)
@@ -97,22 +118,28 @@ func (m *inventoryPostJobManager) StartPostJob(capture runner.PostJobCapture) {
 			oplog.WithDetail("inventory post-job snapshot"), oplog.WithError(err))
 		return
 	}
-	accepted := m.bgm.StartPostJobWork(postJobWork{
-		r2Bucket:              m.r2Bucket,
-		jobID:                 capture.JobID,
-		runID:                 capture.RunID,
-		exitCode:              capture.ExitCode,
-		workDir:               runner.ExpandTilde(capture.WorkDir),
-		logSnapshot:           logSnapshot,
-		phase:                 fmt.Sprintf("inventory_uploading:%d", capture.JobID),
-		uploadStartedUnix:     time.Now().Unix(),
-		outputWindowStartUnix: capture.StartTime,
-		outputWindowEndUnix:   capture.EndTime,
-		outputDirs:            capture.OutputDirs,
-		outputFiles:           append([]runner.OutputFile(nil), capture.OutputFiles...),
-		cleanupDir:            capture.CleanupDir,
+	var outputWindowEndUnixNano int64
+	if !capture.OutputWindowEnd.IsZero() {
+		outputWindowEndUnixNano = capture.OutputWindowEnd.UnixNano()
+	}
+	accepted := m.bgm.StartPostJobWork(ctx, postJobWork{
+		r2Bucket:                m.r2Bucket,
+		jobID:                   capture.JobID,
+		runID:                   capture.RunID,
+		exitCode:                capture.ExitCode,
+		workDir:                 runner.ExpandTilde(capture.WorkDir),
+		logSnapshot:             logSnapshot,
+		phase:                   fmt.Sprintf("inventory_uploading:%d", capture.JobID),
+		uploadStartedUnix:       time.Now().Unix(),
+		outputWindowStartUnix:   capture.StartTime,
+		outputWindowEndUnix:     capture.EndTime,
+		outputWindowEndUnixNano: outputWindowEndUnixNano,
+		skipOutputs:             capture.SkipOutputs,
+		outputDirs:              capture.OutputDirs,
+		outputFiles:             append([]runner.OutputFile(nil), capture.OutputFiles...),
+		cleanupDir:              capture.CleanupDir,
 	})
-	if !accepted {
+	if !accepted && !m.bgm.tracksPublication(capture.JobID, capture.RunID) {
 		_ = os.RemoveAll(logSnapshot)
 	}
 }
@@ -140,10 +167,14 @@ func recoverInventoryPublication(ctx context.Context, bucket string, manager run
 		}
 	}
 	if capture.WorkDir != "" {
-		manager.StartPostJob(capture)
+		manager.StartPostJob(ctx, capture)
 	}
-	if err := inventoryPublicationPut(ctx, bucket, r2keys.JobAttemptComplete(capture.JobID, capture.RunID), fmt.Sprintf("%d", capture.ExitCode)); err != nil {
+	marker, markerErr := jobAttemptCompletionMarker(capture.LogDir, capture.JobID, capture.RunID, capture.ExitCode)
+	if markerErr == nil {
+		markerErr = inventoryPublicationPut(ctx, bucket, r2keys.JobAttemptComplete(capture.JobID, capture.RunID), string(marker))
+	}
+	if markerErr != nil {
 		oplog.Log(oplog.OpR2Put, oplog.WithJobID(capture.JobID),
-			oplog.WithDetail("inventory completion recovery"), oplog.WithError(err))
+			oplog.WithDetail("inventory completion recovery"), oplog.WithError(markerErr))
 	}
 }

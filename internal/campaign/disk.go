@@ -1,20 +1,25 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log/slog"
-	"math"
-	"path/filepath"
-	"strings"
-
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/estimate"
+	"github.com/osteele/weft/internal/needsizing"
 	"github.com/osteele/weft/internal/r2"
 	weftsync "github.com/osteele/weft/internal/sync"
 	"github.com/osteele/weft/internal/workdir"
+	"log/slog"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
 )
 
 // BaseOverheadGB covers the default Docker image (~4GB on disk) and working space (~2GB).
@@ -93,7 +98,7 @@ type DiskTelemetryAnomaly struct {
 //
 // We deliberately do NOT silently clamp the bad sample inside the estimator —
 // that would mask future bugs of the same shape. Loud surfaces only.
-func recordDiskTelemetryAnomalies(localDB *sql.DB, groups []InstanceGroup, anomalies []DiskTelemetryAnomaly) {
+func recordDiskTelemetryAnomalies(ctx context.Context, localDB *sql.DB, groups []InstanceGroup, anomalies []DiskTelemetryAnomaly) {
 	if len(anomalies) == 0 {
 		return
 	}
@@ -116,6 +121,7 @@ func recordDiskTelemetryAnomalies(localDB *sql.DB, groups []InstanceGroup, anoma
 	if localDB == nil {
 		return
 	}
+	boundedDB := diskTelemetryDB{ctx: ctx, database: localDB}
 	// Build a human-readable summary of the rejected samples and prepend it
 	// to placement_reasons for every current job in the affected groups.
 	// We prepend rather than overwrite so the autopilot's own placement
@@ -132,14 +138,10 @@ func recordDiskTelemetryAnomalies(localDB *sql.DB, groups []InstanceGroup, anoma
 			if job == nil {
 				continue
 			}
-			fresh, err := db.GetJobByID(localDB, job.ID)
+			existing, err := db.GetJobPlacementReasons(ctx, localDB, job.ID)
 			if err != nil {
 				slog.Warn("read placement_reasons for anomaly surface failed", "component", "disk", "job_id", job.ID, "error", err)
 				continue
-			}
-			existing := []string{}
-			if fresh != nil {
-				existing = fresh.PlacementReasons
 			}
 			// Avoid duplicating the entry if a previous estimation pass
 			// already prepended the same summary and the autopilot has
@@ -148,7 +150,7 @@ func recordDiskTelemetryAnomalies(localDB *sql.DB, groups []InstanceGroup, anoma
 				continue
 			}
 			merged := append([]string{summary}, existing...)
-			if err := db.SetJobPlacementReasons(localDB, job.ID, merged); err != nil {
+			if err := db.SetJobPlacementReasons(boundedDB, job.ID, merged); err != nil {
 				slog.Warn("write placement_reasons for anomaly surface failed", "component", "disk", "job_id", job.ID, "error", err)
 			}
 		}
@@ -221,28 +223,18 @@ func imageOverheadGB(image string) int {
 	return 3
 }
 
-// heavyDepInstalledGB approximates the cold-start footprint (uv archive/cache
-// plus materialized env files) of large ML frameworks. Fresh rental sizing uses
-// this because neither the global uv cache nor the script environment exists yet.
-var heavyDepInstalledGB = map[string]int{
+// heavyDepAttemptGB approximates the footprint one physical attempt pays for
+// a large ML framework declared on its command: the archives in the
+// attempt's private uv cache plus the script environment uv materializes
+// from them as an independent copy. Every attempt runs with its own uv cache
+// (the agent's attempt environment guard), so neither a fresh rental nor a
+// reused one offers an attempt a warm cache, and launch sizing and reuse
+// admission charge the same per-attempt figure. Each value is the larger of
+// the earlier fresh-rental (cold cache + environment) and running-rental
+// (copied environment) observations.
+var heavyDepAttemptGB = map[string]int{
 	"torch":      8,
-	"vllm":       14, // vllm wheel + flashinfer/xformers on top of torch
-	"sglang":     14,
-	"tensorflow": 6,
-	"jax":        3,
-	"jaxlib":     4,
-	"lmcache":    4,
-}
-
-// heavyDepIncrementalEnvGB approximates the additional disk a script-scoped uv
-// environment may consume on an already-running rental. The global uv cache may
-// have been seeded by prior jobs, but uv still materializes package files under
-// environments-v2; on provider filesystems this can be a clone/copy rather than
-// a free hardlink/reflink. Reuse admission charges this incremental amount
-// against current free disk.
-var heavyDepIncrementalEnvGB = map[string]int{
-	"torch":      8,
-	"vllm":       16,
+	"vllm":       16, // vllm wheel + flashinfer/xformers on top of torch
 	"sglang":     16,
 	"tensorflow": 6,
 	"jax":        3,
@@ -281,7 +273,7 @@ func collectCommandHeavyDeps(job *db.Job) map[string]bool {
 			if dep == "" || seen[dep] {
 				return
 			}
-			if _, ok := heavyDepInstalledGB[dep]; !ok {
+			if _, ok := heavyDepAttemptGB[dep]; !ok {
 				return
 			}
 			seen[dep] = true
@@ -308,32 +300,27 @@ func collectCommandHeavyDeps(job *db.Job) map[string]bool {
 // declared on a job command via PEP-723 inline `dependencies` or `uv run --with`.
 // Such deps are not in uv.lock, so the manifest/lockfile env estimate misses
 // them entirely — the gap that sized a vLLM-in-PEP-723 job for only its tiny
-// model input and then ran out of disk installing the env. Deduplicated across
-// the group's jobs (one shared venv per instance). A dep also present in
-// pyproject/uv.lock would be counted twice, but over-provisioning disk is cheap
-// relative to a disk_full failure, and redundant script+project declaration is
-// rare.
+// model input and then ran out of disk installing the env. Charged once per
+// job (commandDepAttemptGB): every physical attempt has its own uv cache and
+// materializes its own script environment as independent copies, so neither
+// the environment nor its downloads are shared between attempts. A dep also
+// present in pyproject/uv.lock would be counted twice, but over-provisioning
+// disk is cheap relative to a disk_full failure.
 func commandDepHeadroomGB(group InstanceGroup) int {
-	seen := map[string]bool{}
 	total := 0
 	for _, job := range group.Jobs {
-		for dep := range collectCommandHeavyDeps(job) {
-			if seen[dep] {
-				continue
-			}
-			if gb, ok := heavyDepInstalledGB[dep]; ok {
-				seen[dep] = true
-				total += gb
-			}
-		}
+		total += commandDepAttemptGB(job)
 	}
 	return total
 }
 
-func commandDepIncrementalEnvGB(job *db.Job) int {
+// commandDepAttemptGB is one attempt's private cache plus script environment
+// for the heavy frameworks its command declares. Launch sizing sums it per
+// job; reuse admission charges it to the attempt it would add.
+func commandDepAttemptGB(job *db.Job) int {
 	total := 0
 	for dep := range collectCommandHeavyDeps(job) {
-		if gb, ok := heavyDepIncrementalEnvGB[dep]; ok {
+		if gb, ok := heavyDepAttemptGB[dep]; ok {
 			total += gb
 		}
 	}
@@ -349,29 +336,67 @@ func commandDepIncrementalEnvGB(job *db.Job) int {
 // exceeded DiskTelemetryPlausibilityBytes and were rejected. Callers should
 // surface these (via placement_reasons / `weft job anomalies`) rather than
 // silently swallow them — the underlying bug needs to stay visible.
-func EstimateGroupDisk(group InstanceGroup, localDB *sql.DB, r2Client *r2.Client) (int, []DiskTelemetryAnomaly) {
-	// Compute input-based estimate (always, as a floor)
+func EstimateGroupDisk(ctx context.Context, group InstanceGroup, localDB *sql.DB, r2Client *r2.Client) (int, []DiskTelemetryAnomaly, error) {
+	return estimateGroupDiskWith(ctx, group, localDB, r2Client, nil, nil)
+}
+
+// estimateGroupDiskWith is EstimateGroupDisk with an optional pass-scoped
+// session. A nil pass reads the database exactly like the package-level
+// EstimateGroupDisk; a non-nil pass reuses the session's per-signature
+// history, per-project observed inputs and per-job payload totals (see
+// DiskEstimationSession). Everything else — the group-specific input union,
+// image overhead, runtime floor, explicit floor/ceiling, heavy-dependency
+// dedup and telemetry anomalies — is computed fresh for every group.
+// A nil detail keeps placement free of diagnostic-only allocations. The view
+// collects the same computation; it does not run a second sizing formula.
+func estimateGroupDiskWith(ctx context.Context, group InstanceGroup, localDB *sql.DB, r2Client *r2.Client, pass *DiskEstimationSession, detail *DiskEstimate) (int, []DiskTelemetryAnomaly, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	if detail != nil {
+		*detail = DiskEstimate{}
+	}
 	allInputs := group.AllInputs()
 	if localDB != nil {
-		observed := lookupObservedInputs(group, localDB)
+		observed, err := lookupObservedInputs(ctx, group, localDB, pass)
+		if err != nil {
+			return 0, nil, err
+		}
 		allInputs = mergeStringSlices(allInputs, observed)
 	}
-
-	hfBytes, unresolved, err := dataloc.ResolveInputSizes(allInputs, localDB)
-	if err != nil {
+	hfBytes, unresolved, resolveErr := dataloc.ResolveInputSizes(ctx, allInputs, localDB)
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	if resolveErr != nil {
 		slog.Warn("some input sizes could not be resolved; applying fallback for those refs",
-			"component", "disk", "unresolved", unresolved, "error", err)
+			"component", "disk", "unresolved", unresolved, "error", resolveErr)
 	}
 	unresolvedFallbackBytes := int64(len(unresolved)) * UnresolvedHFFallbackGB * 1_000_000_000
 
-	// Heavy frameworks declared only on the command (PEP-723 deps / uv --with)
-	// are not in uv.lock, so estimateGroupUVBytes cannot see them. Detect them
-	// here so the CUDA venv overhead applies even without pyproject deps.
-	cmdHeavyGB := commandDepHeadroomGB(group)
-
-	overhead := BaseOverheadGB + imageOverheadGB(group.Image)
+	var heavyDeps []DiskHeavyDepEstimate
+	var cmdHeavyGB int
+	if detail == nil {
+		cmdHeavyGB = commandDepHeadroomGB(group)
+	} else {
+		heavyDeps = commandDepHeadroomDetail(group)
+		for _, dep := range heavyDeps {
+			cmdHeavyGB += dep.GB
+		}
+	}
+	imageGB := imageOverheadGB(group.Image)
+	overhead := BaseOverheadGB + imageGB
+	shortcutEligible := isPyTorchImage(group.Image) && len(group.Jobs) > 0
+	if shortcutEligible {
+		for _, job := range group.Jobs {
+			if !torchShortcutEligibleForEstimate(job, dataloc.TorchShortcutEvidence{}) {
+				shortcutEligible = false
+				break
+			}
+		}
+	}
 	if hasCUDAPackages(group.SourceDirs()) || cmdHeavyGB > 0 {
-		if isPyTorchImage(group.Image) {
+		if shortcutEligible {
 			overhead += CUDAOverheadWithPyTorchImageGB
 		} else {
 			overhead += CUDAOverheadGB
@@ -379,130 +404,296 @@ func EstimateGroupDisk(group InstanceGroup, localDB *sql.DB, r2Client *r2.Client
 	} else {
 		overhead += NonCUDAOverheadGB
 	}
-
-	uvBytes := estimateGroupUVBytes(group.SourceDirs(), r2Client)
-	sourceBytes := estimateGroupSourceRootBytes(group)
-	payloadBytes := estimateGroupPayloadBytes(group, localDB)
-
-	inputDiskGB := int(math.Ceil(float64(hfBytes+unresolvedFallbackBytes) / 1e9 * HFCacheMultiplier))
-	inputDiskGB += int(math.Ceil(float64(uvBytes) / 1e9))
-	inputDiskGB += int(math.Ceil(float64(sourceBytes) / 1e9))
-	inputDiskGB += int(math.Ceil(float64(payloadBytes) / 1e9))
-	inputDiskGB += overhead
-	inputDiskGB += cmdHeavyGB
-	inputDiskGB += groupRuntimeDiskGB(group)
-
-	// Use the larger of history-based and input-based estimates.
-	// History may underestimate if prior runs failed before completing.
-	diskGB := inputDiskGB
-	historyGB, anomalies, ok := estimateGroupDiskFromHistory(group, localDB)
-	if ok && historyGB > diskGB {
-		diskGB = historyGB
+	uvBytes, envDirs := estimateGroupEnvironmentBytes(ctx, group, r2Client, detail != nil)
+	var sourceCollector *DiskSourceEstimate
+	if detail != nil {
+		sourceCollector = &detail.Source
 	}
+	sourceBytes := estimateGroupSourceRootBytes(ctx, localDB, group, sourceCollector)
+	payloadBytes, payloadOmitReason := estimateGroupPayloadBytes(ctx, group, localDB, pass)
+	needsBytes, needsOmitReason := estimateGroupNeedsBytes(ctx, group, localDB, r2Client, detail != nil)
+	hfGB := int(math.Ceil(float64(hfBytes+unresolvedFallbackBytes) / 1e9 * HFCacheMultiplier))
+	uvGB := int(math.Ceil(float64(uvBytes) / 1e9))
+	sourceGB := int(math.Ceil(float64(sourceBytes) / 1e9))
+	payloadGB := int(math.Ceil(float64(payloadBytes) / 1e9))
+	needsGB := int(math.Ceil(float64(needsBytes) / 1e9))
+	runtimeDiskGB := groupRuntimeDiskGB(group)
+	inputDiskGB := hfGB + uvGB + sourceGB + payloadGB + needsGB + overhead + cmdHeavyGB + runtimeDiskGB
 
+	// Historical whole-disk peaks include the image and shared HF cache once.
+	sharedBytes := int64(math.Ceil(float64(hfBytes+unresolvedFallbackBytes)*HFCacheMultiplier)) +
+		int64(BaseOverheadGB+imageGB)*1_000_000_000
+	history := estimateGroupDiskFromHistory(ctx, group, localDB, pass, sharedBytes)
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	diskGB, binding := inputDiskGB, DiskBindingInput
+	if history.found && history.gb > diskGB {
+		diskGB, binding = history.gb, DiskBindingHistory
+	}
 	if diskGB < DefaultMinDiskGB {
-		diskGB = DefaultMinDiskGB
+		diskGB, binding = DefaultMinDiskGB, DiskBindingMinDefault
 	}
-	if floor := groupDiskFloorGB(group); floor > diskGB {
-		diskGB = floor
+	floorGB, capGB := groupDiskFloorGB(group), groupDiskCapGB(group)
+	if floorGB > diskGB {
+		diskGB, binding = floorGB, DiskBindingExplicitFloor
 	}
-	// Applied last, so it overrides DefaultMinDiskGB and any explicit floor.
-	// See campaign-lifecycle.allium FreshRentalDiskEstimate.
-	if capGB := groupDiskCapGB(group); capGB > 0 && capGB < diskGB {
+	// The explicit ceiling is applied last, including below other floors.
+	if capGB > 0 && capGB < diskGB {
 		slog.Warn("disk estimate capped by user-declared ceiling",
-			"component", "disk",
-			"estimated_gb", diskGB,
-			"cap_gb", capGB,
-			"jobs", groupJobIDs(group))
-		diskGB = capGB
+			"component", "disk", "estimated_gb", diskGB, "cap_gb", capGB, "jobs", groupJobIDs(group))
+		diskGB, binding = capGB, DiskBindingExplicitCap
 	}
-	return diskGB, anomalies
+	if detail != nil {
+		detail.Source.Bytes, detail.Source.GB = sourceBytes, sourceGB
+		hfDetail, hfNote := diskHFBreakdown(allInputs, hfBytes, unresolved, unresolvedFallbackBytes, hfGB, resolveErr != nil)
+		*detail = DiskEstimate{
+			Schema:           DiskEstimateSchemaVersion,
+			ComputedAt:       time.Now().UTC(),
+			Units:            DiskEstimateUnits,
+			Scope:            DiskEstimateScope{Kind: DiskScopeGroup, JobIDs: formatGroupJobIDs(group)},
+			Image:            group.Image,
+			HF:               hfDetail,
+			Environment:      DiskEnvironmentEstimate{Dirs: envDirs, Bytes: uvBytes, GB: uvGB, CopiesPerAttempt: uvCopiesPerAttempt},
+			Source:           detail.Source,
+			Payloads:         DiskBytesEstimate{Bytes: payloadBytes, GB: payloadGB, Omitted: payloadOmitReason != "", OmitReason: payloadOmitReason},
+			Needs:            DiskBytesEstimate{Bytes: needsBytes, GB: needsGB, Omitted: needsOmitReason != "", OmitReason: needsOmitReason},
+			Overhead:         diskOverheadBreakdown(group.Image, overhead, shortcutEligible),
+			HeavyCommandDeps: heavyDeps,
+			RuntimeDiskGB:    runtimeDiskGB,
+			InputTotalGB:     inputDiskGB,
+			History:          diskHistoryBreakdown(history, sharedBytes, int64(inputDiskGB)),
+			MinGB:            DefaultMinDiskGB,
+			FloorGB:          floorGB,
+			CapGB:            capGB,
+			Binding:          binding,
+			RequiredGB:       diskGB,
+			Anomalies:        history.anomalies,
+		}
+		if hfNote != "" {
+			detail.Notes = append(detail.Notes, hfNote)
+		}
+		if len(unresolved) > 0 {
+			detail.Notes = append(detail.Notes, fmt.Sprintf("unresolved input refs (%s): conservative %dGB-per-ref fallback, not a measured size", strings.Join(unresolved, ", "), UnresolvedHFFallbackGB))
+		} else if detail.HF.State == DiskHFStateIncomplete {
+			detail.Notes = append(detail.Notes, "some input refs are invalid or unsupported by the estimator; their contribution is omitted, not a measured zero")
+		}
+	}
+	return diskGB, history.anomalies, nil
 }
 
-func estimateGroupPayloadBytes(group InstanceGroup, localDB *sql.DB) int64 {
+func estimateGroupPayloadBytes(ctx context.Context, group InstanceGroup, localDB *sql.DB, pass *DiskEstimationSession) (int64, string) {
 	if localDB == nil {
-		return 0
+		return 0, "no local database: payload sizes unreadable, bytes omitted (not proven absent)"
 	}
 	var total int64
+	readFailed := false
 	for _, job := range group.Jobs {
 		if job == nil || job.ID <= 0 {
 			continue
 		}
-		payloads, err := db.ListJobPayloads(localDB, job.ID)
+		jobBytes, _, err := passPayloadBytesForJob(ctx, localDB, job.ID, pass)
 		if err != nil {
+			if ctx.Err() != nil {
+				return 0, "canceled while reading payload sizes"
+			}
 			slog.Warn("read job payload sizes failed; payload bytes omitted from disk estimate",
 				"component", "disk", "job_id", job.ID, "error", err)
+			readFailed = true
 			continue
 		}
-		for _, payload := range payloads {
-			total += payload.SizeBytes
-		}
+		total += jobBytes
 	}
-	return total
+	if readFailed {
+		return total, "one or more payload size reads failed; those payloads are omitted from this component, not proven absent"
+	}
+	return total, ""
 }
 
-func estimateGroupSourceRootBytes(group InstanceGroup) int64 {
-	sizeByRoot := make(map[string]int64)
+// estimateGroupSourceRootBytes sums the source roots the launch extracts. Every
+// job's physical attempt extracts its own copy of each root into its
+// exact-attempt tree (remoteDirForAttempt), so roots are charged once per job,
+// not once per local directory. Sizes are the roots' full included
+// (uncompressed) bytes — a tarball's compressed size understates the mutable
+// tree. The agent's shared source cache keeps one immutable copy of each
+// distinct root key besides the extractions; it is charged once per key at
+// the same upper bound.
+//
+// Root discovery reads pyproject.toml, PEP 723 script bytes, and the project
+// config, and the size walk reads source bytes, so every read runs under read
+// publication-use holds bound to the group's job IDs: the base whole-root
+// hold is acquired from metadata-only canonical identity before the first
+// read, and each discovered root is adopted before its own bytes are
+// measured. Without a local database there is no ownership ledger to read
+// under, so the component's bytes are omitted from the estimate rather than
+// read unfenced.
+func estimateGroupSourceRootBytes(ctx context.Context, localDB *sql.DB, group InstanceGroup, detail *DiskSourceEstimate) int64 {
+	var total int64
+	var omitReasons []string
 	commandsByDir := make(map[string][]string)
+	jobsByDir := make(map[string]int64)
+	jobIDsByDir := make(map[string][]int64)
+	cachedKeys := make(map[string]bool)
 	for _, job := range group.Jobs {
 		manifest, pinned, err := pinnedSourceManifest(job)
 		if err != nil {
 			slog.Warn("read pinned source size failed; source bytes omitted from disk estimate",
 				"component", "disk", "job_id", job.ID, "error", err)
+			if detail != nil {
+				omitReasons = append(omitReasons, fmt.Sprintf("wj%d: read pinned source size failed (%v)", job.ID, err))
+			}
 			continue
 		}
 		if pinned {
 			for _, root := range manifest.Roots {
-				if root.SizeBytes > sizeByRoot[root.LocalPath] {
-					sizeByRoot[root.LocalPath] = root.SizeBytes
+				total += root.SizeBytes
+				if !cachedKeys[root.R2Key] {
+					cachedKeys[root.R2Key] = true
+					total += root.SizeBytes
+				}
+				if detail != nil {
+					detail.Roots = append(detail.Roots, DiskSourceRootEstimate{
+						Path: root.LocalPath, R2Key: root.R2Key, Bytes: root.SizeBytes,
+					})
 				}
 			}
 			continue
 		}
-		sourceDir := workdir.ResolveLocal(job.EffectiveWorkingDir())
+		sourceDir := workdir.ResolveLocal(sourceWorkingDirForJob(job))
 		if sourceDir == "" || workdir.IsContainerPath(sourceDir) {
 			continue
 		}
 		commandsByDir[sourceDir] = mergeStringSlices(commandsByDir[sourceDir], []string{job.Command})
+		jobsByDir[sourceDir]++
+		jobIDsByDir[sourceDir] = appendUniqueJobID(jobIDsByDir[sourceDir], job.ID)
 	}
 	for sourceDir, commands := range commandsByDir {
-		roots, warnings, err := weftsync.ResolveSourceRootsForCommands(sourceDir, commands)
-		if err != nil {
-			slog.Warn("estimate source roots failed; source bytes omitted from disk estimate",
-				"component", "disk", "source_dir", sourceDir, "error", err)
-			continue
+		sizeByRoot, sizeOmitReasons := estimateSourceRootSizesUnderHold(ctx, localDB, sourceDir, commands, jobIDsByDir[sourceDir])
+		if detail != nil {
+			omitReasons = append(omitReasons, sizeOmitReasons...)
 		}
-		for _, warning := range warnings {
-			slog.Warn("derived source root omitted from disk estimate",
-				"component", "disk", "source_dir", sourceDir, "warning", warning.Message)
-		}
-		for _, root := range roots {
-			size, err := weftsync.IncludedSourceBytes(root.LocalPath)
-			if err != nil {
-				slog.Warn("estimate source root size failed; source bytes omitted from disk estimate",
-					"component", "disk", "source_dir", root.LocalPath, "error", err)
-				continue
+		for root, size := range sizeByRoot {
+			total += size * jobsByDir[sourceDir]
+			if !cachedKeys["local:"+root] {
+				cachedKeys["local:"+root] = true
+				total += size
 			}
-			if size > sizeByRoot[root.LocalPath] {
-				sizeByRoot[root.LocalPath] = size
+			if detail != nil {
+				detail.Roots = append(detail.Roots, DiskSourceRootEstimate{Path: root, Bytes: size})
 			}
 		}
 	}
-	var total int64
-	for _, size := range sizeByRoot {
-		total += size
+	if detail != nil {
+		sort.Slice(detail.Roots, func(i, j int) bool {
+			if detail.Roots[i].Path != detail.Roots[j].Path {
+				return detail.Roots[i].Path < detail.Roots[j].Path
+			}
+			return detail.Roots[i].R2Key < detail.Roots[j].R2Key
+		})
+		detail.OmitReason = strings.Join(omitReasons, "; ")
 	}
 	return total
+}
+
+// estimateSourceRootSizesUnderHold resolves the roots for one source directory
+// and measures each root's included bytes under read publication-use holds.
+// Every failure is an omission recorded for the estimate detail, never an
+// unowned read or a fabricated zero.
+func estimateSourceRootSizesUnderHold(ctx context.Context, localDB *sql.DB, sourceDir string, commands []string, jobIDs []int64) (map[string]int64, []string) {
+	omit := func(format string, args ...any) (map[string]int64, []string) {
+		reason := fmt.Sprintf(format, args...)
+		slog.Warn("source bytes omitted from disk estimate",
+			"component", "disk", "source_dir", sourceDir, "reason", reason)
+		return nil, []string{reason}
+	}
+	if localDB == nil {
+		return omit("no local database: ownership ledger unreadable, source bytes omitted (%v)", sourceDir)
+	}
+	holds, err := weftsync.BeginPublicationUseHold(ctx, localDB, weftsync.PublicationUseKindRead, jobIDs, sourceDir)
+	if err != nil {
+		return omit("ownership refused for %s (%v)", sourceDir, err)
+	}
+	failed := func(err error) (map[string]int64, []string) {
+		return omit("%v for %s", joinEstimateErrors(err, holds.Close()), sourceDir)
+	}
+	roots, warnings, err := weftsync.ResolveSourceRootsForCommands(sourceDir, commands)
+	if err != nil {
+		return failed(err)
+	}
+	var omitReasons []string
+	for _, warning := range warnings {
+		slog.Warn("derived source root omitted from disk estimate",
+			"component", "disk", "source_dir", sourceDir, "warning", warning.Message)
+		omitReasons = append(omitReasons, fmt.Sprintf("source root for %s omitted: %s", sourceDir, warning.Message))
+	}
+	// Each sibling or derived root found by the (owned) discovery is adopted
+	// before its own bytes are measured; the base root is already held.
+	origins := make([]weftsync.PublicationOrigin, 0, len(roots))
+	for _, root := range roots[1:] {
+		origin, originErr := weftsync.PublicationOriginForDir(root.LocalPath)
+		if originErr != nil {
+			return failed(originErr)
+		}
+		origins = append(origins, origin)
+	}
+	if err := holds.Adopt(ctx, localDB, origins); err != nil {
+		return failed(err)
+	}
+	sizeByRoot := make(map[string]int64)
+	for _, root := range roots {
+		size, sizeErr := weftsync.IncludedSourceBytes(root.LocalPath)
+		if sizeErr != nil {
+			return failed(fmt.Errorf("size source root %s: %w", root.LocalPath, sizeErr))
+		}
+		if size > sizeByRoot[root.LocalPath] {
+			sizeByRoot[root.LocalPath] = size
+		}
+	}
+	if err := holds.Close(); err != nil {
+		return omit("release ownership for %s failed (%v); sizes omitted", sourceDir, err)
+	}
+	return sizeByRoot, omitReasons
+}
+
+func appendUniqueJobID(jobIDs []int64, id int64) []int64 {
+	for _, existing := range jobIDs {
+		if existing == id {
+			return jobIDs
+		}
+	}
+	return append(jobIDs, id)
+}
+
+func joinEstimateErrors(body, release error) error {
+	if release == nil {
+		return body
+	}
+	return errors.Join(body, release)
 }
 
 // EstimateGroupDisks fills DiskGB for each group and JobDiskGB for jobs inside
 // multi-job groups. Callers get the same anomaly surfacing as EstimateGroupDisk
 // while SplitToParallel gets deterministic per-job disk floors.
-func EstimateGroupDisks(groups []InstanceGroup, localDB *sql.DB, r2Client *r2.Client) []InstanceGroup {
+func EstimateGroupDisks(ctx context.Context, groups []InstanceGroup, localDB *sql.DB, r2Client *r2.Client) ([]InstanceGroup, error) {
+	return estimateGroupsDisksWith(ctx, groups, localDB, r2Client, nil)
+}
+
+// estimateGroupsDisksWith is EstimateGroupDisks with an optional pass-scoped
+// session (see DiskEstimationSession). A nil pass behaves exactly like the
+// package-level EstimateGroupDisks, re-reading the database for every group
+// and singleton estimate.
+func estimateGroupsDisksWith(ctx context.Context, groups []InstanceGroup, localDB *sql.DB, r2Client *r2.Client, pass *DiskEstimationSession) ([]InstanceGroup, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var diskAnomalies []DiskTelemetryAnomaly
 	for i := range groups {
 		var anomalies []DiskTelemetryAnomaly
-		groups[i].DiskGB, anomalies = EstimateGroupDisk(groups[i], localDB, r2Client)
+		var err error
+		groups[i].DiskGB, anomalies, err = estimateGroupDiskWith(ctx, groups[i], localDB, r2Client, pass, nil)
+		if err != nil {
+			return nil, err
+		}
 		diskAnomalies = append(diskAnomalies, anomalies...)
 
 		if len(groups[i].Jobs) <= 1 {
@@ -514,76 +705,159 @@ func EstimateGroupDisks(groups []InstanceGroup, localDB *sql.DB, r2Client *r2.Cl
 				continue
 			}
 			single := cloneInstanceGroupWithJobs(groups[i], []*db.Job{job})
-			disk, anomalies := EstimateGroupDisk(single, localDB, r2Client)
+			disk, anomalies, err := estimateGroupDiskWith(ctx, single, localDB, r2Client, pass, nil)
+			if err != nil {
+				return nil, err
+			}
 			diskAnomalies = append(diskAnomalies, anomalies...)
 			jobDisk[job.ID] = disk
 		}
 		groups[i].JobDiskGB = jobDisk
 	}
 	if len(diskAnomalies) > 0 {
-		recordDiskTelemetryAnomalies(localDB, groups, diskAnomalies)
+		recordDiskTelemetryAnomalies(ctx, localDB, groups, diskAnomalies)
 	}
-	return groups
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return groups, nil
 }
+
+// GroupDiskEstimatorFunc computes the disk a candidate instance group
+// requires, in GB. It is the callback shape the planner's candidate-shaping
+// helpers (MergeCompatibleGroupsWithDisk, PackSingleGPUJobs,
+// CandidateGroupings) accept.
+//
+// The error return is part of the contract: a failed or unknown estimate is
+// reported as an error, never as a confident 0. Consumers refuse the affected
+// derived candidate instead of admitting a zero or under-floor disk
+// requirement, so an implementation must surface cancellation and failed
+// reads as errors rather than as absence of history.
+type GroupDiskEstimatorFunc func(InstanceGroup) (int, error)
 
 // GroupDiskEstimator returns the estimator used to re-size planner-derived
 // candidate groupings (see MergeCompatibleGroupsWithDisk). It runs
 // EstimateGroupDisk against the local DB without R2, keeping candidate
-// shaping network-free.
-func GroupDiskEstimator(localDB *sql.DB) func(InstanceGroup) int {
-	return func(group InstanceGroup) int {
-		diskGB, _ := EstimateGroupDisk(group, localDB, nil)
-		return diskGB
+// shaping network-free, and propagates estimation failures (cancellation,
+// interrupted reads, malformed matching history) to the caller as an error
+// instead of letting them become a zero floor.
+//
+// Every callback invocation re-reads the database. A caller that estimates
+// many groups and derived candidates within one preparation pass should
+// prefer NewDiskEstimationSession and DiskEstimationSession.DiskEstimator,
+// which share the expensive reads across the whole pass.
+func GroupDiskEstimator(ctx context.Context, localDB *sql.DB) GroupDiskEstimatorFunc {
+	return func(group InstanceGroup) (int, error) {
+		diskGB, _, err := EstimateGroupDisk(ctx, group, localDB, nil)
+		if err != nil {
+			return 0, err
+		}
+		return diskGB, nil
 	}
 }
 
-func estimateGroupDiskFromHistory(group InstanceGroup, localDB *sql.DB) (int, []DiskTelemetryAnomaly, bool) {
+// diskHistoryResult is estimateGroupDiskFromHistory's outcome: the aggregated
+// peak and its empirical requirement when usable, and a named reason when not.
+type diskHistoryResult struct {
+	peakBytes int64
+	gb        int
+	anomalies []DiskTelemetryAnomaly
+	found     bool
+	reason    string
+}
+
+// estimateGroupDiskFromHistory sizes the group from the historical
+// whole-disk peaks of its commands. A peak covers the rental's shared bytes
+// (sharedBytes: image and shared Hugging Face cache) plus one attempt's own
+// tree — its source, outputs, private uv cache, and every environment it
+// built, including script and ephemeral environments a wrapper created that
+// no input estimate can see. Every physical attempt in the group builds that
+// tree again, so the largest peak is charged once and each further attempt,
+// including an equal-command one, adds its own peak beyond the shared bytes.
+// Each signature's history is read once.
+func estimateGroupDiskFromHistory(ctx context.Context, group InstanceGroup, localDB *sql.DB, pass *DiskEstimationSession, sharedBytes int64) diskHistoryResult {
 	if localDB == nil || len(group.Jobs) == 0 {
-		return 0, nil, false
+		return diskHistoryResult{reason: "no local database or no jobs: history is unusable, not zero"}
 	}
 
-	seenSigs := make(map[string]bool)
-	var groupPeakBytes int64
+	type sigPeak struct {
+		bytes int64
+		found bool
+	}
+	peaks := make(map[string]sigPeak)
+	var attemptPeaks []int64
 	var allAnomalies []DiskTelemetryAnomaly
 	allFound := true
 	for _, job := range group.Jobs {
 		if job == nil {
-			return 0, allAnomalies, false
+			return diskHistoryResult{anomalies: allAnomalies, reason: "nil job in group: history unusable"}
 		}
 		sig, ok := diskHistorySignature(job)
 		if !ok {
 			// Without a usable signature we can't usefully look up
 			// history, but we still want any already-collected
 			// anomalies surfaced to the caller.
-			return 0, allAnomalies, false
+			return diskHistoryResult{anomalies: allAnomalies, reason: "job command has no normalized history signature"}
 		}
-		if seenSigs[sig] {
-			continue
+		peak, seen := peaks[sig]
+		if !seen {
+			peakBytes, anomalies, found, err := passHistoryPeak(ctx, localDB, job.Project, job.Command, sig, pass)
+			// Always merge anomalies, even when the row is unusable for
+			// estimation — bad telemetry is still a thing to surface.
+			allAnomalies = append(allAnomalies, anomalies...)
+			if err != nil {
+				slog.Warn("estimating historical disk failed, falling back to input sizes", "component", "disk", "job_id", job.ID, "error", err)
+				return diskHistoryResult{anomalies: allAnomalies, reason: fmt.Sprintf("history read failed (%v)", err)}
+			}
+			peak = sigPeak{bytes: peakBytes, found: found && peakBytes > 0}
+			peaks[sig] = peak
 		}
-		seenSigs[sig] = true
-		peakBytes, anomalies, found, err := estimateHistoricalPeakDiskBytes(localDB, job.Project, job.Command, sig)
-		// Always merge anomalies, even when the row is unusable for
-		// estimation — bad telemetry is still a thing to surface.
-		allAnomalies = append(allAnomalies, anomalies...)
-		if err != nil {
-			slog.Warn("estimating historical disk failed, falling back to input sizes", "component", "disk", "job_id", job.ID, "error", err)
-			return 0, allAnomalies, false
-		}
-		if !found {
+		if !peak.found {
 			allFound = false
 			continue
 		}
-		groupPeakBytes = max(groupPeakBytes, peakBytes)
+		attemptPeaks = append(attemptPeaks, peak.bytes)
 	}
-	if !allFound || groupPeakBytes <= 0 {
-		return 0, allAnomalies, false
+	if !allFound || len(attemptPeaks) == 0 {
+		return diskHistoryResult{anomalies: allAnomalies, reason: "no matching history for every command signature"}
 	}
 
-	return empiricalRequiredDiskGB(groupPeakBytes), allAnomalies, true
+	peakBytes := historicalAttemptsPeakBytes(attemptPeaks, sharedBytes)
+	return diskHistoryResult{
+		peakBytes: peakBytes,
+		gb:        empiricalRequiredDiskGB(peakBytes),
+		anomalies: allAnomalies,
+		found:     true,
+	}
 }
 
-func estimateHistoricalPeakDiskBytes(localDB *sql.DB, project, command, targetSig string) (int64, []DiskTelemetryAnomaly, bool, error) {
-	rows, err := localDB.Query(
+// historicalAttemptsPeakBytes combines per-attempt historical peaks: the
+// largest is charged whole, and every other attempt adds the part of its
+// peak beyond the bytes all attempts share.
+func historicalAttemptsPeakBytes(attemptPeaks []int64, sharedBytes int64) int64 {
+	largest := 0
+	for i, peak := range attemptPeaks {
+		if peak > attemptPeaks[largest] {
+			largest = i
+		}
+	}
+	total := attemptPeaks[largest]
+	for i, peak := range attemptPeaks {
+		if i != largest {
+			total += max(0, peak-sharedBytes)
+		}
+	}
+	return total
+}
+
+// estimateHistoricalPeakDiskBytes returns the largest disk use recorded by
+// earlier runs of the same command. Timeseries samples from inventory-host
+// attempts do not count: an inventory host's disk telemetry measures its whole
+// shared volume (total − free), not the job's footprint, while a rental's
+// filesystem belongs to the job. Raw samples stand in for an attempt that has
+// no summary. Phase-timing disk use is written only from rental results.
+func estimateHistoricalPeakDiskBytes(ctx context.Context, localDB *sql.DB, project, command, targetSig string) (int64, []DiskTelemetryAnomaly, bool, error) {
+	rows, err := localDB.QueryContext(ctx,
 		`SELECT j.id,
 		        j.command,
 		        COALESCE(jpt.disk_used_bytes, 0),
@@ -595,6 +869,7 @@ func estimateHistoricalPeakDiskBytes(localDB *sql.DB, project, command, targetSi
 		            MAX(peak_disk_used_bytes) AS peak_used_bytes
 		       FROM job_timeseries_summaries
 		      WHERE job_id IN (SELECT id FROM jobs WHERE project = ? AND command = ?)
+		        AND COALESCE(attempt_id, 0) NOT IN (SELECT id FROM job_attempts WHERE launch_id IS NULL AND COALESCE(host, '') <> '')
 		      GROUP BY job_id
 		     UNION ALL
 		     SELECT job_id,
@@ -607,7 +882,11 @@ func estimateHistoricalPeakDiskBytes(localDB *sql.DB, project, command, targetSi
 		            ) AS peak_used_bytes
 		       FROM job_timeseries
 		      WHERE job_id IN (SELECT id FROM jobs WHERE project = ? AND command = ?)
-		        AND job_id NOT IN (SELECT job_id FROM job_timeseries_summaries)
+		        AND NOT EXISTS (
+		              SELECT 1 FROM job_timeseries_summaries s
+		               WHERE s.job_id = job_timeseries.job_id
+		                 AND COALESCE(s.attempt_id, 0) = COALESCE(job_timeseries.attempt_id, 0))
+		        AND COALESCE(attempt_id, 0) NOT IN (SELECT id FROM job_attempts WHERE launch_id IS NULL AND COALESCE(host, '') <> '')
 		      GROUP BY job_id
 		   ) ts ON ts.job_id = j.id
 		  WHERE j.project = ?
@@ -705,88 +984,297 @@ const (
 	fallbackPerPackageNonCUDABytes = 25_000_000
 )
 
-func estimateGroupUVBytes(sourceDirs []string, r2Client *r2.Client) int64 {
-	lockfileHashes := estimate.LockfileHash(sourceDirs)
-	if len(lockfileHashes) == 0 {
-		return 0
+// Per-attempt environment sizes used when a project has no uv lockfile or
+// manifest to size its environment from. The fixed CUDA/non-CUDA overhead
+// already covers the first attempt's environment and its private uv cache;
+// each further physical attempt of the project pays both again
+// (attemptUVFootprintBytes).
+const (
+	attemptEnvCUDAGB                 = 8
+	attemptEnvCUDAWithPyTorchImageGB = 3
+	attemptEnvNonCUDAGB              = 1
+)
+
+// uvCopiesPerAttempt is how many times one attempt holds its environment's
+// installed bytes: once as the unpacked archives in its private uv cache and
+// once as the independent copy installed from them (UV_LINK_MODE=copy).
+const uvCopiesPerAttempt = 2
+
+// attemptUVFootprintBytes is the disk one physical attempt uses for an
+// environment of envBytes installed bytes: its private uv cache plus its
+// copied environment. No attempt shares either with another attempt.
+func attemptUVFootprintBytes(envBytes int64) int64 {
+	return envBytes * uvCopiesPerAttempt
+}
+
+// estimateGroupEnvironmentBytes sizes the group's Python environments the way
+// the rental actually materializes them. Every physical attempt — two
+// equal-pin jobs, or a retry beside its prior attempt — runs with its own
+// private uv cache and builds its own project environment inside its
+// exact-attempt tree as an independent copy (the agent's attempt environment
+// guard), so each attempt is charged its own cache and environment
+// (attemptUVFootprintBytes), never one shared cache for N attempts. The
+// returned detail names, per project directory, which evidence produced the
+// bytes (or why none were charged).
+func estimateGroupEnvironmentBytes(ctx context.Context, group InstanceGroup, r2Client *r2.Client, collect bool) (int64, []DiskEnvironmentDirEstimate) {
+	attemptsByDir := map[string]int64{}
+	for _, job := range group.Jobs {
+		if job == nil {
+			continue
+		}
+		dir := workdir.ResolveLocal(sourceWorkingDirForJob(job))
+		if dir == "" || workdir.IsContainerPath(dir) {
+			continue
+		}
+		attemptsByDir[dir]++
 	}
-	manifests := estimate.FetchUVManifests(r2Client, lockfileHashes, "linux-amd64")
+	shortcutEligibleByDir := map[string]bool{}
+	for _, job := range group.Jobs {
+		if job == nil {
+			continue
+		}
+		dir := workdir.ResolveLocal(sourceWorkingDirForJob(job))
+		if dir == "" || workdir.IsContainerPath(dir) {
+			continue
+		}
+		if _, ok := shortcutEligibleByDir[dir]; !ok {
+			shortcutEligibleByDir[dir] = true
+		}
+		if !torchShortcutEligibleForEstimate(job, dataloc.TorchShortcutEvidence{}) {
+			shortcutEligibleByDir[dir] = false
+		}
+	}
+	sourceDirs := group.SourceDirs()
+	attempts := func(dir string) int64 {
+		if n := attemptsByDir[dir]; n > 0 {
+			return n
+		}
+		return 1
+	}
+
 	var total int64
-	if len(manifests) > 0 {
-		total = estimate.EstimateUVSyncBytes(manifests)
+	var detail []DiskEnvironmentDirEstimate
+	lockfileHashes := estimate.LockfileHash(sourceDirs)
+	manifests := map[string]*estimate.UVManifestRef{}
+	if len(lockfileHashes) > 0 {
+		manifests = estimate.FetchUVManifests(ctx, r2Client, lockfileHashes, "linux-amd64")
 	}
-	// Without this fallback, a missing or empty manifest collapses the
-	// estimate to overhead-only and undersizes the rental.
-	for dir := range lockfileHashes {
-		if _, hasManifest := manifests[dir]; hasManifest {
+	sized := map[string]bool{}
+	for dir, manifest := range manifests {
+		envBytes := estimate.EstimateUVSyncBytes(map[string]*estimate.UVManifestRef{dir: manifest})
+		if envBytes <= 0 {
+			// A manifest without a single known package size must not pass
+			// as a zero-footprint environment; the lockfile-count fallback
+			// below stays conservative instead.
 			continue
 		}
-		count := estimate.CountLockfilePackages(filepath.Join(dir, "uv.lock"))
-		if count == 0 {
+		source := DiskEnvSourceCachedManifest
+		if dataloc.PyprojectHasCUDAPackages(filepath.Join(dir, "pyproject.toml")) && envBytes < attemptEnvCUDAGB*1_000_000_000 {
+			// A small manifest can describe an image-reuse environment, not
+			// the full locked CUDA install this attempt may require.
+			envBytes = attemptEnvCUDAGB * 1_000_000_000
+			source = DiskEnvSourceFixedPerAttempt
+		}
+		sized[dir] = true
+		dirBytes := attemptUVFootprintBytes(envBytes) * attempts(dir)
+		total += dirBytes
+		if collect {
+			detail = append(detail, DiskEnvironmentDirEstimate{
+				Dir: dir, Attempts: attempts(dir), Source: source,
+				EnvBytes: envBytes, Bytes: dirBytes,
+			})
+		}
+	}
+	for _, dir := range sourceDirs {
+		if sized[dir] {
 			continue
 		}
-		perPkg := int64(fallbackPerPackageNonCUDABytes)
-		if dataloc.PyprojectHasCUDAPackages(filepath.Join(dir, "pyproject.toml")) {
-			perPkg = fallbackPerPackageCUDABytes
+		cuda := dataloc.PyprojectHasCUDAPackages(filepath.Join(dir, "pyproject.toml"))
+		if _, locked := lockfileHashes[dir]; locked {
+			// Without this fallback, a missing or empty manifest collapses
+			// the estimate to overhead-only and undersizes the rental.
+			if count := estimate.CountLockfilePackages(filepath.Join(dir, "uv.lock")); count > 0 {
+				perPkg := int64(fallbackPerPackageNonCUDABytes)
+				if cuda {
+					perPkg = fallbackPerPackageCUDABytes
+				}
+				envBytes := int64(count) * perPkg
+				source := DiskEnvSourceLockfileCount
+				if cuda && envBytes < attemptEnvCUDAGB*1_000_000_000 {
+					envBytes = attemptEnvCUDAGB * 1_000_000_000
+					source = DiskEnvSourceFixedPerAttempt
+				}
+				dirBytes := attemptUVFootprintBytes(envBytes) * attempts(dir)
+				total += dirBytes
+				if collect {
+					detail = append(detail, DiskEnvironmentDirEstimate{
+						Dir: dir, Attempts: attempts(dir), Source: source,
+						EnvBytes: envBytes, Packages: count, Bytes: dirBytes,
+					})
+				}
+				continue
+			}
 		}
-		total += int64(count) * perPkg
+		// Unsized project: the fixed overhead covers the first attempt's
+		// environment and cache.
+		hasPyproject := fileExistsForDisk(filepath.Join(dir, "pyproject.toml"))
+		if extra := attempts(dir) - 1; extra > 0 && hasPyproject {
+			gb := int64(attemptEnvNonCUDAGB)
+			if cuda {
+				gb = attemptEnvCUDAGB
+				if isPyTorchImage(group.Image) && shortcutEligibleByDir[dir] {
+					gb = attemptEnvCUDAWithPyTorchImageGB
+				}
+			}
+			dirBytes := extra * attemptUVFootprintBytes(gb*1_000_000_000)
+			total += dirBytes
+			if collect {
+				detail = append(detail, DiskEnvironmentDirEstimate{
+					Dir: dir, Attempts: attempts(dir), Source: DiskEnvSourceFixedPerAttempt,
+					EnvBytes: gb * 1_000_000_000, ExtraAttempts: extra, Bytes: dirBytes,
+				})
+			}
+			continue
+		}
+		if collect && hasPyproject {
+			detail = append(detail, DiskEnvironmentDirEstimate{
+				Dir:      dir,
+				Attempts: attempts(dir),
+				Source:   DiskEnvSourceCoveredByOverhead,
+			})
+		}
 	}
-	return total
+	if collect {
+		sort.Slice(detail, func(i, j int) bool { return detail[i].Dir < detail[j].Dir })
+	}
+	return total, detail
+}
+
+func fileExistsForDisk(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+// estimateGroupNeedsBytes uses the shared publication-size estimator so
+// placement and rental disk sizing agree about the bytes a need will stage.
+func estimateGroupNeedsBytes(ctx context.Context, group InstanceGroup, localDB *sql.DB, r2Client *r2.Client, collect bool) (int64, string) {
+	var needs []string
+	for _, job := range group.Jobs {
+		if job != nil {
+			needs = append(needs, job.Needs...)
+		}
+	}
+	total, reason := needsizing.Estimate(ctx, localDB, r2Client, needs)
+	if !collect {
+		return total, ""
+	}
+	return total, reason
 }
 
 // lookupObservedInputs queries the DB for observed_inputs from prior runs of
 // jobs with matching command signatures. This creates a feedback loop: if a
 // previous run failed with disk-full and undeclared HF models were detected,
 // future runs of the same command automatically account for those models.
-func lookupObservedInputs(group InstanceGroup, localDB *sql.DB) []string {
+//
+// Each project is read at most once per call (several signatures commonly
+// share one project), and with a non-nil pass at most once per session. The
+// signature filtering stays after the read on purpose: signatures normalize
+// commands in Go (db.NormalizeCommand), so narrowing the SQL itself would
+// change which rows count as a match. Invalid JSON is retained by signature
+// and fails only an estimate that selects that history; a failed project read
+// is not cached as a confirmed empty union.
+func lookupObservedInputs(ctx context.Context, group InstanceGroup, localDB *sql.DB, pass *DiskEstimationSession) ([]string, error) {
 	if localDB == nil {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]bool)
 	var result []string
 	// Collect unique command signatures to query
-	sigSet := make(map[string]string) // sig -> project
+	sigProject := make(map[string]string) // sig -> project
 	for _, job := range group.Jobs {
 		sig, ok := diskHistorySignature(job)
 		if !ok {
 			continue
 		}
-		sigSet[sig] = job.Project
+		sigProject[sig] = job.Project
 	}
-	for _, project := range sigSet {
-		rows, err := localDB.Query(
-			`SELECT command, observed_inputs FROM job_status WHERE project = ? AND observed_inputs IS NOT NULL AND observed_inputs != ''`,
-			project,
-		)
-		if err != nil {
+	// Group signatures by project. Projects are visited in sorted order and
+	// signatures within a project in sorted order so the merged input order
+	// is deterministic; membership was already order-independent because
+	// inputs are deduplicated by value below.
+	sigsByProject := make(map[string][]string)
+	for sig, project := range sigProject {
+		sigsByProject[project] = append(sigsByProject[project], sig)
+	}
+	projects := make([]string, 0, len(sigsByProject))
+	for project := range sigsByProject {
+		projects = append(projects, project)
+	}
+	sort.Strings(projects)
+	for _, project := range projects {
+		if err := ctx.Err(); err != nil {
+			// Checked before each project read; the caller's cancellation
+			// checks around the estimate surface it instead of letting a
+			// partial input union pass as a confident estimate.
+			return result, nil
+		}
+		sigs := sigsByProject[project]
+		sort.Strings(sigs)
+		parsed, ok := passProjectObservedInputs(ctx, localDB, project, pass)
+		if !ok {
 			continue
 		}
-		for rows.Next() {
-			var command, obsJSON string
-			if rows.Scan(&command, &obsJSON) != nil {
-				continue
+		for _, sig := range sigs {
+			history := parsed[sig]
+			if history.err != nil {
+				return nil, history.err
 			}
-			rowSig, ok := commandHistorySignature(project, command)
-			if !ok {
-				continue
-			}
-			if _, matches := sigSet[rowSig]; !matches {
-				continue
-			}
-			var obs []string
-			if json.Unmarshal([]byte(obsJSON), &obs) != nil {
-				continue
-			}
-			for _, input := range obs {
-				if !seen[input] {
-					seen[input] = true
-					result = append(result, input)
+			for _, obs := range history.inputs {
+				for _, input := range obs {
+					if !seen[input] {
+						seen[input] = true
+						result = append(result, input)
+					}
 				}
 			}
 		}
-		rows.Close()
 	}
-	return result
+	return result, nil
+}
+
+// queryProjectObservedInputs reads every project row once. JSON data errors
+// are retained under their command signature, while SQL read failures make
+// the whole snapshot incomplete.
+func queryProjectObservedInputs(ctx context.Context, localDB *sql.DB, project string) (map[string]observedInputHistory, error) {
+	rows, err := localDB.QueryContext(ctx,
+		`SELECT command, observed_inputs FROM job_status WHERE project = ? AND observed_inputs IS NOT NULL AND observed_inputs != ''`,
+		project,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	parsed := make(map[string]observedInputHistory)
+	for rows.Next() {
+		var command, obsJSON string
+		if err := rows.Scan(&command, &obsJSON); err != nil {
+			return nil, fmt.Errorf("read observed inputs for project %q: %w", project, err)
+		}
+		rowSig, ok := commandHistorySignature(project, command)
+		if !ok {
+			continue
+		}
+		var obs []string
+		if err := json.Unmarshal([]byte(obsJSON), &obs); err != nil {
+			parsed[rowSig] = observedInputHistory{err: fmt.Errorf("parse observed inputs for project %q: %w", project, err)}
+			continue
+		}
+		history := parsed[rowSig]
+		history.inputs = append(history.inputs, obs)
+		parsed[rowSig] = history
+	}
+	return parsed, rows.Err()
 }
 
 func mergeStringSlices(a, b []string) []string {

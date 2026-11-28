@@ -33,7 +33,7 @@ func agentCapabilityHost(limits map[string]int) inventory.HostSpec {
 
 func requireCapabilityEligibility(t *testing.T, database *sql.DB, host inventory.HostSpec, capability string, selfJobID int64, wantEligible bool) {
 	t.Helper()
-	got := CheckHostConstraintsWithActiveJobs(database, host, Constraints{
+	got := CheckHostConstraintsWithActiveJobs(t.Context(), database, host, Constraints{
 		RequiredCapabilities: []string{capability},
 		SelfJobID:            selfJobID,
 	})
@@ -110,9 +110,12 @@ func TestCapabilityAdmissionIsUncappedWhenLimitsAreAbsent(t *testing.T) {
 
 func TestCheckHostConstraintsWithActiveJobsCheckedReturnsLookupError(t *testing.T) {
 	database := setupTestDB(t)
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
 	host := inventory.TestHosts()[0]
 
-	_, err := CheckHostConstraintsWithActiveJobsChecked(database, host, Constraints{GPUClass: "a100"})
+	_, err := CheckHostConstraintsWithActiveJobsChecked(t.Context(), database, host, Constraints{GPUClass: "a100"})
 	if err == nil || !strings.Contains(err.Error(), "list active jobs on host-alpha") {
 		t.Fatalf("CheckHostConstraintsWithActiveJobsChecked error = %v, want active-job lookup error", err)
 	}

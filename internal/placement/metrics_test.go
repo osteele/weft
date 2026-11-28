@@ -1,14 +1,37 @@
 package placement
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
 
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/hostinfo"
 	"github.com/osteele/weft/internal/ops"
 	"github.com/osteele/weft/internal/queuerunner"
 )
+
+func TestFilterUncordonedHostNamesSkipsCordonedAndUnknownState(t *testing.T) {
+	database := setupTestDB(t)
+	if err := db.SetInventoryExecutionTargetCordoned(database, "host-beta", true, "maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	got := FilterUncordonedHostNames(context.Background(), database, []string{"host-alpha", "host-beta"})
+	if len(got) != 1 || got[0] != "host-alpha" {
+		t.Fatalf("uncordoned hosts = %v, want [host-alpha]", got)
+	}
+	if got := FilterUncordonedHostNames(context.Background(), nil, []string{"host-alpha"}); len(got) != 0 {
+		t.Fatalf("hosts with unknown DB state = %v, want none", got)
+	}
+	closedDB := setupTestDB(t)
+	if err := closedDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := FilterUncordonedHostNames(context.Background(), closedDB, []string{"host-alpha"}); len(got) != 0 {
+		t.Fatalf("hosts with cordon lookup error = %v, want none", got)
+	}
+}
 
 func TestHostMetricsFromHostInfo_Basic(t *testing.T) {
 	host := &hostinfo.Host{
@@ -170,7 +193,7 @@ func TestHostBetaWinsWhenHostAlphaLoaded(t *testing.T) {
 	}
 
 	// Use nvidia family constraint (both hosts eligible)
-	scores := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "nvidia"}, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "nvidia"}, metrics)
 
 	hostBeta := findScore(scores, "host-beta")
 	hostAlpha := findScore(scores, "host-alpha")

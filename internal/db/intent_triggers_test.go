@@ -17,7 +17,7 @@ func TestTrigger_AutoConfirmMoveIntentOnAttemptInsert_LiveLaunch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
-	insertTestJob(t, database, 9001, "python x.py", "/tmp", StatusQueued)
+	insertTestJob(t, database, 9001, "python x.py", "/tmp", StatusQueued, withHost("host-alpha"))
 	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 		JobID:      9001,
 		TargetKind: MoveTargetNew,
@@ -52,7 +52,7 @@ func TestTrigger_NoAutoConfirm_OnFailedLaunch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
-	insertTestJob(t, database, 9002, "python x.py", "/tmp", StatusQueued)
+	insertTestJob(t, database, 9002, "python x.py", "/tmp", StatusQueued, withHost("host-alpha"))
 	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 		JobID:          9002,
 		TargetKind:     MoveTargetNew,
@@ -84,7 +84,7 @@ func TestTrigger_AutoConfirmOnLaunchBecomingLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
-	insertTestJob(t, database, 9003, "python x.py", "/tmp", StatusQueued)
+	insertTestJob(t, database, 9003, "python x.py", "/tmp", StatusQueued, withHost("host-alpha"))
 	intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 		JobID:          9003,
 		TargetKind:     MoveTargetNew,
@@ -151,7 +151,7 @@ func TestTrigger_AutoObsoleteMoveIntentOnSourceAttemptEnd(t *testing.T) {
 
 func TestTrigger_AutoResolveIntentsOnUserCancel(t *testing.T) {
 	database := setupTestDB(t)
-	insertTestJob(t, database, 9005, "python x.py", "/tmp", StatusQueued)
+	insertTestJob(t, database, 9005, "python x.py", "/tmp", StatusQueued, withHost("host-alpha"))
 	moveIntent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 		JobID:      9005,
 		TargetKind: MoveTargetNew,

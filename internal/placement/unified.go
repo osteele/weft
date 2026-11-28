@@ -1,6 +1,7 @@
 package placement
 
 import (
+	"context"
 	"database/sql"
 	"log/slog"
 	"math"
@@ -85,7 +86,7 @@ type CloudOfferResult struct {
 // CandidateSource collects placement candidates of a particular kind.
 // Implementations are injected by callers to avoid import cycles.
 type CandidateSource interface {
-	Collect(db *sql.DB, constraints Constraints, predict JobPredictor) ([]Candidate, error)
+	Collect(ctx context.Context, db *sql.DB, constraints Constraints, predict JobPredictor) ([]Candidate, error)
 }
 
 // EvaluateRequest describes what the caller wants evaluated.
@@ -114,14 +115,20 @@ type PlacementPlan struct {
 // Evaluate collects placement candidates from the provided sources and
 // selects the best option under three objectives (cheap/fast/fastest).
 // It is pure — no side effects. Callers act on the returned plan.
-func Evaluate(req EvaluateRequest) (*PlacementPlan, error) {
+func Evaluate(ctx context.Context, req EvaluateRequest) (*PlacementPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var candidates []Candidate
 
 	for _, src := range req.Sources {
 		if src == nil {
 			continue
 		}
-		cs, err := src.Collect(req.Database, req.Constraints, req.Predictor)
+		cs, err := src.Collect(ctx, req.Database, req.Constraints, req.Predictor)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if err != nil {
 			slog.Debug("placement source failed", "error", err)
 			continue

@@ -24,14 +24,20 @@ func loadAttemptDisplayProvenance(database *sql.DB, job *db.Job) (attemptDisplay
 	if err != nil {
 		return provenance, err
 	}
-	if len(attempts) > 0 {
-		latest := attempts[0]
-		provenance.latest = &latest
+	hedged, err := db.IsHedgedJob(database, job.ID)
+	if err != nil {
+		return provenance, err
 	}
-	for _, attempt := range attempts {
-		if attempt.StartTime != nil {
-			started := attempt
-			provenance.latestStarted = &started
+	for i := range attempts {
+		attempt := &attempts[i]
+		if hedged && (job.LatestRunID == nil || attempt.ID != *job.LatestRunID) {
+			continue
+		}
+		if provenance.latest == nil {
+			provenance.latest = attempt
+		}
+		if attempt.StartTime != nil && provenance.latestStarted == nil {
+			provenance.latestStarted = attempt
 			break
 		}
 	}

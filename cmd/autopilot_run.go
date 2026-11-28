@@ -125,16 +125,30 @@ func runAutopilotRunLoop(cmd *cobra.Command, args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// This loop owns rental --needs observation for its passes; Close joins
+	// every observation before the deferred database close above. --once is
+	// a one-shot manual pass and classifies its own needs inline.
+	needsObserver := campaign.NewNeedsObserver(ctx, campaign.NeedsObserverOptions{})
+	defer needsObserver.Close()
+	needs := campaign.ObserveNeeds(needsObserver)
+	if autopilotRunOnce {
+		needs = campaign.AwaitNeeds()
+	}
+
 	changeSource := openDBChangeSource("autopilot run")
 	if changeSource != nil {
 		defer changeSource.Close()
 	}
-	wakeSnapshot, snapshotErr := readAutopilotWakeSnapshot(database)
+	wakeSnapshot, snapshotErr := readAutopilotWakeSnapshot(ctx, database)
 	if snapshotErr != nil {
 		fmt.Fprintf(os.Stderr, "warning: read autopilot wake state: %s\n", secrets.RedactText(snapshotErr.Error()))
 	}
 
 	reconciler := campaign.NewReconciler()
+	// The headless runner plans on every iteration it is not paused, so its
+	// planning deadline is re-armed by each pass; it carries one anyway so
+	// its waits share the daemon's definition of when a pass is owed.
+	liveness := orchestration.NewPlanningLiveness(orchestration.AutopilotQuietBackstop, time.Now())
 	pass := 0
 	for {
 		if ctx.Err() != nil {
@@ -147,6 +161,7 @@ func runAutopilotRunLoop(cmd *cobra.Command, args []string) error {
 		paused, perr := orchestration.IsAutopilotPaused(database)
 		if perr == nil && paused {
 			pass++
+			liveness.Record(orchestration.PassPlanning, outcomePaused, time.Now())
 			emitPausedEvent(pass, autopilotRunPausedWait)
 			if autopilotRunOnce {
 				return nil
@@ -166,7 +181,7 @@ func runAutopilotRunLoop(cmd *cobra.Command, args []string) error {
 		}
 
 		started := time.Now()
-		result, runErr := orchestration.RunGroupedAutoPilotPassGated(ctx, database, nil, label)
+		result, runErr := orchestration.RunGroupedAutoPilotPassGated(ctx, database, nil, label, needs)
 		duration := time.Since(started)
 
 		ev := autopilotRunPassEvent{
@@ -186,6 +201,7 @@ func runAutopilotRunLoop(cmd *cobra.Command, args []string) error {
 		}
 
 		outcome, wait := classifyAutopilotPass(result, runErr, autopilotRunPausedWait)
+		liveness.Record(orchestration.PassPlanning, outcome, time.Now())
 		ev.Outcome = outcome
 		if errors.Is(runErr, orchestration.ErrAutopilotBusy) {
 			ev.Note = "another runner holds the autopilot pass slot"
@@ -199,7 +215,7 @@ func runAutopilotRunLoop(cmd *cobra.Command, args []string) error {
 		ev.NextWaitMS = wait.Milliseconds()
 
 		emitPassEvent(ev)
-		if nextSnapshot, err := readAutopilotWakeSnapshot(database); err == nil {
+		if nextSnapshot, err := readAutopilotWakeSnapshotBefore(ctx, database, liveness, wait); err == nil {
 			wakeSnapshot = nextSnapshot
 		} else {
 			fmt.Fprintf(os.Stderr, "warning: read autopilot wake state: %s\n", secrets.RedactText(err.Error()))
@@ -220,14 +236,16 @@ func runAutopilotRunLoop(cmd *cobra.Command, args []string) error {
 		}
 		var reason autopilotWakeReason
 		wakeSnapshot, reason = waitForAutopilotInvalidation(ctx, autopilotWaitParams{
-			changeSource:  changeSource,
-			database:      database,
-			baseline:      wakeSnapshot,
-			wait:          wait,
-			timerRunsPass: autopilotTimerRunsPass(outcome, blockedReasons),
-			syncCfg:       cfg,
-			reconciler:    reconciler,
-			label:         "autopilot run",
+			changeSource:     changeSource,
+			database:         database,
+			baseline:         wakeSnapshot,
+			wait:             wait,
+			timerRunsPass:    autopilotTimerRunsPass(outcome, blockedReasons),
+			planningDeadline: liveness.Deadline(),
+			syncCfg:          cfg,
+			reconciler:       reconciler,
+			label:            "autopilot run",
+			needsWake:        needsObserver.Wake(),
 		})
 		if reason == autopilotWakeDone {
 			return nil
@@ -243,13 +261,19 @@ type autopilotWakeSnapshot = orchestration.WakeSnapshot
 
 type autopilotWakeReason = orchestration.WakeReason
 
-const (
-	autopilotWakeTimer = orchestration.WakeTimer
-	autopilotWakeDone  = orchestration.WakeDone
-)
+const autopilotWakeDone = orchestration.WakeDone
 
-func readAutopilotWakeSnapshot(database *sql.DB) (autopilotWakeSnapshot, error) {
-	return orchestration.ReadWakeSnapshot(database)
+func readAutopilotWakeSnapshot(ctx context.Context, database *sql.DB) (autopilotWakeSnapshot, error) {
+	return orchestration.ReadWakeSnapshot(ctx, database)
+}
+
+// readAutopilotWakeSnapshotBefore bounds the post-pass observation by the
+// runner's next cadence and planning deadline. Failed reads preserve the
+// previous baseline instead of delaying the runner's next action.
+func readAutopilotWakeSnapshotBefore(ctx context.Context, database *sql.DB, liveness *orchestration.PlanningLiveness, maxWait time.Duration) (autopilotWakeSnapshot, error) {
+	readCtx, cancel := liveness.Observe(ctx, time.Now(), maxWait)
+	defer cancel()
+	return readAutopilotWakeSnapshot(readCtx, database)
 }
 
 func autopilotTimerRunsPass(outcome autopilotOutcome, blockedReasons map[int64]string) bool {
@@ -276,6 +300,11 @@ type autopilotWaitParams struct {
 	// leaves it zero because a wake it does not act on is wasted.
 	quietWait time.Duration
 
+	// planningDeadline is when the runner owes its next planning pass,
+	// from its orchestration.PlanningLiveness. Zero only for a wait that
+	// never plans (host sync) or a paused runner.
+	planningDeadline time.Time
+
 	// syncCfg, when set, refreshes cloud state on a quiet timer expiry. A
 	// sync that updates rows ends the wait, since it may have unblocked work
 	// that produced no other local write.
@@ -284,6 +313,10 @@ type autopilotWaitParams struct {
 	reconciler *campaign.Reconciler
 
 	label string
+
+	// needsWake is the Wake channel of the loop's campaign.NeedsObserver: a
+	// completed rental --needs observation ends the wait with an action.
+	needsWake <-chan struct{}
 }
 
 func waitForAutopilotInvalidation(ctx context.Context, p autopilotWaitParams) (autopilotWakeSnapshot, autopilotWakeReason) {
@@ -297,21 +330,24 @@ func waitForAutopilotInvalidation(ctx context.Context, p autopilotWaitParams) (a
 	}
 
 	opts := orchestration.InvalidationOptions{
-		Waiter:        waiter,
-		ReadSnapshot:  func() (autopilotWakeSnapshot, error) { return readAutopilotWakeSnapshot(p.database) },
-		Baseline:      p.baseline,
-		Wait:          p.wait,
-		TimerRunsPass: p.timerRunsPass,
-		QuietWait:     p.quietWait,
-		Backstop:      orchestration.AutopilotQuietBackstop,
-		Debounce:      autopilotLifecycleDebounce,
+		Waiter:           waiter,
+		Baseline:         p.baseline,
+		Wait:             p.wait,
+		TimerRunsPass:    p.timerRunsPass,
+		QuietWait:        p.quietWait,
+		PlanningDeadline: p.planningDeadline,
+		Debounce:         autopilotLifecycleDebounce,
+		ReadSnapshot: func(readCtx context.Context) (autopilotWakeSnapshot, error) {
+			return readAutopilotWakeSnapshot(readCtx, p.database)
+		},
 		OnError: func(err error) {
 			fmt.Fprintf(os.Stderr, "warning: %s wake state: %s\n", label, secrets.RedactText(err.Error()))
 		},
+		Wake: p.needsWake,
 	}
 	if p.syncCfg != nil {
-		opts.OnQuietTimeout = func(context.Context) bool {
-			result, completed := syncCloudStateWithTimeout(p.syncCfg, p.database, p.reconciler, NormalCloudSyncTimeout, false)
+		opts.OnQuietTimeout = func(probeCtx context.Context) bool {
+			result, completed := syncCloudStateWithTimeoutAndResults(probeCtx, p.syncCfg, p.database, p.reconciler, NormalCloudSyncTimeout, false, true)
 			return !completed || result.Updated > 0
 		}
 	}

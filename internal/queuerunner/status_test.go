@@ -1,9 +1,20 @@
 package queuerunner
 
 import (
+	"encoding/base64"
 	"reflect"
 	"testing"
+	"time"
 )
+
+func TestParseStatusDecodesPersistedAdmissionReason(t *testing.T) {
+	const reason = "cpu gate: load 5|wait\nthen retry"
+	encoded := base64.StdEncoding.EncodeToString([]byte(reason))
+	got := ParseStatus("DEPTH:1\nBLOCKED_B64:42:" + encoded + "\n")
+	if got.BlockedReasons[42] != reason {
+		t.Fatalf("blocked reason = %q, want %q", got.BlockedReasons[42], reason)
+	}
+}
 
 func TestParseStatus(t *testing.T) {
 	tests := []struct {
@@ -21,11 +32,16 @@ QUEUE_PROTOCOL:1
 STATE_UPDATED:1720000000
 CURRENT:123
 DEPTH:5
+ACTIVE:2
+PREPARING:1
 STOP:no`,
 			want: StatusInfo{
 				RunnerActive:         true,
 				CurrentJob:           "123",
 				QueuedJobCount:       5,
+				ActiveJobCount:       2,
+				PreparingJobCount:    1,
+				ActivityKnown:        true,
 				StopPending:          false,
 				StatePresent:         true,
 				StateReadable:        true,
@@ -135,6 +151,30 @@ STOP:no`,
 			}
 			if !reflect.DeepEqual(got.BlockedReasons, tt.want.BlockedReasons) {
 				t.Errorf("BlockedReasons = %#v, want %#v", got.BlockedReasons, tt.want.BlockedReasons)
+			}
+		})
+	}
+}
+
+func TestActiveOrPreparingCountRequiresFreshCompleteSnapshot(t *testing.T) {
+	now := time.Unix(1000, 0)
+	for _, tc := range []struct {
+		name  string
+		info  *StatusInfo
+		want  int
+		known bool
+	}{
+		{"idle", &StatusInfo{StateReadable: true, StateUpdatedAt: 1000, ActivityKnown: true}, 0, true},
+		{"active", &StatusInfo{StateReadable: true, StateUpdatedAt: 1000, ActivityKnown: true, ActiveJobCount: 2, PreparingJobCount: 1}, 3, true},
+		{"state unreadable", &StatusInfo{StateUpdatedAt: 1000, ActivityKnown: true}, 0, false},
+		{"partial counts", &StatusInfo{StateReadable: true, StateUpdatedAt: 1000}, 0, false},
+		{"stale", &StatusInfo{StateReadable: true, StateUpdatedAt: 900, ActivityKnown: true}, 0, false},
+		{"missing timestamp", &StatusInfo{StateReadable: true, ActivityKnown: true}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, known := ActiveOrPreparingCount(tc.info, now)
+			if got != tc.want || known != tc.known {
+				t.Fatalf("got %d/%v want %d/%v", got, known, tc.want, tc.known)
 			}
 		})
 	}

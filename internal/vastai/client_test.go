@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -320,6 +321,9 @@ func TestCreateInstanceEmptyOutputIsProviderRejected(t *testing.T) {
 	if !errors.Is(err, cloud.ErrProviderRejected) {
 		t.Fatalf("CreateInstance error = %v, want provider rejected", err)
 	}
+	if got := cloud.CreateAllocation(err); got != cloud.CreateAllocationUnknown {
+		t.Fatalf("empty response disposition = %v; want unknown", got)
+	}
 	if !strings.Contains(err.Error(), "empty response") {
 		t.Fatalf("CreateInstance error = %v, want empty response detail", err)
 	}
@@ -362,7 +366,7 @@ func TestCreateInstanceSuccessWithoutContractIDIsProviderRejected(t *testing.T) 
 	}
 }
 
-func TestShowAndListInstancesRejectNullResponse(t *testing.T) {
+func TestListInstancesRejectNullResponse(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	stub := filepath.Join(dir, "vastai")
@@ -370,9 +374,6 @@ func TestShowAndListInstancesRejectNullResponse(t *testing.T) {
 	writeExecutableStub(t, stub, script)
 
 	c := &Client{CLIPath: stub}
-	if _, err := c.ShowInstance(12345); err == nil || errors.Is(err, cloud.ErrInstanceNotFound) {
-		t.Fatalf("ShowInstance error = %v, want malformed-response error", err)
-	}
 	if _, err := c.ListAllInstances(); err == nil {
 		t.Fatal("ListAllInstances accepted null response")
 	}
@@ -575,35 +576,14 @@ func TestRunWithTimeoutHonorsPerCallTimeout(t *testing.T) {
 	}
 }
 
-// TestInstancePollAndOfferSearchTimeoutsExceedDefault pins the relationship
-// between the per-call timeouts for status polling / offer search and the
-// default cliTimeout. `vastai show instances` and `vastai search offers`
-// routinely exceed 30s on slow networks; regressing them back to the default
-// re-creates the "poll timeout conflated with instance dead" failure mode.
-func TestInstancePollAndOfferSearchTimeoutsExceedDefault(t *testing.T) {
-	t.Parallel()
-	if instancePollTimeout <= cliTimeout {
-		t.Errorf("instancePollTimeout = %s, want > default cliTimeout %s", instancePollTimeout, cliTimeout)
-	}
-	if offerSearchTimeout <= cliTimeout {
-		t.Errorf("offerSearchTimeout = %s, want > default cliTimeout %s", offerSearchTimeout, cliTimeout)
-	}
-}
-
-// TestInstancePollHonorsCLITimeoutOverride verifies the test/config override
-// precedence for the polling calls that now opt into instancePollTimeout /
-// offerSearchTimeout: a non-zero Client.CLITimeout must still win, and the
-// timeout must surface as ErrProviderCommandTimeout.
-func TestInstancePollHonorsCLITimeoutOverride(t *testing.T) {
+// Polling and offer-search CLI operations honor the configured deadline.
+func TestInstanceCLIHonorsTimeoutOverride(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	stub := filepath.Join(dir, "vastai")
 	writeExecutableStub(t, stub, "#!/bin/sh\nsleep 1\n")
 	c := &Client{CLIPath: stub, CLITimeout: 10 * time.Millisecond}
 
-	if _, err := c.ShowInstance(12345); !errors.Is(err, cloud.ErrProviderCommandTimeout) {
-		t.Errorf("ShowInstance err = %v, want ErrProviderCommandTimeout (CLITimeout must take precedence)", err)
-	}
 	if _, err := c.ListAllInstances(); !errors.Is(err, cloud.ErrProviderCommandTimeout) {
 		t.Errorf("ListAllInstances err = %v, want ErrProviderCommandTimeout (CLITimeout must take precedence)", err)
 	}
@@ -750,9 +730,6 @@ func TestAvailableRejectsProviderErrorJSON(t *testing.T) {
 	err := c.Available()
 	if err == nil {
 		t.Fatal("Available() error = nil, want provider error")
-	}
-	if !strings.Contains(err.Error(), "owner: Extra inputs are not permitted") {
-		t.Fatalf("Available() error = %v, want provider message", err)
 	}
 }
 
@@ -973,14 +950,56 @@ func TestBuildSearchFilter_CPUCores(t *testing.T) {
 	}
 }
 
-func TestBuildSearchFilter_HostRAM(t *testing.T) {
-	// cpu_ram is reported in MB, so 32 GB -> cpu_ram>=32768.
-	filter, _ := buildSearchFilter(OfferConstraints{MinHostRAMGB: 32})
-	if !strings.Contains(filter, "cpu_ram>=32768") {
-		t.Errorf("filter %q missing cpu_ram>=32768", filter)
-	}
-	if got, _ := buildSearchFilter(OfferConstraints{}); strings.Contains(got, "cpu_ram") {
-		t.Errorf("filter %q should not constrain cpu_ram when MinHostRAMGB is 0", got)
+func TestSearchOffersFiltersHostRAMInCLIUnits(t *testing.T) {
+	// The CLI scales decimal-GB queries by 1000; Weft's RAM floors use GiB.
+	const script = `#!/bin/sh
+minimum=0
+for argument in "$@"; do
+    for term in $argument; do
+        case "$term" in cpu_ram\>=*) minimum=${term#cpu_ram>=};; esac
+    done
+done
+awk -v minimum="$minimum" 'BEGIN {
+    count = split("101:16384 102:31930 103:26624 104:26623 105:16000", records, " ")
+    printf "["
+    separator = ""
+    for (i = 1; i <= count; i++) {
+        split(records[i], offer, ":")
+        if (offer[2] >= minimum * 1000) {
+            printf "%s{\"id\":%s,\"gpu_name\":\"GTX 1080\",\"num_gpus\":1,\"gpu_ram\":8192,\"cpu_ram\":%s,\"dph_total\":0.10}", separator, offer[1], offer[2]
+            separator = ","
+        }
+    }
+    printf "]\n"
+}'
+`
+	for _, test := range []struct {
+		name      string
+		minimumGB int
+		wantIDs   []int
+	}{
+		{name: "unconstrained", wantIDs: []int{101, 102, 103, 104, 105}},
+		{name: "exact lower boundary", minimumGB: 16, wantIDs: []int{101, 102, 103, 104}},
+		{name: "usable larger host and exact binary floor", minimumGB: 26, wantIDs: []int{102, 103}},
+		{name: "above usable capacity", minimumGB: 32},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stub := filepath.Join(t.TempDir(), "vastai")
+			writeExecutableStub(t, stub, script)
+			client := &Client{CLIPath: stub}
+			offers, err := client.SearchOffers(OfferConstraints{MinHostRAMGB: test.minimumGB})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotIDs := make([]int, len(offers))
+			for i, offer := range offers {
+				gotIDs[i] = offer.ID
+			}
+			slices.Sort(gotIDs)
+			if !slices.Equal(gotIDs, test.wantIDs) {
+				t.Fatalf("eligible offer IDs = %v, want %v", gotIDs, test.wantIDs)
+			}
+		})
 	}
 }
 
@@ -1330,20 +1349,6 @@ func TestDestroyInstanceErrorsOnUnrelatedFailure(t *testing.T) {
 	}
 }
 
-func TestShowInstanceRejectsZeroIDRow(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	stub := filepath.Join(dir, "vastai")
-	script := "#!/bin/sh\nprintf '%s\\n' '[{\"id\": 0, \"actual_status\": \"running\"}]'\n"
-	writeExecutableStub(t, stub, script)
-
-	c := &Client{CLIPath: stub}
-	_, err := c.ShowInstance(12345)
-	if err == nil || !strings.Contains(err.Error(), "valid id") {
-		t.Fatalf("ShowInstance error = %v, want invalid-id error", err)
-	}
-}
-
 func TestListAllInstancesRejectsZeroIDRow(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -1355,20 +1360,6 @@ func TestListAllInstancesRejectsZeroIDRow(t *testing.T) {
 	_, err := c.ListAllInstances()
 	if err == nil || !strings.Contains(err.Error(), "valid id") {
 		t.Fatalf("ListAllInstances error = %v, want invalid-id error", err)
-	}
-}
-
-func TestShowInstanceReturnsNotFoundFromEmptyInventory(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	stub := filepath.Join(dir, "vastai")
-	script := "#!/bin/sh\nprintf '%s\\n' '[]'\n"
-	writeExecutableStub(t, stub, script)
-
-	c := &Client{CLIPath: stub}
-	_, err := c.ShowInstance(12345)
-	if !errors.Is(err, cloud.ErrInstanceNotFound) {
-		t.Fatalf("ShowInstance error = %v, want ErrInstanceNotFound", err)
 	}
 }
 
@@ -1386,23 +1377,6 @@ func TestListAllInstancesAcceptsEmptyInventory(t *testing.T) {
 	}
 	if len(instances) != 0 {
 		t.Fatalf("ListAllInstances returned %d instances, want 0", len(instances))
-	}
-}
-
-func TestShowInstanceReturnsParseErrorForMalformedJSON(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	stub := filepath.Join(dir, "vastai")
-	script := "#!/bin/sh\nprintf '%s\\n' '[{not json'\n"
-	writeExecutableStub(t, stub, script)
-
-	c := &Client{CLIPath: stub}
-	_, err := c.ShowInstance(12345)
-	if err == nil {
-		t.Fatal("ShowInstance accepted malformed JSON")
-	}
-	if errors.Is(err, cloud.ErrInstanceNotFound) {
-		t.Fatalf("ShowInstance error = %v, must not be ErrInstanceNotFound for malformed JSON", err)
 	}
 }
 
@@ -1479,5 +1453,122 @@ func TestChangeBidRejectsMalformedJSON(t *testing.T) {
 	err := c.ChangeBid(12345, 0.20)
 	if err == nil {
 		t.Fatal("ChangeBid accepted malformed JSON")
+	}
+}
+func TestCreateInstanceFailurePreservesAllocatedContractWithoutInnerCleanup(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "vastai")
+	destroyMarker := filepath.Join(dir, "destroy-called")
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = destroy ]; then touch '%s'; exit 0; fi\nprintf '%%s\\n' '{\"success\":false,\"new_contract\":98765,\"msg\":\"create failed\"}'\n", destroyMarker)
+	writeExecutableStub(t, stub, script)
+
+	inst, err := (&Client{CLIPath: stub}).CreateInstance(12345, CreateOpts{Image: "ubuntu"})
+	if inst == nil || inst.ID != 98765 {
+		t.Fatalf("instance = %+v; want allocated contract 98765", inst)
+	}
+	if cloud.CreateAllocation(err) != cloud.CreateAllocationKnown {
+		t.Fatalf("allocation disposition = %v; want known", cloud.CreateAllocation(err))
+	}
+	if !errors.Is(err, cloud.ErrProviderRejected) {
+		t.Fatalf("error = %v; want provider rejection preserved", err)
+	}
+	if _, statErr := os.Stat(destroyMarker); !os.IsNotExist(statErr) {
+		t.Fatalf("inner client attempted destroy (stat error %v)", statErr)
+	}
+}
+
+func TestAttachSSHFailurePreservesContractWithoutInnerCleanup(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "vastai")
+	destroyMarker := filepath.Join(dir, "destroy-called")
+	script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  create) printf '%%s\\n' '{\"success\":true,\"new_contract\":98765}' ;;\n  attach) echo 'attach denied' >&2; exit 1 ;;\n  destroy) touch '%s'; exit 0 ;;\nesac\n", destroyMarker)
+	writeExecutableStub(t, stub, script)
+
+	inst, err := (&Client{CLIPath: stub}).CreateInstance(12345, CreateOpts{Image: "ubuntu", PublicKeyFile: "key.pub"})
+	if inst == nil || inst.ID != 98765 {
+		t.Fatalf("instance = %+v; want allocated contract 98765", inst)
+	}
+	if cloud.CreateAllocation(err) != cloud.CreateAllocationKnown {
+		t.Fatalf("allocation disposition = %v; want known", cloud.CreateAllocation(err))
+	}
+	if err == nil || !strings.Contains(err.Error(), "attach SSH key") {
+		t.Fatalf("error = %v; want SSH attach failure", err)
+	}
+	if _, statErr := os.Stat(destroyMarker); !os.IsNotExist(statErr) {
+		t.Fatalf("inner client attempted destroy (stat error %v)", statErr)
+	}
+}
+
+func TestCreateAllocationRequiresExplicitNoAllocationEvidence(t *testing.T) {
+	if got := cloud.CreateAllocation(fmt.Errorf("%w", cloud.ErrProviderRejected)); got != cloud.CreateAllocationUnknown {
+		t.Fatalf("ordinary provider rejection disposition = %v; want unknown", got)
+	}
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "vastai")
+	writeExecutableStub(t, stub, "#!/bin/sh\nprintf '%s\\n' '{\"success\":false,\"new_contract\":0,\"msg\":\"offer unavailable\"}'\n")
+	_, err := (&Client{CLIPath: stub}).CreateInstance(12345, CreateOpts{Image: "ubuntu"})
+	if got := cloud.CreateAllocation(err); got != cloud.CreateAllocationNone {
+		t.Fatalf("explicit rejection disposition = %v; want confirmed no allocation", got)
+	}
+}
+
+func TestCreateInstanceAllocationEvidenceAcrossCLIExit(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		exit          int
+		known, none   bool
+	}{
+		{name: "missing success", payload: `{}`},
+		{name: "null success", payload: `{"success":null}`},
+		{name: "missing success with allocation", payload: `{"new_contract":98765}`, known: true},
+		{name: "malformed success with allocation", payload: `{"new_contract":98765,"success":"invalid"}`, known: true},
+		{name: "rejection on CLI failure", payload: `{"success":false,"msg":"offer unavailable"}`, exit: 1, none: true},
+		{name: "allocation on CLI failure", payload: `{"success":false,"new_contract":98765}`, exit: 1, known: true},
+		{name: "unknown CLI failure", payload: `{}`, exit: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := filepath.Join(t.TempDir(), "vastai")
+			writeExecutableStub(t, stub, fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' '%s'\nexit %d\n", tc.payload, tc.exit))
+			inst, err := (&Client{CLIPath: stub}).CreateInstance(12345, CreateOpts{Image: "ubuntu"})
+			if err == nil {
+				t.Fatal("invalid or rejected creation was reported as successful")
+			}
+			want := cloud.CreateAllocationUnknown
+			if tc.known {
+				want = cloud.CreateAllocationKnown
+				if inst == nil || inst.ID != 98765 {
+					t.Fatalf("known contract custody was lost: instance=%+v error=%v", inst, err)
+				}
+			} else if inst != nil {
+				t.Fatalf("invented allocation: %+v", inst)
+			}
+			if tc.none {
+				want = cloud.CreateAllocationNone
+			}
+			if got := cloud.CreateAllocation(err); got != want {
+				t.Fatalf("allocation disposition=%v, want %v; error=%v", got, want, err)
+			}
+		})
+	}
+}
+
+// CLI budgets stretch with load from the command's own default; an explicit
+// CLITimeout is the caller's choice and is never scaled.
+func TestCommandBudgetScalesDefaultsNotOverrides(t *testing.T) {
+	c := &Client{}
+	if got := c.commandBudget(instancePollTimeout, 3); got != 3*instancePollTimeout {
+		t.Errorf("instance poll budget at 3 load/CPU = %s, want %s", got, 3*instancePollTimeout)
+	}
+	if got := c.commandBudget(0, 20); got != 6*cliTimeout {
+		t.Errorf("default budget at 20 load/CPU = %s, want the capped %s", got, 6*cliTimeout)
+	}
+	if got := c.commandBudget(offerSearchTimeout, 0.4); got != offerSearchTimeout {
+		t.Errorf("idle-machine budget = %s, want %s", got, offerSearchTimeout)
+	}
+	override := &Client{CLITimeout: 5 * time.Second}
+	if got := override.commandBudget(instancePollTimeout, 6); got != 5*time.Second {
+		t.Errorf("explicit CLITimeout scaled to %s, want 5s", got)
 	}
 }

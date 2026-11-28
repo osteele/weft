@@ -39,6 +39,7 @@ for planned work, [`docs/planning/`](../planning/).
 | [0026](0026-isolate-edge-submissions-in-their-own-bucket.md) | Isolate edge submissions in their own bucket | accepted |
 | [0027](0027-a-signature-authenticates-the-writer-and-never-authorizes-the-work.md) | A signature authenticates the writer and never authorizes the work | accepted |
 | [0028](0028-autonomous-processes-use-agent-accounts-never-personal-ones.md) | Autonomous processes use agent accounts, never personal ones | accepted |
+| [0029](0029-rentals-enforce-their-own-lifetime.md) | Rentals enforce their own lifetime | accepted |
 
 ## 0018, withdrawn
 

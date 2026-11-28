@@ -23,7 +23,7 @@ func TestLogContentHasExitMarker(t *testing.T) {
 }
 
 func TestMaybeWarnStaleRunning(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	database := db.SetupTestDB(t)
 
 	const jobID int64 = 4242
 	staleStart := time.Now().Unix() - int64(2*staleRunningExitHintAge.Seconds())
@@ -40,7 +40,7 @@ func TestMaybeWarnStaleRunning(t *testing.T) {
 			t.Fatalf("write cache: %v", err)
 		}
 		var buf bytes.Buffer
-		maybeWarnStaleRunning(&buf, runningWithExit())
+		maybeWarnStaleRunning(&buf, database, runningWithExit())
 		if !strings.Contains(buf.String(), "log shows it exited") {
 			t.Fatalf("expected stale-running hint, got %q", buf.String())
 		}
@@ -56,7 +56,7 @@ func TestMaybeWarnStaleRunning(t *testing.T) {
 		job := runningWithExit()
 		job.StartTime = time.Now().Unix()
 		var buf bytes.Buffer
-		maybeWarnStaleRunning(&buf, job)
+		maybeWarnStaleRunning(&buf, database, job)
 		if buf.Len() != 0 {
 			t.Fatalf("expected no hint for a just-started job, got %q", buf.String())
 		}
@@ -69,7 +69,7 @@ func TestMaybeWarnStaleRunning(t *testing.T) {
 		job := runningWithExit()
 		job.Status = db.StatusCompleted
 		var buf bytes.Buffer
-		maybeWarnStaleRunning(&buf, job)
+		maybeWarnStaleRunning(&buf, database, job)
 		if buf.Len() != 0 {
 			t.Fatalf("expected no hint for a terminal job, got %q", buf.String())
 		}
@@ -80,7 +80,7 @@ func TestMaybeWarnStaleRunning(t *testing.T) {
 			t.Fatalf("write cache: %v", err)
 		}
 		var buf bytes.Buffer
-		maybeWarnStaleRunning(&buf, runningWithExit())
+		maybeWarnStaleRunning(&buf, database, runningWithExit())
 		if buf.Len() != 0 {
 			t.Fatalf("expected no hint when log lacks an exit marker, got %q", buf.String())
 		}
@@ -94,7 +94,7 @@ func TestMaybeWarnStaleRunning(t *testing.T) {
 		otherRun := int64(6)
 		job.LatestRunID = &otherRun
 		var buf bytes.Buffer
-		maybeWarnStaleRunning(&buf, job)
+		maybeWarnStaleRunning(&buf, database, job)
 		if buf.Len() != 0 {
 			t.Fatalf("expected no hint when cache is from another attempt, got %q", buf.String())
 		}
@@ -199,7 +199,7 @@ func TestPrintDiagnosisSummary_GPUOOMMultiLine(t *testing.T) {
 	}
 
 	out := captureStdout(t, func() {
-		printDiagnosisSummary(os.Stdout, job)
+		printDiagnosisSummary(nil, os.Stdout, job)
 	})
 
 	for _, want := range []string{
@@ -231,7 +231,7 @@ func TestPrintDiagnosisSummary_NonGPUOOM_NoExtraLines(t *testing.T) {
 	}
 
 	out := captureStdout(t, func() {
-		printDiagnosisSummary(os.Stdout, job)
+		printDiagnosisSummary(nil, os.Stdout, job)
 	})
 
 	if strings.Contains(out, "main GPU process") || strings.Contains(out, "hint: increase --gpu-mem") {

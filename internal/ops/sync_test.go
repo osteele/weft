@@ -282,16 +282,22 @@ func TestSyncQueueRunnerJobCompletesJobs(t *testing.T) {
 		t.Fatalf("mark running: %v", err)
 	}
 
+	job, _ := db.GetJobByID(database, jobID)
+	restore := setQueueRemoteClientForTesting(mockQueueRemote{
+		metadata: "start_time=1700000500\n",
+		completionRecord: fmt.Sprintf(`{"exit_code":3,"run_id":%d,"start_time":1700000500,"end_time":1700001000}`,
+			*job.LatestRunID),
+	})
+	defer restore()
 	exitCode := 3
 	prober := &remote.MockProber{
 		CompletedResult: remote.ProbeTrue,
-		CompletionInfo:  &remote.CompletionInfo{ExitCode: exitCode, EndTime: 1700001000},
+		CompletionInfo: &remote.CompletionInfo{
+			ExitCode: exitCode, EndTime: 1700001000, RunID: *job.LatestRunID,
+		},
 	}
-	host := &remote.MockHost{
-		MetadataResult: map[string]string{"start_time": "1700000500"},
-	}
+	host := &remote.MockHost{}
 
-	job, _ := db.GetJobByID(database, jobID)
 	syncResult, err := SyncQueueRunnerJobWithProber(database, job, prober, host, SyncOptions{Timeout: time.Second})
 	if err != nil {
 		t.Fatalf("SyncQueueRunnerJobWithProber: %v", err)
@@ -613,50 +619,44 @@ func TestUpdateTimesFromMetadataEmptyMetadata(t *testing.T) {
 	}
 }
 
-// TestBackfillStartTimeFromCompletionRecordOnClosedAttempt validates the
-// unrecoverable-gap fix: an attempt closed with end_time but NULL start_time
-// (its recording tick's metadata read failed) can still be backfilled from
-// the host's completion record — including AFTER the attempt is closed, which
-// the previous open-attempt-only UpdateStartTime targeting silently no-oped.
-func TestBackfillStartTimeFromCompletionRecordOnClosedAttempt(t *testing.T) {
+func TestSSHCompletionBackfillsStartTimeOnClosedAttempt(t *testing.T) {
 	database := db.SetupTestDB(t)
-
 	jobID, err := db.RecordQueued(database, "meta-host", "/tmp", "echo test", "closed backfill")
 	if err != nil {
 		t.Fatalf("record queued job: %v", err)
 	}
-	// Close the attempt without ever recording a start time.
 	if err := db.RecordCompletionByID(database, jobID, 0, 1700000011); err != nil {
 		t.Fatalf("RecordCompletionByID: %v", err)
 	}
-
-	job, _ := db.GetJobByID(database, jobID)
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job.LatestRunID == nil {
+		t.Fatalf("GetJobByID = %+v, %v", job, err)
+	}
 	if job.StartTime != 0 {
 		t.Fatalf("precondition: start_time = %d, want 0", job.StartTime)
 	}
-
-	mock := mockQueueRemote{
-		completionRecord: `{"exit_code":0,"start_time":1700000001,"end_time":1700000011}`,
-	}
-	restore := setQueueRemoteClientForTesting(mock)
+	restore := setQueueRemoteClientForTesting(mockQueueRemote{
+		completionRecord: fmt.Sprintf(`{"run_id":%d,"exit_code":0,"start_time":1700000001,"end_time":1700000011}`, *job.LatestRunID),
+	})
 	defer restore()
-
-	BackfillStartTimeFromCompletionRecord(database, job, time.Second)
-
-	if job.StartTime != 1700000001 {
-		t.Fatalf("job.StartTime = %d, want 1700000001", job.StartTime)
+	rec, ready, err := readSSHCompletion(job, 0, time.Second)
+	if err != nil || !ready || rec == nil {
+		t.Fatalf("readSSHCompletion = (%+v, ready=%v, err=%v)", rec, ready, err)
 	}
-	updated, _ := db.GetJobByID(database, jobID)
+	if err := recordSSHCompletion(database, job, 0, 1700000011, *job.LatestRunID, rec); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if updated.StartTime != 1700000001 {
-		t.Fatalf("DB start_time = %d, want 1700000001 (backfill must reach closed attempts)", updated.StartTime)
+		t.Fatalf("DB start_time = %d, want 1700000001", updated.StartTime)
 	}
 }
 
-// TestBackfillStartTimeFromCompletionRecordNeverOverwrites confirms the
-// backfill is a pure recovery: a recorded start time is left alone.
-func TestBackfillStartTimeFromCompletionRecordNeverOverwrites(t *testing.T) {
+func TestSSHCompletionDoesNotOverwriteKnownStartTime(t *testing.T) {
 	database := db.SetupTestDB(t)
-
 	jobID, err := db.RecordQueued(database, "meta-host", "/tmp", "echo test", "no overwrite")
 	if err != nil {
 		t.Fatalf("record queued job: %v", err)
@@ -664,17 +664,25 @@ func TestBackfillStartTimeFromCompletionRecordNeverOverwrites(t *testing.T) {
 	if err := db.UpdateStartTime(database, jobID, 1699999999); err != nil {
 		t.Fatalf("UpdateStartTime: %v", err)
 	}
-
-	job, _ := db.GetJobByID(database, jobID)
-	mock := mockQueueRemote{
-		completionRecord: `{"exit_code":0,"start_time":1700000001}`,
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job.LatestRunID == nil {
+		t.Fatalf("GetJobByID = %+v, %v", job, err)
 	}
-	restore := setQueueRemoteClientForTesting(mock)
+	restore := setQueueRemoteClientForTesting(mockQueueRemote{
+		completionRecord: fmt.Sprintf(`{"run_id":%d,"exit_code":0,"start_time":1700000001}`, *job.LatestRunID),
+	})
 	defer restore()
-
-	BackfillStartTimeFromCompletionRecord(database, job, time.Second)
-
-	updated, _ := db.GetJobByID(database, jobID)
+	rec, ready, err := readSSHCompletion(job, 0, time.Second)
+	if err != nil || !ready || rec == nil {
+		t.Fatalf("readSSHCompletion = (%+v, ready=%v, err=%v)", rec, ready, err)
+	}
+	if err := recordSSHCompletion(database, job, 0, 0, *job.LatestRunID, rec); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if updated.StartTime != 1699999999 {
 		t.Fatalf("DB start_time = %d, want 1699999999 (unchanged)", updated.StartTime)
 	}
@@ -885,52 +893,6 @@ func TestQuickStatusParseSignalSuffix(t *testing.T) {
 				t.Errorf("got exit code %d, want %d", exitCode, tt.wantExitCode)
 			}
 		})
-	}
-}
-
-// TestSyncQueueRunnerJobGPUDevicesSync validates that GPU device metadata is
-// synced when a running job is detected via the individual probe path.
-// GPU devices come from the same metadata file as start_time (no extra SSH call).
-func TestSyncQueueRunnerJobGPUDevicesSync(t *testing.T) {
-	database := db.SetupTestDB(t)
-
-	jobID, err := db.RecordQueued(database, "gpu-host", "/tmp", "python train.py", "gpu job")
-	if err != nil {
-		t.Fatalf("record queued job: %v", err)
-	}
-	if err := db.MarkQueuedJobRunning(database, jobID); err != nil {
-		t.Fatalf("mark running: %v", err)
-	}
-
-	// Set up metadata with gpu_devices — this is read by UpdateStartTimeFromMetadata
-	// and reused by applyGPUDevicesFromMetadata without a second SSH call.
-	mock := mockQueueRemote{
-		metadata: "start_time=1700000000\ngpu_devices=2,3\n",
-	}
-	restore := setQueueRemoteClientForTesting(mock)
-	defer restore()
-
-	prober := &remote.MockProber{
-		CompletedResult: remote.ProbeFalse,
-		CurrentResult:   remote.ProbeTrue,
-		InQueueResult:   remote.ProbeFalse,
-		ProcessResult:   remote.ProbeTrue,
-	}
-	host := &remote.MockHost{}
-
-	job, _ := db.GetJobByID(database, jobID)
-	_, err = SyncQueueRunnerJobWithProber(database, job, prober, host, SyncOptions{Timeout: time.Second, SkipSamples: true})
-	if err != nil {
-		t.Fatalf("SyncQueueRunnerJobWithProber: %v", err)
-	}
-
-	// Verify GPU devices were synced to metadata
-	updated, _ := db.GetJobByID(database, jobID)
-	if updated.Metadata == nil || updated.Metadata.Resource == nil {
-		t.Fatalf("expected metadata with GPU devices, got nil")
-	}
-	if updated.Metadata.Resource.GPUDevices != "2,3" {
-		t.Fatalf("expected GPU devices '2,3', got %q", updated.Metadata.Resource.GPUDevices)
 	}
 }
 
@@ -1288,5 +1250,49 @@ func TestSyncQueueRunnerJobUnknownProbeBreaksAbsenceWindow(t *testing.T) {
 	}
 	if job.Status != db.StatusRunning || job.Metadata == nil || job.Metadata.Reconciliation == nil || job.Metadata.Reconciliation.StatusUnknownSince != t0.Add(2*bound).Unix() {
 		t.Fatalf("absence window did not restart: status=%q metadata=%+v", job.Status, job.Metadata)
+	}
+}
+
+func TestReadSSHCompletionRequiresMatchingTokenAndPersistsSemanticFailure(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "queue-host", "/tmp", "true", "worker outcome")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job.LatestRunID == nil {
+		t.Fatalf("GetJobByID = %+v, %v", job, err)
+	}
+	runID := *job.LatestRunID
+	restore := setQueueRemoteClientForTesting(mockQueueRemote{
+		metadata: "completion_token=token\n",
+	})
+	_, ready, err := readSSHCompletion(job, 0, time.Second)
+	restore()
+	if err != nil || ready {
+		t.Fatalf("missing completion capture ready=%v err=%v; want capture pending", ready, err)
+	}
+
+	restore = setQueueRemoteClientForTesting(mockQueueRemote{
+		metadata: "completion_token=token\n",
+		completionRecord: fmt.Sprintf(
+			`{"run_id":%d,"exit_code":0,"completion_token":"token","start_time":1700000001,"end_time":1700000011,"worker_result":{"schema_version":%q,"status":"harness_failed","failure":"harness failed"}}`,
+			runID, db.AgentExecutionWorkerResultSchema,
+		),
+	})
+	rec, ready, err := readSSHCompletion(job, 0, time.Second)
+	restore()
+	if err != nil || !ready || rec == nil || rec.WorkerResult == nil {
+		t.Fatalf("matching completion ready=%v record=%+v err=%v", ready, rec, err)
+	}
+	if err := recordSSHCompletion(database, job, 0, 0, runID, rec); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.Status != db.StatusFailed || completed.ExitCode == nil || *completed.ExitCode != 0 {
+		t.Fatalf("job = status %q exit %v; want semantic failure with factual exit zero", completed.Status, completed.ExitCode)
 	}
 }

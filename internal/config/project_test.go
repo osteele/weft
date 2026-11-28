@@ -259,3 +259,43 @@ func TestProjectAutoPilotConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestProjectShortNameFromConfig(t *testing.T) {
+	t.Run("reads short_name from project table", func(t *testing.T) {
+		dir := t.TempDir()
+		content := "[project]\nshort_name = \"augur\"\n"
+		if err := os.WriteFile(filepath.Join(dir, ProjectConfigFile), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := ProjectShortName(dir); got != "augur" {
+			t.Fatalf("ProjectShortName() = %q, want augur", got)
+		}
+	})
+
+	t.Run("missing key yields no short name", func(t *testing.T) {
+		dir := t.TempDir()
+		content := "[sync]\nexclude_dirs = [\"data\"]\n"
+		if err := os.WriteFile(filepath.Join(dir, ProjectConfigFile), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := ProjectShortName(dir); got != "" {
+			t.Fatalf("ProjectShortName() = %q, want empty", got)
+		}
+	})
+
+	t.Run("no config file yields no short name", func(t *testing.T) {
+		if got := ProjectShortName(t.TempDir()); got != "" {
+			t.Fatalf("ProjectShortName() = %q, want empty", got)
+		}
+	})
+
+	t.Run("malformed config yields no short name without error", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, ProjectConfigFile), []byte("[project\nshort_name = "), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := ProjectShortName(dir); got != "" {
+			t.Fatalf("ProjectShortName() = %q, want empty", got)
+		}
+	})
+}

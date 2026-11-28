@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"io"
@@ -22,7 +23,7 @@ func printJobLocalDiagnostics(w io.Writer, database *sql.DB, job *db.Job) {
 	if !hasFailureSignal(job) {
 		return
 	}
-	printDiagnosisSummary(w, job)
+	printDiagnosisSummary(database, w, job)
 	printLaunchTerminationDetail(w, database, job)
 	printJobPhasesAndPeaks(w, database, job)
 }
@@ -64,7 +65,7 @@ func dispatchFailureCause(database *sql.DB, job *db.Job) string {
 	if database == nil || job == nil || job.FailureReason == "" {
 		return ""
 	}
-	run, ok := db.LatestDispatchAttemptRun(database, job.ID, db.DispatchRunFloor(job), time.Now())
+	run, ok := db.LatestDispatchAttemptRun(context.Background(), database, job.ID, db.DispatchRunFloor(job), time.Now())
 	if !ok {
 		return ""
 	}

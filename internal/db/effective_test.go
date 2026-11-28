@@ -174,7 +174,7 @@ func TestStartupRepairRepairsPlaceholderProjects(t *testing.T) {
 	}
 	t.Cleanup(func() { database.Close() })
 
-	jobID, err := RecordQueuedWithGPU(database, "", "/Users/osteele/code/research/adaptive-escalation", "uv run python scripts/run_backtracking_search.py --resume", "retry", "")
+	jobID, err := RecordQueuedWithGPU(database, "", "/Users/example/code/research/adaptive-escalation", "uv run python scripts/run_backtracking_search.py --resume", "retry", "")
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}

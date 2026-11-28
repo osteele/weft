@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osteele/weft/internal/agentenv"
+	"github.com/osteele/weft/internal/db"
 )
 
 func TestHostDoctorProbeCommandAgentPath(t *testing.T) {
@@ -52,6 +54,34 @@ func TestRunHostDoctorReportsRawAndAgentEnvironment(t *testing.T) {
 		"rclone",
 		"package-manager",
 		"writable=no",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestRunHostDoctorReportsCachedAgentDeployFailure(t *testing.T) {
+	var out bytes.Buffer
+	state := &db.HostAgentState{
+		DeployTargetVersion: "desired-v2",
+		DeployAttempts:      2,
+		DeployLastError:     "compile failed",
+		DeployNextRetryAt:   time.Now().Add(time.Minute).Unix(),
+	}
+	err := runHostDoctorWithRunnerAndState(&out, "studio", func(host, command string) (string, string, error) {
+		return "user\tagent\nhome\t/Users/agent\npath\t/usr/bin:/bin\n", "", nil
+	}, state)
+	if err != nil {
+		t.Fatalf("runHostDoctorWithRunnerAndState: %v", err)
+	}
+	got := out.String()
+	for _, want := range []string{
+		"Agent deployment:",
+		"compile failed",
+		"desired-v2",
+		"next retry",
+		"Raw SSH environment:",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("output missing %q:\n%s", want, got)

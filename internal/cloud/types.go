@@ -111,12 +111,15 @@ func (o Offer) Key() string {
 // ProviderStatus constants represent provider-reported instance states,
 // normalized across providers (Vast.ai, RunPod).
 const (
-	ProviderStatusCreated  = "created"
-	ProviderStatusCreating = "creating" // RunPod initial state
-	ProviderStatusLoading  = "loading"
-	ProviderStatusRunning  = "running"
-	ProviderStatusExited   = "exited"
-	ProviderStatusStopped  = "stopped"
+	ProviderStatusCreated      = "created"
+	ProviderStatusCreating     = "creating" // RunPod initial state
+	ProviderStatusLoading      = "loading"
+	ProviderStatusRunning      = "running"
+	ProviderStatusProvisioning = "provisioning" // RunPod v2: allocating hardware
+	ProviderStatusStarting     = "starting"     // RunPod v2: starting container
+	ProviderStatusTerminated   = "terminated"   // RunPod v2: permanently deleted
+	ProviderStatusExited       = "exited"
+	ProviderStatusStopped      = "stopped"
 	// ProviderStatusOffline is Vast.ai's status for an interruptible
 	// instance that has been preempted but whose data is still preserved
 	// and may resume when capacity returns. Treated as pause-tolerant for
@@ -212,11 +215,50 @@ type RegistryAuth struct {
 }
 
 // R2Config holds Cloudflare R2 credentials for instance-side uploads.
+//
+// AccessKeyID and SecretAccessKey are the launcher's own key. The Rental pair,
+// when configured, is the key rental instances receive instead; the Inventory
+// pair is the key inventory hosts receive. Scoped pairs keep a compromised
+// rental or host from holding the launcher's credential.
 type R2Config struct {
-	AccountID       string
-	AccessKeyID     string
-	SecretAccessKey string
-	Bucket          string
+	AccountID                string
+	AccessKeyID              string
+	SecretAccessKey          string
+	Bucket                   string
+	RentalAccessKeyID        string
+	RentalSecretAccessKey    string
+	InventoryAccessKeyID     string
+	InventorySecretAccessKey string
+}
+
+// InstanceCredentials returns the R2 key a rental instance receives: the
+// rental key when one is configured, otherwise the launcher's key. A rental
+// key with only one half configured is an error rather than a silent fallback
+// to the launcher's key.
+func (c R2Config) InstanceCredentials() (accessKeyID, secretAccessKey string, err error) {
+	switch {
+	case c.RentalAccessKeyID != "" && c.RentalSecretAccessKey != "":
+		return c.RentalAccessKeyID, c.RentalSecretAccessKey, nil
+	case c.RentalAccessKeyID != "" || c.RentalSecretAccessKey != "":
+		return "", "", fmt.Errorf("R2 rental credentials are incomplete: set both access_key_id and secret_access_key under [r2.rental]")
+	default:
+		return c.AccessKeyID, c.SecretAccessKey, nil
+	}
+}
+
+// InventoryCredentials returns the R2 key inventory hosts receive: the
+// inventory key when one is configured, otherwise the launcher's key. An
+// inventory key with only one half configured is an error rather than a
+// silent fallback to the launcher's key.
+func (c R2Config) InventoryCredentials() (accessKeyID, secretAccessKey string, err error) {
+	switch {
+	case c.InventoryAccessKeyID != "" && c.InventorySecretAccessKey != "":
+		return c.InventoryAccessKeyID, c.InventorySecretAccessKey, nil
+	case c.InventoryAccessKeyID != "" || c.InventorySecretAccessKey != "":
+		return "", "", fmt.Errorf("R2 inventory credentials are incomplete: set both access_key_id and secret_access_key under [r2.inventory]")
+	default:
+		return c.AccessKeyID, c.SecretAccessKey, nil
+	}
 }
 
 // ProgressFunc is called at each lifecycle phase to report status.
@@ -228,6 +270,28 @@ const DefaultImage = "nvidia/cuda:12.4.1-runtime-ubuntu22.04"
 // DefaultRunpodImage is the default Docker image for RunPod pods.
 // It includes RunPod's init/SSH stack used by weft's SSH bootstrap path.
 const DefaultRunpodImage = "runpod/base:1.0.2-ubuntu2204"
+
+// The speculative deadline starts before prerequisite installation. Bootstrap
+// and the agent take over the same absolute bound after startup admission.
+const onStartDeadlineWatchdog = `
+if [ -n "${WEFT_SPECULATIVE_DEADLINE_UNIX:-}" ]; then
+  _weft_onstart_pid=$$
+  rm -f ` + AgentReadyFile + `
+  (
+    while [ ! -f ` + AgentReadyFile + ` ]; do
+      _weft_now=$(date +%s)
+      if [ "$_weft_now" -ge "$WEFT_SPECULATIVE_DEADLINE_UNIX" ]; then
+        _weft_self_destroy
+        kill -TERM "$_weft_onstart_pid"
+        exit 0
+      fi
+      _weft_remaining=$((WEFT_SPECULATIVE_DEADLINE_UNIX - _weft_now))
+      [ "$_weft_remaining" -le 5 ] || _weft_remaining=5
+      sleep "$_weft_remaining"
+    done
+  ) </dev/null >/tmp/weft-onstart-deadline.log 2>&1 &
+fi
+`
 
 // Each step skips if already on PATH, else retries up to 3x with 10s
 // backoff. Without retries a single DNS/apt hiccup forfeits the rental:
@@ -244,41 +308,66 @@ const DefaultRunpodImage = "runpod/base:1.0.2-ubuntu2204"
 // The package list must stay in sync with deploy/cloud-base.Dockerfile,
 // which pre-bakes the same dependencies so the `command -v` checks
 // short-circuit.
-const DefaultOnStartCmd = `set +e
+//
+// Every prerequisite install is also wrapped in the weft-startup-trace/v1
+// checkpoint helpers: start before the command, end after, with bounded
+// stderr classification on failure. The trace is best-effort and can never
+// change the script's control flow or exit statuses.
+const DefaultOnStartCmd = startupTraceShellHelpers + `set +e
+# Provider OnStart is not a login shell; uv installs into the user's local bin.
+export PATH="$HOME/.local/bin:$PATH"
+_weft_trace_init
 _weft_stage() {
   [ -z "${WEFT_STAGE_URL:-}" ] && return 0
   body="$1 $(date -u +%FT%TZ)"
   (command -v curl >/dev/null && curl -fsS -m 10 -X PUT --data "$body" "${WEFT_STAGE_URL}" >/dev/null 2>&1) || \
-    (command -v wget >/dev/null && wget -q --method=PUT --body-data="$body" -O /dev/null "${WEFT_STAGE_URL}") || true
+    (command -v wget >/dev/null && wget -q --timeout=10 --tries=1 --method=PUT --body-data="$body" -O /dev/null "${WEFT_STAGE_URL}") || true
 }
+_weft_self_destroy() {
+  # Destroy this instance using only the provider-injected instance-scoped
+  # credentials (ADR 0029). Called from paths where no agent will ever run;
+  # without it the rental bills until the laptop-side reconciler notices.
+  if [ -n "${CONTAINER_API_KEY:-}" ] && [ -n "${CONTAINER_ID:-}" ]; then
+    (command -v curl >/dev/null && curl -fsS -m 20 -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" >/dev/null 2>&1) || \
+      (command -v wget >/dev/null && wget -q --timeout=20 --tries=1 --method=DELETE --header="Authorization: Bearer $CONTAINER_API_KEY" -O /dev/null "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/") || true
+  elif [ -n "${RUNPOD_POD_ID:-}" ] && [ -n "${RUNPOD_API_KEY:-}" ]; then
+    # REST v2 "Terminate a pod": DELETE /v2/pods/{id} on api.runpod.io (v1 retires 2026-11-15)
+    (command -v curl >/dev/null && curl -fsS -m 20 -X DELETE -H "Authorization: Bearer $RUNPOD_API_KEY" "https://api.runpod.io/v2/pods/$RUNPOD_POD_ID" >/dev/null 2>&1) || \
+      (command -v wget >/dev/null && wget -q --timeout=20 --tries=1 --method=DELETE --header="Authorization: Bearer $RUNPOD_API_KEY" -O /dev/null "https://api.runpod.io/v2/pods/$RUNPOD_POD_ID") || true
+  fi
+}
+` + onStartDeadlineWatchdog + `
 if [ -n "${WEFT_PROBE_URL:-}" ]; then
   probe_body="onstart-started $(date -u +%FT%TZ)"
   (command -v curl >/dev/null && curl -fsS -m 10 -X PUT --data "$probe_body" "${WEFT_PROBE_URL}" >/dev/null 2>&1) || \
-    (command -v wget >/dev/null && wget -q --method=PUT --body-data="$probe_body" -O /dev/null "${WEFT_PROBE_URL}") || true
+    (command -v wget >/dev/null && wget -q --timeout=10 --tries=1 --method=PUT --body-data="$probe_body" -O /dev/null "${WEFT_PROBE_URL}") || true
 fi
 _weft_stage onstart-started
+_weft_apt_install() { apt-get update -qq && apt-get install -y -qq unzip gcc g++ python3-dev curl; }
+_weft_uv_install() { curl -fsSL https://astral.sh/uv/install.sh | sh; }
+_weft_rclone_install() { curl -fsSL https://rclone.org/install.sh | bash; }
 if ! (command -v unzip >/dev/null && command -v gcc >/dev/null && command -v curl >/dev/null); then
   _weft_stage apt-installing
-  for i in 1 2 3; do apt-get update -qq && apt-get install -y -qq unzip gcc g++ python3-dev curl && break; sleep 10; done
+  for i in 1 2 3; do _weft_trace_run apt-install "$i" _weft_apt_install && break; sleep 10; done
   command -v curl >/dev/null && _weft_stage apt-ok || _weft_stage apt-failed
 else
   _weft_stage apt-skipped
 fi
 if ! command -v uv >/dev/null; then
   _weft_stage uv-installing
-  for i in 1 2 3; do curl -fsSL https://astral.sh/uv/install.sh | sh && break; sleep 10; done
+  for i in 1 2 3; do _weft_trace_run uv-install "$i" _weft_uv_install && break; sleep 10; done
   command -v uv >/dev/null && _weft_stage uv-ok || _weft_stage uv-failed
 else
   _weft_stage uv-skipped
 fi
 if ! command -v rclone >/dev/null; then
   _weft_stage rclone-installing
-  for i in 1 2 3; do curl -fsSL https://rclone.org/install.sh | bash && break; sleep 10; done
+  for i in 1 2 3; do _weft_trace_run rclone-install "$i" _weft_rclone_install && break; sleep 10; done
   command -v rclone >/dev/null && _weft_stage rclone-ok || _weft_stage rclone-failed
 else
   _weft_stage rclone-skipped
 fi
-command -v rclone >/dev/null || { _weft_stage rclone-missing-exit; echo 'rclone install failed after retries' >&2; exit 1; }
+command -v rclone >/dev/null || { _weft_stage rclone-missing-exit; _weft_trace_flush terminal; _weft_self_destroy; echo 'rclone install failed after retries' >&2; exit 1; }
 _weft_stage onstart-deps-ready`
 
 // R2BootstrapKeyEnvVar is the env var a template-managed startup command reads
@@ -297,6 +386,9 @@ const OnStartProbeURLEnvVar = "WEFT_PROBE_URL"
 // Each successful step writes a new last-write-wins value, so the surviving
 // content names the boundary where OnStart stopped.
 const OnStartStageURLEnvVar = "WEFT_STAGE_URL"
+
+// SpeculativeDeadlineEnvVar carries the reserved cohort's absolute startup bound.
+const SpeculativeDeadlineEnvVar = "WEFT_SPECULATIVE_DEADLINE_UNIX"
 
 // DefaultCreateOpts returns standard instance creation options.
 // If image is empty, DefaultImage is used.
@@ -320,13 +412,26 @@ func MbpsToBytesPerSec(mbps float64) float64 {
 // DefaultWaitReadyTimeout is the default timeout for waiting for an instance.
 const DefaultWaitReadyTimeout = 5 * time.Minute
 
-// R2BootstrapOnStartCmd returns a shell command for --onstart-cmd that:
-// 1. Installs system deps, uv, and rclone (same as DefaultOnStartCmd)
-// 2. Writes rclone config from R2_* env vars
-// 3. Downloads and executes a bootstrap script from R2
+// R2BootstrapOnStartCmd installs prerequisites, writes the R2 config, then
+// fetches the already-published bootstrap script. Each fetch is bounded so
+// a stuck transfer cannot strand the rental at onstart-deps-ready.
+//
+// Bootstrap configuration, every fetch attempt, and the bootstrap execution
+// are traced (weft-startup-trace/v1). Failure paths flush the trace before
+// self-destruction so the terminal record has the best chance of arriving.
 func R2BootstrapOnStartCmd(bootstrapKey string) string {
 	return fmt.Sprintf(
-		`%s && mkdir -p ~/.config/rclone && cat > ~/.config/rclone/rclone.conf << RCLONE_EOF
+		`%s
+_weft_bootstrap_fail() {
+  _weft_stage "$1"
+  echo "$2" >&2
+  _weft_trace_flush terminal
+  _weft_self_destroy
+  exit 1
+}
+_weft_bootstrap_config() (
+  umask 077
+  mkdir -p ~/.config/rclone && cat > ~/.config/rclone/rclone.conf << RCLONE_EOF
 [r2]
 type = s3
 provider = Cloudflare
@@ -334,16 +439,50 @@ access_key_id = ${R2_ACCESS_KEY_ID}
 secret_access_key = ${R2_SECRET_ACCESS_KEY}
 endpoint = ${R2_ENDPOINT}
 RCLONE_EOF
+)
+_weft_stage bootstrap-configuring
+if ! _weft_trace_run bootstrap-config - _weft_bootstrap_config; then
+  _weft_bootstrap_fail bootstrap-config-failed 'could not write rclone configuration'
+fi
+command -v timeout >/dev/null || _weft_bootstrap_fail bootstrap-fetch-failed 'timeout command unavailable'
+bootstrap_file=$(mktemp) || _weft_bootstrap_fail bootstrap-fetch-failed 'could not create bootstrap file'
+_weft_stage bootstrap-fetching
 rclone_ready=0
-for i in $(seq 1 60); do
-  if rclone cat "r2:${R2_BUCKET}/%s" > /tmp/bootstrap.sh; then
+for i in $(seq 1 10); do
+  _weft_trace_run bootstrap-fetch "$i" timeout --kill-after=5s 25s rclone cat --contimeout 10s --timeout 10s --retries 1 --low-level-retries 1 "r2:${R2_BUCKET}/%s" > "$bootstrap_file"
+  fetch_rc=$?
+  if [ "$fetch_rc" -eq 0 ] && [ -s "$bootstrap_file" ]; then
     rclone_ready=1
     break
   fi
-  sleep 5
+  if [ "$fetch_rc" -eq 0 ]; then
+    echo 'bootstrap script was empty' >&2
+  else
+    echo "bootstrap fetch attempt $i failed (exit $fetch_rc)" >&2
+  fi
+  [ "$i" = 10 ] || sleep 5
 done
-[ "$rclone_ready" = 1 ] || { _weft_stage bootstrap-missing-exit; echo 'bootstrap script not available after retries' >&2; exit 1; }
-bash /tmp/bootstrap.sh`,
+if [ "$rclone_ready" != 1 ]; then
+  rm -f "$bootstrap_file"
+  _weft_bootstrap_fail bootstrap-missing-exit 'bootstrap script not available after bounded retries'
+fi
+_weft_stage bootstrap-executing
+_weft_trace_event bootstrap-exec start - - - - -
+_weft_trace_flush step
+bootstrap_start=$(date +%%s 2>/dev/null) || bootstrap_start=0
+bash "$bootstrap_file"
+bootstrap_status=$?
+bootstrap_end=$(date +%%s 2>/dev/null) || bootstrap_end=$bootstrap_start
+bootstrap_elapsed=$((bootstrap_end - bootstrap_start))
+# A backward wall clock makes elapsed unknown: omit elapsed_s rather than
+# record a negative duration.
+[ "$bootstrap_elapsed" -ge 0 ] || bootstrap_elapsed=-
+_weft_trace_event bootstrap-exec end - "$bootstrap_elapsed" "$bootstrap_status" - -
+rm -f "$bootstrap_file"
+if [ "$bootstrap_status" -ne 0 ]; then
+  _weft_trace_flush terminal
+fi
+exit "$bootstrap_status"`,
 		DefaultOnStartCmd, bootstrapKey,
 	)
 }

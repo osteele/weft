@@ -1166,7 +1166,7 @@ func (m Model) jobDetailContent(job *db.Job) string {
 	logPreview := ""
 	if m.logContent != "" {
 		logPreview = m.logContent
-	} else if cached, ok := m.logCache[job.ID]; ok {
+	} else if cached, ok := m.cachedJobLog(job); ok {
 		logPreview = cached
 	}
 	if logPreview != "" {
@@ -1359,9 +1359,12 @@ func (m Model) renderSystemSummaryLines(width int) string {
 
 func (m Model) renderStatusBar() string {
 	helpText := "?:help q:quit ↑/↓:nav space/b/t:page ←/→:views l:logs f:filter H:host o:sort r:refresh"
-	daemon := renderDashboardDaemonStatus()
+	daemon := m.daemonStatusLine
 	if m.readOnly {
 		daemon = helpStyle.Render("READ ONLY · SESSION SCOPED")
+		if feed := m.scopedFeedStatus(); feed != "" {
+			daemon += " " + feed
+		}
 	} else {
 		helpText += " n:new e:edit R:restart k:kill d:draft c:rental P:prune"
 	}
@@ -1376,8 +1379,7 @@ func (m Model) renderStatusBar() string {
 	return " " + daemon + strings.Repeat(" ", gap) + help
 }
 
-func renderDashboardDaemonStatus() string {
-	status, err := daemoncontrol.CurrentStatus(daemoncontrol.DefaultPaths())
+func renderDashboardDaemonStatus(status daemoncontrol.Status, err error) string {
 	switch {
 	case err != nil:
 		return errorStyle.Render("Daemon: status unavailable")

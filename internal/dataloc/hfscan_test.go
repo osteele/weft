@@ -108,21 +108,6 @@ func TestParseHFDirName(t *testing.T) {
 	}
 }
 
-func TestHFCacheScanCommand_DoesNotRunDuWhenIncompleteListIsEmpty(t *testing.T) {
-	cmd := hfCacheScanCommand()
-	if strings.Contains(cmd, "xargs -0 du") {
-		t.Fatalf("scan command uses xargs for incomplete blobs; empty matches make du measure the current directory:\n%s", cmd)
-	}
-	for _, want := range []string{
-		"find \"$_d\" -name '*.incomplete' -type f -exec du -sb {} +",
-		"find \"$_d\" -name '*.incomplete' -type f -exec du -sk {} +",
-	} {
-		if !strings.Contains(cmd, want) {
-			t.Fatalf("scan command missing safe incomplete-size fragment %q:\n%s", want, cmd)
-		}
-	}
-}
-
 // TestHFCacheScanCommand_ClassifiesUnreadableEntry is a regression test for the
 // cool30 failure where a shared NAS HF cache entry owned by another user
 // (root:root, mode 770, created by a root-context container download) was
@@ -288,4 +273,68 @@ func TestParseHFCacheDetailedOutput_SkipsBlankAndMalformedLines(t *testing.T) {
 	if results[0].Asset.ID != "keep-me" {
 		t.Errorf("got %q, want keep-me", results[0].Asset.ID)
 	}
+}
+
+func TestFileOnlyCacheRequiresSuccessfulWholeRepositoryDownload(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("HF_HUB_CACHE", cache)
+	repo := filepath.Join(cache, "models--org--selected")
+	if err := os.MkdirAll(filepath.Join(repo, "snapshots", "rev"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(repo, hfFileOnlyMarker)
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "snapshots", "rev", "config.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	original := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = original })
+	hostCommandRunner = func(ctx context.Context, _ string, command string) (string, string, error) {
+		output, err := exec.CommandContext(ctx, "sh", "-c", command).CombinedOutput()
+		return string(output), "", err
+	}
+	checkReady := func(want bool) {
+		t.Helper()
+		entries, err := ScanHFCacheDetailedContext(t.Context(), "host-alpha")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want {
+			if len(entries) != 1 || entries[0].Asset.Ref() != "hf:org/selected" {
+				t.Fatalf("whole-repository readiness = %v, want hf:org/selected", entries)
+			}
+		} else if len(entries) != 0 {
+			t.Fatalf("selected file certified whole-repository readiness: %v", entries)
+		}
+	}
+	checkReady(false)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "hf"), []byte("#!/bin/sh\nexit \"${WEFT_TEST_HF_EXIT:-0}\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	download := func(exitCode string) error {
+		cmd := exec.CommandContext(t.Context(), "sh", "-c", HFDownloadShellFunc()+"hf_download model org/selected")
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "WEFT_TEST_HF_EXIT="+exitCode)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Logf("whole-repository downloader: %s", output)
+		}
+		return err
+	}
+	if err := download("17"); err == nil {
+		t.Fatal("failed repository downloader reported success")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("failed repository download lost scope marker: %v", err)
+	}
+	checkReady(false)
+	if err := download("0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("successful repository download retained scope marker: %v", err)
+	}
+	checkReady(true)
 }

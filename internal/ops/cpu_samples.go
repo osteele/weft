@@ -26,11 +26,19 @@ func updateJobCPUSamples(database *sql.DB, job *db.Job, timeout time.Duration) (
 		return false, nil
 	}
 
-	meta := job.Metadata
+	current, err := db.GetJobByID(database, job.ID)
+	if err != nil {
+		return false, err
+	}
+	if current == nil {
+		return false, sql.ErrNoRows
+	}
+	meta := current.Metadata
 	if meta == nil {
 		meta = &db.JobMetadata{}
 	}
 	if cpuStatsEqual(meta.CPU, stats) {
+		job.Metadata = meta
 		return false, nil
 	}
 	meta.CPU = stats

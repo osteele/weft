@@ -27,7 +27,7 @@ func writeScriptTorchProject(t *testing.T, torchReq string) (dir, command string
 func TestScriptTorchUpperBoundDeterminesCapAndFloor(t *testing.T) {
 	dir, command := writeScriptTorchProject(t, "torch>=2.2,<2.7")
 
-	if got := ResolveJobMaxComputeCapForPersistence(dir, command); got != "9.0" {
+	if got := ResolveJobMaxComputeCapForPersistence(dir, command, nil); got != "9.0" {
 		t.Errorf("cap = %q, want 9.0 (torch 2.6 ships kernels through Hopper)", got)
 	}
 
@@ -140,7 +140,7 @@ func TestScriptTorchBoundSurvivesSubstitutionComments(t *testing.T) {
 		"(uv run scripts/exp.py)",
 		"true;(uv run scripts/exp.py)",
 	} {
-		if got := ResolveJobMaxComputeCapForPersistence(dir, command); got != "9.0" {
+		if got := ResolveJobMaxComputeCapForPersistence(dir, command, nil); got != "9.0" {
 			t.Errorf("%q: cap = %q, want 9.0", command, got)
 		}
 		want := map[RuntimeFloorMode]string{RuntimeFloorExact: "12.4", RuntimeFloorFamily: "12.0"}
@@ -161,7 +161,7 @@ func TestScriptTorchOpenRangeKeepsLatestTorchFloor(t *testing.T) {
 
 	// An open script range does not determine a release, so the cap still
 	// comes from the project torch pin.
-	if got := ResolveJobMaxComputeCapForPersistence(dir, command); got != "12.0" {
+	if got := ResolveJobMaxComputeCapForPersistence(dir, command, nil); got != "12.0" {
 		t.Errorf("cap = %q, want 12.0 from the project torch 2.12 pin", got)
 	}
 	for _, mode := range []RuntimeFloorMode{RuntimeFloorExact, RuntimeFloorFamily} {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/term"
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/degraded"
@@ -74,6 +75,7 @@ var (
 	listAll         bool
 	listTags        []string
 	listExcludeTags []string
+	listAttrs       []string
 	listProject     string
 	listProcessed   bool
 	listUnprocessed bool
@@ -118,13 +120,14 @@ func addListQueryFlags(cmd *cobra.Command) {
 	cmd.Flags().BoolVar(&listInventory, "inventory", false, "Show inventory-only jobs and jobs assigned to inventory hosts")
 	cmd.Flags().BoolVar(&listCloud, "cloud", false, "Alias for --rental")
 	cmd.Flags().MarkHidden("cloud")
-	cmd.Flags().IntVar(&listLimit, "limit", defaultListLimit, "Limit results")
+	cmd.Flags().IntVar(&listLimit, "limit", defaultListLimit, "Limit results (0 for no row cap)")
 	cmd.Flags().BoolVar(&listSync, "sync", false, "Refresh job statuses before listing")
 	cmd.Flags().BoolVar(&listNoSync, "no-sync", false, "Use cached job statuses (default; overrides --sync)")
 	cmd.Flags().BoolVarP(&listAll, "all", "a", false, "Include jobs older than 7 days")
 	cmd.Flags().StringVar(&listFormat, "format", "table", `Output format: "table", "json", "tsv" (alias: "tab")`)
 	cmd.Flags().BoolVar(&listNoTruncate, "no-truncate", false, "Disable column truncation in table mode")
-	cmd.Flags().StringSliceVar(&listColumns, "columns", nil, "Columns to display (comma-separated: id, host, status, started, project, project_root, dir, description, command, exit_code, duration, tags, gpu, submitter_session, kill_actor, kill_reason, killed_at)")
+	cmd.Flags().StringSliceVar(&listColumns, "columns", nil, "Columns to display (comma-separated: id, host, status, started, project, project_root, dir, description, command, exit_code, duration, tags, attributes, gpu, submitter_session, kill_actor, kill_reason, killed_at, attempt_id, execution_host, start_time, end_time)")
+	cmd.Flags().StringArrayVar(&listAttrs, "attr", nil, "Filter by client attribute KEY=VALUE (exact match, repeatable; all must match)")
 }
 
 // addListFlags registers all list-related flags on a command.
@@ -242,12 +245,21 @@ func plainListShouldSync() bool {
 func renderListPlain(database *sql.DB, args []string) error {
 	listNewestFirst = true
 	defer func() { listNewestFirst = false }()
+	db.MarkCLITiming("job_list_render", "not_reached")
+	queryDone := db.BeginCLITiming("job_list_query", false)
 	model, err := buildJobListModel(database, args)
+	queryDone()
 	if err != nil {
 		return err
 	}
+	if plainListShouldSync() {
+		queueblock.Apply(model.Jobs, queueblock.Fetch(model.Jobs, 5*time.Second))
+	}
 	printListSelectionNotes(os.Stderr, model.Selection)
-	return printJobListModel(database, model)
+	renderDone := db.BeginCLITiming("job_list_render", false)
+	err = printJobListModel(database, model)
+	renderDone()
+	return err
 }
 
 // printListSelectionNotes reports, on w, the rows the collection hid, so a
@@ -270,27 +282,27 @@ func printListSelectionNotes(w io.Writer, selection jobListJSONSelection) {
 	}
 }
 
-// jobListView is the job-list model: rows fully populated (every overlay the
-// renderers read applied), with the selection bounds of the collection that
-// produced them. The hub renders and publishes it; the edge decodes and
-// renders it. Source is set only on the edge.
+// jobListView contains job rows and their selection bounds. The hub publishes
+// a cached ledger projection; the CLI may add live queue diagnostics when
+// explicitly syncing. The edge decodes and renders it, setting Source.
 type jobListView struct {
 	Selection jobListJSONSelection `json:"selection"`
 	Jobs      []*db.Job            `json:"jobs"`
 	Source    *edgeview.Provenance `json:"source,omitempty"`
 }
 
-// buildJobListModel is the model step of `weft list`: collect the rows the
-// flags select, apply every overlay the renderers read (attempt-outcome
-// overrides, queue-blocked reasons, submitter sessions), and capture the
-// selection bounds. The render step needs no database after this returns.
+// buildJobListModel collects the selected rows and populates cached attempt
+// outcomes, routing metadata, and attribution. It performs no remote queue
+// lookup, so the same model can be rendered locally or published by the hub.
 func buildJobListModel(database *sql.DB, args []string) (*jobListView, error) {
+	// Install the display short-name resolver before collection so the
+	// --project filter can match short names; prewarm after ProjectRoots are
+	// populated so project-config short names resolve too.
+	cfg, _ := config.Load()
 	jobs, err := collectJobsForList(database, args)
 	if err != nil {
 		return nil, err
 	}
-	applyAttemptOutcomeOverrides(database, jobs)
-	queueblock.Apply(jobs, queueblock.Fetch(jobs, 5*time.Second))
 	// The model is rendered without a database — as the hub view, on an edge —
 	// so the submitter session is populated unconditionally here rather than
 	// per-format at render time.
@@ -300,10 +312,14 @@ func buildJobListModel(database *sql.DB, args []string) (*jobListView, error) {
 	if err := db.PopulateProjectRoots(database, jobs); err != nil {
 		return nil, err
 	}
+	terminal.InstallProjectShortNames(cfg, jobs)
 	if err := db.PopulateKillAttributions(database, jobs); err != nil {
 		return nil, err
 	}
 	if err := db.PopulateEdgeSubmissionProvenance(database, jobs); err != nil {
+		return nil, err
+	}
+	if err := db.PopulateAttemptExecutions(context.Background(), database, jobs); err != nil {
 		return nil, err
 	}
 	return &jobListView{Jobs: jobs, Selection: currentJobListJSONSelection()}, nil
@@ -328,7 +344,7 @@ func runListTUI(cmd *cobra.Command, readDB *sql.DB, args []string) error {
 	if err != nil {
 		return err
 	}
-	return terminal.RunListTUI(database, args, jobs, buildListTitle(args), !listNoSync, listGroupBy == "status", listProject)
+	return terminal.RunListTUI(cmd.Context(), database, args, jobs, buildListTitle(args), !listNoSync, listGroupBy == "status", listProject)
 }
 
 func resolveListMode() (bool, error) {
@@ -428,6 +444,7 @@ func syncListDataContext(ctx context.Context, database *sql.DB) []string {
 		hostFilter = []string{listHost}
 	}
 	result := syncorch.SyncAll(database, nil, syncorch.SyncOptions{
+		Context:      ctx,
 		Hosts:        hostFilter,
 		SSHTimeout:   FastSyncTimeout,
 		HostTimeout:  FastSyncHostTimeout,
@@ -460,11 +477,9 @@ func syncSkyForList(parent context.Context, database *sql.DB) []string {
 // widen it.
 const defaultListMaxAgeDays = 7
 
-// defaultListLimit is the row cap a bare `weft job list` applies. The hub view
-// publishes exactly this bounded default listing, so on an edge a larger
-// --limit reaches beyond what the view carries and is refused with that
-// bound named.
-const defaultListLimit = 50
+// The default listing includes every row in its recency and host window.
+// A caller can opt into a row cap without changing newest-first ordering.
+const defaultListLimit = 0
 
 // listOlderHiddenCount records how many jobs matched the current list filters
 // but were hidden by the default recency window. The companion known bit keeps
@@ -526,6 +541,11 @@ func applyListLimit(jobs []*db.Job) []*db.Job {
 }
 
 func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
+	// Every caller (the table, the TUI, project commands) filters --project
+	// during collection, so the short-name resolver is installed here, before
+	// any filter runs. The project-root-backed names resolve lazily.
+	cfg, _ := config.Load()
+	terminal.InstallProjectShortNames(cfg, nil)
 	listOlderHiddenCount = 0
 	listOlderHiddenCountKnown = false
 	listLimitHiddenCount = 0
@@ -557,6 +577,12 @@ func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
 		}
 		if len(missingIDs) > 0 {
 			fmt.Fprintf(os.Stderr, "Warning: job(s) not found: %s\n", ids.FormatJobIDListCompact(missingIDs))
+		}
+		if listProject != "" {
+			// Roots back project-config short names for the --project match.
+			if err := db.PopulateProjectRoots(database, jobs); err != nil {
+				return nil, err
+			}
 		}
 		jobs = filterJobsForListArgs(jobs, statusFilter, processedFilter, failedOnly, wantRental, wantInventory)
 		jobs, err = applyPostListFilters(jobs)
@@ -590,7 +616,7 @@ func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
 	// Handle search
 	if listSearch != "" {
 		searchLimit := listLimit
-		if listNewestFirst || len(listTags) > 0 || processedFilter != "" || failedOnly || len(listExcludeTags) > 0 || len(hostFilterHosts) > 0 || listProject != "" || listMine || wantRental || wantInventory || listSince != "" || listActive {
+		if listNewestFirst || len(listTags) > 0 || processedFilter != "" || failedOnly || len(listExcludeTags) > 0 || len(hostFilterHosts) > 0 || listProject != "" || listMine || wantRental || wantInventory || listSince != "" || listActive || len(listAttrs) > 0 {
 			searchLimit = 0
 		}
 		jobs, err := db.SearchJobs(database, listSearch, searchLimit)
@@ -602,7 +628,10 @@ func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
 		jobs = db.FilterJobsByTags(jobs, listTags, processedFilter)
 		jobs = filterJobsByHostFlag(jobs)
 		jobs = db.FilterJobsByExcludedTags(jobs, listExcludeTags)
-		jobs = db.FilterJobsByProject(jobs, listProject)
+		jobs, err = filterJobsByListProject(database, jobs)
+		if err != nil {
+			return nil, err
+		}
 		jobs = filterJobsByMine(jobs)
 		jobs = filterJobsByPlacementScope(jobs, wantRental, wantInventory)
 		jobs, err = applyPostListFilters(jobs)
@@ -632,7 +661,10 @@ func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
 		js = jobsWithEffectiveStatus(js, statusFilter)
 		js = filterJobsByFailureState(js, failedOnly)
 		js = db.FilterJobsByExcludedTags(js, listExcludeTags)
-		js = db.FilterJobsByProject(js, listProject)
+		js, err := filterJobsByListProject(database, js)
+		if err != nil {
+			return nil, err
+		}
 		js = filterJobsByMine(js)
 		js = filterJobsByPlacementScope(js, wantRental, wantInventory)
 		return applyPostListFilters(js)
@@ -642,7 +674,11 @@ func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
 	// recent jobs); --limit is applied last, after the filters. Bounding the
 	// SQL query by --limit here would let filters drop rows and silently
 	// under-fill the result below the requested limit.
-	raw, err := db.ListJobsWithMaxAge(database, statusFilter, "", 0, maxAgeDays, listTags, processedFilter)
+	listQuery := db.ListJobsWithMaxAge
+	if listActive {
+		listQuery = db.ListActiveJobCandidatesWithMaxAge
+	}
+	raw, err := listQuery(database, statusFilter, "", 0, maxAgeDays, listTags, processedFilter)
 	if err != nil {
 		return nil, fmt.Errorf("list jobs: %w", err)
 	}
@@ -660,7 +696,7 @@ func collectJobsForList(database *sql.DB, args []string) ([]*db.Job, error) {
 	// and --limit will never reveal them. Count the hidden matches so the caller
 	// can say so — otherwise the cutoff reads as "these jobs were deleted".
 	if maxAgeDays > 0 {
-		allRaw, allErr := db.ListJobsWithMaxAge(database, statusFilter, "", 0, 0, listTags, processedFilter)
+		allRaw, allErr := listQuery(database, statusFilter, "", 0, 0, listTags, processedFilter)
 		if allErr == nil {
 			all, filterErr := applyGoFilters(allRaw)
 			if filterErr == nil {
@@ -717,6 +753,19 @@ func collectJobsForListWithFilters(database *sql.DB, args []string, statusFilter
 	return collectJobsForList(database, args)
 }
 
+// filterJobsByListProject applies the --project filter, matching a job when
+// the filter equals its real project name or its short display name.
+// ProjectRoots are populated first so project-config short names resolve.
+func filterJobsByListProject(database *sql.DB, jobs []*db.Job) ([]*db.Job, error) {
+	if listProject == "" {
+		return jobs, nil
+	}
+	if err := db.PopulateProjectRoots(database, jobs); err != nil {
+		return nil, err
+	}
+	return terminal.FilterJobsByProjectDisplay(jobs, listProject), nil
+}
+
 func applyPostListFilters(jobs []*db.Job) ([]*db.Job, error) {
 	var err error
 	if listSince != "" {
@@ -730,7 +779,26 @@ func applyPostListFilters(jobs []*db.Job) ([]*db.Job, error) {
 	if listActive {
 		jobs = filterActiveJobs(jobs)
 	}
+	jobs, err = filterJobsByListAttributes(jobs)
+	if err != nil {
+		return nil, err
+	}
 	return jobs, nil
+}
+
+// filterJobsByListAttributes applies the repeatable --attr KEY=VALUE filter:
+// a job matches when every filter pair equals its stored attributes exactly.
+// Metadata is decoded in Go after the SQL query; there is no reasonable SQL
+// expression for JSON-map equality.
+func filterJobsByListAttributes(jobs []*db.Job) ([]*db.Job, error) {
+	if len(listAttrs) == 0 {
+		return jobs, nil
+	}
+	filter, err := db.ParseJobAttributeMap(listAttrs)
+	if err != nil {
+		return nil, usageError{err: err}
+	}
+	return db.FilterJobsByAttributes(jobs, filter), nil
 }
 
 func filterJobsSince(jobs []*db.Job, cutoff time.Time) []*db.Job {
@@ -846,7 +914,7 @@ func filterJobsForListArgs(jobs []*db.Job, statusFilter, processedFilter string,
 
 	jobs = db.FilterJobsByTags(jobs, listTags, processedFilter)
 	jobs = db.FilterJobsByExcludedTags(jobs, listExcludeTags)
-	jobs = db.FilterJobsByProject(jobs, listProject)
+	jobs = terminal.FilterJobsByProjectDisplay(jobs, listProject)
 	jobs = filterJobsByMine(jobs)
 	jobs = filterJobsByPlacementScope(jobs, wantRental, wantInventory)
 	jobs = filterJobsByHostFlag(jobs)
@@ -882,7 +950,13 @@ func filterJobsByHostFlag(jobs []*db.Job) []*db.Job {
 	if listHost == "" {
 		return jobs
 	}
-	return db.FilterByHost(jobs, []string{listHost})
+	filtered := make([]*db.Job, 0, len(jobs))
+	for _, job := range jobs {
+		if job.TargetDisplay() == listHost {
+			filtered = append(filtered, job)
+		}
+	}
+	return filtered
 }
 
 func filterJobsByMine(jobs []*db.Job) []*db.Job {
@@ -995,7 +1069,7 @@ func namedAssetInputPaths(database *sql.DB, inputs []string) ([]string, error) {
 		if !ok || asset.Kind != dataloc.AssetNamed {
 			continue
 		}
-		named, err := db.GetNamedAssetByName(database, asset.ID)
+		named, err := db.GetNamedAssetByName(context.Background(), database, asset.ID)
 		if errors.Is(err, db.ErrNamedAssetNotFound) {
 			paths = append(paths, input+" -> unavailable (not published)")
 			continue
@@ -1126,7 +1200,9 @@ func printJobs(database *sql.DB, jobs []*db.Job) error {
 }
 
 func printJobsWithSelection(database *sql.DB, jobs []*db.Job, selection jobListJSONSelection) error {
-	applyAttemptOutcomeOverrides(database, jobs)
+	if err := db.PopulateAttemptExecutions(context.Background(), database, jobs); err != nil {
+		return err
+	}
 	queueblock.Apply(jobs, queueblock.Fetch(jobs, 5*time.Second))
 	return printJobListModel(database, &jobListView{Jobs: jobs, Selection: selection})
 }
@@ -1453,25 +1529,6 @@ func loadLaunchStatusForJobs(database *sql.DB, jobs []*db.Job) map[int64]string 
 	return statusByID
 }
 
-// applyAttemptOutcomeOverrides overrides the display status for queued jobs
-// whose latest cloud attempt outcome is "failed". These are jobs that ran
-// and failed on a cloud instance, then were reset to queued — they should
-// display as "failed" rather than "queued".
-func applyAttemptOutcomeOverrides(database *sql.DB, jobs []*db.Job) {
-	if database == nil {
-		return
-	}
-	for _, job := range jobs {
-		if job == nil || job.Status != db.StatusQueued {
-			continue
-		}
-		outcome := db.GetLatestAttemptOutcome(database, job.ID)
-		if outcome == db.AttemptOutcomeFailed {
-			job.Status = db.StatusFailed
-		}
-	}
-}
-
 func buildListTitle(args []string) string {
 	parts := []string{"Jobs"}
 	if len(args) > 0 {
@@ -1602,7 +1659,7 @@ func startQueueRunnersForHosts(database *sql.DB, hosts []string) {
 		if err != nil || count == 0 {
 			continue
 		}
-		_, err = ensureQueueRunnerStarted(host)
+		_, err = ensureQueueRunnerStartedWithDatabase(database, host)
 		if err != nil {
 			slog.Warn("could not start queue runner", "host", host, "error", err)
 			continue

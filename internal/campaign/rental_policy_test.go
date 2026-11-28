@@ -33,11 +33,11 @@ func TestApplyJobRentalPolicyUsesJobCaps(t *testing.T) {
 		MinSurvival:        &minSurvival,
 	}}
 
-	got, err := applyJobRentalPolicy(LaunchOpts{GracePeriodSeconds: 15 * 60, MinSurvival: 0.4}, []*db.Job{job})
+	got, err := applyJobRentalPolicy(LaunchOpts{MaxSpendCents: 6000, GracePeriodSeconds: 15 * 60, MinSurvival: 0.4}, []*db.Job{job})
 	if err != nil {
 		t.Fatalf("applyJobRentalPolicy: %v", err)
 	}
-	if got.MaxSpendCents != maxSpend || got.MaxTimeSeconds != maxTime || got.GracePeriodSeconds != 0 || got.MinSurvival != minSurvival {
+	if got.MaxSpendCents != 6000 || got.MaxTimeSeconds != maxTime || got.GracePeriodSeconds != 0 || got.MinSurvival != minSurvival {
 		t.Fatalf("launch opts = %+v", got)
 	}
 }

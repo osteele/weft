@@ -37,7 +37,7 @@ func TestIssuesTrackerRejectsUnstubbedCLI(t *testing.T) {
 			t.Fatal("unstubbed issue reporting was allowed to execute a subprocess")
 		}
 	}()
-	_ = newIssuesBugTracker("weft").Report(db.BugReport{Title: "must remain isolated"})
+	_, _ = newIssuesBugTracker("weft").Report(db.BugReport{Title: "must remain isolated"})
 }
 
 func argValue(args []string, flag string) (string, bool) {
@@ -53,7 +53,7 @@ func TestIssuesTrackerReportTranslatesJobAndHostToRef(t *testing.T) {
 	calls := captureIssuesCLI(t)
 	jobID := int64(6066)
 
-	if err := newIssuesBugTracker("weft").Report(db.BugReport{
+	if _, err := newIssuesBugTracker("weft").Report(db.BugReport{
 		Title:       "queue payload missing",
 		Kind:        "invariant",
 		Scope:       "infrastructure",
@@ -103,7 +103,7 @@ func TestIssuesTrackerReportTranslatesJobAndHostToRef(t *testing.T) {
 
 func TestIssuesTrackerOmitsEmptyFlags(t *testing.T) {
 	calls := captureIssuesCLI(t)
-	if err := newIssuesBugTracker("weft").Report(db.BugReport{Title: "bare"}); err != nil {
+	if _, err := newIssuesBugTracker("weft").Report(db.BugReport{Title: "bare"}); err != nil {
 		t.Fatalf("Report: %v", err)
 	}
 	args := (*calls)[0]
@@ -166,7 +166,7 @@ func TestIssuesTrackerPassthroughCommands(t *testing.T) {
 
 func TestIssuesTrackerDefaultsComponentToWeft(t *testing.T) {
 	calls := captureIssuesCLI(t)
-	if err := newIssuesBugTracker("  ").Report(db.BugReport{Title: "t"}); err != nil {
+	if _, err := newIssuesBugTracker("  ").Report(db.BugReport{Title: "t"}); err != nil {
 		t.Fatalf("Report: %v", err)
 	}
 	if component, ok := argValue((*calls)[0], "--component"); !ok || component != "weft" {

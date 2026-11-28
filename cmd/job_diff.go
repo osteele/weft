@@ -24,7 +24,12 @@ var jobInspectCmd = &cobra.Command{
 	Short: "Print normalized job metadata",
 	Long: `Print normalized job metadata for comparison and postmortem analysis.
 
-Use --json for a stable machine-readable record.`,
+Use --json for a stable machine-readable record.
+
+inspect is read-only recorded metadata and never recomputes estimates. To
+recompute the disk estimate placement would use for this job, run
+weft job disk-estimate <job-id> (it consults the estimator's dependencies and
+may make network reads).`,
 	Args: usageArgs(cobra.ExactArgs(1)),
 	RunE: runJobInspect,
 }
@@ -36,7 +41,10 @@ var jobDiffCmd = &cobra.Command{
 
 This focuses on behaviorally meaningful submission and execution fields:
 command, directory, project, host/launch target, inputs, outputs, constraints,
-environment, tags, placement metadata, and attempt outcomes.`,
+environment, tags, placement metadata, and attempt outcomes.
+
+diff compares recorded metadata only. To compare recomputed disk estimates for
+each job, run weft job disk-estimate <job-id> on both.`,
 	Args: usageArgs(cobra.ExactArgs(2)),
 	RunE: runJobDiff,
 }
@@ -56,6 +64,7 @@ type normalizedJobRecord struct {
 	Project              string                      `json:"project,omitempty"`
 	WorkingDir           string                      `json:"working_dir,omitempty"`
 	Command              string                      `json:"command,omitempty"`
+	SetupPolicy          string                      `json:"setup_policy"`
 	Description          string                      `json:"description,omitempty"`
 	Backend              string                      `json:"backend,omitempty"`
 	RemoteID             string                      `json:"remote_id,omitempty"`
@@ -64,6 +73,7 @@ type normalizedJobRecord struct {
 	ErrorMessage         string                      `json:"error_message,omitempty"`
 	GPU                  string                      `json:"gpu,omitempty"`
 	GPUClass             string                      `json:"gpu_class,omitempty"`
+	GPUCapacityGB        *int                        `json:"gpu_capacity_gb,omitempty"`
 	GPUMemGB             *int                        `json:"gpu_mem_gb,omitempty"`
 	GPUMemMaxGB          *int                        `json:"gpu_mem_max_gb,omitempty"`
 	MaxComputeCap        string                      `json:"max_compute_cap,omitempty"`
@@ -72,6 +82,7 @@ type normalizedJobRecord struct {
 	Priority             int                         `json:"priority,omitempty"`
 	Env                  []string                    `json:"env,omitempty"`
 	Tags                 []string                    `json:"tags,omitempty"`
+	Attributes           map[string]string           `json:"attributes,omitempty"`
 	Inputs               []string                    `json:"inputs,omitempty"`
 	ObservedInputs       []string                    `json:"observed_inputs,omitempty"`
 	Outputs              []string                    `json:"outputs,omitempty"`
@@ -82,6 +93,8 @@ type normalizedJobRecord struct {
 	PlacementReasons     []string                    `json:"placement_reasons,omitempty"`
 	PlacementMeta        *db.PlacementMeta           `json:"placement_meta,omitempty"`
 	CLIResourceOverrides *db.CLIResourceOverrides    `json:"cli_overrides,omitempty"`
+	RAMRequirements      *jobRAMRequirements         `json:"ram_requirements,omitempty"`
+	GPURequirements      *jobGPURequirements         `json:"gpu_requirements,omitempty"`
 	CreatedAt            int64                       `json:"created_at,omitempty"`
 	QueuedAt             int64                       `json:"queued_at,omitempty"`
 	StartTime            int64                       `json:"start_time,omitempty"`
@@ -200,23 +213,38 @@ func loadNormalizedJobRecord(database *sql.DB, jobID int64) (*normalizedJobRecor
 	return rec, nil
 }
 
+// jobAttributeMap returns the job's stored opaque client attributes, or nil.
+func jobAttributeMap(job *db.Job) map[string]string {
+	if job == nil || job.Metadata == nil {
+		return nil
+	}
+	return job.Metadata.Attributes
+}
+
 func normalizeJobRecord(job *db.Job, attempts []db.JobAttempt) *normalizedJobRecord {
 	rec := &normalizedJobRecord{
-		ID:                   ids.FormatJobID(job.ID),
-		Status:               job.Status,
-		Host:                 job.Host,
-		Project:              job.Project,
-		WorkingDir:           job.WorkingDir,
-		Command:              job.Command,
-		Description:          firstNonEmpty(job.Description, job.GeneratedDescription),
-		Backend:              job.Backend,
-		RemoteID:             job.RemoteID,
-		RemoteState:          job.RemoteState,
-		FailureReason:        job.FailureReason,
-		ErrorMessage:         job.ErrorMessage,
-		GPU:                  job.GPU,
-		GPUClass:             job.GPUClass,
-		GPUMemGB:             job.GPUMemGB,
+		ID:            ids.FormatJobID(job.ID),
+		Status:        job.Status,
+		Host:          job.Host,
+		Project:       job.Project,
+		WorkingDir:    job.WorkingDir,
+		Command:       job.Command,
+		SetupPolicy:   firstNonEmpty(job.SetupPolicy, "auto"),
+		Description:   firstNonEmpty(job.Description, job.GeneratedDescription),
+		Backend:       job.Backend,
+		RemoteID:      job.RemoteID,
+		RemoteState:   job.RemoteState,
+		FailureReason: job.FailureReason,
+		ErrorMessage:  job.ErrorMessage,
+		GPU:           job.GPU,
+		GPUClass:      job.GPUClass,
+		GPUMemGB:      job.GPUMemGB,
+		GPUCapacityGB: func() *int {
+			if v := job.RequestedGPUCapacityGB(); v > 0 {
+				return &v
+			}
+			return nil
+		}(),
 		GPUMemMaxGB:          job.GPUMemMaxGB,
 		MaxComputeCap:        job.MaxComputeCap,
 		CPUAllotment:         job.CPUAllotment,
@@ -224,6 +252,7 @@ func normalizeJobRecord(job *db.Job, attempts []db.JobAttempt) *normalizedJobRec
 		Priority:             job.Priority,
 		Env:                  redactEnvVars(job.EnvVars),
 		Tags:                 sortedCopy(job.Tags),
+		Attributes:           db.CloneJobAttributes(jobAttributeMap(job)),
 		Inputs:               sortedCopy(job.Inputs),
 		ObservedInputs:       sortedCopy(job.ObservedInputs),
 		Outputs:              sortedCopy(job.Outputs),
@@ -234,6 +263,8 @@ func normalizeJobRecord(job *db.Job, attempts []db.JobAttempt) *normalizedJobRec
 		PlacementReasons:     sortedCopy(job.PlacementReasons),
 		PlacementMeta:        job.PlacementMeta,
 		CLIResourceOverrides: job.CLIResourceOverrides,
+		RAMRequirements:      jobRAMRequirementsFor(job),
+		GPURequirements:      jobGPURequirementsFor(job),
 		CreatedAt:            job.CreatedAt,
 		QueuedAt:             job.QueuedAt,
 		StartTime:            job.StartTime,
@@ -290,6 +321,7 @@ func diffNormalizedJobs(a, b *normalizedJobRecord) jobDiffRecord {
 		{"gpu", a.GPU, b.GPU},
 		{"gpu_class", a.GPUClass, b.GPUClass},
 		{"gpu_mem_gb", a.GPUMemGB, b.GPUMemGB},
+		{"gpu_capacity_gb", a.GPUCapacityGB, b.GPUCapacityGB},
 		{"gpu_mem_max_gb", a.GPUMemMaxGB, b.GPUMemMaxGB},
 		{"max_compute_cap", a.MaxComputeCap, b.MaxComputeCap},
 		{"cpu_allotment", a.CPUAllotment, b.CPUAllotment},
@@ -303,10 +335,13 @@ func diffNormalizedJobs(a, b *normalizedJobRecord) jobDiffRecord {
 		{"output_dirs", a.OutputDirs, b.OutputDirs},
 		{"produces", a.Produces, b.Produces},
 		{"needs", a.Needs, b.Needs},
+		{"setup_policy", a.SetupPolicy, b.SetupPolicy},
 		{"dep_spec", a.DepSpec, b.DepSpec},
 		{"placement_reasons", a.PlacementReasons, b.PlacementReasons},
 		{"placement_meta", a.PlacementMeta, b.PlacementMeta},
 		{"cli_overrides", a.CLIResourceOverrides, b.CLIResourceOverrides},
+		{"ram_requirements", a.RAMRequirements, b.RAMRequirements},
+		{"gpu_requirements", a.GPURequirements, b.GPURequirements},
 		{"exit_code", a.ExitCode, b.ExitCode},
 		{"cost", a.Cost, b.Cost},
 		{"error_diagnosis", a.ErrorDiagnosis, b.ErrorDiagnosis},
@@ -329,6 +364,10 @@ func printJobInspect(w io.Writer, rec *normalizedJobRecord) {
 	for _, line := range jobInspectLines(rec) {
 		fmt.Fprintf(w, "  %s\n", line)
 	}
+	// Discoverability only: static text, never an estimate. The dedicated
+	// command runs the shared estimator and may make network reads, so
+	// inspect stays cheap and read-only.
+	fmt.Fprintf(w, "  disk estimate: weft job disk-estimate %s\n", rec.ID)
 }
 
 func printJobDiff(w io.Writer, diff jobDiffRecord) {
@@ -358,10 +397,12 @@ func jobInspectLines(rec *normalizedJobRecord) []string {
 	add("project", rec.Project)
 	add("working_dir", rec.WorkingDir)
 	add("command", rec.Command)
+	add("setup_policy", rec.SetupPolicy)
 	add("description", rec.Description)
 	add("gpu", rec.GPU)
 	add("gpu_class", rec.GPUClass)
 	add("gpu_mem_gb", rec.GPUMemGB)
+	add("gpu_capacity_gb", rec.GPUCapacityGB)
 	add("env", rec.Env)
 	add("tags", rec.Tags)
 	add("inputs", rec.Inputs)
@@ -369,6 +410,8 @@ func jobInspectLines(rec *normalizedJobRecord) []string {
 	add("needs", rec.Needs)
 	add("produces", rec.Produces)
 	add("placement_reasons", rec.PlacementReasons)
+	add("ram_requirements", rec.RAMRequirements)
+	add("gpu_requirements", rec.GPURequirements)
 	add("publication", rec.Publication)
 	add("attempts", rec.Attempts)
 	return lines

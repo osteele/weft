@@ -8,7 +8,7 @@ The documentation is organized by audience and depth.
 - [Dashboard](guides/dashboard.md) for the tabbed `weft dashboard` views
 - [Cloud GPU Instances](guides/instances.md) for rental GPU workflows (launching, monitoring, grace periods, configuration)
 - [Campaigns](guides/campaigns.md) for the batching concept that groups instances launched together
-- [Placement](guides/placement.md) for automatic host selection, reserved placement tags, and score reasons
+- [Placement](guides/placement.md) for automatic host selection, reserved placement tags, host cordons (scheduled, automatic, and runner-enforced), pool-bound jobs, automatic relocation off a cordoned host, and score reasons
 - [Autopilot](guides/autopilot.md) for inspecting and unblocking automatic placement and launches
 - [Activity Narration](guides/narrate.md) for LLM-streamed commentary from `weft narrate`
 - [LLM and Claude Integrations](guides/llm-integrations.md) for which features call Anthropic/OpenRouter or `claude -p`

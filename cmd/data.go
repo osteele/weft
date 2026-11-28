@@ -2,12 +2,15 @@ package cmd
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -79,6 +82,29 @@ var dataRequestsCmd = &cobra.Command{
 	RunE:  runDataRequests,
 }
 
+var dataRequestsReconcileCmd = &cobra.Command{
+	Use:   "reconcile <id>",
+	Short: "Observe a request's recorded remote run and settle it from evidence",
+	Long: `Observe the exact remote run recorded for a data download request and
+settle the request from what its own host actually reports.
+
+Reconciliation observes only the host and run directory recorded when the
+request started running — never a timestamp, pid, or directory-shape guess.
+A positively recorded nonzero run status fails the request; a zero status
+completes it only when the downloader's own readiness probe verifies the
+asset on disk. A live process reports running. Missing status files,
+unreachable hosts, malformed evidence, and requests created before run
+custody was recorded all stay unknown with custody preserved: reconciliation
+never spawns, restarts, or kills work, never overwrites a settled request,
+and repeats safely.
+
+Examples:
+  weft data requests reconcile 31
+  weft data requests reconcile 31 --json`,
+	Args: usageArgs(cobra.ExactArgs(1)),
+	RunE: runDataRequestsReconcile,
+}
+
 var dataAddCmd = &cobra.Command{
 	Use:   "add <path>",
 	Short: "Register a checkpoint or dataset in the asset inventory",
@@ -144,6 +170,7 @@ Examples:
 }
 
 var (
+	dataPublishOpenDB        = db.Open
 	dataPublishBuildR2Client = func(cfg *config.Config) (dataPublishR2Client, error) {
 		client, err := buildR2Client(cfg)
 		if err != nil || client == nil {
@@ -165,6 +192,7 @@ func init() {
 	dataCmd.AddCommand(dataWhereCmd)
 	dataCmd.AddCommand(dataFetchCmd)
 	dataCmd.AddCommand(dataRequestsCmd)
+	dataRequestsCmd.AddCommand(dataRequestsReconcileCmd)
 	dataCmd.AddCommand(dataAddCmd)
 	dataCmd.AddCommand(dataPublishCmd)
 	dataCmd.AddCommand(dataEvictCmd)
@@ -202,7 +230,7 @@ func runDataWhere(_ *cobra.Command, args []string) error {
 	}
 	defer database.Close()
 
-	entries, err := dataloc.FindAssetHosts(database, asset)
+	entries, err := dataloc.FindAssetHosts(context.Background(), database, asset)
 	if err != nil {
 		return fmt.Errorf("find asset hosts: %w", err)
 	}
@@ -234,10 +262,21 @@ func runDataWhere(_ *cobra.Command, args []string) error {
 	return w.Flush()
 }
 
-func runDataFetch(_ *cobra.Command, args []string) error {
+func runDataFetch(cmd *cobra.Command, args []string) error {
 	asset, err := parseDataAssetArg(args[0])
 	if err != nil {
 		return err
+	}
+	revision := dataFetchRev
+	if asset.Kind == dataloc.AssetHFFile {
+		if cmd.Flags().Changed("revision") {
+			return usageErrorf("--revision cannot be combined with a pinned hf-file ref; the ref already names a full commit")
+		}
+		ref, err := dataloc.ParseHFFileRef(asset.ID)
+		if err != nil {
+			return usageErrorf("invalid hf-file ref: %v", err)
+		}
+		revision = ref.Revision
 	}
 	if !isValidDataFetchHost(dataFetchHost) {
 		return fmt.Errorf("host %q not found in inventory", dataFetchHost)
@@ -252,22 +291,47 @@ func runDataFetch(_ *cobra.Command, args []string) error {
 	request, err := dataloc.CreateDataRequest(database, dataloc.CreateRequestParams{
 		Host:     dataFetchHost,
 		Asset:    asset,
-		Revision: dataFetchRev,
+		Revision: revision,
 	})
 	if err != nil {
 		return fmt.Errorf("create data request: %w", err)
 	}
 
-	if err := dataloc.MarkDataRequestRunning(database, request.ID); err != nil {
+	// Allocate and persist the exact remote run identity BEFORE spawning, so
+	// an observer that dies mid-download leaves a durable request↔run
+	// binding a later `weft data requests reconcile` can settle from.
+	execution, err := dataloc.NewRemoteExecution(dataFetchHost)
+	if err != nil {
+		dataFetchSettleNotStarted(database, request.ID, err)
+		return fmt.Errorf("allocate remote run id: %w", err)
+	}
+	runID := execution.RunID
+	if err := dataloc.MarkDataRequestRunning(database, request.ID, execution); err != nil {
+		dataFetchSettleNotStarted(database, request.ID, err)
 		return fmt.Errorf("mark request running: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
-	entry, err := dataloc.DownloadAssetToHost(ctx, dataFetchHost, asset, dataFetchRev)
+	entry, err := dataloc.DownloadAssetToHost(ctx, dataFetchHost, asset, revision, runID)
 	if err != nil {
-		if ferr := dataloc.MarkDataRequestFailed(database, request.ID, err.Error()); ferr != nil {
+		// Two error classes must never settle the request from a guess:
+		//   - observer loss — the context cancel path only sends a best-effort
+		//     SIGTERM whose effect was never confirmed; and
+		//   - missing start, terminal-status, or verified-delivery evidence.
+		// Both preserve the recorded run for later reconciliation.
+		if dataFetchObserverLost(err, ctx) {
+			fmt.Fprintf(os.Stderr, "data request %d: observer stopped before terminal evidence (%v); run %s on %s keeps custody — settle it with: weft data requests reconcile %d\n",
+				request.ID, err, runID, dataFetchHost, request.ID)
+			return err
+		}
+		if dataloc.IsRemoteRunUnconfirmed(err) {
+			fmt.Fprintf(os.Stderr, "data request %d: download outcome unconfirmed (%v); run %s on %s keeps custody — settle it with: weft data requests reconcile %d\n",
+				request.ID, err, runID, dataFetchHost, request.ID)
+			return err
+		}
+		if ferr := dataFetchSettleFailed(database, request.ID, err); ferr != nil {
 			slog.Warn("failed to mark data request as failed", "request_id", request.ID, "error", ferr)
 		}
 		return err
@@ -275,25 +339,35 @@ func runDataFetch(_ *cobra.Command, args []string) error {
 
 	entry.LastSeen = time.Now().UTC().Truncate(time.Second)
 	if err := dataloc.RecordAsset(database, entry); err != nil {
-		if ferr := dataloc.MarkDataRequestFailed(database, request.ID, err.Error()); ferr != nil {
+		if ferr := dataFetchSettleFailed(database, request.ID, err); ferr != nil {
 			slog.Warn("failed to mark data request as failed", "request_id", request.ID, "error", ferr)
 		}
 		return fmt.Errorf("record downloaded asset: %w", err)
 	}
-	if err := dataloc.MarkDataRequestCompleted(database, request.ID, entry); err != nil {
+	settled, err := dataloc.SettleDataRequestCompleted(database, request.ID, entry)
+	if err != nil {
 		return fmt.Errorf("mark request completed: %w", err)
 	}
+	if !settled {
+		slog.Debug("data request settled by another observer before the fetch completed", "request_id", request.ID)
+	}
 
-	request, err = dataloc.GetDataRequest(database, request.ID)
+	requestID := request.ID
+	request, err = dataloc.GetDataRequest(database, requestID)
 	if err != nil {
 		return fmt.Errorf("reload request: %w", err)
+	}
+	if request == nil {
+		return fmt.Errorf("data request %d disappeared after completion", requestID)
 	}
 
 	if dataJSON {
 		return json.NewEncoder(os.Stdout).Encode(request)
 	}
 
-	fmt.Printf("Request %d completed\n", request.ID)
+	// Print the reloaded request's actual settled status: if another observer
+	// settled it concurrently, this observer reports what the ledger holds.
+	fmt.Printf("Request %d %s\n", request.ID, request.Status)
 	fmt.Printf("Host: %s\n", request.Host)
 	fmt.Printf("Asset: %s\n", request.Asset)
 	fmt.Printf("Revision: %s\n", request.Revision)
@@ -302,6 +376,43 @@ func runDataFetch(_ *cobra.Command, args []string) error {
 	}
 	fmt.Printf("Size: %s\n", formatBytes(request.SizeBytes))
 	return nil
+}
+
+// dataFetchObserverLost reports whether err came from the observing CLI
+// losing its own context rather than from the remote run. A cancelled or
+// expired context ends the poll loop and triggers only a best-effort SIGTERM
+// whose effect was never confirmed — the remote run may still be alive and
+// writing its status file. That must keep the request running with its
+// recorded custody, never settle it.
+func dataFetchObserverLost(err error, ctx context.Context) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		ctx.Err() != nil
+}
+
+// dataFetchSettleNotStarted applies the pending-only failure settlement for
+// errors before remote execution custody was bound. If the binding transition
+// did succeed despite an observer error, the request remains running.
+func dataFetchSettleNotStarted(database *sql.DB, requestID int64, runErr error) {
+	if runErr == nil {
+		return
+	}
+	if _, err := dataloc.SettlePendingDataRequestFailed(database, requestID, runErr.Error()); err != nil {
+		slog.Warn("failed to settle data request before remote run", "request_id", requestID, "error", err)
+	}
+}
+
+// dataFetchSettleFailed applies the guarded failure settlement; a request a
+// concurrent observer already settled is left untouched.
+func dataFetchSettleFailed(database *sql.DB, requestID int64, runErr error) error {
+	if runErr == nil {
+		return nil
+	}
+	_, err := dataloc.SettleDataRequestFailed(database, requestID, runErr.Error())
+	return err
 }
 
 func runDataRequests(_ *cobra.Command, _ []string) error {
@@ -343,6 +454,116 @@ func runDataRequests(_ *cobra.Command, _ []string) error {
 		)
 	}
 	return w.Flush()
+}
+
+// dataRequestsReconcileReceiptAPIVersion versions the machine-readable
+// reconciliation receipt emitted by `weft data requests reconcile --json`.
+const dataRequestsReconcileReceiptAPIVersion = "weft.data.requests.reconcile.v1"
+
+// dataRequestsReconcileRunReceipt is the exact remote execution a receipt
+// observed. It is present only when the request carries a valid binding;
+// legacy/unbound requests report the missing binding in detail instead.
+// BoundAt is when the identity was bound to the request at its running
+// transition — always at or before the actual spawn, never evidence of one.
+type dataRequestsReconcileRunReceipt struct {
+	Host    string     `json:"host"`
+	RunID   string     `json:"run_id"`
+	BoundAt *time.Time `json:"bound_at,omitempty"`
+}
+
+// dataRequestsReconcileReceipt separates the outcomes a reconciliation pass
+// can reach: completed and failed are settled from the recorded exact run's
+// own terminal evidence; running means the recorded run is alive; unknown
+// means custody is preserved unsettled (missing/legacy binding, unreachable
+// host, missing status, malformed evidence, or exit 0 without verified
+// readiness); settled reports a request that was already terminal before
+// this pass.
+type dataRequestsReconcileReceipt struct {
+	APIVersion    string                           `json:"api_version"`
+	RequestID     int64                            `json:"request_id"`
+	Host          string                           `json:"host"`
+	Asset         string                           `json:"asset"`
+	Revision      string                           `json:"revision"`
+	Outcome       string                           `json:"outcome"`
+	RequestStatus string                           `json:"request_status"`
+	SettledStatus string                           `json:"settled_status,omitempty"`
+	Run           *dataRequestsReconcileRunReceipt `json:"run,omitempty"`
+	ExitCode      *int                             `json:"exit_code,omitempty"`
+	Detail        string                           `json:"detail"`
+}
+
+func reconcileReceiptFrom(result *dataloc.ReconcileResult) dataRequestsReconcileReceipt {
+	receipt := dataRequestsReconcileReceipt{
+		RequestID:     result.RequestID,
+		Host:          result.Host,
+		Asset:         result.Asset.Ref(),
+		Revision:      result.Revision,
+		Outcome:       string(result.Outcome),
+		RequestStatus: string(result.Status),
+		SettledStatus: string(result.SettledStatus),
+		Detail:        result.Detail,
+	}
+	if result.Run != nil {
+		receipt.Run = &dataRequestsReconcileRunReceipt{
+			Host:    result.Run.Host,
+			RunID:   result.Run.RunID,
+			BoundAt: result.BoundAt,
+		}
+	}
+	if result.HasExitCode {
+		exitCode := result.ExitCode
+		receipt.ExitCode = &exitCode
+	}
+	return receipt
+}
+
+func emitDataRequestsReconcileReceipt(cmd *cobra.Command, receipt dataRequestsReconcileReceipt) error {
+	receipt.APIVersion = dataRequestsReconcileReceiptAPIVersion
+	out := io.Writer(os.Stdout)
+	if cmd != nil {
+		out = cmd.OutOrStdout()
+	}
+	return json.NewEncoder(out).Encode(receipt)
+}
+
+func runDataRequestsReconcile(cmd *cobra.Command, args []string) error {
+	id, err := strconv.ParseInt(strings.TrimSpace(args[0]), 10, 64)
+	if err != nil || id <= 0 {
+		return usageErrorf("invalid request id %q (expected a positive integer)", args[0])
+	}
+
+	ctx := cmd.Context()
+
+	// Reconciliation settles the request, so this opens the database for
+	// writing; the readonly `weft data requests` listing stays readonly.
+	database, err := db.Open()
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer database.Close()
+
+	result, err := dataloc.ReconcileDataRequest(ctx, database, id)
+	if err != nil {
+		return err
+	}
+
+	if dataJSON {
+		return emitDataRequestsReconcileReceipt(cmd, reconcileReceiptFrom(result))
+	}
+
+	out := io.Writer(os.Stdout)
+	if cmd != nil {
+		out = cmd.OutOrStdout()
+	}
+	fmt.Fprintf(out, "Request %d reconcile: %s (status %s)\n", result.RequestID, result.Outcome, result.Status)
+	if result.Run != nil {
+		fmt.Fprintf(out, "Run: %s on %s\n", result.Run.RunID, result.Run.Host)
+	}
+	if result.HasExitCode {
+		fmt.Fprintf(out, "Exit: %d\n", result.ExitCode)
+	}
+	fmt.Fprintf(out, "%s\n", result.Detail)
+	return nil
 }
 
 func runDataAdd(_ *cobra.Command, args []string) error {
@@ -413,7 +634,7 @@ func deriveCheckpointName(path string) string {
 func parseDataAssetArg(arg string) (dataloc.DataAsset, error) {
 	asset, ok := dataloc.ParseAssetRef(arg)
 	if !ok {
-		return dataloc.DataAsset{}, usageErrorf("invalid asset ref %q (expected hf:<repo>, hf-dataset:<repo>, checkpoint:<name>, or job-output:<name>)", arg)
+		return dataloc.DataAsset{}, usageErrorf("invalid asset ref %q (expected hf:<repo>, hf-dataset:<repo>, hf-file:ORG/REPO@<40-hex-commit>/path, checkpoint:<name>, or job-output:<name>)", arg)
 	}
 	return asset, nil
 }
@@ -588,6 +809,13 @@ func runDataEvict(_ *cobra.Command, _ []string) error {
 	var evicted, failed int
 	var freedBytes int64
 	for _, e := range toEvict {
+		if e.Asset.Kind == dataloc.AssetHFFile {
+			// A pinned file lives inside a shared repo cache (blobs may serve
+			// other revisions); weft never deletes individual files from it.
+			fmt.Fprintf(os.Stderr, "warning: %s on %s is an exact-file HF cache entry; weft does not delete individual pinned files from a shared repository cache — evict the repository's cache entry instead\n", e.Asset, e.Host)
+			failed++
+			continue
+		}
 		if e.Path == "" {
 			fmt.Fprintf(os.Stderr, "warning: no path for %s on %s; skipping remote deletion\n", e.Asset, e.Host)
 		} else if err := dataloc.EvictAsset(e.Host, e.Path); err != nil {
@@ -661,6 +889,43 @@ func formatBytes(size int64) string {
 	return formatted + unit
 }
 
+// dataPublishReceiptAPIVersion versions the machine-readable publication
+// receipt emitted by `weft data publish --json`.
+const dataPublishReceiptAPIVersion = "weft.data.publish.v1"
+
+// dataPublishReceipt is the machine-readable receipt for a successful
+// `weft data publish`. It reports the stable asset identity the caller asked
+// for (name and its asset:<name> consumer ref), the content the name now
+// resolves to (content-addressed sha256, measured byte size, detected type),
+// where consumers will find the bytes (R2 object key and the workspace-
+// relative target path staged at consumer launch), and whether this
+// invocation uploaded the bytes or reused an object that was already
+// content-addressed in R2.
+type dataPublishReceipt struct {
+	APIVersion  string `json:"api_version"`
+	Name        string `json:"name"`
+	AssetRef    string `json:"asset_ref"`
+	R2Key       string `json:"r2_key"`
+	ContentHash string `json:"sha256"`
+	SizeBytes   int64  `json:"size_bytes"`
+	ContentType string `json:"content_type"`
+	TargetPath  string `json:"target_path"`
+	Uploaded    bool   `json:"uploaded"`
+}
+
+// emitDataPublishReceipt writes the publication receipt as a single JSON
+// object to the command's stdout (or the process stdout when cmd is nil).
+// Encoder failures are propagated so a caller never mistakes a truncated
+// receipt for a successful publication.
+func emitDataPublishReceipt(cmd *cobra.Command, receipt dataPublishReceipt) error {
+	receipt.APIVersion = dataPublishReceiptAPIVersion
+	out := io.Writer(os.Stdout)
+	if cmd != nil {
+		out = cmd.OutOrStdout()
+	}
+	return json.NewEncoder(out).Encode(receipt)
+}
+
 func runDataPublish(cmd *cobra.Command, args []string) error {
 	ctx := context.Background()
 	if cmd != nil && cmd.Context() != nil {
@@ -732,11 +997,15 @@ func runDataPublish(cmd *cobra.Command, args []string) error {
 	if !exists {
 		switch {
 		case source.RemoteHost != "":
+			r2Cfg, err := cfg.R2Settings().ToCloudR2Config()
+			if err != nil {
+				return fmt.Errorf("resolve R2 credentials: %w", err)
+			}
 			if err := dataPublishPutFromHost(ctx, source.RemoteHost, dataloc.R2PutFromHostRequest{
 				Path:        source.RemotePath,
 				Key:         key,
 				ContentType: content.ContentType,
-				R2:          cfg.Vastai.R2.ToCloudR2Config(),
+				R2:          r2Cfg,
 			}); err != nil {
 				return fmt.Errorf("upload %s:%s to R2: %w", source.RemoteHost, source.RemotePath, err)
 			}
@@ -749,17 +1018,19 @@ func runDataPublish(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	database, err := db.Open()
+	database, err := dataPublishOpenDB()
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer database.Close()
-	if err := db.UpsertNamedAsset(database, db.NamedAsset{
-		Name:        name,
-		ContentHash: content.Hash,
-		SizeBytes:   content.SizeBytes,
-		ContentType: string(content.ContentType),
-		TargetPath:  targetPath,
+	if err := db.RetryOnDatabaseLocked(ctx, "register named asset", func() error {
+		return db.UpsertNamedAsset(database, db.NamedAsset{
+			Name:        name,
+			ContentHash: content.Hash,
+			SizeBytes:   content.SizeBytes,
+			ContentType: string(content.ContentType),
+			TargetPath:  targetPath,
+		})
 	}); err != nil {
 		return err
 	}
@@ -767,6 +1038,18 @@ func runDataPublish(cmd *cobra.Command, args []string) error {
 	action := "uploaded"
 	if exists {
 		action = "registered (bytes already in R2)"
+	}
+	if dataJSON {
+		return emitDataPublishReceipt(cmd, dataPublishReceipt{
+			Name:        name,
+			AssetRef:    dataloc.DataAsset{Kind: dataloc.AssetNamed, ID: name}.Ref(),
+			R2Key:       key,
+			ContentHash: content.Hash,
+			SizeBytes:   content.SizeBytes,
+			ContentType: string(content.ContentType),
+			TargetPath:  targetPath,
+			Uploaded:    !exists,
+		})
 	}
 	out := io.Writer(os.Stdout)
 	if cmd != nil {
@@ -814,7 +1097,7 @@ func resolveCheckpointPublishSource(asset dataloc.DataAsset) (publishSource, err
 		return publishSource{}, fmt.Errorf("open database: %w", err)
 	}
 	defer database.Close()
-	entries, err := dataloc.FindAssetHosts(database, asset)
+	entries, err := dataloc.FindAssetHosts(context.Background(), database, asset)
 	if err != nil {
 		return publishSource{}, fmt.Errorf("find checkpoint hosts: %w", err)
 	}

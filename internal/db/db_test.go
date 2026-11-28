@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -14,7 +15,7 @@ import (
 func setupRawInitSchemaDB(t *testing.T) *sql.DB {
 	t.Helper()
 
-	tmpFile, err := os.CreateTemp("", "weft-db-init-*.db")
+	tmpFile, err := os.CreateTemp(t.TempDir(), "weft-db-init-*.db")
 	if err != nil {
 		t.Fatalf("create temp file: %v", err)
 	}
@@ -370,6 +371,31 @@ func TestGetGPU(t *testing.T) {
 			command: "env CUDA_VISIBLE_DEVICES=0,1,2 python train.py",
 			want:    "0,1,2",
 		},
+		{
+			name:    "quoted empty inline is no device",
+			command: `CUDA_VISIBLE_DEVICES="" python train.py`,
+			want:    "",
+		},
+		{
+			name:    "quoted empty export is no device",
+			command: `export CUDA_VISIBLE_DEVICES="" && python train.py`,
+			want:    "",
+		},
+		{
+			name:    "cd then export quoted empty is no device",
+			command: `cd /foo && export CUDA_VISIBLE_DEVICES='' && python train.py`,
+			want:    "",
+		},
+		{
+			name:    "cd then env quoted device",
+			command: `cd /foo && env CUDA_VISIBLE_DEVICES="7" python train.py`,
+			want:    "7",
+		},
+		{
+			name:    "export quoted device",
+			command: `export CUDA_VISIBLE_DEVICES="2" && python train.py`,
+			want:    "2",
+		},
 	}
 
 	for _, tt := range tests {
@@ -394,6 +420,19 @@ func TestParseGPUFromCommandString(t *testing.T) {
 		{"inline assignment", "CUDA_VISIBLE_DEVICES=4 python train.py", "4"},
 		{"multiple GPUs", "env CUDA_VISIBLE_DEVICES=0,1,2 python train.py", "0,1,2"},
 		{"other env vars only", "env FOO=bar python train.py", ""},
+		{"quoted empty double", `CUDA_VISIBLE_DEVICES="" python train.py`, ""},
+		{"quoted empty single", `CUDA_VISIBLE_DEVICES='' python train.py`, ""},
+		{"quoted device double", `CUDA_VISIBLE_DEVICES="0" python train.py`, "0"},
+		{"quoted device list single", `CUDA_VISIBLE_DEVICES='0,1' python train.py`, "0,1"},
+		{"env prefix quoted empty", `env CUDA_VISIBLE_DEVICES="" python train.py`, ""},
+		{"env prefix quoted uuid", `env CUDA_VISIBLE_DEVICES="GPU-abcdef12-3456" python train.py`, "GPU-abcdef12-3456"},
+		{"dynamic value stays raw", `CUDA_VISIBLE_DEVICES="$CV_LIST" python train.py`, `"$CV_LIST"`},
+		{"escaped value stays raw", `CUDA_VISIBLE_DEVICES="0\1" python train.py`, `"0\1"`},
+		{"unbalanced trailing quote stays raw", `CUDA_VISIBLE_DEVICES="0 python train.py`, `"0`},
+		{"embedded double quote stays raw", `CUDA_VISIBLE_DEVICES="0"1" python train.py`, `"0"1"`},
+		{"embedded single quote stays raw", `CUDA_VISIBLE_DEVICES='0'1' python train.py`, `'0'1'`},
+		{"python string literal not inferred", `python -c 'print("CUDA_VISIBLE_DEVICES=0")'`, ""},
+		{"leading comment not inferred", "# CUDA_VISIBLE_DEVICES=7 tune hyperparams\npython train.py", ""},
 	}
 
 	for _, tt := range tests {
@@ -440,6 +479,217 @@ func TestRecordDraftAutoPopulatesGPU(t *testing.T) {
 
 	if job.GPU != "1,2" {
 		t.Errorf("GPU = %q, want %q", job.GPU, "1,2")
+	}
+}
+
+// An explicitly empty shell assignment is a CPU job, not a physical GPU ID.
+func TestRecordQueuedQuotedEmptyCUDAVisibleDevicesStoresNoDevice(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		command string
+	}{
+		{"double quoted empty", `CUDA_VISIBLE_DEVICES="" python train.py`},
+		{"single quoted empty", `CUDA_VISIBLE_DEVICES='' python train.py`},
+		{"env prefix quoted empty", `env CUDA_VISIBLE_DEVICES="" python train.py`},
+		{"export prefix quoted empty", `export CUDA_VISIBLE_DEVICES="" && python train.py`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			database := SetupTestDB(t)
+
+			jobID, err := RecordQueuedWithGPU(database, "hostA", t.TempDir(), tt.command, "quoted-empty regression", "")
+			if err != nil {
+				t.Fatalf("record queued: %v", err)
+			}
+
+			job, err := GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatalf("get job: %v", err)
+			}
+
+			if job.GPU != "" {
+				t.Errorf("jobs.gpu = %q, want empty (quoted-empty shell value is not a device)", job.GPU)
+			}
+			if got := job.GetGPU(); got != "" {
+				t.Errorf("GetGPU() = %q, want empty", got)
+			}
+			if job.UsesGPU() {
+				t.Error("UsesGPU() = true, want false: an explicitly empty CUDA_VISIBLE_DEVICES is a CPU job")
+			}
+		})
+	}
+}
+
+// Same quoted-empty regression through the draft insertion path.
+func TestRecordDraftQuotedEmptyCUDAVisibleDevicesStoresNoDevice(t *testing.T) {
+	command := `env CUDA_VISIBLE_DEVICES="" python train.py`
+	database := SetupTestDB(t)
+
+	jobID, err := RecordDraftJob(database, "hostA", t.TempDir(), command, "quoted-empty draft regression", "", "")
+	if err != nil {
+		t.Fatalf("record draft: %v", err)
+	}
+
+	job, err := GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+
+	if job.GPU != "" {
+		t.Errorf("jobs.gpu = %q, want empty (quoted-empty shell value is not a device)", job.GPU)
+	}
+	if got := job.GetGPU(); got != "" {
+		t.Errorf("GetGPU() = %q, want empty", got)
+	}
+	if job.UsesGPU() {
+		t.Error("UsesGPU() = true, want false: an explicitly empty CUDA_VISIBLE_DEVICES is a CPU job")
+	}
+}
+
+// Nonempty shell literals retain the selected device, list, or UUID.
+func TestRecordQueuedQuotedCUDAVisibleDevicesRetainValue(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		command       string
+		wantStored    string
+		wantEffective string
+		wantUsesGPU   bool
+	}{
+		{"double quoted device", `CUDA_VISIBLE_DEVICES="0" python train.py`, "0", "0", true},
+		{"single quoted device list", `CUDA_VISIBLE_DEVICES='0,1' python train.py`, "0,1", "0,1", true},
+		{"env prefix quoted uuid", `env CUDA_VISIBLE_DEVICES="GPU-abcdef12-3456" python train.py`, "GPU-abcdef12-3456", "GPU-abcdef12-3456", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			database := SetupTestDB(t)
+
+			jobID, err := RecordQueuedWithGPU(database, "hostA", t.TempDir(), tt.command, "quoted-device regression", "")
+			if err != nil {
+				t.Fatalf("record queued: %v", err)
+			}
+
+			job, err := GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatalf("get job: %v", err)
+			}
+
+			if job.GPU != tt.wantStored {
+				t.Errorf("jobs.gpu = %q, want %q", job.GPU, tt.wantStored)
+			}
+			if got := job.GetGPU(); got != tt.wantEffective {
+				t.Errorf("GetGPU() = %q, want %q", got, tt.wantEffective)
+			}
+			if job.UsesGPU() != tt.wantUsesGPU {
+				t.Errorf("UsesGPU() = %v, want %v", job.UsesGPU(), tt.wantUsesGPU)
+			}
+		})
+	}
+}
+
+// Dynamic values must not be silently turned into a confirmed-empty CPU
+// requirement, and nothing is evaluated: the raw text is preserved verbatim,
+// so the job still counts as GPU-associated.
+func TestRecordQueuedDynamicCUDAVisibleDevicesStaysRaw(t *testing.T) {
+	command := `CUDA_VISIBLE_DEVICES="$CV_LIST" python train.py`
+	database := SetupTestDB(t)
+
+	jobID, err := RecordQueuedWithGPU(database, "hostA", t.TempDir(), command, "dynamic regression", "")
+	if err != nil {
+		t.Fatalf("record queued: %v", err)
+	}
+
+	job, err := GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+
+	if job.GPU != `"$CV_LIST"` {
+		t.Errorf("jobs.gpu = %q, want raw %q (dynamic value is preserved, not evaluated or dropped)", job.GPU, `"$CV_LIST"`)
+	}
+	if got := job.GetGPU(); got != `"$CV_LIST"` {
+		t.Errorf("GetGPU() = %q, want raw %q", got, `"$CV_LIST"`)
+	}
+	if !job.UsesGPU() {
+		t.Error("UsesGPU() = false, want true: an undecodable dynamic value must not silently become a confirmed-empty CPU requirement")
+	}
+}
+
+// CUDA_VISIBLE_DEVICES text that is shell data rather than an assignment —
+// inside a quoted Python program or a leading comment — must not be inferred
+// as a GPU request.
+func TestRecordQueuedNoGPUInferredFromNonAssignmentText(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		command string
+	}{
+		{"python string literal", `python -c 'print("CUDA_VISIBLE_DEVICES=0")'`},
+		{"leading comment", "# CUDA_VISIBLE_DEVICES=7 tune hyperparams\npython train.py"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			database := SetupTestDB(t)
+
+			jobID, err := RecordQueuedWithGPU(database, "hostA", t.TempDir(), tt.command, "negative control", "")
+			if err != nil {
+				t.Fatalf("record queued: %v", err)
+			}
+
+			job, err := GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatalf("get job: %v", err)
+			}
+
+			if job.GPU != "" {
+				t.Errorf("jobs.gpu = %q, want empty: %s must not imply a GPU device", job.GPU, tt.name)
+			}
+			if got := job.GetGPU(); got != "" {
+				t.Errorf("GetGPU() = %q, want empty", got)
+			}
+			if job.UsesGPU() {
+				t.Errorf("UsesGPU() = true, want false: %s must not imply a GPU request", tt.name)
+			}
+		})
+	}
+}
+
+// --env values arrive as shell argv: the shell already removed one layer of
+// quoting, so an argv value containing quote characters is an intentional
+// literal value and must not be decoded a second time.
+func TestGetGPUEnvVarValuesAreNotDoubleDecoded(t *testing.T) {
+	job := &Job{EnvVars: []string{`CUDA_VISIBLE_DEVICES="0"`}}
+	if got := job.GetGPU(); got != `"0"` {
+		t.Errorf("GetGPU() = %q, want the literal argv value %q", got, `"0"`)
+	}
+
+	job = &Job{EnvVars: []string{"CUDA_VISIBLE_DEVICES="}}
+	if got := job.GetGPU(); got != "" {
+		t.Errorf("GetGPU() = %q, want empty for a real empty argv value", got)
+	}
+}
+
+func TestRecordDraftPreservesIntentUntilActivation(t *testing.T) {
+	for _, host := range []string{"", "host-alpha"} {
+		t.Run("host="+host, func(t *testing.T) {
+			database := SetupTestDB(t)
+			jobID, err := RecordDraftJob(database, host, t.TempDir(), "true", "draft", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err := GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := job.EffectiveStatus(); got != StatusDraft {
+				t.Fatalf("new draft status = %q, want %q", got, StatusDraft)
+			}
+			if err := RequeueByID(database, jobID); err != nil {
+				t.Fatal(err)
+			}
+			job, err = GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := job.EffectiveStatus(); got != StatusQueued {
+				t.Fatalf("activated draft status = %q, want %q", got, StatusQueued)
+			}
+		})
 	}
 }
 
@@ -636,7 +886,7 @@ func TestListUnplacedJobs(t *testing.T) {
 		t.Fatalf("record placed: %v", err)
 	}
 
-	jobs, err := ListUnplacedJobs(database)
+	jobs, err := ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("list unplaced: %v", err)
 	}
@@ -672,7 +922,7 @@ func TestListUnplacedJobsIncludesPendingPlacement(t *testing.T) {
 		t.Fatalf("mark pending_placement: %v", err)
 	}
 
-	jobs, err := ListUnplacedJobs(database)
+	jobs, err := ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("list unplaced: %v", err)
 	}
@@ -708,7 +958,7 @@ func TestListUnplacedJobsExcludesAssignedCloudJobs(t *testing.T) {
 		t.Fatalf("SetJobLaunchID: %v", err)
 	}
 
-	jobs, err := ListUnplacedJobs(database)
+	jobs, err := ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
@@ -737,7 +987,7 @@ func TestListUnplacedJobsExcludesOpenAttemptsOnRunningInstances(t *testing.T) {
 		t.Fatalf("SetJobLaunchID: %v", err)
 	}
 
-	jobs, err := ListUnplacedJobs(database)
+	jobs, err := ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
@@ -769,7 +1019,7 @@ func TestListUnplacedJobsIncludesJobsResetFromTerminalInstances(t *testing.T) {
 		t.Fatalf("NormalizeTerminalLaunchJobs: %v", err)
 	}
 
-	jobs, err := ListUnplacedJobs(database)
+	jobs, err := ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
@@ -825,7 +1075,7 @@ func TestListUnplacedJobsIncludesLatestOrphanedRentalAttempt(t *testing.T) {
 		t.Fatalf("target kind = %q, want %q", got, JobTargetUnplaced)
 	}
 
-	jobs, err := ListUnplacedJobs(database)
+	jobs, err := ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
@@ -907,7 +1157,7 @@ func TestJobStatusViewTargetKind_PlannedLaunchIsUnplaced(t *testing.T) {
 	}
 
 	// The job should appear in ListUnplacedJobs.
-	jobs, err := ListUnplacedJobs(database)
+	jobs, err := ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
@@ -1092,7 +1342,7 @@ func TestListUnplacedJobsIncludesHostlessQueued(t *testing.T) {
 		t.Fatalf("record job: %v", err)
 	}
 
-	jobs, err := ListUnplacedJobs(database)
+	jobs, err := ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("list unplaced: %v", err)
 	}
@@ -1120,7 +1370,7 @@ func TestSetJobPlacementReasonsRoundTrip(t *testing.T) {
 		t.Fatalf("SetJobPlacementReasons: %v", err)
 	}
 
-	jobs, err := ListUnplacedJobs(database)
+	jobs, err := ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
@@ -1954,6 +2204,147 @@ func TestListRecentTerminalJobsIncludesRequestedStatusesAndCutoff(t *testing.T) 
 	}
 }
 
+// TestListRecentTerminalJobsResolvesLatestAttemptForCandidates pins the
+// consumer-visible semantics of the candidate-driven recent-terminal lookup.
+// Candidacy is derived from any attempt's closed end_time (that is what the
+// idx_job_attempts_recent_end prefilter can see), but inclusion is decided
+// only by the authoritative job_status projection of the latest attempt, so
+// every fixture here is judged exactly as a subscriber's activity tick would
+// judge it.
+func TestListRecentTerminalJobsResolvesLatestAttemptForCandidates(t *testing.T) {
+	database := SetupTestDB(t)
+	now := time.Now().Unix()
+	since := now - 60
+
+	// Latest attempt terminal inside the window: included.
+	recentID, err := RecordJobStarting(database, "host-alpha", "/tmp/project-recent", "python recent.py", "recent")
+	if err != nil {
+		t.Fatalf("record recent: %v", err)
+	}
+	if err := RecordCompletionByID(database, recentID, 0, since+10); err != nil {
+		t.Fatalf("complete recent: %v", err)
+	}
+
+	// Same end_time as recentID but a higher job ID: pins the id DESC
+	// tiebreak in the public ordering.
+	tieID, err := RecordJobStarting(database, "host-alpha", "/tmp/project-tie", "python tie.py", "tie")
+	if err != nil {
+		t.Fatalf("record tie: %v", err)
+	}
+	if err := RecordCompletionByID(database, tieID, 0, since+10); err != nil {
+		t.Fatalf("complete tie: %v", err)
+	}
+
+	// An older ended attempt followed by a current running attempt: the
+	// ended attempt sits inside the window, so the job is a candidate — but
+	// the authoritative latest attempt is still open, so the job must be
+	// excluded.
+	requeuedID, err := RecordJobStarting(database, "host-alpha", "/tmp/project-requeued", "python requeued.py", "requeued")
+	if err != nil {
+		t.Fatalf("record requeued: %v", err)
+	}
+	if err := RecordCompletionByID(database, requeuedID, 0, since+30); err != nil {
+		t.Fatalf("complete requeued attempt 1: %v", err)
+	}
+	if _, err := CreateAttempt(database, requeuedID, "host-alpha", nil, StatusRunning); err != nil {
+		t.Fatalf("open requeued attempt 2: %v", err)
+	}
+
+	// Recent terminal attempt on a tombstoned job: excluded.
+	tombstonedID, err := RecordJobStarting(database, "host-alpha", "/tmp/project-tombstoned", "python tombstoned.py", "tombstoned")
+	if err != nil {
+		t.Fatalf("record tombstoned: %v", err)
+	}
+	if err := RecordCompletionByID(database, tombstonedID, 0, since+20); err != nil {
+		t.Fatalf("complete tombstoned: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET tombstoned = 1 WHERE id = ?`, tombstonedID); err != nil {
+		t.Fatalf("mark tombstoned: %v", err)
+	}
+
+	// Legacy attemptless job: the view derives a terminal status from
+	// requested_status, but its end_time stays NULL — it must remain
+	// excluded rather than being invented from requested_status.
+	if _, err := database.Exec(
+		`INSERT INTO jobs (working_dir, command, requested_status, created_at) VALUES (?, ?, ?, ?)`,
+		"/tmp/project-legacy", "python legacy.py", StatusCompleted, now,
+	); err != nil {
+		t.Fatalf("record attemptless: %v", err)
+	}
+
+	// Exact boundary: end_time == since is "at or after" and included.
+	boundaryID, err := RecordJobStarting(database, "host-alpha", "/tmp/project-boundary", "python boundary.py", "boundary")
+	if err != nil {
+		t.Fatalf("record boundary: %v", err)
+	}
+	if err := RecordCompletionByID(database, boundaryID, 0, since); err != nil {
+		t.Fatalf("complete boundary: %v", err)
+	}
+
+	// One second older than the boundary: excluded.
+	oldID, err := RecordJobStarting(database, "host-alpha", "/tmp/project-old", "python old.py", "old")
+	if err != nil {
+		t.Fatalf("record old: %v", err)
+	}
+	if err := RecordCompletionByID(database, oldID, 0, since-1); err != nil {
+		t.Fatalf("complete old: %v", err)
+	}
+
+	jobs, err := ListRecentTerminalJobs(database, since)
+	if err != nil {
+		t.Fatalf("ListRecentTerminalJobs: %v", err)
+	}
+
+	// Public result shape: end_time DESC with id DESC as the tiebreak.
+	wantIDs := []int64{tieID, recentID, boundaryID}
+	gotIDs := make([]int64, 0, len(jobs))
+	for _, job := range jobs {
+		gotIDs = append(gotIDs, job.ID)
+	}
+	if len(gotIDs) != len(wantIDs) {
+		t.Fatalf("recent terminal ids = %v, want %v", gotIDs, wantIDs)
+	}
+	for i, wantID := range wantIDs {
+		if gotIDs[i] != wantID {
+			t.Fatalf("recent terminal ids = %v, want %v (position %d)", gotIDs, wantIDs, i)
+		}
+	}
+
+	byID := make(map[int64]*Job, len(jobs))
+	for _, job := range jobs {
+		byID[job.ID] = job
+	}
+	for _, id := range []int64{tieID, recentID} {
+		job := byID[id]
+		if job.Status != StatusCompleted {
+			t.Fatalf("job %d status = %q, want %q", id, job.Status, StatusCompleted)
+		}
+		if job.EndTime == nil || *job.EndTime != since+10 {
+			t.Fatalf("job %d end_time = %v, want %d", id, job.EndTime, since+10)
+		}
+		if job.LatestRunID == nil {
+			t.Fatalf("job %d has no latest_run_id", id)
+		}
+		if job.Tombstoned {
+			t.Fatalf("job %d reported tombstoned", id)
+		}
+	}
+	if boundary := byID[boundaryID]; boundary.EndTime == nil || *boundary.EndTime != since {
+		t.Fatalf("boundary job end_time = %v, want exactly %d", boundary.EndTime, since)
+	}
+}
+
+// TestListRecentTerminalJobsPropagatesQueryErrors pins the existing error
+// surface: the lookup reports query failures through its (jobs, error)
+// signature rather than swallowing them.
+func TestListRecentTerminalJobsPropagatesQueryErrors(t *testing.T) {
+	database := SetupTestDB(t)
+	database.Close()
+	if _, err := ListRecentTerminalJobs(database, time.Now().Unix()); err == nil {
+		t.Fatal("ListRecentTerminalJobs on a closed database: want error, got nil")
+	}
+}
+
 func TestFilterByFreshStatusPassesNonInventoryJobs(t *testing.T) {
 	cloudInstanceID := int64(17)
 	jobs := []*Job{
@@ -2130,7 +2521,7 @@ func TestListUniqueActiveHostsIncludesDeferredOpHosts(t *testing.T) {
 		t.Fatalf("add deferred op: %v", err)
 	}
 
-	hosts, err := ListUniqueActiveHosts(database)
+	hosts, err := ListUniqueActiveHosts(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUniqueActiveHosts: %v", err)
 	}
@@ -3430,7 +3821,7 @@ func TestListJobsPendingReconciliation(t *testing.T) {
 	SetPendingStatus(db, job3ID, StatusCanceled)
 
 	// List pending jobs for host1
-	jobs, err := ListJobsPendingReconciliation(db, "host1")
+	jobs, err := ListJobsPendingReconciliation(context.Background(), db, "host1")
 	if err != nil {
 		t.Fatalf("ListJobsPendingReconciliation failed: %v", err)
 	}
@@ -3444,7 +3835,7 @@ func TestListJobsPendingReconciliation(t *testing.T) {
 	}
 
 	// List pending jobs for host2
-	jobs, err = ListJobsPendingReconciliation(db, "host2")
+	jobs, err = ListJobsPendingReconciliation(context.Background(), db, "host2")
 	if err != nil {
 		t.Fatalf("ListJobsPendingReconciliation failed: %v", err)
 	}
@@ -4072,5 +4463,40 @@ func TestRewriteQueryForMissingCLIOverrides(t *testing.T) {
 	}
 	if !strings.Contains(rewritten, "NULL AS cli_overrides") {
 		t.Fatalf("rewrite missing NULL alias: %q", rewritten)
+	}
+}
+
+// A sell-out before create or a price-authorization hold ends the attempt
+// canceled with no start time. Neither is the job's failure: five of them must
+// not exhaust the per-job cloud attempt budget.
+func TestCountLaunchAttempts_ExcludesCanceledBeforeStart(t *testing.T) {
+	database := SetupTestDB(t)
+	jobID, err := RecordQueuedWithGPU(database, "", "/tmp/project", "python train.py", "test job", "")
+	if err != nil {
+		t.Fatalf("record job: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		if i > 0 {
+			if _, err := CreateAttempt(database, jobID, "", nil, StatusQueued); err != nil {
+				t.Fatalf("create attempt %d: %v", i, err)
+			}
+		}
+		launchID, err := CreateLaunch(database, &Launch{Status: LaunchStatusFailed, Provider: "runpod", GPUSpec: "A100-PCIE"})
+		if err != nil {
+			t.Fatalf("create launch %d: %v", i, err)
+		}
+		if err := SetJobLaunchID(database, jobID, launchID); err != nil {
+			t.Fatalf("set launch %d: %v", i, err)
+		}
+		if err := CloseLaunchAttempt(database, jobID, AttemptOutcomeCancelled); err != nil {
+			t.Fatalf("close attempt %d: %v", i, err)
+		}
+	}
+	count, err := CountLaunchAttempts(database, jobID)
+	if err != nil {
+		t.Fatalf("CountLaunchAttempts: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("CountLaunchAttempts = %d after five canceled-before-start attempts, want 0", count)
 	}
 }

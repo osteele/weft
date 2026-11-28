@@ -1,6 +1,7 @@
 package remediation
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
@@ -107,7 +108,7 @@ func remediateData(ctx RemediationContext, diagnosis *ErrorDiagnosis, diagJSON s
 
 	case "missing_file":
 		if ctx.Job.WorkingDir != "" && !remotesync.IsLocalHost(host) {
-			if err := remotesync.SyncSources(host, ctx.Job.WorkingDir, ctx.Job.WorkingDir); err != nil {
+			if err := remotesync.SyncSources(context.Background(), ctx.DB, host, ctx.Job.WorkingDir, ctx.Job.WorkingDir, ctx.Job.ID); err != nil {
 				ctx.Logger.Warn("failed to re-sync sources", "job_id", ctx.Job.ID, "error", err)
 			}
 		}
@@ -140,7 +141,7 @@ func remediateCode(ctx RemediationContext, diagnosis *ErrorDiagnosis, diagJSON s
 		if agentResult.Success && agentResult.Patch != "" {
 			host := ctx.Job.Host
 			if ctx.Job.WorkingDir != "" && !remotesync.IsLocalHost(host) {
-				if err := remotesync.SyncSources(host, ctx.Job.WorkingDir, ctx.Job.WorkingDir); err != nil {
+				if err := remotesync.SyncSources(context.Background(), ctx.DB, host, ctx.Job.WorkingDir, ctx.Job.WorkingDir, ctx.Job.ID); err != nil {
 					ctx.Logger.Warn("failed to re-sync after agent", "job_id", ctx.Job.ID, "error", err)
 				}
 			}

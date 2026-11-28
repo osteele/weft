@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -40,7 +41,7 @@ func TestExecuteActionPersistsDestroyFailureOnIntent(t *testing.T) {
 		AttemptOutcome:    db.AttemptOutcomeFailed,
 	}
 
-	reconciled, terminated := ExecuteAction(database, client, ci, action)
+	reconciled, terminated := ExecuteAction(context.Background(), database, client, ci, action)
 	if reconciled || terminated {
 		t.Fatalf("ExecuteAction = (%v, %v), want deferred", reconciled, terminated)
 	}
@@ -62,7 +63,7 @@ func TestExecuteActionPersistsDestroyFailureOnIntent(t *testing.T) {
 		t.Fatalf("destroy attempts = %d, want 1", after.TerminationIntent.DestroyAttempts)
 	}
 
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
+	events, err := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{
 		LaunchID: launchID,
 		Kind:     db.EventReconcileDestroyFailed,
 	})

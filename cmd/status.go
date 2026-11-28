@@ -20,7 +20,8 @@ import (
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/explain"
 	"github.com/osteele/weft/internal/ids"
-	"github.com/osteele/weft/internal/logcache"
+	"github.com/osteele/weft/internal/issuer"
+	logutil "github.com/osteele/weft/internal/logging"
 	"github.com/osteele/weft/internal/ops"
 	"github.com/osteele/weft/internal/queueblock"
 	"github.com/osteele/weft/internal/r2"
@@ -82,6 +83,11 @@ Exit codes:
   3: Requested single job was not found
 
 Without --wait, inspect --json output to determine the job state.
+
+With --wait --json, exactly one final machine-readable document is emitted
+when the wait resolves (or times out); wait progress stays on stderr.
+Explicit --no-sync stays authoritative with --wait: the wait observes local
+state without remote syncs or runner startup.
 
 Examples:
   weft status              # Show all active jobs
@@ -162,6 +168,8 @@ func isTopLevelStatusCommand(cmd *cobra.Command) bool {
 }
 
 func runJobStatus(cmd *cobra.Command, args []string) error {
+	db.MarkCLITiming("status_query", "not_reached")
+	db.MarkCLITiming("status_render", "not_reached")
 	database, err := db.OpenForReading()
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
@@ -181,16 +189,26 @@ func runJobStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	// Parse job IDs (supports ranges, ellipsis, and comma-separated lists).
-	jobIDs, err := ParseJobIDs(args)
+	jobIDs, err := parseJobIDsInOrder(args)
 	if err != nil {
 		return err
 	}
 
+	// Wait progress is diagnostic output: under --json it must not
+	// contaminate the machine-readable stdout stream (wb339).
+	progress := cmd.OutOrStdout()
+	if statusJSON {
+		progress = cmd.ErrOrStderr()
+	}
 	var tracker *hostConnectionTracker
 	if statusWait {
-		statusSync = true
-		statusNoSync = false
-		tracker = newHostConnectionTracker()
+		// An explicit --no-sync stays authoritative with --wait (wb350): the
+		// wait then observes local state without remote syncs or runner
+		// startup. The default wait keeps its active-refresh semantics.
+		if !statusNoSync {
+			statusSync = true
+		}
+		tracker = newHostConnectionTrackerTo(progress)
 	}
 
 	// Raise SSH connect timeout for slow connections
@@ -199,6 +217,7 @@ func runJobStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	// Collect requested jobs so the cached-first sync policy can decide once.
+	prefetchDone := db.BeginCLITiming("status_query", false)
 	var jobsForSync []*db.Job
 	for _, jobID := range jobIDs {
 		job, err := db.GetJobByID(database, jobID)
@@ -208,11 +227,13 @@ func runJobStatus(cmd *cobra.Command, args []string) error {
 		jobsForSync = append(jobsForSync, job)
 	}
 	needsSync := liveSyncNeededForJobs(database, jobsForSync, statusSync || statusWait, statusNoSync)
+	prefetchDone()
 
 	// Queue-runner startup is only needed when actively progressing work
 	// (e.g. --wait); plain read-only status checks should not pay the
-	// ssh/rclone-deploy cost.
-	startRunners := statusWait
+	// ssh/rclone-deploy cost. An explicit --no-sync wait observes local
+	// state only and must not start runners either.
+	startRunners := statusWait && !statusNoSync
 
 	// Sync logic: default bounded quick sync, --fast/--sync/--ssh-timeout tune the bound.
 	if needsSync {
@@ -223,8 +244,12 @@ func runJobStatus(cmd *cobra.Command, args []string) error {
 		if statusWait {
 			hostsToSync := make(map[string]struct{})
 			needsRentalSync := false
+			var finishedInventoryJobs []*db.Job
 			for _, job := range jobsForSync {
 				if status.IsTerminal(job.Status) {
+					if job.HasInventoryHost() && ops.HostUsesR2Queue(job.Host) {
+						finishedInventoryJobs = append(finishedInventoryJobs, job)
+					}
 					continue
 				}
 				if job.HasInventoryHost() {
@@ -243,8 +268,18 @@ func runJobStatus(cmd *cobra.Command, args []string) error {
 					}
 				}
 			}
+			if len(finishedInventoryJobs) > 0 {
+				outcome := targetedSyncJobs(database, finishedInventoryJobs, sshTimeout, hostTimeout, preDisplayCloudSyncTimeout(statusSync))
+				if !outcome.completed() {
+					if note := buildTargetedStaleDataNote(database, outcome); note != "" {
+						fmt.Fprintln(cmd.ErrOrStderr(), note)
+					}
+				}
+			}
 			if needsRentalSync {
-				syncRentalJobsStatusFunc(database, preDisplayCloudSyncTimeout(statusSync))
+				if _, err := syncRentalJobsStatusFunc(database, preDisplayCloudSyncTimeout(statusSync)); err != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: rental cloud status sync failed: %v\n", err)
+				}
 			}
 		} else {
 			outcome := targetedSyncJobs(database, jobsForSync, sshTimeout, hostTimeout, preDisplayCloudSyncTimeout(statusSync))
@@ -256,52 +291,41 @@ func runJobStatus(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	waitRequests := make([]jobStatusRequest, 0, len(jobIDs))
-	views := make([]jobPresentationView, 0, len(jobIDs))
-	waitInputInvalid := false
-	singleJob := len(jobIDs) == 1 && !statusWait
-	printed := 0
-	for _, jobID := range jobIDs {
-		job, err := db.GetJobByID(database, jobID)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Job %s: %v\n", ids.FormatJobID(jobID), err)
-			if singleJob {
-				os.Exit(ExitNotFound)
-			}
-			if statusWait {
-				waitInputInvalid = true
-			}
-			continue
-		}
-
-		if statusWait {
-			waitRequests = append(waitRequests, jobStatusRequest{ID: jobID, Job: job})
-			continue
-		}
-
-		view, err := buildJobStatusPresentation(database, jobID, singleJob)
-		if err != nil {
-			return err
-		}
-		views = append(views, view)
-		if statusJSON {
-			continue
-		}
-		if printed > 0 {
-			fmt.Fprintln(cmd.OutOrStdout(), "---")
-		}
-		printed++
-		if err := renderJobPresentation(cmd.OutOrStdout(), cmd.ErrOrStderr(), view); err != nil {
-			return err
-		}
-	}
-
 	if statusWait {
+		db.MarkCLITiming("status_render", "not_measured")
+		waitRequests := make([]jobStatusRequest, 0, len(jobIDs))
+		waitInputInvalid := false
+		for _, jobID := range jobIDs {
+			job, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Job %s: %v\n", ids.FormatJobID(jobID), err)
+				waitInputInvalid = true
+				continue
+			}
+			if job == nil {
+				fmt.Fprintf(os.Stderr, "Job %s not found\n", ids.FormatJobID(jobID))
+				waitInputInvalid = true
+				continue
+			}
+			waitRequests = append(waitRequests, jobStatusRequest{ID: jobID, Job: job})
+		}
 		if len(waitRequests) == 0 {
 			return fmt.Errorf("no valid job IDs to wait for")
 		}
-		results, err := waitForJobsCompletion(cmd.Context(), database, waitRequests, statusWaitTimeout, tracker)
+		results, err := waitForJobsCompletion(cmd.Context(), database, waitRequests, statusWaitTimeout, tracker, progress)
 		if err != nil {
+			if statusJSON {
+				// A timed-out or interrupted observation still owes the
+				// consumer one parseable document holding the last observed
+				// states; the nonzero outcome below stays truthful and never
+				// reports an unobserved job complete (wb339). The wait's
+				// deadline has passed, so the document is rendered from local
+				// state only: no remote blocked-reason query, and no
+				// dependence on the expired or cancelled wait context.
+				if jsonErr := writeWaitStatusJSON(context.WithoutCancel(cmd.Context()), database, cmd.OutOrStdout(), waitRequests, results, len(jobIDs) == 1, true); jsonErr != nil {
+					return errors.Join(err, jsonErr)
+				}
+			}
 			if errors.Is(err, errWaitTimeout) {
 				fmt.Fprintf(os.Stderr, "%v\n", err)
 			}
@@ -311,91 +335,90 @@ func runJobStatus(cmd *cobra.Command, args []string) error {
 		if waitInputInvalid {
 			allSucceeded = false
 		}
+		if statusJSON {
+			if jsonErr := writeWaitStatusJSON(cmd.Context(), database, cmd.OutOrStdout(), waitRequests, results, len(jobIDs) == 1, false); jsonErr != nil {
+				return jsonErr
+			}
+			if allSucceeded {
+				os.Exit(ExitSuccess)
+			}
+			os.Exit(ExitFailed)
+		}
 		writeSessionUnprocessedReminder(database, cmd.OutOrStdout())
 		if allSucceeded {
-			os.Exit(ExitSuccess)
+			exitCLI(ExitSuccess)
 		} else {
-			os.Exit(ExitFailed)
+			exitCLI(ExitFailed)
+		}
+	}
+
+	singleJob := len(jobIDs) == 1
+	jobs := make([]*db.Job, 0, len(jobIDs))
+	for _, jobID := range jobIDs {
+		queryDone := db.BeginCLITiming("status_query", false)
+		job, err := db.GetJobByID(database, jobID)
+		queryDone()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Job %s: %v\n", ids.FormatJobID(jobID), err)
+			if singleJob {
+				exitCLI(ExitNotFound)
+			}
+			continue
+		}
+		if job == nil {
+			return fmt.Errorf("job %s not found", ids.FormatJobID(jobID))
+		}
+		jobs = append(jobs, job)
+	}
+
+	hydrateDone := db.BeginCLITiming("status_query", false)
+	hydrateErr := hydrateJobsForStatusPresentation(cmd.Context(), database, jobs)
+	hydrateDone()
+	if hydrateErr != nil {
+		return hydrateErr
+	}
+
+	views := make([]jobPresentationView, 0, len(jobs))
+	printed := 0
+	var issuerScope *issuer.Envelope
+	if statusJSON {
+		issuerScope = observeLedgerIssuer(cmd.Context(), database, "", cmd.ErrOrStderr())
+	}
+	for _, job := range jobs {
+		queryDone := db.BeginCLITiming("status_query", false)
+		view, err := buildJobStatusPresentationFromHydratedJob(cmd.Context(), database, job, singleJob)
+		queryDone()
+		if err != nil {
+			return err
+		}
+		view.Issuer = issuerScope
+		views = append(views, view)
+		if statusJSON {
+			continue
+		}
+		if printed > 0 {
+			fmt.Fprintln(cmd.OutOrStdout(), "---")
+		}
+		printed++
+		renderDone := db.BeginCLITiming("status_render", false)
+		renderErr := renderJobPresentation(cmd.OutOrStdout(), cmd.ErrOrStderr(), view)
+		renderDone()
+		if renderErr != nil {
+			return renderErr
 		}
 	}
 	if statusJSON {
-		if err := writeJobPresentationJSON(cmd.OutOrStdout(), views); err != nil {
-			return err
+		renderDone := db.BeginCLITiming("status_render", false)
+		renderErr := writeJobPresentationJSON(cmd.OutOrStdout(), views)
+		renderDone()
+		if renderErr != nil {
+			return renderErr
 		}
 		return nil
 	}
 
 	writeSessionUnprocessedReminder(database, cmd.OutOrStdout())
 	return nil
-}
-
-func printSingleJobStatus(database *sql.DB, jobID int64, job *db.Job, exitOnComplete bool, alreadySynced bool) {
-	if job == nil {
-		fmt.Printf("Job %s not found\n", ids.FormatJobID(jobID))
-		if exitOnComplete {
-			os.Exit(ExitNotFound)
-		}
-		return
-	}
-
-	provenance, _ := loadAttemptDisplayProvenance(database, job)
-
-	// Override queued status for jobs whose last cloud attempt failed
-	applyAttemptOutcomeOverrides(database, []*db.Job{job})
-
-	// If the effective state is already terminal, use cached result unless
-	// the caller explicitly requested sync. Queue-runner status files are
-	// authoritative same-run evidence and can arrive after a transient failed
-	// mark, so explicit sync still gets a chance to repair them.
-	if isWaitTerminalStatus(job.EffectiveStatus()) && !(statusSync && job.HasInventoryHost() && job.UsesQueueRunner()) {
-		printJobStatusWithProvenance(os.Stdout, database, job, exitOnComplete, provenance)
-		return
-	}
-
-	// For explicit sync of a terminal queue-runner job, still perform a
-	// direct per-job probe. The earlier targeted host sync can skip terminal
-	// rows, but a same-run status file may be the authoritative correction.
-	if statusSync && job.HasInventoryHost() && job.UsesQueueRunner() && isWaitTerminalStatus(job.EffectiveStatus()) {
-		if _, syncErr := ops.SyncJob(database, job, ops.DefaultSyncOptions()); syncErr != nil {
-			fmt.Fprintf(os.Stderr, "Warning: sync failed for %s: %v\n", ids.FormatJobID(job.ID), syncErr)
-		}
-		updated, err := db.GetJobByID(database, jobID)
-		if err == nil && updated != nil {
-			job = updated
-		}
-	}
-
-	// Sync host to update job status from remote when a host exists.
-	if !alreadySynced {
-		if job.HasInventoryHost() {
-			syncTimeout := 15 * time.Second
-			if statusSSHTimeout > syncTimeout {
-				syncTimeout = statusSSHTimeout
-			}
-			_, syncErr := ops.SyncHost(database, job.Host, ops.HostSyncOptions{
-				Timeout: syncTimeout,
-				Logger:  ops.NewQuietSyncLogger(),
-			}, nil)
-			if syncErr != nil {
-				fmt.Fprintf(os.Stderr, "Warning: sync failed for %s: %v\n", job.Host, syncErr)
-			}
-		} else if job.IsRentalJob() {
-			syncRentalJobsStatus(database)
-		}
-	}
-
-	// Re-read job from DB after sync
-	job, err := db.GetJobByID(database, jobID)
-	if err != nil || job == nil {
-		fmt.Fprintf(os.Stderr, "Job %s: failed to reload: %v\n", ids.FormatJobID(jobID), err)
-		return
-	}
-	hydrateQueueBlockedReasons([]*db.Job{job})
-
-	printJobStatus(database, job, exitOnComplete)
-	if progress := jobProgressSummary(database, job); progress != "" {
-		fmt.Printf("Progress: %s\n", progress)
-	}
 }
 
 var errWaitTimeout = errors.New("wait timeout")
@@ -430,7 +453,9 @@ func waitForJobCompletion(database *sql.DB, jobID int64, timeout time.Duration, 
 
 		if shouldAttemptSync(job.Status) {
 			if job.IsRentalJob() {
-				syncRentalJobsStatus(database)
+				if _, syncErr := syncRentalJobsStatus(database); syncErr != nil {
+					return nil, syncErr
+				}
 				job, err = db.GetJobByID(database, jobID)
 				if err != nil {
 					return nil, err
@@ -464,7 +489,11 @@ func waitForJobCompletion(database *sql.DB, jobID int64, timeout time.Duration, 
 	}
 }
 
-func waitForJobsCompletion(ctx context.Context, database *sql.DB, jobs []jobStatusRequest, timeout time.Duration, tracker *hostConnectionTracker) (map[int64]*db.Job, error) {
+// waitForJobsCompletion waits until every requested job reaches a
+// wait-terminal status. progress receives the human-readable status and
+// completion lines: callers pass stdout for interactive waits and stderr for
+// --json waits so the machine-readable stream stays pure.
+func waitForJobsCompletion(ctx context.Context, database *sql.DB, jobs []jobStatusRequest, timeout time.Duration, tracker *hostConnectionTracker, progress io.Writer) (map[int64]*db.Job, error) {
 	final := make(map[int64]*db.Job, len(jobs))
 	pending := make(map[int64]struct{})
 	order := make([]int64, 0, len(jobs))
@@ -473,11 +502,11 @@ func waitForJobsCompletion(ctx context.Context, database *sql.DB, jobs []jobStat
 	for _, req := range jobs {
 		final[req.ID] = req.Job
 		if req.Job == nil {
-			fmt.Printf("Job %s not found\n", ids.FormatJobID(req.ID))
+			fmt.Fprintf(progress, "Job %s not found\n", ids.FormatJobID(req.ID))
 			continue
 		}
 		lastReported[req.ID] = req.Job.Status
-		printJobStatusLineWithContext(database, req.Job)
+		printJobStatusLineTo(progress, ctx, database, req.Job)
 		if isWaitTerminalStatus(req.Job.Status) {
 			continue
 		}
@@ -489,11 +518,11 @@ func waitForJobsCompletion(ctx context.Context, database *sql.DB, jobs []jobStat
 		return final, nil
 	}
 
-	fmt.Printf("Waiting for %d job(s)", len(pending))
+	fmt.Fprintf(progress, "Waiting for %d job(s)", len(pending))
 	if timeout > 0 {
-		fmt.Printf(" (timeout: %s)", timeout)
+		fmt.Fprintf(progress, " (timeout: %s)", timeout)
 	}
-	fmt.Println()
+	fmt.Fprintln(progress)
 
 	// The daemon and its polling fallback share one user wait budget.
 	if timeout > 0 {
@@ -510,14 +539,14 @@ func waitForJobsCompletion(ctx context.Context, database *sql.DB, jobs []jobStat
 		}
 	}
 	if !hasPendingExternal {
-		if usedDaemon, err := waitForJobsCompletionViaDaemon(ctx, database, final, pending, order, lastReported, timeout); usedDaemon {
+		if usedDaemon, err := waitForJobsCompletionViaDaemon(ctx, database, final, pending, order, lastReported, timeout, progress); usedDaemon {
 			return final, err
 		}
 	}
-	return waitForJobsCompletionPolling(ctx, database, final, pending, order, lastReported, timeout, tracker)
+	return waitForJobsCompletionPolling(ctx, database, final, pending, order, lastReported, timeout, tracker, progress)
 }
 
-func waitForJobsCompletionViaDaemon(ctx context.Context, database *sql.DB, final map[int64]*db.Job, pending map[int64]struct{}, order []int64, lastReported map[int64]string, timeout time.Duration) (bool, error) {
+func waitForJobsCompletionViaDaemon(ctx context.Context, database *sql.DB, final map[int64]*db.Job, pending map[int64]struct{}, order []int64, lastReported map[int64]string, timeout time.Duration, progress io.Writer) (bool, error) {
 	if len(order) == 0 {
 		return true, nil
 	}
@@ -563,8 +592,13 @@ func waitForJobsCompletionViaDaemon(ctx context.Context, database *sql.DB, final
 		return false, nil
 	}
 	paths := daemoncontrol.DefaultPaths()
-	if _, _, err := ensureDaemonStartedFunc(paths, 2*time.Second); err != nil {
-		return fallback(err)
+	if !statusNoSync {
+		// Starting the daemon would itself begin progressing work, so an
+		// explicit --no-sync wait only dials an already-resident daemon; a
+		// missing or refusing endpoint falls through to local polling below.
+		if _, _, err := ensureDaemonStartedFunc(paths, 2*time.Second); err != nil {
+			return fallback(err)
+		}
 	}
 	watcher, err := dialDaemonSubscribeJobs(ctx, paths.SocketFile, order, timeout, 2*time.Second)
 	if err != nil {
@@ -578,7 +612,7 @@ func waitForJobsCompletionViaDaemon(ctx context.Context, database *sql.DB, final
 		}
 		if last, ok := lastReported[job.ID]; !ok || last != job.Status {
 			lastReported[job.ID] = job.Status
-			printJobStatusLineWithContext(database, job)
+			printJobStatusLineTo(progress, ctx, database, job)
 		}
 	}
 
@@ -592,8 +626,9 @@ func waitForJobsCompletionViaDaemon(ctx context.Context, database *sql.DB, final
 			}
 			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 				// The stream broke but the wait has not: fall back to remote
-				// status sync and database reads rather than failing a healthy
-				// wait on an observation problem.
+				// status sync (skipped under an explicit --no-sync) and
+				// database reads rather than failing a healthy wait on an
+				// observation problem.
 				return fallback(err)
 			}
 			// Only a fresh snapshot restores low-latency observation.
@@ -612,10 +647,11 @@ func waitForJobsCompletionViaDaemon(ctx context.Context, database *sql.DB, final
 				return true, waitError(ctx.Err())
 			case <-time.After(100 * time.Millisecond):
 			}
-			replacement, err := recoverDaemonSubscription(ctx, paths, order, recoveryDeadline, emptyReconnects == 1)
+			replacement, err := recoverDaemonSubscription(ctx, paths, order, recoveryDeadline, emptyReconnects == 1 && !statusNoSync)
 			if err != nil {
-				// Recovery exhausted while the wait is still live: sync remote
-				// status and poll the database instead of failing observation.
+				// Recovery exhausted while the wait is still live: refresh
+				// remote status (skipped under an explicit --no-sync) and poll
+				// the database instead of failing observation.
 				return fallback(err)
 			}
 			watcher = replacement
@@ -638,7 +674,7 @@ func waitForJobsCompletionViaDaemon(ctx context.Context, database *sql.DB, final
 				}
 				final[snapshot.ID] = job
 				if job == nil {
-					fmt.Printf("Job %s not found\n", ids.FormatJobID(snapshot.ID))
+					fmt.Fprintf(progress, "Job %s not found\n", ids.FormatJobID(snapshot.ID))
 					delete(pending, snapshot.ID)
 					continue
 				}
@@ -725,7 +761,13 @@ func dialDaemonSubscribeJobs(ctx context.Context, socketPath string, order []int
 	}
 }
 
-func waitForJobsCompletionPolling(ctx context.Context, database *sql.DB, final map[int64]*db.Job, pending map[int64]struct{}, order []int64, lastReported map[int64]string, timeout time.Duration, tracker *hostConnectionTracker) (map[int64]*db.Job, error) {
+// waitForJobsCompletionPolling observes pending jobs by polling the local
+// database. With the default wait policy it also refreshes remote status
+// between reads; with an explicit --no-sync it is strictly local DB/change
+// observation within the caller's existing deadline and never progresses
+// jobs remotely.
+func waitForJobsCompletionPolling(ctx context.Context, database *sql.DB, final map[int64]*db.Job, pending map[int64]struct{}, order []int64, lastReported map[int64]string, timeout time.Duration, tracker *hostConnectionTracker, progress io.Writer) (map[int64]*db.Job, error) {
+	remoteSync := !statusNoSync
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 
@@ -751,7 +793,7 @@ func waitForJobsCompletionPolling(ctx context.Context, database *sql.DB, final m
 		}
 		if last, ok := lastReported[job.ID]; !ok || last != job.Status {
 			lastReported[job.ID] = job.Status
-			printJobStatusLineWithContext(database, job)
+			printJobStatusLineTo(progress, ctx, database, job)
 		}
 	}
 
@@ -776,7 +818,7 @@ func waitForJobsCompletionPolling(ctx context.Context, database *sql.DB, final m
 				externalJobs = append(externalJobs, job)
 			}
 		}
-		if len(externalJobs) > 0 {
+		if len(externalJobs) > 0 && remoteSync {
 			_ = syncExternalStatusJobs(ctx, database, externalJobs)
 		}
 
@@ -790,7 +832,7 @@ func waitForJobsCompletionPolling(ctx context.Context, database *sql.DB, final m
 			}
 			final[id] = job
 			if job == nil {
-				fmt.Printf("Job %s not found\n", ids.FormatJobID(id))
+				fmt.Fprintf(progress, "Job %s not found\n", ids.FormatJobID(id))
 				delete(pending, id)
 				continue
 			}
@@ -799,7 +841,7 @@ func waitForJobsCompletionPolling(ctx context.Context, database *sql.DB, final m
 				delete(pending, id)
 				continue
 			}
-			if shouldAttemptSync(job.Status) {
+			if remoteSync && shouldAttemptSync(job.Status) {
 				if job.Backend == db.BackendSkyPilot {
 					refreshed, err := db.GetJobByID(database, id)
 					if err != nil {
@@ -816,7 +858,9 @@ func waitForJobsCompletionPolling(ctx context.Context, database *sql.DB, final m
 					continue
 				}
 				if job.IsRentalJob() {
-					syncRentalJobsStatus(database)
+					if _, syncErr := syncRentalJobsStatus(database); syncErr != nil {
+						return final, syncErr
+					}
 					refreshed, err := db.GetJobByID(database, id)
 					if err != nil {
 						return final, err
@@ -896,6 +940,45 @@ func allJobsSucceeded(requests []jobStatusRequest, final map[int64]*db.Job) bool
 	return true
 }
 
+// writeWaitStatusJSON renders the final --json document for a finished wait
+// through the ordinary job presentation path, so `status --wait --json` emits
+// the same versioned status views as a plain `status --json`, in requested ID
+// order. A timed-out or interrupted wait keeps each job's last observed row:
+// waiting alone never marks an unobserved job terminal. localOnly renders
+// queue-blocked reasons from recorded state without querying hosts.
+func writeWaitStatusJSON(ctx context.Context, database *sql.DB, w io.Writer, requests []jobStatusRequest, results map[int64]*db.Job, statusHints, localOnly bool) error {
+	jobs := make([]*db.Job, 0, len(requests))
+	for _, req := range requests {
+		job := req.Job
+		if observed := results[req.ID]; observed != nil {
+			job = observed
+		}
+		if job != nil {
+			jobs = append(jobs, job)
+		}
+	}
+	var hydrateErr error
+	if localOnly {
+		hydrateErr = hydrateJobsForStatusPresentation(ctx, database, jobs, QueueBlockedReasonOptions{NoSync: true})
+	} else {
+		hydrateErr = hydrateJobsForStatusPresentation(ctx, database, jobs)
+	}
+	if hydrateErr != nil {
+		return hydrateErr
+	}
+	views := make([]jobPresentationView, 0, len(jobs))
+	issuerScope := observeLedgerIssuer(ctx, database, "", os.Stderr)
+	for _, job := range jobs {
+		view, err := buildJobStatusPresentationFromHydratedJob(ctx, database, job, statusHints)
+		if err != nil {
+			return err
+		}
+		view.Issuer = issuerScope
+		views = append(views, view)
+	}
+	return writeJobPresentationJSON(w, views)
+}
+
 func syncExternalStatusJobs(ctx context.Context, database *sql.DB, jobs []*db.Job) error {
 	var jobIDs []int64
 	for _, job := range jobs {
@@ -956,7 +1039,7 @@ func syncStatusHostsWithBounds(database *sql.DB, hosts []string, sshTimeout, hos
 		HostTimeout:      hostTimeout,
 		StartQueueRunner: startQueueRunners,
 		EnsureQueueRunner: func(host string) (bool, error) {
-			return ensureQueueRunnerStarted(host)
+			return ensureQueueRunnerStartedWithDatabase(database, host)
 		},
 	})
 	emitWarnings(result.Warnings)
@@ -975,14 +1058,14 @@ const staleRunningExitHintAge = 60 * time.Second
 // completion write should already have landed. The database stays the source of
 // truth (per the "Database as Source of Truth" convention); this line only
 // nudges the user to reconcile.
-func maybeWarnStaleRunning(w io.Writer, job *db.Job) {
+func maybeWarnStaleRunning(w io.Writer, database *sql.DB, job *db.Job) {
 	if job == nil || job.EffectiveStatus() != db.StatusRunning {
 		return
 	}
 	if job.StartTime <= 0 || time.Now().Unix()-job.StartTime < int64(staleRunningExitHintAge.Seconds()) {
 		return
 	}
-	if !cachedLogShowsExitMarker(job) {
+	if !cachedLogShowsExitMarker(database, job) {
 		return
 	}
 	fmt.Fprintf(w, "note: this job's log shows it exited; run `weft sync %s` to reconcile.\n", ids.FormatJobID(job.ID))
@@ -992,13 +1075,8 @@ func maybeWarnStaleRunning(w io.Writer, job *db.Job) {
 // contains a runner END/exit marker for the job's current attempt. It reads
 // only the local log cache (no host/R2 round trip), so it is a cheap,
 // best-effort signal that stays silent when the log has not been fetched.
-func cachedLogShowsExitMarker(job *db.Job) bool {
-	if cachedRun, ok := logcache.RunID(job.ID); ok && job.LatestRunID != nil && *job.LatestRunID != cachedRun {
-		// The cache holds a different attempt's log; its END marker is not
-		// evidence about the current run.
-		return false
-	}
-	content, err := logcache.Read(job.ID)
+func cachedLogShowsExitMarker(database *sql.DB, job *db.Job) bool {
+	content, err := readLogicalJobLog(database, job)
 	if err != nil || content == "" {
 		return false
 	}
@@ -1041,46 +1119,62 @@ func preDisplayCloudSyncTimeout(fullSync bool) time.Duration {
 	return FastCloudSyncTimeout
 }
 
-func syncRentalJobsStatus(database *sql.DB) bool {
-	return syncRentalJobsStatusWithTimeout(database, FastCloudSyncTimeout)
+// syncRentalJobsStatus runs a bounded cloud sync for rental jobs.
+func syncRentalJobsStatus(database *sql.DB) (bool, error) {
+	return syncRentalJobsStatusFunc(database, FastCloudSyncTimeout)
 }
 
 // syncRentalJobsStatusWithTimeout runs a bounded cloud sync for rental jobs.
 // Also runs a fast DB-only repair for jobs stuck on completed launches.
-// Returns true if the cloud sync completed within the timeout.
-func syncRentalJobsStatusWithTimeout(database *sql.DB, timeout time.Duration) bool {
+// Returns true if the cloud sync completed within the timeout. An R2
+// credential that is configured but cannot be resolved is an error, not a
+// completed sync with stale data: the caller decides how to surface it.
+func syncRentalJobsStatusWithTimeout(database *sql.DB, timeout time.Duration) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	cfg, err := config.Load()
 	if err != nil {
-		return true
+		return false, fmt.Errorf("load config: %w", err)
 	}
 
-	// Try to create R2 client for stuck-job recovery. Falls back to DB-only
-	// if R2 is not configured.
+	// Recovery requires a configured R2 observer. Missing credentials leave
+	// completion evidence unknown instead of authorizing a DB-only death.
 	var r2Client *r2.Client
-	if cfg.Vastai.R2.Bucket != "" && cfg.Vastai.R2.AccessKeyID != "" {
-		r2Client, _ = r2.New(r2Config(cfg))
+	if cfg.R2Settings().Bucket != "" && cfg.R2Settings().AccessKeyID != "" {
+		rc, err := r2Config(cfg)
+		if err != nil {
+			return false, fmt.Errorf("resolve R2 credentials: %w", err)
+		}
+		r2Client, _ = r2.New(rc)
 	}
 
 	// Finalize stuck jobs, checking R2 for late-arriving .complete markers.
 	// Also called from syncCloudJobResults after full cloud sync completes.
-	if repaired, err := campaign.FinalizeStuckJobsWithR2Check(database, r2Client); err != nil {
-		slog.Warn("failed to finalize stuck jobs", "component", "sync", "error", err)
-	} else {
-		for _, jobID := range repaired {
-			slog.Info("finalized stuck job on completed launch", "component", "sync", "job_id", jobID)
-		}
+	repaired, finalizeErr := campaign.FinalizeStuckJobsWithR2Check(ctx, database, r2Client)
+	if finalizeErr != nil {
+		logutil.WarnDaemonCoalesced(slog.Default(), logutil.SiteFinalizeStuckJobs, "terminal-reconciliation", "failed to finalize stuck jobs", "component", "sync", "source", "terminal-reconciliation", "error", finalizeErr)
+	}
+	for _, jobID := range repaired {
+		slog.Info("finalized stuck job on completed launch", "component", "sync", "job_id", jobID)
 	}
 	backfillHFDownloadObservations(database)
 
 	_, completed := syncCloudStateWithTimeout(cfg, database, campaign.NewReconciler(), timeout, false)
-	return completed
+	return completed, nil
 }
 
-func printJobStatusLine(job *db.Job) {
-	printJobStatusLineWithContext(nil, job)
+// printJobStatusLineWithContext prints the compact one-line job status plus
+// the queued placement context to stdout. ctx is the owning CLI request
+// context: the placement lines resolve the job's recorded blocker, which
+// re-runs the producer explanation, so the reads observe cancellation.
+func printJobStatusLineWithContext(ctx context.Context, database *sql.DB, job *db.Job) {
+	printJobStatusLineTo(os.Stdout, ctx, database, job)
 }
 
-func printJobStatusLineWithContext(database *sql.DB, job *db.Job) {
+// printJobStatusLineTo writes the compact one-line job status plus the queued
+// placement context to w, so a --wait --json observation can keep human
+// progress off the machine-readable stdout stream.
+func printJobStatusLineTo(w io.Writer, ctx context.Context, database *sql.DB, job *db.Job) {
 	if job == nil {
 		return
 	}
@@ -1094,23 +1188,26 @@ func printJobStatusLineWithContext(database *sql.DB, job *db.Job) {
 	if reason := humanizeFailureReason(job.FailureReason); reason != "" {
 		line = fmt.Sprintf("%s — %s", line, reason)
 	}
-	fmt.Println(line)
+	fmt.Fprintln(w, line)
 	if job.EffectiveStatus() == db.StatusQueued || job.EffectiveStatus() == db.StatusPendingPlacement {
-		for _, line := range queuedPlacementLines(database, job) {
-			fmt.Printf("  %s: %s\n", line.Label, line.Value)
+		for _, line := range queuedPlacementLines(ctx, database, job) {
+			fmt.Fprintf(w, "  %s: %s\n", line.Label, line.Value)
 		}
 	}
 }
 
-func printJobStatus(database *sql.DB, job *db.Job, exitOnComplete bool) {
+func printJobStatus(ctx context.Context, database *sql.DB, job *db.Job, exitOnComplete bool) {
 	provenance, _ := loadAttemptDisplayProvenance(database, job)
-	printJobStatusWithProvenance(os.Stdout, database, job, exitOnComplete, provenance)
+	printJobStatusWithProvenance(ctx, os.Stdout, database, job, exitOnComplete, provenance)
 }
 
-func printJobStatusWithProvenance(w io.Writer, database *sql.DB, job *db.Job, exitOnComplete bool, provenance attemptDisplayProvenance) {
+// printJobStatusWithProvenance renders the detailed job status view. ctx is
+// the owning CLI request context and is observed by the producer-resolution
+// reads behind the explanation and placement lines.
+func printJobStatusWithProvenance(ctx context.Context, w io.Writer, database *sql.DB, job *db.Job, exitOnComplete bool, provenance attemptDisplayProvenance) {
 	effectiveStatus := job.EffectiveStatus()
 	display := queueblock.Display(job, nil)
-	x := explain.ForJob(database, job, time.Now())
+	x := explain.ForJob(ctx, database, job, time.Now())
 
 	fmt.Fprintf(w, "Job ID:   %s\n", ids.FormatJobID(job.ID))
 	fmt.Fprintf(w, "Host:     %s\n", job.TargetDisplay())
@@ -1121,7 +1218,7 @@ func printJobStatusWithProvenance(w io.Writer, database *sql.DB, job *db.Job, ex
 		fmt.Fprintf(w, "Status:   %s\n", effectiveStatus)
 	}
 	printStatusAttemptProvenance(w, provenance)
-	printPlacementLines(w, queuedPlacementLines(database, job), 10)
+	printPlacementLines(w, queuedPlacementLines(ctx, database, job), 10)
 	if explanationHasHighConfidenceBlocker(x) && x.PrimaryReason != display.Reason {
 		fmt.Fprintf(w, "%-9s %s\n", explanationBlockerLabel(x)+":", explanationBlockerSummary(x))
 	}
@@ -1138,7 +1235,7 @@ func printJobStatusWithProvenance(w io.Writer, database *sql.DB, job *db.Job, ex
 		duration := time.Now().Unix() - job.StartTime
 		fmt.Fprintf(w, "Running:  %s\n", db.FormatDuration(duration))
 	}
-	maybeWarnStaleRunning(w, job)
+	maybeWarnStaleRunning(w, database, job)
 	if effectiveStatus == db.StatusKilled {
 		fmt.Fprintln(w, "Exit:     killed")
 	}
@@ -1211,8 +1308,11 @@ func showActiveJobs(database *sql.DB) error {
 	// default so it does not fan out to every on-prem host; --sync requests
 	// an explicit live refresh.
 	if statusSync && !statusNoSync {
-		hosts, err := db.ListUniqueActiveHosts(database)
-		if err == nil && len(hosts) > 0 {
+		hosts, err := syncorch.DefaultSyncHosts(context.Background(), database)
+		if err != nil {
+			emitWarnings([]string{fmt.Sprintf("Warning: host discovery incomplete; unobserved hosts remain unknown: %v", err)})
+		}
+		if len(hosts) > 0 {
 			sshTimeout, hostTimeout := statusHostSyncBounds()
 			completed, unreachable, slow := statusSyncHostsFunc(database, hosts, sshTimeout, hostTimeout, false)
 			if !completed {
@@ -1223,20 +1323,24 @@ func showActiveJobs(database *sql.DB) error {
 		}
 	}
 
+	queryDone := db.BeginCLITiming("status_query", false)
 	// The running and starting queries select by stored status, but a job's
 	// display section is its EffectiveStatus — an unplaced "running" job is
 	// really queued. Assign each candidate once, by that single value, so a job
 	// cannot be selected under one status and then printed under another.
 	runningView, err := db.ListAllRunning(database)
 	if err != nil {
+		queryDone()
 		return fmt.Errorf("list running jobs: %w", err)
 	}
 	startingView, err := db.ListJobs(database, db.StatusStarting, "", 50, nil, "")
 	if err != nil {
+		queryDone()
 		return fmt.Errorf("list starting jobs: %w", err)
 	}
 	queued, err := db.ListJobs(database, db.StatusQueued, "", 50, nil, "")
 	if err != nil {
+		queryDone()
 		return fmt.Errorf("list queued jobs: %w", err)
 	}
 	var running, starting []*db.Job
@@ -1254,11 +1358,15 @@ func showActiveJobs(database *sql.DB) error {
 	// Get recent failed jobs
 	failed, err := db.ListRecentFailed(database, 10)
 	if err != nil {
+		queryDone()
 		return fmt.Errorf("list failed jobs: %w", err)
 	}
 
+	queryDone()
+	renderDone := db.BeginCLITiming("status_render", false)
 	if len(running) == 0 && len(starting) == 0 && len(queued) == 0 && len(failed) == 0 {
 		fmt.Println("No active jobs")
+		renderDone()
 		return nil
 	}
 
@@ -1308,6 +1416,7 @@ func showActiveJobs(database *sql.DB) error {
 		}
 	}
 
+	renderDone()
 	return nil
 }
 
@@ -1372,8 +1481,8 @@ func printFailedJobSummary(job *db.Job) {
 // printDiagnosisSummary prints the structured diagnosis for a failed job.
 // Resolves via ResolveJobDiagnosis (stored → log-cache fallback) so the
 // summary appears regardless of whether the remediation pipeline ran.
-func printDiagnosisSummary(w io.Writer, job *db.Job) {
-	d := ResolveJobDiagnosis(job)
+func printDiagnosisSummary(database *sql.DB, w io.Writer, job *db.Job) {
+	d := ResolveJobDiagnosis(database, job)
 	if d == nil {
 		return
 	}

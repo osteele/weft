@@ -148,6 +148,36 @@ func TestCollectDeclaredInputs(t *testing.T) {
 		}
 	}
 }
+func TestPurgeUndeclaredHFAssets_HFFileKeepsOwningRepo(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	hubDir := filepath.Join(tmp, ".cache", "huggingface", "hub")
+	mustWriteHFCacheFile(t, hubDir, "models--org--repo/snapshots/rev/file", "x")
+	mustWriteHFCacheFile(t, hubDir, "models--other--repo/snapshots/rev/file", "y")
+
+	ref := "hf-file:org/repo@0123456789abcdef0123456789abcdef01234567/path/file"
+	purged, _ := purgeUndeclaredHFAssets([]string{ref})
+	if purged != 1 {
+		t.Fatalf("purged=%d, want only the unrelated repository", purged)
+	}
+	assertPathExists(t, filepath.Join(hubDir, "models--org--repo"))
+	assertPathMissing(t, filepath.Join(hubDir, "models--other--repo"))
+}
+
+func TestPurgeUndeclaredHFAssets_MalformedFileRefLeavesCacheUntouched(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	hubDir := filepath.Join(tmp, ".cache", "huggingface", "hub")
+	mustWriteHFCacheFile(t, hubDir, "models--org--repo/snapshots/rev/file", "x")
+	mustWriteHFCacheFile(t, hubDir, "models--other--repo/snapshots/rev/file", "y")
+
+	purged, freed := purgeUndeclaredHFAssets([]string{"hf-file:org/repo@main/path/file"})
+	if purged != 0 || freed != 0 {
+		t.Fatalf("malformed declaration purged=%d freed=%d, want no cleanup", purged, freed)
+	}
+	assertPathExists(t, filepath.Join(hubDir, "models--org--repo"))
+	assertPathExists(t, filepath.Join(hubDir, "models--other--repo"))
+}
 
 func mustWriteHFCacheFile(t *testing.T, hubDir, rel, content string) {
 	t.Helper()

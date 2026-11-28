@@ -1,11 +1,34 @@
 package cmd
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osteele/weft/internal/db"
 )
+
+func TestRecordedStagingDuration(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	logPath := filepath.Join(home, ".cache", "weft", "operations.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry := `{"op":"job.inputs_staged","job":42,"dur_ms":37000,"detail":"run_id=1 staged_for=37s"}` + "\n"
+	if err := os.WriteFile(logPath, []byte(entry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := recordedStagingDuration(42)
+	if !ok || got != 37*time.Second {
+		t.Fatalf("recordedStagingDuration() = (%s, %v), want (37s, true)", got, ok)
+	}
+	if _, ok := recordedStagingDuration(43); ok {
+		t.Fatal("duration reported for a job without a staging operation")
+	}
+}
 
 // The hint must stay silent unless weft can actually show the declared floor
 // was met. An absent observation is not evidence either way, and a wrong hint

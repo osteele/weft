@@ -1,6 +1,7 @@
 package controlplane
 
-// AgentProtocolVersion is the control-plane payload version understood by the
-// current agent. Bump it only when an older agent would mishandle a changed
-// payload; a bump makes every already-running instance ineligible for new jobs.
-const AgentProtocolVersion = 4
+// AgentProtocolVersion is the control-plane protocol understood by this agent.
+// Version 8 enforces scoped logical-job spend grants and emits exact-attempt
+// accounting receipts. Reuse requires this version; older agents cannot safely
+// ignore a job cap. The version 7 exact-attempt workspace contract is retained.
+const AgentProtocolVersion = 8

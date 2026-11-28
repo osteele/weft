@@ -149,6 +149,29 @@ func TestParseProgress(t *testing.T) {
 			line: "Progress: 10%\rProgress: 57%",
 			want: &Progress{Percent: 57, RawLine: "Progress: 57%"},
 		},
+
+		// Provenance boundary: escaped transcript content is history, not
+		// this job's live progress.
+		{
+			name:    "escaped receipt history is not live progress",
+			line:    `{"stdout": "old validation run\nProgress: 2/2 (100%) groups scored -- mW @ gW8.\n[RESULT] plan rejected"}`,
+			wantNil: true,
+		},
+		{
+			name:    "escaped tqdm history is not live progress",
+			line:    `{"receipt": "epoch bar\n 45%|████▌     | 450/1000\n"}`,
+			wantNil: true,
+		},
+		{
+			name: "live marker before escaped transcript stays live",
+			line: `Progress: 3/10 (tail echoes "old run\nProgress: 2/2\n")`,
+			want: &Progress{Percent: -1, Current: 3, Total: 10, RawLine: `Progress: 3/10 (tail echoes "old run`, Source: SourceExplicit},
+		},
+		{
+			name:    "escaped epoch history is not live progress",
+			line:    `{"log": "training transcript\nEpoch 9/10\n"}`,
+			wantNil: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -277,6 +300,26 @@ Progress: 4%`,
 Progress: 1500/35000
 45%|████▌     | 450/1000 [01:23<01:42]`,
 			want: &Progress{Percent: -1, Current: 1500, Total: 35000, RawLine: "Progress: 1500/35000", Source: SourceExplicit},
+		},
+		{
+			// The wb249 shape: an echoed JSON receipt on the final lines
+			// carries an earlier job's stdout with escaped line breaks. The
+			// current job's real event earlier in the stream stays
+			// authoritative; the embedded history does not overwrite it.
+			name: "embedded receipt history does not overwrite current event",
+			content: "research-spec check\n" +
+				"Progress: 3/10\n" +
+				`python3 -m json.tool evidence.json` + "\n" +
+				`{"stdout": "old validation run\nProgress: 2/2 (100%) groups scored -- mW @ gW8.\n[RESULT] plan rejected"}`,
+			want: &Progress{Percent: -1, Current: 3, Total: 10, RawLine: "Progress: 3/10", Source: SourceExplicit},
+		},
+		{
+			// A job that only echoed historical receipts performed no
+			// group scoring of its own: no current progress may be claimed.
+			name: "receipt-only output claims no current progress",
+			content: `python3 -m json.tool evidence.json
+{"stdout": "old validation run\nProgress: 2/2 (100%) groups scored -- mW @ gW8.\n[RESULT] plan rejected"}`,
+			wantNil: true,
 		},
 	}
 

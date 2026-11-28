@@ -178,12 +178,15 @@ func mergeTelemetryPhaseMetrics(t *db.JobPhaseTimings, path string) {
 	if t == nil {
 		return
 	}
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return
 	}
-	samples := db.ParseTelemetrySamplesJSONL(string(data), 0)
-	if len(samples) == 0 {
+	defer file.Close()
+	// Phase metrics are best-effort; a malformed final stream contributes
+	// none rather than metrics from a partial read.
+	samples, err := db.ParseTelemetrySamplesJSONL(file, 0, db.JSONLComplete)
+	if err != nil || len(samples) == 0 {
 		return
 	}
 	summary := db.SummarizeTelemetry(samples, 0, nil)
@@ -394,22 +397,23 @@ func readSummedInt64(path string) *int64 {
 	return &sum
 }
 
-// WriteVastaiLogsToCache writes stdout/stderr from R2 results into the local log cache.
-// Supports both agent format ({jobID}.log) and legacy format (stdout.log + stderr.log).
-func WriteVastaiLogsToCache(jobID int64, tmpDir string) {
-	// Try agent format first: {jobID}.log
+// WriteVastaiLogsToCacheForRun writes result logs to the exact physical run cache.
+func WriteVastaiLogsToCacheForRun(jobID, runID int64, tmpDir string) {
+	writeVastaiLogsToCache(jobID, runID, tmpDir)
+}
+
+func writeVastaiLogsToCache(jobID, runID int64, tmpDir string) {
+	write := func(content string) {
+		_ = logcache.WriteForRun(jobID, runID, content)
+	}
 	agentLogPath := filepath.Join(tmpDir, fmt.Sprintf("%d.log", jobID))
 	if agentLog, err := os.ReadFile(agentLogPath); err == nil && len(agentLog) > 0 {
-		_ = logcache.Write(jobID, string(agentLog))
+		write(string(agentLog))
 		return
 	}
-
-	// Fall back to legacy format: stdout.log + stderr.log
 	stdoutPath := filepath.Join(tmpDir, "stdout.log")
 	stderrPath := filepath.Join(tmpDir, "stderr.log")
-
 	var combined strings.Builder
-
 	if stdout, err := os.ReadFile(stdoutPath); err == nil {
 		combined.Write(stdout)
 	}
@@ -419,8 +423,7 @@ func WriteVastaiLogsToCache(jobID int64, tmpDir string) {
 		}
 		combined.Write(stderr)
 	}
-
 	if combined.Len() > 0 {
-		_ = logcache.Write(jobID, combined.String())
+		write(combined.String())
 	}
 }

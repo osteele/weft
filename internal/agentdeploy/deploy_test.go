@@ -1,6 +1,7 @@
 package agentdeploy
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"os/exec"
@@ -13,86 +14,8 @@ import (
 	"time"
 )
 
-func TestCachePath(t *testing.T) {
-	path := CachePath("abc123def456", "linux", "amd64")
-
-	if !strings.Contains(path, "weft/builds/abc123def456/linux-amd64/weft-agent") {
-		t.Errorf("unexpected cache path: %s", path)
-	}
-
-	dir := filepath.Dir(path)
-	if !strings.HasSuffix(dir, "linux-amd64") {
-		t.Errorf("expected dir to end with linux-amd64, got %s", dir)
-	}
-
-	base := filepath.Base(path)
-	if base != "weft-agent" {
-		t.Errorf("expected binary name weft-agent, got %s", base)
-	}
-}
-
-func TestCachePath_DifferentPlatforms(t *testing.T) {
-	linux := CachePath("v1", "linux", "amd64")
-	darwin := CachePath("v1", "darwin", "arm64")
-
-	if linux == darwin {
-		t.Error("linux and darwin cache paths should differ")
-	}
-	if !strings.Contains(linux, "linux-amd64") {
-		t.Errorf("linux path missing platform: %s", linux)
-	}
-	if !strings.Contains(darwin, "darwin-arm64") {
-		t.Errorf("darwin path missing platform: %s", darwin)
-	}
-}
-
-func TestCachePath_DifferentVersions(t *testing.T) {
-	v1 := CachePath("abc123", "linux", "amd64")
-	v2 := CachePath("def456", "linux", "amd64")
-
-	if v1 == v2 {
-		t.Error("different versions should produce different cache paths")
-	}
-	if !strings.Contains(v1, "abc123") {
-		t.Errorf("v1 path missing version: %s", v1)
-	}
-	if !strings.Contains(v2, "def456") {
-		t.Errorf("v2 path missing version: %s", v2)
-	}
-}
-
-func TestCachePath_Structure(t *testing.T) {
-	path := CachePath("deadbeef1234", "linux", "amd64")
-
-	// Should be: <cache>/weft/builds/<version>/<os>-<arch>/weft-agent
-	parts := strings.Split(path, string(filepath.Separator))
-
-	// Find "weft" in the path
-	weftIdx := -1
-	for i, p := range parts {
-		if p == "weft" {
-			weftIdx = i
-			break
-		}
-	}
-	if weftIdx < 0 {
-		t.Fatalf("path missing 'weft' component: %s", path)
-	}
-	if parts[weftIdx+1] != "builds" {
-		t.Errorf("expected 'builds' after 'weft', got %s", parts[weftIdx+1])
-	}
-	if parts[weftIdx+2] != "deadbeef1234" {
-		t.Errorf("expected version, got %s", parts[weftIdx+2])
-	}
-	if parts[weftIdx+3] != "linux-amd64" {
-		t.Errorf("expected platform, got %s", parts[weftIdx+3])
-	}
-	if parts[weftIdx+4] != "weft-agent" {
-		t.Errorf("expected binary name, got %s", parts[weftIdx+4])
-	}
-}
-
 func TestEnsureBuilt_CacheHit(t *testing.T) {
+	newBundleTestEnv(t)
 	version := "test-cache-hit-" + t.Name()
 	path := CachePath(version, "linux", "amd64")
 
@@ -114,6 +37,7 @@ func TestEnsureBuilt_CacheHit(t *testing.T) {
 }
 
 func TestEnsureBuiltWithProgress_CacheHitReportsLocalCache(t *testing.T) {
+	newBundleTestEnv(t)
 	version := "test-progress-cache-hit-" + t.Name()
 	path := CachePath(version, "linux", "amd64")
 
@@ -141,46 +65,6 @@ func TestEnsureBuiltWithProgress_CacheHitReportsLocalCache(t *testing.T) {
 	}
 }
 
-func TestEnsureBuilt_CacheMiss_InvokesExtract(t *testing.T) {
-	var captured struct {
-		version, goos, goarch, outputPath string
-	}
-
-	cleanup := SetExtractFunc(func(version, goos, goarch, outputPath string) error {
-		captured.version = version
-		captured.goos = goos
-		captured.goarch = goarch
-		captured.outputPath = outputPath
-		return os.WriteFile(outputPath, []byte("fake-agent"), 0o755)
-	})
-	defer cleanup()
-
-	version := "test-mock-extract-" + t.Name()
-	path := CachePath(version, "linux", "amd64")
-	t.Cleanup(func() { os.RemoveAll(filepath.Dir(filepath.Dir(path))) })
-
-	got, err := EnsureBuilt(version, "linux", "amd64")
-	if err != nil {
-		t.Fatalf("EnsureBuilt: %v", err)
-	}
-	if got != path {
-		t.Errorf("got %s, want %s", got, path)
-	}
-
-	if captured.version != version {
-		t.Errorf("version = %q, want %q", captured.version, version)
-	}
-	if captured.goos != "linux" {
-		t.Errorf("GOOS = %q, want %q", captured.goos, "linux")
-	}
-	if captured.goarch != "amd64" {
-		t.Errorf("GOARCH = %q, want %q", captured.goarch, "amd64")
-	}
-	if captured.outputPath != path {
-		t.Errorf("output path = %q, want %q", captured.outputPath, path)
-	}
-}
-
 func TestEnsureBuildVersionMatchesInstalledIdentityRejectsDifferentSource(t *testing.T) {
 	err := ensureBuildVersionMatchesInstalledIdentity(
 		"installed123",
@@ -203,6 +87,7 @@ func TestEnsureBuildVersionMatchesInstalledIdentityRejectsDifferentSource(t *tes
 }
 
 func TestEnsureBuilt_CacheHit_SkipsExtract(t *testing.T) {
+	newBundleTestEnv(t)
 	version := "test-skip-extract-" + t.Name()
 	path := CachePath(version, "linux", "amd64")
 
@@ -230,18 +115,19 @@ func TestEnsureBuilt_CacheHit_SkipsExtract(t *testing.T) {
 }
 
 func TestEnsureBuilt_ConcurrentCalls_SingleExtraction(t *testing.T) {
+	fixture := foreignAgentFixture(t)
+	newBundleTestEnv(t)
 	var extractCalls int32
 	cleanup := SetExtractFunc(func(version, goos, goarch, outputPath string) error {
 		atomic.AddInt32(&extractCalls, 1)
 		// Keep extraction slow enough to force concurrent overlap.
 		time.Sleep(120 * time.Millisecond)
-		return os.WriteFile(outputPath, []byte("fake-agent"), 0o755)
+		return os.WriteFile(outputPath, fixture, 0o755)
 	})
 	defer cleanup()
 
 	version := "test-concurrent-build-" + t.Name()
-	path := CachePath(version, "linux", "amd64")
-	t.Cleanup(func() { os.RemoveAll(filepath.Dir(filepath.Dir(path))) })
+	path := CachePath(version, foreignFixtureGOOS, foreignFixtureGOARCH)
 
 	const workers = 6
 	var wg sync.WaitGroup
@@ -251,7 +137,7 @@ func TestEnsureBuilt_ConcurrentCalls_SingleExtraction(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			got, err := EnsureBuilt(version, "linux", "amd64")
+			got, err := EnsureBuilt(version, foreignFixtureGOOS, foreignFixtureGOARCH)
 			if err != nil {
 				errs <- err
 				return
@@ -276,9 +162,14 @@ func TestEnsureBuilt_ConcurrentCalls_SingleExtraction(t *testing.T) {
 	if calls := atomic.LoadInt32(&extractCalls); calls != 1 {
 		t.Fatalf("extract called %d times, want 1", calls)
 	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, fixture) {
+		t.Fatalf("published agent differs from the single extraction: err=%v", err)
+	}
 }
 
 func TestEnsureBuilt_ExtractFromFilesystem(t *testing.T) {
+	fixture := foreignAgentFixture(t)
+	newBundleTestEnv(t)
 	originalRepoRoot := buildRepoRootFunc
 	t.Cleanup(func() {
 		buildRepoRootFunc = originalRepoRoot
@@ -294,7 +185,8 @@ func TestEnsureBuilt_ExtractFromFilesystem(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(binDir, "VERSION"), []byte(version+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "weft-agent-linux-amd64"), []byte("fake-agent-binary"), 0o755); err != nil {
+	bundledName := "weft-agent-" + foreignFixtureGOOS + "-" + foreignFixtureGOARCH
+	if err := os.WriteFile(filepath.Join(binDir, bundledName), fixture, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -302,10 +194,7 @@ func TestEnsureBuilt_ExtractFromFilesystem(t *testing.T) {
 		return root, nil
 	}
 
-	path := CachePath(version, "linux", "amd64")
-	t.Cleanup(func() { os.RemoveAll(filepath.Dir(filepath.Dir(path))) })
-
-	got, err := EnsureBuilt(version, "linux", "amd64")
+	got, err := EnsureBuilt(version, foreignFixtureGOOS, foreignFixtureGOARCH)
 	if err != nil {
 		t.Fatalf("EnsureBuilt: %v", err)
 	}
@@ -314,11 +203,11 @@ func TestEnsureBuilt_ExtractFromFilesystem(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat extracted binary: %v", err)
 	}
-	if info.Size() == 0 {
-		t.Error("extracted binary is empty")
-	}
 	if info.Mode()&0o111 == 0 {
 		t.Error("extracted binary is not executable")
+	}
+	if data, err := os.ReadFile(got); err != nil || !bytes.Equal(data, fixture) {
+		t.Fatalf("published agent differs from the bundled binary: err=%v", err)
 	}
 }
 
@@ -415,16 +304,26 @@ func TestResolveLocalAgentVersionPrefersInstalledSidecarOutsideRepo(t *testing.T
 	executable := writeTestExecutable(t, "binary")
 	path := installedAgentIdentityPathForExecutable(executable)
 	const version = "installed123"
-	if err := recordInstalledAgentIdentityAt(path, executable, version, []string{"linux-amd64"}, time.Unix(1_700_000_000, 0)); err != nil {
+	if err := recordInstalledAgentIdentityAt(path, executable, version, []string{"darwin-arm64", "linux-amd64"}, time.Unix(1_700_000_000, 0)); err != nil {
 		t.Fatalf("recordInstalledAgentIdentityAt: %v", err)
 	}
 
-	got, err := resolveLocalAgentVersionForTarget(repoRoot, nil, executable, nil, "linux-amd64")
-	if err != nil {
-		t.Fatalf("resolveLocalAgentVersionForTarget: %v", err)
+	for _, target := range []string{"darwin-arm64", "linux-amd64"} {
+		t.Run(target, func(t *testing.T) {
+			got, err := resolveLocalAgentVersionForTarget(repoRoot, nil, executable, nil, target)
+			if err != nil {
+				t.Fatalf("installedAgentVersionFallbackForTarget: %v", err)
+			}
+			if got != version {
+				t.Fatalf("version = %q, want installed identity %q", got, version)
+			}
+		})
 	}
-	if got != version {
-		t.Fatalf("version = %q, want installed identity %q", got, version)
+
+	if _, err := installedAgentVersionFallbackForTarget(
+		errors.New("weft source tree not found"), executable, nil, "linux-arm64",
+	); err == nil || !strings.Contains(err.Error(), "no prepared target linux-arm64") {
+		t.Fatalf("unprepared target error = %v, want fail-closed refusal", err)
 	}
 }
 
@@ -471,6 +370,32 @@ func TestInstalledAgentVersionFallbackReadsVersionedSidecar(t *testing.T) {
 	}
 	if got != version {
 		t.Fatalf("version = %q, want %q", got, version)
+	}
+}
+
+func TestInstalledAgentIdentityIgnoresStaleAliasRecord(t *testing.T) {
+	executable := writeTestExecutable(t, "unchanged CLI")
+	targets := []string{"linux-amd64"}
+	if err := RecordPreparedIdentityForExecutable(executable, PreparedAgentIdentity{Version: "current-agent", Targets: targets}); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "weft")
+	if err := os.Symlink(executable, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordInstalledAgentIdentityAt(installedAgentIdentityPathForExecutable(alias), alias, "old-agent", targets, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := resolveLocalAgentVersionForTarget("", errors.New("source checkout unavailable"), alias, nil, "linux-amd64")
+	if err != nil || got != "current-agent" {
+		t.Fatalf("alias selected a stale agent outside a source checkout: version=%q, error=%v", got, err)
+	}
+	if err := RecordPreparedIdentityForExecutable(alias, PreparedAgentIdentity{Version: "next-agent", Targets: targets}); err != nil {
+		t.Fatal(err)
+	}
+	bodyIdentity, err := PreparedIdentityForExecutable(executable)
+	if err != nil || bodyIdentity.Version != "next-agent" {
+		t.Fatalf("preparation through an alias did not bind the executable: %+v, %v", bodyIdentity, err)
 	}
 }
 

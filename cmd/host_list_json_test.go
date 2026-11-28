@@ -144,6 +144,16 @@ func TestHostListJSONKeepsDisprovedCapabilityAdvisory(t *testing.T) {
 	}
 }
 
+func TestHostListJSONIncludesScheduledCordonVisibility(t *testing.T) {
+	rows := []hostListRow{{Type: "host", Name: "marg-agent", CordonSchedule: "wed 09:00-16:00 Asia/Shanghai", CordonScheduleOwned: true, CordonStatus: "cordoned (scheduled)", NextCordonTransition: "2026-11-18T16:00:00+08:00"}}
+	doc, raw := decodeHostListJSON(t, rows)
+	hosts, _ := doc["hosts"].([]any)
+	host, _ := hosts[0].(map[string]any)
+	if host["cordon_schedule"] != rows[0].CordonSchedule || host["cordon_schedule_owned"] != true || host["cordon_status"] != rows[0].CordonStatus || host["next_cordon_transition"] != rows[0].NextCordonTransition {
+		t.Fatalf("scheduled cordon fields missing or wrong: %s", raw)
+	}
+}
+
 func TestHostListJSONOmitsCapabilityObservationsWhenNoneExist(t *testing.T) {
 	doc, raw := decodeHostListJSON(t, []hostListRow{{Type: "host", Name: "host-alpha"}})
 	hosts, _ := doc["hosts"].([]any)

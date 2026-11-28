@@ -17,7 +17,7 @@ func TestScoreHostsSkipsCordonedInventoryTarget(t *testing.T) {
 		{Name: "host-alpha", GPUs: []inventory.GPUSpec{{Name: "A100", Class: "a100", Memory: "80GB"}}},
 		{Name: "host-beta", GPUs: []inventory.GPUSpec{{Name: "A100", Class: "a100", Memory: "80GB"}}},
 	}
-	scores := ScoreHostListWithMetrics(database, hosts, Constraints{GPUClass: "a100"}, nil)
+	scores := mustHostScores(t, database, hosts, Constraints{GPUClass: "a100"}, nil, nil)
 
 	for _, score := range scores {
 		switch score.Host {

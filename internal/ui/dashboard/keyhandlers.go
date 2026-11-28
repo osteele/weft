@@ -10,7 +10,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
-	"github.com/osteele/weft/internal/logcache"
 	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/progress"
 	"github.com/osteele/weft/internal/ssh"
@@ -350,7 +349,7 @@ func (m Model) handleKeyPress(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					m.selectedJob = m.jobs[idx]
 					m.logLoading = true
 					// Show cached content immediately while fetching fresh logs
-					if cached, ok := m.logCache[m.selectedJob.ID]; ok {
+					if cached, ok := m.cachedJobLog(m.selectedJob); ok {
 						m.logContent = cached
 						m.logStale = true
 						m.logViewport.SetContent(m.logContent)
@@ -360,7 +359,7 @@ func (m Model) handleKeyPress(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					}
 					// For terminal jobs, try local cache first (no SSH needed)
 					if m.selectedJob.Status == db.StatusCompleted || m.selectedJob.Status == db.StatusDead || m.selectedJob.Status == db.StatusFailed || m.selectedJob.Status == db.StatusKilled || m.selectedJob.Status == db.StatusCanceled {
-						if cached, err := logcache.Read(m.selectedJob.ID); err == nil {
+						if cached, err := readCachedJobLog(m.database, m.selectedJob); err == nil {
 							lines := strings.Split(cached, "\n")
 							if len(lines) > 500 {
 								lines = lines[len(lines)-500:]
@@ -852,7 +851,7 @@ func (m *Model) switchToLogsTab() (Model, tea.Cmd) {
 		m.selectedJob = m.jobs[idx]
 		m.logLoading = true
 		// Show cached content immediately while fetching fresh logs
-		if cached, ok := m.logCache[m.selectedJob.ID]; ok {
+		if cached, ok := m.cachedJobLog(m.selectedJob); ok {
 			m.logContent = cached
 			m.logStale = true
 			m.logViewport.SetContent(m.logContent)

@@ -101,6 +101,15 @@ type R2StateView struct {
 // callers must treat that as unknown, never as the runner being down or the
 // version being absent.
 func FetchR2StateView(host string) (*R2StateView, error) {
+	return fetchR2StateView(context.Background(), host)
+}
+
+// inventoryStateReadTimeout bounds one read of a host's published state.
+const inventoryStateReadTimeout = 15 * time.Second
+
+// fetchR2StateView is FetchR2StateView under parent, which can end the read
+// before its own bound; a canceled read is an error (unknown), never absence.
+func fetchR2StateView(parent context.Context, host string) (*R2StateView, error) {
 	store, err := newInventoryQueueStore()
 	if err != nil {
 		return nil, fmt.Errorf("create R2 inventory queue client: %w", err)
@@ -109,7 +118,7 @@ func FetchR2StateView(host string) (*R2StateView, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(parent, inventoryStateReadTimeout)
 	defer cancel()
 	data, err := store.GetObject(ctx, key)
 	if err != nil {
@@ -175,7 +184,11 @@ func appendQueueCommand(host string, command opsqueue.QueueCommand, opts opsqueu
 }
 
 func fetchR2RunnerState(host string) (*opsqueue.RunnerState, error) {
-	view, err := FetchR2StateView(host)
+	return fetchR2RunnerStateContext(context.Background(), host)
+}
+
+func fetchR2RunnerStateContext(ctx context.Context, host string) (*opsqueue.RunnerState, error) {
+	view, err := fetchR2StateView(ctx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -196,8 +209,16 @@ func fetchR2RunnerState(host string) (*opsqueue.RunnerState, error) {
 // The runner's run ID is the ownership fence: an older writer must not affect
 // the current attempt, while a missing or stale state snapshot is unknown.
 func observeExactQueueWriter(job *db.Job) exactQueueWriterEvidence {
+	evidence, _ := observeExactQueueWriterContact(job)
+	return evidence
+}
+
+// observeExactQueueWriterContact also reports whether the host's runner state
+// was read. Unknown evidence can follow a successful read (the job is current
+// or pending without a running attempt), which is still host contact.
+func observeExactQueueWriterContact(job *db.Job) (exactQueueWriterEvidence, bool) {
 	if job == nil || job.UsesQueueRunner() || job.LatestRunID == nil || *job.LatestRunID <= 0 {
-		return exactQueueWriterNotApplicable
+		return exactQueueWriterNotApplicable, false
 	}
 	pendingStart := job.PendingStatus != nil && *job.PendingStatus == db.StatusRunning
 	inventoryExecution := job.Metadata != nil &&
@@ -205,34 +226,34 @@ func observeExactQueueWriter(job *db.Job) exactQueueWriterEvidence {
 		job.Metadata.Source.Execution != nil &&
 		job.Metadata.Source.Execution.DispatchMode == "pinned_inventory_manifest"
 	if job.LastSyncedStatus != db.StatusQueued && !pendingStart && !inventoryExecution {
-		return exactQueueWriterNotApplicable
+		return exactQueueWriterNotApplicable, false
 	}
 	if !hostUsesR2Queue(job.Host) {
-		return exactQueueWriterNotApplicable
+		return exactQueueWriterNotApplicable, false
 	}
 
 	state, err := fetchR2RunnerStateForWriter(job.Host)
 	if err != nil || state == nil {
-		return exactQueueWriterUnknown
+		return exactQueueWriterUnknown, false
 	}
 	jobIDText := strconv.FormatInt(job.ID, 10)
 	running, ok := state.Running[jobIDText]
 	if !ok {
 		if state.Current != nil && *state.Current == job.ID {
-			return exactQueueWriterUnknown
+			return exactQueueWriterUnknown, true
 		}
 		for _, pendingJobID := range state.Pending {
 			if pendingJobID == job.ID {
-				return exactQueueWriterUnknown
+				return exactQueueWriterUnknown, true
 			}
 		}
-		return exactQueueWriterAbsent
+		return exactQueueWriterAbsent, true
 	}
 	if running.RunID <= 0 {
-		return exactQueueWriterUnknown
+		return exactQueueWriterUnknown, true
 	}
 	if running.RunID == *job.LatestRunID {
-		return exactQueueWriterActive
+		return exactQueueWriterActive, true
 	}
-	return exactQueueWriterAbsent
+	return exactQueueWriterAbsent, true
 }

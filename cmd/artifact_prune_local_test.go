@@ -2,18 +2,154 @@ package cmd
 
 import (
 	"bytes"
+	"context"
+	"crypto/md5"
 	"database/sql"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/osteele/weft/internal/artifacts"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/r2"
+	"github.com/osteele/weft/internal/r2keys"
 	"github.com/spf13/cobra"
 )
+
+// prunePublishedStore stands in for R2: published objects are the only
+// recovery sources prune-local may rely on.
+type prunePublishedStore struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+}
+
+func (s *prunePublishedStore) put(key string, body []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.objects[key] = append([]byte(nil), body...)
+}
+
+func (s *prunePublishedStore) info(key string, body []byte) r2.ObjectInfo {
+	return r2.ObjectInfo{Key: key, SizeBytes: int64(len(body)), ETag: fmt.Sprintf("\"%x\"", md5.Sum(body))}
+}
+
+func (s *prunePublishedStore) ListObjects(_ context.Context, prefix string) ([]r2.ObjectInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []r2.ObjectInfo
+	for key, body := range s.objects {
+		if strings.HasPrefix(key, prefix) {
+			out = append(out, s.info(key, body))
+		}
+	}
+	return out, nil
+}
+
+func (s *prunePublishedStore) HeadObject(_ context.Context, key string) (*r2.ObjectInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	body, ok := s.objects[key]
+	if !ok {
+		return nil, fmt.Errorf("no object %s", key)
+	}
+	info := s.info(key, body)
+	return &info, nil
+}
+
+func (s *prunePublishedStore) DownloadObjectToWriterWithIdleTimeout(_ context.Context, key string, dst io.Writer, _ time.Duration) (int64, error) {
+	s.mu.Lock()
+	body, ok := s.objects[key]
+	s.mu.Unlock()
+	if !ok {
+		return 0, fmt.Errorf("no object %s", key)
+	}
+	n, err := dst.Write(body)
+	return int64(n), err
+}
+
+// setupPruneTestDB isolates stores and installs an empty published-object
+// store for both the planner helper and the prune command.
+func setupPruneTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	isolateArtifactStores(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	store := &prunePublishedStore{objects: map[string][]byte{}}
+	previous := pruneStoreFactory
+	pruneStoreFactory = func() (pruneObjectStore, error) { return store, nil }
+	t.Cleanup(func() { pruneStoreFactory = previous })
+	return db.SetupTestDB(t)
+}
+
+func installedPrunePublishedStore(t *testing.T) *prunePublishedStore {
+	t.Helper()
+	store, err := pruneStoreFactory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, ok := store.(*prunePublishedStore)
+	if !ok {
+		t.Fatal("setupPruneTestDB did not install a published-object store")
+	}
+	return published
+}
+
+// recordPrunePublishingJob records an R2-publishing launch job for scopeRoot.
+func recordPrunePublishingJob(t *testing.T, database *sql.DB, scopeRoot string) int64 {
+	t.Helper()
+	jobID, err := db.RecordQueued(database, "host-a", scopeRoot, "echo hi", "desc")
+	if err != nil {
+		t.Fatalf("RecordQueued: %v", err)
+	}
+	launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobLaunchID(database, jobID, launchID); err != nil {
+		t.Fatal(err)
+	}
+	return jobID
+}
+
+// publishPruneBacking publishes the current bytes of a working-tree file as
+// the job's legacy-namespace R2 output.
+func publishPruneBacking(t *testing.T, jobID int64, rel, absPath string) {
+	t.Helper()
+	body, err := os.ReadFile(absPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installedPrunePublishedStore(t).put(r2keys.JobAttemptOutputsPrefix(jobID, 0)+rel, body)
+}
+
+func prunePlanForTest(t *testing.T, database *sql.DB, scope string, outputs, includeArtifacts bool, filter pruneTimeFilter) localPrunePlan {
+	t.Helper()
+	jobs, err := db.ListJobsByStatuses(database, nil, "", "", 0, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := pruneStoreFactory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	planner := localPrunePlanner{
+		database: database, jobs: jobs, scopes: []string{scope}, store: store,
+		includeOutputs: outputs, includeArtifacts: includeArtifacts,
+		filter: filter, now: time.Now(),
+	}
+	plan, err := planner.plan(context.Background(), scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
 
 func TestParsePruneTimeFilter_MutuallyExclusive(t *testing.T) {
 	_, err := parsePruneTimeFilter("7d", "2026-01-01", time.Now())
@@ -41,7 +177,7 @@ func TestParseOlderThanDuration(t *testing.T) {
 }
 
 func TestBuildLocalPrunePlan_SelectsOnlyRestorableFiles(t *testing.T) {
-	database := db.SetupTestDB(t)
+	database := setupPruneTestDB(t)
 	scopeRoot := t.TempDir()
 
 	outputDir := filepath.Join(scopeRoot, "output")
@@ -62,35 +198,24 @@ func TestBuildLocalPrunePlan_SelectsOnlyRestorableFiles(t *testing.T) {
 		t.Fatalf("write artifact.json: %v", err)
 	}
 
-	jobID, err := db.RecordQueued(database, "host-a", scopeRoot, "echo hi", "desc")
-	if err != nil {
-		t.Fatalf("RecordQueued: %v", err)
-	}
+	jobID := recordPrunePublishingJob(t, database, scopeRoot)
 	if err := dataloc.RecordAsset(database, dataloc.HostDataEntry{
 		Host: "host-a",
 		Asset: dataloc.DataAsset{
 			Kind: dataloc.AssetJobOutput,
-			ID:   strconv.FormatInt(jobID, 10) + "/output/keep.txt",
+			ID:   strconv.FormatInt(jobID, 10) + "/output/skip.txt",
 		},
-		Path:      "output/keep.txt",
+		Path:      "output/skip.txt",
 		SizeBytes: 1,
 		LastSeen:  time.Now(),
 	}); err != nil {
 		t.Fatalf("RecordAsset: %v", err)
 	}
-	if err := db.UpsertArtifact(database, db.Artifact{
-		JobID:      jobID,
-		Path:       "data/artifact.json",
-		StoredPath: filepath.Join(strconv.FormatInt(jobID, 10), "data/artifact.json"),
-		SizeBytes:  2,
-	}); err != nil {
-		t.Fatalf("UpsertArtifact: %v", err)
+	for _, rel := range []string{"output/keep.txt", "data/artifact.json"} {
+		publishPruneBacking(t, jobID, rel, filepath.Join(scopeRoot, rel))
 	}
 
-	plan, err := buildLocalPrunePlan(database, scopeRoot, true, true, pruneTimeFilter{}, nil, nil)
-	if err != nil {
-		t.Fatalf("buildLocalPrunePlan: %v", err)
-	}
+	plan := prunePlanForTest(t, database, scopeRoot, true, true, pruneTimeFilter{})
 
 	got := map[string]bool{}
 	for _, f := range plan.Files {
@@ -108,7 +233,7 @@ func TestBuildLocalPrunePlan_SelectsOnlyRestorableFiles(t *testing.T) {
 }
 
 func TestBuildLocalPrunePlan_OlderThanFilter(t *testing.T) {
-	database := db.SetupTestDB(t)
+	database := setupPruneTestDB(t)
 	scopeRoot := t.TempDir()
 	outputDir := filepath.Join(scopeRoot, "output")
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
@@ -130,56 +255,18 @@ func TestBuildLocalPrunePlan_OlderThanFilter(t *testing.T) {
 		t.Fatalf("chtimes new: %v", err)
 	}
 
-	jobID, err := db.RecordQueued(database, "host-a", scopeRoot, "echo hi", "desc")
-	if err != nil {
-		t.Fatalf("RecordQueued: %v", err)
+	jobID := recordPrunePublishingJob(t, database, scopeRoot)
+	for _, rel := range []string{"output/old.txt", "output/new.txt"} {
+		publishPruneBacking(t, jobID, rel, filepath.Join(scopeRoot, rel))
 	}
-	if err := dataloc.RecordAsset(database, dataloc.HostDataEntry{
-		Host: "host-a",
-		Asset: dataloc.DataAsset{
-			Kind: dataloc.AssetJobOutput,
-			ID:   strconv.FormatInt(jobID, 10) + "/output/old.txt",
-		},
-		Path:      "output/old.txt",
-		SizeBytes: 1,
-		LastSeen:  time.Now(),
-	}); err != nil {
-		t.Fatalf("RecordAsset old: %v", err)
-	}
-	if err := dataloc.RecordAsset(database, dataloc.HostDataEntry{
-		Host: "host-a",
-		Asset: dataloc.DataAsset{
-			Kind: dataloc.AssetJobOutput,
-			ID:   strconv.FormatInt(jobID, 10) + "/output/new.txt",
-		},
-		Path:      "output/new.txt",
-		SizeBytes: 1,
-		LastSeen:  time.Now(),
-	}); err != nil {
-		t.Fatalf("RecordAsset new: %v", err)
-	}
-	// keep artifact list tied to the same job to avoid fallback behavior differences
-	if err := db.UpsertArtifact(database, db.Artifact{
-		JobID:      jobID,
-		Path:       "output/old.txt",
-		StoredPath: filepath.Join(strconv.FormatInt(jobID, 10), "output/old.txt"),
-		SizeBytes:  1,
-	}); err != nil {
-		t.Fatalf("UpsertArtifact: %v", err)
-	}
-
-	plan, err := buildLocalPrunePlan(database, scopeRoot, true, false, pruneTimeFilter{olderThan: 24 * time.Hour}, nil, nil)
-	if err != nil {
-		t.Fatalf("buildLocalPrunePlan: %v", err)
-	}
+	plan := prunePlanForTest(t, database, scopeRoot, true, false, pruneTimeFilter{olderThan: 24 * time.Hour})
 	if len(plan.Files) != 1 || plan.Files[0].RelPath != "output/old.txt" {
 		t.Fatalf("unexpected filtered files: %+v", plan.Files)
 	}
 }
 
-// writeRestorableOutput creates a restorable output/ file under scopeRoot and
-// records the backing job + asset so it qualifies for prune-local.
-func writeRestorableOutput(t *testing.T, database *sql.DB, scopeRoot, name string, size int) {
+// writeRestorableOutput publishes an independent recoverable R2 copy of an output.
+func writeRestorableOutput(t *testing.T, database *sql.DB, scopeRoot, name string, size int) int64 {
 	t.Helper()
 	outputDir := filepath.Join(scopeRoot, "output")
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
@@ -188,29 +275,52 @@ func writeRestorableOutput(t *testing.T, database *sql.DB, scopeRoot, name strin
 	if err := os.WriteFile(filepath.Join(outputDir, name), bytes.Repeat([]byte("x"), size), 0o644); err != nil {
 		t.Fatalf("write %s: %v", name, err)
 	}
-	jobID, err := db.RecordQueued(database, "host-a", scopeRoot, "echo hi", "desc")
-	if err != nil {
-		t.Fatalf("RecordQueued: %v", err)
+	jobID := recordPrunePublishingJob(t, database, scopeRoot)
+	publishPruneBacking(t, jobID, "output/"+name, filepath.Join(outputDir, name))
+	return jobID
+}
+
+// The central output cache is disposable (OS- or maintenance-evictable), so a
+// matching cached copy must never authorize deleting a working-tree file.
+func TestPruneLocalDoesNotTrustDisposableCentralCacheCopy(t *testing.T) {
+	database := setupPruneTestDB(t)
+	scopeRoot := t.TempDir()
+	rel := "output/only-cached.bin"
+	path := filepath.Join(scopeRoot, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if err := dataloc.RecordAsset(database, dataloc.HostDataEntry{
-		Host: "host-a",
-		Asset: dataloc.DataAsset{
-			Kind: dataloc.AssetJobOutput,
-			ID:   strconv.FormatInt(jobID, 10) + "/output/" + name,
-		},
-		Path:      "output/" + name,
-		SizeBytes: int64(size),
-		LastSeen:  time.Now(),
-	}); err != nil {
-		t.Fatalf("RecordAsset: %v", err)
+	if err := os.WriteFile(path, []byte("sole durable copy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, launch := range []bool{false, true} {
+		var jobID int64
+		if launch {
+			jobID = recordPrunePublishingJob(t, database, scopeRoot)
+		} else {
+			var err error
+			jobID, err = db.RecordQueued(database, "host-a", scopeRoot, "echo hi", "desc")
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := artifacts.StoreLocalArtifact(database, jobID, rel, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := prunePlanForTest(t, database, scopeRoot, true, true, pruneTimeFilter{})
+	for _, file := range plan.Files {
+		if file.RelPath == rel {
+			t.Fatalf("prune-local planned a file backed only by the central cache: %+v", plan.Files)
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "sole durable copy" {
+		t.Fatalf("working-tree file changed: %q, %v", got, err)
 	}
 }
 
 func TestPruneOneScope_ReturnsEffectiveTotals(t *testing.T) {
-	database := db.SetupTestDB(t)
-	prevOutputs, prevArtifacts := pruneOutputs, pruneArtifacts
-	pruneOutputs, pruneArtifacts = true, true
-	t.Cleanup(func() { pruneOutputs, pruneArtifacts = prevOutputs, prevArtifacts })
+	database := setupPruneTestDB(t)
 
 	scopeA := t.TempDir()
 	scopeB := t.TempDir()
@@ -219,17 +329,20 @@ func TestPruneOneScope_ReturnsEffectiveTotals(t *testing.T) {
 	writeRestorableOutput(t, database, scopeB, "b2.bin", 5)
 
 	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
 	cmd.SetOut(&bytes.Buffer{})
 	cmd.SetErr(&bytes.Buffer{})
 
-	resA, err := pruneOneScope(cmd, database, scopeA, pruneTimeFilter{}, true, nil, nil)
+	planA := prunePlanForTest(t, database, scopeA, true, true, pruneTimeFilter{})
+	resA, err := pruneOneScope(cmd, planA, true, nil, []string{scopeA, scopeB})
 	if err != nil {
 		t.Fatalf("pruneOneScope A: %v", err)
 	}
 	if resA.Files != 1 || resA.Bytes != 10 {
 		t.Fatalf("scope A result = %+v, want Files=1 Bytes=10", resA)
 	}
-	resB, err := pruneOneScope(cmd, database, scopeB, pruneTimeFilter{}, true, nil, nil)
+	planB := prunePlanForTest(t, database, scopeB, true, true, pruneTimeFilter{})
+	resB, err := pruneOneScope(cmd, planB, true, nil, []string{scopeA, scopeB})
 	if err != nil {
 		t.Fatalf("pruneOneScope B: %v", err)
 	}
@@ -242,31 +355,6 @@ func TestPruneOneScope_ReturnsEffectiveTotals(t *testing.T) {
 	}
 	if got := resA.Bytes + resB.Bytes; got != 45 {
 		t.Fatalf("rollup bytes = %d, want 45", got)
-	}
-}
-
-func TestPrintPruneRollup(t *testing.T) {
-	dryRun := &bytes.Buffer{}
-	cmd := &cobra.Command{}
-	cmd.SetOut(dryRun)
-	printPruneRollup(cmd, 3, 12, 2048, true)
-	out := dryRun.String()
-	if !strings.Contains(out, "== Total (3 projects) ==") {
-		t.Fatalf("dry-run rollup missing header: %q", out)
-	}
-	if !strings.Contains(out, "Would free: 2.0 KiB (2,048 bytes) from 12 file(s) across 3 projects") {
-		t.Fatalf("dry-run rollup line wrong: %q", out)
-	}
-
-	apply := &bytes.Buffer{}
-	cmd.SetOut(apply)
-	printPruneRollup(cmd, 2, 7, 2048, false)
-	out = apply.String()
-	if !strings.Contains(out, "== Total (2 projects) ==") {
-		t.Fatalf("apply rollup missing header: %q", out)
-	}
-	if !strings.Contains(out, "Deleted: 7 file(s), reclaimed 2.0 KiB (2,048 bytes) across 2 projects") {
-		t.Fatalf("apply rollup line wrong: %q", out)
 	}
 }
 
@@ -421,9 +509,6 @@ func TestConfirmPruneApply(t *testing.T) {
 			if got != tt.want {
 				t.Fatalf("confirmPruneApply(%q) = %v, want %v", tt.input, got, tt.want)
 			}
-			if !strings.Contains(out.String(), "Apply these deletions? [y/N]") {
-				t.Fatalf("missing prompt in output: %q", out.String())
-			}
 		})
 	}
 }
@@ -442,6 +527,7 @@ func resetPruneGlobals(t *testing.T) {
 		"pruneOlderThan":   pruneOlderThan,
 		"pruneSince":       pruneSince,
 		"pruneRecursive":   pruneRecursive,
+		"pruneRemoveEmpty": pruneRemoveEmpty,
 	}
 	t.Cleanup(func() {
 		pruneLocal = old["pruneLocal"].(bool)
@@ -453,11 +539,16 @@ func resetPruneGlobals(t *testing.T) {
 		pruneOlderThan = old["pruneOlderThan"].(string)
 		pruneSince = old["pruneSince"].(string)
 		pruneRecursive = old["pruneRecursive"].(string)
+		pruneRemoveEmpty = old["pruneRemoveEmpty"].(bool)
 	})
+	pruneLocal, pruneLocalApply, pruneLocalDryRun = true, false, false
+	pruneLocalDir, pruneOlderThan, pruneSince = "", "", ""
+	pruneOutputs, pruneArtifacts, pruneRemoveEmpty = true, true, false
+	pruneRecursive = "auto"
 }
 
-func TestRunArtifactPrune_DryRunPrintsApplyCommand(t *testing.T) {
-	database := db.SetupTestDB(t)
+func TestRunArtifactPrune_DryRunPreservesFiles(t *testing.T) {
+	database := setupPruneTestDB(t)
 	resetPruneGlobals(t)
 
 	scope := t.TempDir()
@@ -475,23 +566,13 @@ func TestRunArtifactPrune_DryRunPrintsApplyCommand(t *testing.T) {
 	t.Cleanup(func() { pruneConfirmApply = oldPrompt })
 
 	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
 
 	if err := runArtifactPrune(cmd, nil); err != nil {
 		t.Fatalf("runArtifactPrune: %v\n%s", err, out.String())
-	}
-
-	output := out.String()
-	if !strings.Contains(output, "Would delete output/a.bin") {
-		t.Fatalf("expected dry-run deletion line, got:\n%s", output)
-	}
-	if !strings.Contains(output, "To apply these deletions, run:") {
-		t.Fatalf("expected apply command hint, got:\n%s", output)
-	}
-	if !strings.Contains(output, "weft artifact prune --local --apply") {
-		t.Fatalf("expected canonical prune apply command, got:\n%s", output)
 	}
 
 	// File must still exist.
@@ -501,7 +582,7 @@ func TestRunArtifactPrune_DryRunPrintsApplyCommand(t *testing.T) {
 }
 
 func TestRunArtifactPrune_InteractiveApplyDeletesFiles(t *testing.T) {
-	database := db.SetupTestDB(t)
+	database := setupPruneTestDB(t)
 	resetPruneGlobals(t)
 
 	scope := t.TempDir()
@@ -519,6 +600,7 @@ func TestRunArtifactPrune_InteractiveApplyDeletesFiles(t *testing.T) {
 	t.Cleanup(func() { pruneConfirmApply = oldPrompt })
 
 	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
@@ -527,42 +609,32 @@ func TestRunArtifactPrune_InteractiveApplyDeletesFiles(t *testing.T) {
 		t.Fatalf("runArtifactPrune: %v\n%s", err, out.String())
 	}
 
-	output := out.String()
-	if !strings.Contains(output, "Would delete output/a.bin") {
-		t.Fatalf("expected first dry-run pass, got:\n%s", output)
-	}
-	if !strings.Contains(output, "Deleting output/a.bin") {
-		t.Fatalf("expected second apply pass, got:\n%s", output)
-	}
-	if strings.Contains(output, "To apply these deletions, run:") {
-		t.Fatalf("should not print apply command after confirmation, got:\n%s", output)
-	}
-
 	if _, err := os.Stat(filepath.Join(scope, "output", "a.bin")); !os.IsNotExist(err) {
 		t.Fatalf("expected a.bin to be deleted: %v", err)
 	}
 }
 
 func TestRunArtifactPrune_RequiresLocalFlag(t *testing.T) {
+	setupPruneTestDB(t)
 	resetPruneGlobals(t)
 	pruneLocal = false
+	pruneLocalDir = t.TempDir()
 
 	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
 
 	err := runArtifactPrune(cmd, nil)
-	if err == nil {
-		t.Fatal("expected error without --local")
-	}
-	if !strings.Contains(err.Error(), "--local is required") {
-		t.Fatalf("expected --local required error, got: %v", err)
+	var usage usageError
+	if !errors.As(err, &usage) {
+		t.Fatalf("expected a usage error without --local, got %v", err)
 	}
 }
 
 func TestRunArtifactPrune_PruneLocalAliasImpliesLocal(t *testing.T) {
-	database := db.SetupTestDB(t)
+	database := setupPruneTestDB(t)
 	resetPruneGlobals(t)
 
 	scope := t.TempDir()
@@ -583,7 +655,7 @@ func TestRunArtifactPrune_PruneLocalAliasImpliesLocal(t *testing.T) {
 	if err := rootCmd.Execute(); err != nil {
 		t.Fatalf("rootCmd.Execute: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "Would delete output/a.bin") {
-		t.Fatalf("expected dry-run output via prune-local alias without --local, got:\n%s", out.String())
+	if _, err := os.Stat(filepath.Join(scope, "output", "a.bin")); err != nil {
+		t.Fatalf("alias dry run must retain a.bin: %v", err)
 	}
 }

@@ -1,18 +1,18 @@
 package dataloc
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	weftdb "github.com/osteele/weft/internal/db"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	weftdb "github.com/osteele/weft/internal/db"
 )
 
 // ErrHFAuthRequired is returned when the HF API requires authentication.
@@ -116,7 +116,7 @@ func LookupCachedModelSize(modelID string) (int64, bool) {
 
 // FetchHFModelSize queries the HuggingFace tree API and sums file sizes.
 // Returns total size in bytes for the model's main branch.
-func FetchHFModelSize(modelID string) (int64, error) {
+func FetchHFModelSize(ctx context.Context, modelID string) (int64, error) {
 	loadDiskCache()
 
 	if cached, ok := hfModelSizeCache.Load(modelID); ok {
@@ -124,7 +124,7 @@ func FetchHFModelSize(modelID string) (int64, error) {
 	}
 
 	url := fmt.Sprintf(fetchHFModelSizeURL, modelID)
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, fmt.Errorf("build HF API request for %s: %w", modelID, err)
 	}
@@ -188,50 +188,73 @@ func FetchHFModelSize(modelID string) (int64, error) {
 	return totalSize, nil
 }
 
-// PrefetchInputSizes resolves model sizes for all inputs in parallel,
-// populating the cache so subsequent ResolveInputSizes calls are fast.
-// If onProgress is non-nil, it is called with (resolved, total) after each model.
+// PrefetchInputSizes resolves model and pinned-file sizes for all inputs in
+// parallel, populating the cache so subsequent ResolveInputSizes calls are
+// fast. If onProgress is non-nil, it is called with (resolved, total) after
+// each resolved input.
 func PrefetchInputSizes(inputs []string, onProgress func(resolved, total int)) {
 	loadDiskCache()
+	loadHFFileDiskCache()
 
 	seen := make(map[string]bool)
-	var assets []DataAsset
+	var models []DataAsset
+	var files []HFFileRef
 	for _, input := range inputs {
 		asset, ok := ParseAssetRef(input)
-		if !ok || asset.Kind != AssetHFModel {
+		if !ok {
 			continue
 		}
-		if seen[asset.ID] {
-			continue
+		switch asset.Kind {
+		case AssetHFModel:
+			if seen[asset.ID] {
+				continue
+			}
+			seen[asset.ID] = true
+			if _, ok := hfModelSizeCache.Load(asset.ID); ok {
+				continue
+			}
+			models = append(models, asset)
+		case AssetHFFile:
+			if seen[asset.ID] {
+				continue
+			}
+			seen[asset.ID] = true
+			if _, ok := hfFileSizeCache.Load(asset.ID); ok {
+				continue
+			}
+			if parsed, perr := ParseHFFileRef(asset.ID); perr == nil {
+				files = append(files, parsed)
+			}
 		}
-		seen[asset.ID] = true
-		if _, ok := hfModelSizeCache.Load(asset.ID); ok {
-			continue
-		}
-		assets = append(assets, asset)
 	}
-	if len(assets) == 0 {
+	total := len(models) + len(files)
+	if total == 0 {
 		return
 	}
-
-	var resolved atomic.Int32
-	total := len(assets)
 	if onProgress != nil {
 		onProgress(0, total)
 	}
 
+	var resolved atomic.Int32
+
 	var wg sync.WaitGroup
-	for _, asset := range assets {
+	for _, asset := range models {
 		wg.Add(1)
 		go func(a DataAsset) {
 			defer wg.Done()
-			_, _ = FetchHFModelSize(a.ID)
+			_, _ = FetchHFModelSize(context.Background(), a.ID)
 			cur := int(resolved.Add(1))
 			if onProgress != nil {
 				onProgress(cur, total)
 			}
 		}(asset)
 	}
+	prefetchHFFileSizes(files, func() {
+		cur := int(resolved.Add(1))
+		if onProgress != nil {
+			onProgress(cur, total)
+		}
+	})
 	wg.Wait()
 	saveDiskCache()
 }
@@ -241,11 +264,14 @@ func PrefetchInputSizes(inputs []string, onProgress func(resolved, total int)) {
 // resolved refs, unresolved lists the original input strings that failed,
 // and err wraps the individual errors. Callers needing only a best-effort
 // total can ignore err and unresolved.
-func ResolveInputSizes(inputs []string, localDB *sql.DB) (totalBytes int64, unresolved []string, err error) {
+func ResolveInputSizes(ctx context.Context, inputs []string, localDB *sql.DB) (totalBytes int64, unresolved []string, err error) {
 	seen := make(map[string]bool)
 	var errs []error
 
 	for _, input := range inputs {
+		if err := ctx.Err(); err != nil {
+			return totalBytes, unresolved, err
+		}
 		asset, ok := ParseAssetRef(input)
 		if !ok {
 			continue
@@ -257,8 +283,26 @@ func ResolveInputSizes(inputs []string, localDB *sql.DB) (totalBytes int64, unre
 		seen[key] = true
 
 		switch asset.Kind {
+		case AssetHFFile:
+			// Exact pinned-file metadata supplies the byte count, including
+			// known zero-byte files. Malformed refs cannot download and do
+			// not receive an unknown-size fallback. Well-formed refs whose
+			// metadata is unavailable remain unresolved for conservative
+			// estimation, without substituting a repository-wide size.
+			parsed, perr := ParseHFFileRef(asset.ID)
+			if perr != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", input, perr))
+				continue
+			}
+			size, resolveErr := resolveHFFileSize(ctx, parsed, localDB)
+			if resolveErr == nil {
+				totalBytes += size
+				continue
+			}
+			unresolved = append(unresolved, input)
+			errs = append(errs, fmt.Errorf("%s: %w", input, resolveErr))
 		case AssetHFModel:
-			size, resolveErr := resolveModelSize(asset, localDB)
+			size, resolveErr := resolveModelSize(ctx, asset, localDB)
 			if resolveErr == nil {
 				totalBytes += size
 				continue
@@ -277,7 +321,7 @@ func ResolveInputSizes(inputs []string, localDB *sql.DB) (totalBytes int64, unre
 			unresolved = append(unresolved, input)
 			errs = append(errs, fmt.Errorf("%s: %w", input, resolveErr))
 		case AssetNamed:
-			size, resolveErr := resolveNamedAssetSize(asset.ID, localDB)
+			size, resolveErr := resolveNamedAssetSize(ctx, asset.ID, localDB)
 			if resolveErr == nil {
 				totalBytes += size
 				continue
@@ -285,7 +329,7 @@ func ResolveInputSizes(inputs []string, localDB *sql.DB) (totalBytes int64, unre
 			unresolved = append(unresolved, input)
 			errs = append(errs, fmt.Errorf("%s: %w", input, resolveErr))
 		case AssetCheckpoint, AssetCorpus:
-			size := resolveAssetSizeFromDB(asset, localDB)
+			size := resolveAssetSizeFromDB(ctx, asset, localDB)
 			if size > 0 {
 				totalBytes += size
 				continue
@@ -301,11 +345,11 @@ func ResolveInputSizes(inputs []string, localDB *sql.DB) (totalBytes int64, unre
 	return totalBytes, unresolved, err
 }
 
-func resolveNamedAssetSize(name string, localDB *sql.DB) (int64, error) {
+func resolveNamedAssetSize(ctx context.Context, name string, localDB *sql.DB) (int64, error) {
 	if localDB == nil {
 		return 0, fmt.Errorf("named asset %q size unavailable without database", name)
 	}
-	asset, err := weftdb.GetNamedAssetByName(localDB, name)
+	asset, err := weftdb.GetNamedAssetByName(ctx, localDB, name)
 	if err != nil {
 		return 0, err
 	}
@@ -315,13 +359,28 @@ func resolveNamedAssetSize(name string, localDB *sql.DB) (int64, error) {
 	return asset.SizeBytes, nil
 }
 
+// resolveHFFileSize sizes one pinned file: Hub metadata first (authoritative
+// for the pinned revision), falling back to a verified host_data row for the
+// exact ref when the Hub is unreachable. Both sources are per-file; neither
+// substitutes a repository-wide figure.
+func resolveHFFileSize(ctx context.Context, ref HFFileRef, localDB *sql.DB) (int64, error) {
+	size, err := FetchHFFileSize(ctx, ref)
+	if err == nil {
+		return size, nil
+	}
+	if dbSize := resolveAssetSizeFromDB(ctx, ref.Asset(), localDB); dbSize > 0 {
+		return dbSize, nil
+	}
+	return 0, err
+}
+
 // resolveAssetSizeFromDB looks up the size of an asset from the host_data table.
 // Returns 0 if the asset is not found or has no recorded size.
-func resolveAssetSizeFromDB(asset DataAsset, localDB *sql.DB) int64 {
+func resolveAssetSizeFromDB(ctx context.Context, asset DataAsset, localDB *sql.DB) int64 {
 	if localDB == nil {
 		return 0
 	}
-	entries, err := FindAssetHosts(localDB, asset)
+	entries, err := FindAssetHosts(ctx, localDB, asset)
 	if err != nil {
 		return 0
 	}
@@ -337,10 +396,10 @@ func resolveAssetSizeFromDB(asset DataAsset, localDB *sql.DB) int64 {
 // first and falling back to the HF API. A 404 that also matches the datasets
 // API is wrapped as ErrHFRefIsDataset so the caller can nudge the user to
 // the correct hf-dataset: prefix.
-func resolveModelSize(asset DataAsset, localDB *sql.DB) (int64, error) {
-	dbSize := resolveAssetSizeFromDB(asset, localDB)
-	hfSize, err := FetchHFModelSize(asset.ID)
-	if err != nil && errors.Is(err, ErrHFModelNotFound) && hfRefIsDataset(asset.ID) {
+func resolveModelSize(ctx context.Context, asset DataAsset, localDB *sql.DB) (int64, error) {
+	dbSize := resolveAssetSizeFromDB(ctx, asset, localDB)
+	hfSize, err := FetchHFModelSize(ctx, asset.ID)
+	if err != nil && errors.Is(err, ErrHFModelNotFound) && hfRefIsDataset(ctx, asset.ID) {
 		return 0, fmt.Errorf("%w: %s (did you mean hf-dataset:%s?)", ErrHFRefIsDataset, asset.ID, asset.ID)
 	}
 	if err != nil {
@@ -362,12 +421,12 @@ var hfDatasetExistsCache sync.Map // map[string]bool
 // hfRefIsDataset returns true if the given ref exists as a dataset on HF.
 // Network/API errors are treated as false — the caller falls back to the
 // original model-not-found error.
-func hfRefIsDataset(ref string) bool {
+func hfRefIsDataset(ctx context.Context, ref string) bool {
 	if v, ok := hfDatasetExistsCache.Load(ref); ok {
 		return v.(bool)
 	}
 	url := fmt.Sprintf(fetchHFDatasetURL, ref)
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return false
 	}
@@ -402,7 +461,7 @@ func NormalizeMisprefixedHFDatasets(inputs []string) (out, corrected []string) {
 	out = make([]string, 0, len(inputs))
 	for _, in := range inputs {
 		a, ok := ParseAssetRef(in)
-		if ok && a.Kind == AssetHFModel && !hasDatasetForm[a.ID] && hfRefIsDataset(a.ID) {
+		if ok && a.Kind == AssetHFModel && !hasDatasetForm[a.ID] && hfRefIsDataset(context.Background(), a.ID) {
 			out = append(out, DataAsset{Kind: AssetHFDataset, ID: a.ID}.Ref())
 			corrected = append(corrected, in)
 			hasDatasetForm[a.ID] = true
@@ -413,11 +472,14 @@ func NormalizeMisprefixedHFDatasets(inputs []string) (out, corrected []string) {
 	return out, corrected
 }
 
-// ClearHFModelSizeCache clears the in-process model size cache (for testing).
+// ClearHFModelSizeCache clears the in-process model and pinned-file size
+// caches (for testing).
 func ClearHFModelSizeCache() {
 	hfModelSizeCache = sync.Map{}
+	hfFileSizeCache = sync.Map{}
 	hfDatasetExistsCache = sync.Map{}
 	diskCacheOnce = sync.Once{}
+	hfFileDiskCacheOnce = sync.Once{}
 }
 
 // OverrideHFURLsForTesting swaps the HF API URL templates and HTTP client to
@@ -429,14 +491,23 @@ func OverrideHFURLsForTesting(baseURL string, client *http.Client) (restore func
 	origClient := hfHTTPClient
 	origModelURL := fetchHFModelSizeURL
 	origDatasetURL := fetchHFDatasetURL
+	origFileURL := fetchHFFileSizeURL
+	origWhoamiURL := hfWhoamiURL
+	origWhoamiClient := hfWhoamiHTTPClient
 	if client != nil {
 		hfHTTPClient = client
+		hfWhoamiHTTPClient = client
 	}
 	fetchHFModelSizeURL = baseURL + "/api/models/%s/tree/main"
 	fetchHFDatasetURL = baseURL + "/api/datasets/%s"
+	fetchHFFileSizeURL = baseURL + "/api/models/%s/paths-info/%s"
+	hfWhoamiURL = baseURL + "/api/whoami-v2"
 	return func() {
 		hfHTTPClient = origClient
 		fetchHFModelSizeURL = origModelURL
 		fetchHFDatasetURL = origDatasetURL
+		fetchHFFileSizeURL = origFileURL
+		hfWhoamiURL = origWhoamiURL
+		hfWhoamiHTTPClient = origWhoamiClient
 	}
 }

@@ -29,7 +29,7 @@ func TestCapabilityBlockWithAlternativeTargetAllowsReplan(t *testing.T) {
 	database := db.SetupTestDB(t)
 	now := time.Unix(20_000, 0)
 	job := recordCapabilityBlockedJob(t, database, now, []string{"tool:agent-review", "agent:codex"}, "nvidia")
-	x := ForJob(database, job, now)
+	x := ForJob(t.Context(), database, job, now)
 
 	if !x.AutoReplanAllowed {
 		t.Fatal("AutoReplanAllowed = false, want true")
@@ -54,7 +54,7 @@ func TestCapabilityBlockRejectsCapabilityHostThatFailsDeviceConstraints(t *testi
 	database := db.SetupTestDB(t)
 	now := time.Unix(20_000, 0)
 	job := recordCapabilityBlockedJob(t, database, now, []string{"tool:agent-review"}, "a100")
-	x := ForJob(database, job, now)
+	x := ForJob(t.Context(), database, job, now)
 
 	if x.AutoReplanAllowed {
 		t.Fatal("AutoReplanAllowed = true, want false")
@@ -93,7 +93,7 @@ func TestCapabilityBlockWithoutAlternativeTargetWaits(t *testing.T) {
 	database := db.SetupTestDB(t)
 	now := time.Unix(20_000, 0)
 	job := recordCapabilityBlockedJob(t, database, now, []string{"tool:agent-review"}, "nvidia")
-	x := ForJob(database, job, now)
+	x := ForJob(t.Context(), database, job, now)
 
 	if x.AutoReplanAllowed {
 		t.Fatal("AutoReplanAllowed = true, want false")
@@ -130,7 +130,7 @@ func TestCapabilityBlockWithUnavailableInventoryDoesNotClaimAbsence(t *testing.T
 	database := db.SetupTestDB(t)
 	now := time.Unix(20_000, 0)
 	job := recordCapabilityBlockedJob(t, database, now, []string{"tool:agent-review"}, "nvidia")
-	x := ForJob(database, job, now)
+	x := ForJob(t.Context(), database, job, now)
 
 	if x.AutoReplanAllowed {
 		t.Fatal("AutoReplanAllowed = true, want false")
@@ -177,7 +177,7 @@ func TestCapabilityBlockWithUnavailableActiveJobsDoesNotClaimAbsence(t *testing.
 	if _, err := database.Exec(`DROP VIEW job_status`); err != nil {
 		t.Fatalf("drop job_status: %v", err)
 	}
-	x := ForJob(database, job, now)
+	x := ForJob(t.Context(), database, job, now)
 
 	if x.AutoReplanAllowed {
 		t.Fatal("AutoReplanAllowed = true, want false")

@@ -1,10 +1,12 @@
 package dataloc
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestScanTorchPin_UVLockWheelURL(t *testing.T) {
@@ -237,77 +239,253 @@ version = "12.4.0"
 	}
 }
 
-func TestCUDARuntimePackages(t *testing.T) {
-	dir := t.TempDir()
-	lock := filepath.Join(dir, "uv.lock")
-	mustWrite(t, lock, `
+const imageTorchLockHeader = `version = 1
+revision = 2
+requires-python = ">=3.11"
+
 [[package]]
-name = "torch"
-version = "2.6.0"
+name = "fixture"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [{ name = "numpy" }, { name = "torch" }, { name = "torchvision" }]
+
+[package.metadata]
+requires-dist = [{ name = "numpy" }, { name = "torch", specifier = "==2.8.0" }, { name = "torchvision" }]
 
 [[package]]
 name = "numpy"
 version = "2.1.0"
-
-[[package]]
-name = "nvidia-cusparse-cu12"
-version = "12.3.1.170"
-
-[[package]]
-name = "nvidia-nvjitlink-cu12"
-version = "12.4.127"
-
-[[package]]
-name = "nvidia-cudnn-cu12"
-version = "9.1.0.70"
+source = { registry = "https://pypi.org/simple" }
 
 [[package]]
 name = "nvidia-ml-py"
 version = "13.590.48"
+source = { registry = "https://pypi.org/simple" }
+`
+
+// singleResolutionTorchLock is the shape uv writes for a project that
+// resolves once: one entry per package, the PyPI torch build named by its
+// NVIDIA runtime dependency.
+const singleResolutionTorchLock = imageTorchLockHeader + `
+[[package]]
+name = "nvidia-cuda-runtime-cu12"
+version = "12.8.90"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/nvidia_cuda_runtime_cu12-12.8.90-py3-none-manylinux2014_x86_64.whl", hash = "sha256:00", size = 1, upload-time = 2025-03-07T01:42:13.562Z },
+]
+
+[[package]]
+name = "torch"
+version = "2.8.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nvidia-cuda-runtime-cu12", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+]
+
+[[package]]
+name = "torchvision"
+version = "0.23.0"
+source = { registry = "https://pypi.org/simple" }
 
 [[package]]
 name = "triton"
-version = "3.2.0"
-`)
-	got := CUDARuntimePackages(lock)
-	// nvidia-*-cu12 libs and triton are returned; torch, numpy, and the
-	// pure-Python nvidia-ml-py (no -cu12 suffix) are not.
-	want := []string{"nvidia-cusparse-cu12", "nvidia-nvjitlink-cu12", "nvidia-cudnn-cu12", "triton"}
-	slices.Sort(got)
-	slices.Sort(want)
-	if !slices.Equal(got, want) {
-		t.Errorf("CUDARuntimePackages = %v, want %v", got, want)
-	}
-}
+version = "3.4.0"
+source = { registry = "https://pypi.org/simple" }
+`
 
-func TestCUDARuntimePackages_MissingFile(t *testing.T) {
-	if got := CUDARuntimePackages(filepath.Join(t.TempDir(), "uv.lock")); got != nil {
-		t.Errorf("expected nil for missing uv.lock, got %v", got)
-	}
-}
-
-func TestImageProvidedTorchPackages(t *testing.T) {
+func TestReadImageTorchLockReturnsEveryImageProvidedEntry(t *testing.T) {
 	dir := t.TempDir()
-	lock := filepath.Join(dir, "uv.lock")
-	mustWrite(t, lock, `
+	mustWrite(t, filepath.Join(dir, "uv.lock"), singleResolutionTorchLock)
+	lock, err := ReadImageTorchLock(filepath.Join(dir, "uv.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]LockedImagePackage{
+		"torch":                    {Version: "2.8.0", TorchBuild: true},
+		"torchvision":              {Version: "0.23.0", TorchBuild: true},
+		"nvidia-cuda-runtime-cu12": {Version: "12.8.90"},
+		"triton":                   {Version: "3.4.0"},
+	}
+	if !maps.Equal(lock.Packages, want) || lock.CUDAVariant != "cu128" {
+		t.Fatalf("lock evidence = %+v (%q), want %+v (cu128)", lock.Packages, lock.CUDAVariant, want)
+	}
+}
+
+func TestReadImageTorchLockAgreesOnPyTorchIndexBuild(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "uv.lock"), imageTorchLockHeader+`
 [[package]]
 name = "torch"
-version = "2.6.0"
+version = "2.7.0+cu128"
+source = { registry = "https://download.pytorch.org/whl/cu128" }
+wheels = [
+    { url = "https://download.pytorch.org/whl/cu128/torch-2.7.0%2Bcu128-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:00" },
+]
+`)
+	lock, err := ReadImageTorchLock(filepath.Join(dir, "uv.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lock.CUDAVariant != "cu128" || lock.Packages["torch"].Version != "2.7.0+cu128" {
+		t.Fatalf("lock evidence = %+v (%q)", lock.Packages, lock.CUDAVariant)
+	}
+}
+
+// A lock whose resolved runtime is not unique is never reduced to a
+// convenient pin: placement's ScanTorchPin would take the first torch entry
+// or fall back to pyproject.toml, which the runtime evidence must not.
+func TestReadImageTorchLockRejectsAmbiguousEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lock string // "" leaves uv.lock absent
+	}{
+		{name: "missing lock"},
+		{name: "malformed lock", lock: "version = 1\n[[package]\nname = \"torch\"\n"},
+		{name: "unsupported lock format", lock: strings.Replace(singleResolutionTorchLock, "version = 1\n", "version = 2\n", 1)},
+		{name: "no lock format", lock: strings.Replace(singleResolutionTorchLock, "version = 1\n", "", 1)},
+		{name: "torch not locked", lock: imageTorchLockHeader},
+		{name: "torch resolved per platform fork", lock: imageTorchLockHeader + `
+[[package]]
+name = "torch"
+version = "2.7.0+cu128"
+source = { registry = "https://download.pytorch.org/whl/cu128" }
+resolution-markers = ["sys_platform == 'linux'"]
 
 [[package]]
-name = "nvidia-cusparse-cu12"
-version = "12.3.1.170"
-`)
-	got := ImageProvidedTorchPackages(lock)
-	for _, want := range []string{"torch", "torchaudio", "torchvision", "nvidia-cusparse-cu12"} {
-		if !slices.Contains(got, want) {
-			t.Errorf("ImageProvidedTorchPackages missing %q; got %v", want, got)
-		}
-	}
+name = "torch"
+version = "2.10.0"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = ["sys_platform != 'linux'"]
+`},
+		{name: "torch only in some forks", lock: imageTorchLockHeader + `
+[[package]]
+name = "torch"
+version = "2.7.0+cu128"
+source = { registry = "https://download.pytorch.org/whl/cu128" }
+resolution-markers = ["python_full_version >= '3.12'"]
+`},
+		{name: "torchvision resolved twice", lock: singleResolutionTorchLock + `
+[[package]]
+name = "torchvision"
+version = "0.22.0"
+source = { registry = "https://pypi.org/simple" }
+`},
+		{name: "wheel index and runtime library disagree", lock: imageTorchLockHeader + `
+[[package]]
+name = "torch"
+version = "2.7.0"
+source = { registry = "https://download.pytorch.org/whl/cu126" }
 
-	// A missing lockfile still yields the torch base packages.
-	if bare := ImageProvidedTorchPackages(filepath.Join(dir, "absent.lock")); len(bare) != 3 {
-		t.Errorf("ImageProvidedTorchPackages(missing) = %v, want 3 torch packages", bare)
+[[package]]
+name = "nvidia-cuda-runtime-cu12"
+version = "12.8.90"
+source = { registry = "https://pypi.org/simple" }
+`},
+		{name: "local label and runtime library disagree", lock: imageTorchLockHeader + `
+[[package]]
+name = "torch"
+version = "2.7.0+cu128"
+source = { registry = "https://download.pytorch.org/whl/cu128" }
+
+[[package]]
+name = "nvidia-cuda-runtime-cu12"
+version = "12.6.77"
+source = { registry = "https://pypi.org/simple" }
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "uv.lock")
+			if tc.lock != "" {
+				mustWrite(t, path, tc.lock)
+			}
+			mustWrite(t, filepath.Join(dir, "pyproject.toml"), "[project]\nname = \"fixture\"\ndependencies = [\"torch==2.7.0\"]\n")
+			if lock, err := ReadImageTorchLock(path); err == nil {
+				t.Fatalf("accepted ambiguous lock evidence %+v (%q)", lock.Packages, lock.CUDAVariant)
+			}
+		})
+	}
+}
+
+// An image distribution records only a name and version, so it can stand in
+// for a locked package only when one canonical publisher assigns that
+// version. Every other origin can carry a different artifact — a custom
+// build, a patched project — under the image's exact name, version and CUDA
+// label, and reusing the image would never install it.
+func TestReadImageTorchLockRequiresCanonicalRegistrySource(t *testing.T) {
+	const pypiTorch = "name = \"torch\"\nversion = \"2.8.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n"
+	const pypiTriton = "name = \"triton\"\nversion = \"3.4.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n"
+	withTorch := func(entry string) string {
+		if !strings.Contains(singleResolutionTorchLock, pypiTorch) {
+			t.Fatal("fixture torch entry changed")
+		}
+		return strings.Replace(singleResolutionTorchLock, pypiTorch, "name = \"torch\"\nversion = \"2.8.0\"\n"+entry, 1)
+	}
+	t.Run("PyPI files are accepted", func(t *testing.T) {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "uv.lock"), withTorch(`source = { registry = "https://pypi.org/simple/" }
+wheels = [{ url = "https://files.pythonhosted.org/packages/00/00/torch-2.8.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:00" }]
+`))
+		lock, err := ReadImageTorchLock(filepath.Join(dir, "uv.lock"))
+		if err != nil || lock.Packages["torch"].Version != "2.8.0" || lock.CUDAVariant != "cu128" {
+			t.Fatalf("canonical PyPI lock = %+v, %v", lock, err)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		lock string
+	}{
+		{name: "direct URL wheel", lock: withTorch(`source = { url = "https://example.com/wheels/torch-2.8.0-cp312-cp312-manylinux_2_28_x86_64.whl" }
+wheels = [{ url = "https://example.com/wheels/torch-2.8.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:00" }]
+`)},
+		{name: "local wheel", lock: withTorch(`source = { path = "wheels/torch-2.8.0-py3-none-any.whl" }
+wheels = [{ filename = "torch-2.8.0-py3-none-any.whl", hash = "sha256:00" }]
+`)},
+		{name: "local project directory", lock: withTorch("source = { directory = \"vendor/torch\" }\n")},
+		{name: "editable project", lock: withTorch("source = { editable = \"vendor/torch\" }\n")},
+		{name: "virtual project", lock: withTorch("source = { virtual = \"vendor/torch\" }\n")},
+		{name: "git checkout", lock: withTorch("source = { git = \"https://github.com/pytorch/pytorch?rev=v2.8.0#ba56102387ef21a3b04b357e5b183d48f0afefc7\" }\n")},
+		{name: "no source", lock: withTorch("")},
+		{name: "private registry", lock: withTorch(`source = { registry = "https://mirror.example.com/simple" }
+wheels = [{ url = "https://mirror.example.com/packages/torch-2.8.0-py3-none-any.whl", hash = "sha256:00" }]
+`)},
+		{name: "local find-links directory", lock: withTorch(`source = { registry = "../wheelhouse" }
+wheels = [{ path = "torch-2.8.0-py3-none-any.whl" }]
+`)},
+		{name: "PyPI over http", lock: withTorch("source = { registry = \"http://pypi.org/simple\" }\n")},
+		{name: "PyPI with credentials", lock: withTorch("source = { registry = \"https://user:token@pypi.org/simple\" }\n")},
+		{name: "PyPI registry naming files elsewhere", lock: withTorch(`source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://mirror.example.com/packages/torch-2.8.0-py3-none-any.whl", hash = "sha256:00" }]
+`)},
+		{name: "PyPI registry naming a local file", lock: withTorch(`source = { registry = "https://pypi.org/simple" }
+wheels = [{ path = "torch-2.8.0-py3-none-any.whl" }]
+`)},
+		{name: "PyTorch nightly index", lock: withTorch("source = { registry = \"https://download.pytorch.org/whl/nightly/cu128\" }\n")},
+		{name: "PyTorch index without a CUDA variant", lock: withTorch("source = { registry = \"https://download.pytorch.org/whl\" }\n")},
+		{name: "PyTorch index naming PyPI files", lock: withTorch(`source = { registry = "https://download.pytorch.org/whl/cu128" }
+wheels = [{ url = "https://files.pythonhosted.org/packages/00/00/torch-2.8.0-py3-none-any.whl", hash = "sha256:00" }]
+`)},
+		{name: "PyTorch CUDA index naming another variant's files", lock: withTorch(`source = { registry = "https://download.pytorch.org/whl/cu128" }
+wheels = [{ url = "https://download.pytorch.org/whl/cu126/torch-2.8.0%2Bcu126-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:00" }]
+`)},
+		{name: "PyTorch CUDA index naming nightly files", lock: withTorch(`source = { registry = "https://download.pytorch.org/whl/cu128" }
+wheels = [{ url = "https://download.pytorch.org/whl/nightly/cu128/torch-2.8.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:00" }]
+`)},
+		{name: "triton from a private registry", lock: strings.Replace(singleResolutionTorchLock, pypiTriton,
+			"name = \"triton\"\nversion = \"3.4.0\"\nsource = { registry = \"https://mirror.example.com/simple\" }\n", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.lock == singleResolutionTorchLock {
+				t.Fatal("fixture replacement did not apply")
+			}
+			dir := t.TempDir()
+			mustWrite(t, filepath.Join(dir, "uv.lock"), tc.lock)
+			if lock, err := ReadImageTorchLock(filepath.Join(dir, "uv.lock")); err == nil {
+				t.Fatalf("accepted %s as image evidence: %+v (%q)", tc.name, lock.Packages, lock.CUDAVariant)
+			}
+		})
 	}
 }
 
@@ -458,4 +636,96 @@ dependencies = ["requests"]
 	if ProjectHasCUDAPackages(t.TempDir()) {
 		t.Errorf("ProjectHasCUDAPackages(no project) = true, want false")
 	}
+}
+
+// A rewritten lockfile is re-read: the scan result is reused only while the
+// file's size and modification time are unchanged.
+func TestScanTorchPin_RereadsChangedUVLock(t *testing.T) {
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "uv.lock")
+	write := func(version string, mtime time.Time) {
+		t.Helper()
+		mustWrite(t, lock, "\n[[package]]\nname = \"torch\"\nversion = \""+version+"\"\n")
+		if err := os.Chtimes(lock, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	write("2.4.1", base)
+	if pin := ScanTorchPin(dir); pin == nil || pin.Version != "2.4.1" {
+		t.Fatalf("first scan = %+v, want 2.4.1", pin)
+	}
+	write("2.5.0", base.Add(time.Second))
+	if pin := ScanTorchPin(dir); pin == nil || pin.Version != "2.5.0" {
+		t.Fatalf("scan after rewrite = %+v, want 2.5.0", pin)
+	}
+	write("2.10.0", base.Add(time.Second))
+	if pin := ScanTorchPin(dir); pin == nil || pin.Version != "2.10.0" {
+		t.Fatalf("scan after size change = %+v, want 2.10.0", pin)
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if pin := ScanTorchPin(dir); pin != nil {
+		t.Fatalf("scan after removal = %+v, want nil", pin)
+	}
+}
+
+// A lockfile replaced or rewritten with equal-length contents and its
+// modification time preserved is still re-read.
+func TestScanTorchPin_RereadsSameSizeSameMtimeUVLock(t *testing.T) {
+	lockFor := func(version string) string {
+		return "\n[[package]]\nname = \"torch\"\nversion = \"" + version + "\"\n"
+	}
+	mtime := time.Now().Add(-time.Hour).Truncate(time.Second)
+	scan := func(t *testing.T, dir string) string {
+		t.Helper()
+		pin := ScanTorchPin(dir)
+		if pin == nil {
+			t.Fatal("no torch pin")
+		}
+		return pin.Version
+	}
+	t.Run("replaced by rename", func(t *testing.T) {
+		dir := t.TempDir()
+		lock := filepath.Join(dir, "uv.lock")
+		mustWrite(t, lock, lockFor("2.4.1"))
+		if err := os.Chtimes(lock, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		if got := scan(t, dir); got != "2.4.1" {
+			t.Fatalf("first scan = %s", got)
+		}
+		replacement := filepath.Join(dir, "uv.lock.new")
+		mustWrite(t, replacement, lockFor("2.5.0"))
+		if err := os.Chtimes(replacement, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacement, lock); err != nil {
+			t.Fatal(err)
+		}
+		if got := scan(t, dir); got != "2.5.0" {
+			t.Fatalf("scan after replacement = %s, want 2.5.0", got)
+		}
+	})
+	t.Run("rewritten in place", func(t *testing.T) {
+		dir := t.TempDir()
+		lock := filepath.Join(dir, "uv.lock")
+		mustWrite(t, lock, lockFor("2.4.1"))
+		if err := os.Chtimes(lock, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		if got := scan(t, dir); got != "2.4.1" {
+			t.Fatalf("first scan = %s", got)
+		}
+		if err := os.WriteFile(lock, []byte(lockFor("2.5.0")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(lock, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		if got := scan(t, dir); got != "2.5.0" {
+			t.Fatalf("scan after in-place rewrite = %s, want 2.5.0", got)
+		}
+	})
 }

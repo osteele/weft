@@ -141,7 +141,7 @@ func runCampaignWatch(cmd *cobra.Command, args []string) error {
 		instanceIDs = append(instanceIDs, inst.ID)
 	}
 
-	return watchAndReport(database, useTUI, terminal.ModeCampaign, instanceIDs, nil, "")
+	return watchAndReport(cmd.Context(), database, useTUI, terminal.ModeCampaign, instanceIDs, nil, "")
 }
 
 func runCampaignTerminate(cmd *cobra.Command, args []string) error {

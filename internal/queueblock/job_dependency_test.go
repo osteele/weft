@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osteele/weft/internal/blockkind"
 	"github.com/osteele/weft/internal/db"
 )
 
@@ -34,17 +35,16 @@ func TestJobDependenciesSatisfied(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		spec        string
-		wantOK      bool
-		wantSnippet string
+		name   string
+		spec   string
+		wantOK bool
 	}{
 		{name: "empty", spec: "", wantOK: true},
 		{name: "success dependency satisfied", spec: strconv.FormatInt(upstreamSucceeded, 10), wantOK: true},
-		{name: "success dependency waits on running", spec: strconv.FormatInt(upstreamRunning, 10), wantOK: false, wantSnippet: "to succeed"},
-		{name: "success dependency rejects failed", spec: strconv.FormatInt(upstreamFailed, 10), wantOK: false, wantSnippet: "failed"},
+		{name: "success dependency waits on running", spec: strconv.FormatInt(upstreamRunning, 10), wantOK: false},
+		{name: "success dependency rejects failed", spec: strconv.FormatInt(upstreamFailed, 10), wantOK: false},
 		{name: "any dependency accepts failed", spec: strconv.FormatInt(upstreamFailed, 10) + ":any", wantOK: true},
-		{name: "any dependency waits on running", spec: strconv.FormatInt(upstreamRunning, 10) + ":any", wantOK: false, wantSnippet: "to finish"},
+		{name: "any dependency waits on running", spec: strconv.FormatInt(upstreamRunning, 10) + ":any", wantOK: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -52,29 +52,40 @@ func TestJobDependenciesSatisfied(t *testing.T) {
 			if ok != tt.wantOK {
 				t.Fatalf("ok = %v, want %v (reason %q)", ok, tt.wantOK, reason)
 			}
-			if tt.wantSnippet != "" && !strings.Contains(reason, tt.wantSnippet) {
-				t.Fatalf("reason = %q, want substring %q", reason, tt.wantSnippet)
+			if !ok && !blockkind.IsJobDependencyReason(reason) {
+				t.Fatalf("dependency blocker cannot be recognized by current-state hydration: %q", reason)
 			}
 		})
 	}
 }
 
-func TestHydrateWaitingOnJobDependencyReasons(t *testing.T) {
-	database := db.SetupTestDB(t)
-	upstreamID, err := db.RecordJobStarting(database, "cool30", "/tmp/p", "cmd", "producer")
-	if err != nil {
-		t.Fatalf("RecordJobStarting: %v", err)
-	}
-	job := &db.Job{
-		ID:      200,
-		Status:  db.StatusQueued,
-		DepSpec: strconv.FormatInt(upstreamID, 10),
-	}
-
-	HydrateWaitingOnJobDependencyReasons(database, []*db.Job{job})
-
-	if !strings.Contains(job.QueueBlockedReason, "to succeed") {
-		t.Fatalf("QueueBlockedReason = %q, want dependency wait", job.QueueBlockedReason)
+func TestHydrateJobDependencyReasonRefreshesAfterParentCompletion(t *testing.T) {
+	for _, allowFailure := range []bool{false, true} {
+		t.Run(strconv.FormatBool(allowFailure), func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			upstreamID, err := db.RecordJobStarting(database, "host-alpha", "/tmp/p", "cmd", "producer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := strconv.FormatInt(upstreamID, 10)
+			exit := 0
+			if allowFailure {
+				spec += ":any"
+				exit = 1
+			}
+			job := &db.Job{ID: 200, Status: db.StatusQueued, DepSpec: spec}
+			HydrateWaitingOnJobDependencyReasons(database, []*db.Job{job})
+			if !blockkind.IsJobDependencyReason(job.QueueBlockedReason) {
+				t.Fatalf("running parent did not gate its consumer: %q", job.QueueBlockedReason)
+			}
+			if err := db.RecordCompletionByID(database, upstreamID, exit, time.Now().Unix()); err != nil {
+				t.Fatal(err)
+			}
+			HydrateWaitingOnJobDependencyReasons(database, []*db.Job{job})
+			if job.QueueBlockedReason != "" || job.EffectiveStatus() != db.StatusQueued {
+				t.Fatalf("resolved dependency left a blocker or changed job status: %+v", job)
+			}
+		})
 	}
 }
 
@@ -114,5 +125,16 @@ func TestPropagateTerminalDependencySkipsStrictDescendants(t *testing.T) {
 	any, _ := db.GetJobByID(database, anyID)
 	if any.EffectiveStatus() != db.StatusQueued {
 		t.Fatalf("after-any status = %q, want queued", any.EffectiveStatus())
+	}
+}
+
+func TestJobDependencyLookupFailureRemainsUnknownAndBlocked(t *testing.T) {
+	database := db.SetupTestDB(t)
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reason, ready := JobDependenciesSatisfied(database, []JobDependency{{JobID: 42}})
+	if ready || !strings.Contains(reason, "status unknown") || !blockkind.IsJobDependencyReason(reason) {
+		t.Fatalf("lookup failure was treated as readiness or confirmed absence: ready=%v reason=%q", ready, reason)
 	}
 }

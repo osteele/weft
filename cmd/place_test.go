@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -108,9 +109,9 @@ func TestInstanceLaunchDryRunDoesNotClaimPlacementSlot(t *testing.T) {
 	})
 	instanceLaunchDryRun = true
 	called := false
-	runInstanceLaunchFunc = func(*cobra.Command, []string) error {
+	runInstanceLaunchFunc = func(*cobra.Command, []string) (launchWatch, error) {
 		called = true
-		return nil
+		return nil, nil
 	}
 
 	if err := runInstanceLaunchWithManualLease(nil, nil); err != nil {
@@ -139,9 +140,9 @@ func TestInstanceLaunchNoWaitReturnsBusyWithoutRunning(t *testing.T) {
 	})
 	instanceLaunchDryRun = false
 	instanceLaunchNoWait = true
-	runInstanceLaunchFunc = func(*cobra.Command, []string) error {
+	runInstanceLaunchFunc = func(*cobra.Command, []string) (launchWatch, error) {
 		t.Fatal("mutating launch body should not run while placement slot is busy")
-		return nil
+		return nil, nil
 	}
 
 	err := runInstanceLaunchWithManualLease(nil, nil)
@@ -150,5 +151,60 @@ func TestInstanceLaunchNoWaitReturnsBusyWithoutRunning(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "placement slot is idle") {
 		t.Fatalf("error = %q, want no-wait busy hint", err)
+	}
+}
+
+// wb358: a slot claim that times out on database lock contention while a pass
+// is writing is waited out like a busy slot, not reported as a failure.
+func TestPlaceLeaseWaitsThroughDatabaseLockContention(t *testing.T) {
+	db.SetupTestDB(t)
+	prev := acquirePlacementSlot
+	t.Cleanup(func() { acquirePlacementSlot = prev })
+	attempts := 0
+	acquirePlacementSlot = func(*orchestration.AutopilotRunner) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("claim autopilot pass: database remained locked: context deadline exceeded (last error: database is locked (5) (SQLITE_BUSY))")
+		}
+		return nil
+	}
+	called := false
+	if err := runPlacementWithAutopilotLease(nil, "manual-test", "", false, func() error {
+		called = true
+		return nil
+	}); err != nil {
+		t.Fatalf("placement failed on transient lock contention: %v", err)
+	}
+	if !called || attempts != 2 {
+		t.Fatalf("called=%v attempts=%d, want the body to run after one retry", called, attempts)
+	}
+}
+
+// The post-launch watch places nothing: it runs after the placement slot is
+// released, so autopilot can place while a launched instance is watched.
+func TestInstanceLaunchWatchRunsAfterPlacementSlotRelease(t *testing.T) {
+	database := db.SetupTestDB(t)
+	oldDryRun, oldNoWait, oldRun := instanceLaunchDryRun, instanceLaunchNoWait, runInstanceLaunchFunc
+	t.Cleanup(func() {
+		instanceLaunchDryRun, instanceLaunchNoWait, runInstanceLaunchFunc = oldDryRun, oldNoWait, oldRun
+	})
+	instanceLaunchDryRun, instanceLaunchNoWait = false, true
+	watched := false
+	runInstanceLaunchFunc = func(*cobra.Command, []string) (launchWatch, error) {
+		return func() error {
+			watched = true
+			other := orchestration.NewAutopilotRunner(database, "test-autopilot")
+			if err := other.TryAcquire(); err != nil {
+				t.Errorf("placement slot still held during the post-launch watch: %v", err)
+				return nil
+			}
+			return other.Release(0, "", nil)
+		}, nil
+	}
+	if err := runInstanceLaunchWithManualLease(nil, nil); err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	if !watched {
+		t.Fatal("fixture: the post-launch watch did not run")
 	}
 }

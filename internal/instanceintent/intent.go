@@ -26,9 +26,13 @@ const (
 type Marker struct {
 	TerminalStatus    string `json:"terminal_status"`
 	TerminationReason string `json:"termination_reason,omitempty"`
-	// ProviderInstanceID is populated when provider creation succeeded but
-	// the launch's ordinary provider-ID column could not be written. It makes
-	// the write-ahead intent independently sufficient for crash recovery.
+	// Provider and ProviderInstanceID bind the intent to a positively known
+	// provider resource. Native writers use the declared provider's injected
+	// runtime identity; missing/conflicting evidence leaves both empty even
+	// when the destroy command succeeds. These fields also make controller
+	// write-ahead intents sufficient for recovery when the ordinary provider-ID
+	// column could not be written.
+	Provider           string `json:"provider,omitempty"`
 	ProviderInstanceID string `json:"provider_instance_id,omitempty"`
 	Phase              string `json:"phase,omitempty"`
 	JobID              int64  `json:"job_id,omitempty"`
@@ -65,6 +69,18 @@ func (m *Marker) EffectiveState() State {
 	default:
 		return ""
 	}
+}
+
+// SameDecision compares request time and intent facts. Resource binding and
+// destroy progress are checked separately; an omitted detail does not conflict
+// with a known detail.
+func (m *Marker) SameDecision(other *Marker) bool {
+	return m != nil && other != nil &&
+		m.RequestedAtUnix == other.RequestedAtUnix &&
+		m.TerminalStatus == other.TerminalStatus &&
+		m.TerminationReason == other.TerminationReason &&
+		m.Phase == other.Phase && m.JobID == other.JobID &&
+		(m.Detail == other.Detail || m.Detail == "" || other.Detail == "")
 }
 
 // IsActive reports whether the intent is still in flight (not yet

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -32,5 +33,45 @@ func TestClassifyAutopilotPassDelegatesToSharedPolicy(t *testing.T) {
 	if gotOutcome != wantOutcome || gotWait != wantWait {
 		t.Fatalf("classifyAutopilotPass = (%q, %s), want (%q, %s)",
 			gotOutcome, gotWait, wantOutcome, wantWait)
+	}
+}
+
+// The runners' shared wait ends at the planning deadline even when its
+// cooldown is far longer — here with no change source, the fallback a runner
+// takes when its database watch could not be opened.
+func TestAutopilotWaitEndsAtPlanningDeadline(t *testing.T) {
+	baseline := autopilotWakeSnapshot{LifecycleID: 3}
+	start := time.Now()
+	snapshot, reason := waitForAutopilotInvalidation(context.Background(), autopilotWaitParams{
+		baseline:         baseline,
+		wait:             time.Hour,
+		planningDeadline: start.Add(20 * time.Millisecond),
+	})
+	if reason != orchestration.WakeBackstop || snapshot != baseline {
+		t.Fatalf("wait = (%+v, %q), want (baseline, %q)", snapshot, reason, orchestration.WakeBackstop)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("wait took %s, want it cut at the 20ms planning deadline", elapsed)
+	}
+}
+
+// A paused runner has no planning deadline, so its wait is its paused
+// cadence; a passed deadline from before the pause must not end it at once.
+func TestAutopilotWaitPausedKeepsItsCadence(t *testing.T) {
+	liveness := orchestration.NewPlanningLiveness(orchestration.AutopilotQuietBackstop, time.Now().Add(-time.Hour))
+	liveness.Record(orchestration.PassPlanning, outcomePaused, time.Now())
+
+	const pausedWait = 30 * time.Millisecond
+	start := time.Now()
+	_, reason := waitForAutopilotInvalidation(context.Background(), autopilotWaitParams{
+		wait:             pausedWait,
+		timerRunsPass:    autopilotTimerRunsPass(outcomePaused, nil),
+		planningDeadline: liveness.Deadline(),
+	})
+	if reason != orchestration.WakeTimer {
+		t.Fatalf("paused wait reason = %q, want %q", reason, orchestration.WakeTimer)
+	}
+	if elapsed := time.Since(start); elapsed < pausedWait {
+		t.Fatalf("paused wait returned after %s, before its %s cadence", elapsed, pausedWait)
 	}
 }

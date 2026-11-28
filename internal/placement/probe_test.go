@@ -1,6 +1,7 @@
 package placement
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -63,7 +64,7 @@ func TestBestReachableHost(t *testing.T) {
 	})
 	defer cleanup()
 
-	result, err := BestReachableHost(db, Constraints{}, 5*time.Second)
+	result, err := BestReachableHost(context.Background(), db, Constraints{}, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +80,7 @@ func TestBestReachableHost_SkipsOfflineBest(t *testing.T) {
 	inventory.UseTestHosts(t)
 	db := setupTestDB(t)
 
-	scores := scoreTestHosts(db, Constraints{})
+	scores := scoreTestHosts(t, db, Constraints{})
 
 	// The best-scored host
 	bestHost := scores[0].Host
@@ -104,7 +105,7 @@ func TestBestReachableHost_SkipsOfflineBest(t *testing.T) {
 	})
 	defer cleanup()
 
-	result, err := BestReachableHost(db, Constraints{}, 5*time.Second)
+	result, err := BestReachableHost(context.Background(), db, Constraints{}, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +126,7 @@ func TestBestReachableHost_AllOffline(t *testing.T) {
 	})
 	defer cleanup()
 
-	_, err := BestReachableHost(db, Constraints{}, 5*time.Second)
+	_, err := BestReachableHost(context.Background(), db, Constraints{}, 5*time.Second)
 	if !errors.Is(err, ErrNoReachableHost) {
 		t.Errorf("expected ErrNoReachableHost, got %v", err)
 	}
@@ -141,7 +142,7 @@ func TestBestReachableHost_GPUConstraint(t *testing.T) {
 	})
 	defer cleanup()
 
-	_, err := BestReachableHost(db, Constraints{GPUClass: "a100"}, 5*time.Second)
+	_, err := BestReachableHost(context.Background(), db, Constraints{GPUClass: "a100"}, 5*time.Second)
 	if !errors.Is(err, ErrNoReachableHost) {
 		t.Errorf("expected ErrNoReachableHost when only eligible host is offline, got %v", err)
 	}

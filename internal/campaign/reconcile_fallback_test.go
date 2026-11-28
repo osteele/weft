@@ -2,6 +2,7 @@ package campaign
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -9,16 +10,10 @@ import (
 	"github.com/osteele/weft/internal/db"
 )
 
-// Regression: when batch ListAllInstances fails for a provider and the
-// per-instance ShowInstance fallback returns ErrInstanceNotFound, the
-// reconciler must NOT enter the provider_dead path. Previously the
-// fallback collapsed ErrInstanceNotFound into providerErr=nil + inst=nil,
-// which let a single transient list-incomplete response start the
-// dead-confirm timer (and 30s later mark a still-booting instance dead).
-//
-// The batch path treats "missing from list" as providerErr-set (skip this
-// pass); the fallback path should be symmetric.
-func TestReconcileLaunches_FallbackInstanceNotFound_DoesNotMarkDead(t *testing.T) {
+// Ambiguous provider errors mentioning not-found are unknown evidence; only
+// ErrInstanceNotFound from the authoritative per-instance lookup may initiate
+// provider-dead handling.
+func TestReconcileLaunches_FallbackAmbiguousNotFoundDoesNotMarkDead(t *testing.T) {
 	database := setupTestDB(t)
 	defer database.Close()
 
@@ -36,20 +31,17 @@ func TestReconcileLaunches_FallbackInstanceNotFound_DoesNotMarkDead(t *testing.T
 
 	mockClient := &cloud.MockClient{
 		ProviderVal: cloud.ProviderVastai,
-		// Batch listing fails entirely → reconciler falls back to ShowInstance.
+		// A failed provider-wide listing stays unknown; no per-launch fan-out.
 		ListAllInstancesFunc: func() ([]cloud.Instance, error) {
-			return nil, cloud.ErrInstanceNotFound // any error trips the fallback
-		},
-		// Fallback returns ErrInstanceNotFound (e.g. vastai's list endpoint
-		// briefly omits the still-booting instance).
-		ShowInstanceFunc: func(id string) (*cloud.Instance, error) {
 			return nil, cloud.ErrInstanceNotFound
+		},
+		ShowInstanceFunc: func(id string) (*cloud.Instance, error) {
+			t.Errorf("ShowInstance called after batch failure for %q", id)
+			return nil, errors.New("unexpected per-instance request")
 		},
 	}
 
-	// Zero hysteresis so the test runs synchronously: with the old bug, this
-	// pass would mark the instance dead. With the fix, providerErr stays
-	// non-nil so the provider_dead path is skipped.
+	// An ambiguous lookup error must keep the assignment attached and live.
 	r := &Reconciler{
 		firstDeadAt:        make(map[int64]time.Time),
 		lastProviderStatus: make(map[int64]string),
@@ -64,10 +56,46 @@ func TestReconcileLaunches_FallbackInstanceNotFound_DoesNotMarkDead(t *testing.T
 		t.Fatalf("get launch: %v", err)
 	}
 	if ci.Status == db.LaunchStatusFailed {
-		t.Fatalf("instance was marked failed despite ErrInstanceNotFound being non-authoritative; want still running")
+		t.Fatalf("launch was marked failed despite an ambiguous provider lookup; want still running")
 	}
 	if ci.Status != db.LaunchStatusRunning {
 		t.Errorf("instance status = %q, want %q", ci.Status, db.LaunchStatusRunning)
+	}
+}
+
+func TestReconcileLaunches_BatchFailureDoesNotInferAbsence(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+	instanceID, err := db.CreateLaunch(database, &db.Launch{
+		Status: db.LaunchStatusRunning, Provider: "vastai", GPUSpec: "A100",
+	})
+	if err != nil {
+		t.Fatalf("create launch: %v", err)
+	}
+	if err := db.SetLaunchProviderID(database, instanceID, "gone-123"); err != nil {
+		t.Fatalf("set provider ID: %v", err)
+	}
+	destroyCalls, showCalls := 0, 0
+	client := &cloud.MockClient{
+		ProviderVal:          cloud.ProviderVastai,
+		ListAllInstancesFunc: func() ([]cloud.Instance, error) { return nil, errors.New("list unavailable") },
+		ShowInstanceFunc:     func(id string) (*cloud.Instance, error) { showCalls++; return nil, cloud.ErrInstanceNotFound },
+		DestroyInstanceFunc:  func(string) error { destroyCalls++; return nil },
+	}
+	r := NewReconciler()
+	r.deadConfirmTime = -1
+	if _, err := r.ReconcileLaunches(context.Background(), database, []cloud.Client{client}, nil); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	launch, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatalf("get launch: %v", err)
+	}
+	if launch.Status != db.LaunchStatusRunning {
+		t.Fatalf("launch status = %q, want running while batch observation is unknown", launch.Status)
+	}
+	if showCalls != 0 || destroyCalls != 0 {
+		t.Fatalf("ShowInstance calls = %d, destroy calls = %d; want neither after batch error", showCalls, destroyCalls)
 	}
 }
 

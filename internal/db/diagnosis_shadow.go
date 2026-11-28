@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -72,7 +73,7 @@ func ListDiagnosisShadowCandidates(db *sql.DB, endedAfter time.Time, limit int) 
 		query += ` LIMIT ?`
 		args = append(args, limit)
 	}
-	return queryJobs(db, query, args...)
+	return queryJobs(context.Background(), db, query, args...)
 }
 
 // ListRecentDiagnosisShadows returns judgments made after judgedAfter,

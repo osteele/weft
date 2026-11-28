@@ -15,7 +15,6 @@ import (
 
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
-	"github.com/osteele/weft/internal/logcache"
 	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/remediation"
 	"github.com/osteele/weft/internal/typesafe"
@@ -138,7 +137,11 @@ func runDiagnosisShadow(ctx context.Context, database *sql.DB, cfg *config.Confi
 		fmt.Fprintf(os.Stderr, "warning: diagnosis shadow disabled: %s\n", err)
 		return
 	}
-	key := typesafe.LookupAPIKey()
+	key, keyErr := typesafe.LookupAPIKey()
+	if keyErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: diagnosis shadow disabled: %v\n", keyErr)
+		return
+	}
 	if key == "" {
 		fmt.Fprintf(os.Stderr, "warning: diagnosis shadow disabled: no TypeSafe API key; set %s in the daemon's environment or add a %s= line to ~/.config/weft/config\n",
 			typesafe.APIKeyEnv, typesafe.APIKeyEnv)
@@ -180,7 +183,7 @@ func runDiagnosisShadowPass(ctx context.Context, database *sql.DB, client *types
 		if calls >= settings.MaxPerPass || ctx.Err() != nil {
 			break
 		}
-		logContent, err := logcache.Read(job.ID)
+		logContent, err := readLogicalJobLog(database, job)
 		switch {
 		case errors.Is(err, fs.ErrNotExist) || (err == nil && strings.TrimSpace(logContent) == ""):
 			slog.Debug("diagnosis shadow: no cached log; skipping this pass", "component", "diagnosis_shadow", "job_id", job.ID)

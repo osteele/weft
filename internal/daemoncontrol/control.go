@@ -227,9 +227,11 @@ func activeBinaryStaleForExecutable(paths Paths, metadata *Metadata, exe string,
 		if filepath.Clean(exe) == filepath.Clean(metadata.Executable) {
 			return exeModTime.Unix() > metadata.ExecutableModTime
 		}
-		return isWeftExecutable && exeModTime.Unix() > metadata.ExecutableModTime
+		// launchd reloads its configured executable, not the caller. A newer
+		// CLI at another path cannot advance that service by restarting it.
+		return isWeftExecutable && exeModTime.Unix() > metadata.ExecutableModTime && !IsInstalled(paths)
 	}
-	if !isWeftExecutable {
+	if !isWeftExecutable || IsInstalled(paths) {
 		return false
 	}
 	pidInfo, err := os.Stat(paths.PIDFile)
@@ -237,6 +239,89 @@ func activeBinaryStaleForExecutable(paths Paths, metadata *Metadata, exe string,
 		return false
 	}
 	return exeModTime.After(pidInfo.ModTime())
+}
+
+// ClaimIdentity performs a daemon's startup claim in a fixed order: the
+// exclusive process lock, then the socket path, then the pid and metadata
+// files. A process that loses the lock returns before touching the socket or
+// either file, so concurrent launches leave one daemon and never disturb the
+// winner's state. The operating system drops the lock when the holder exits,
+// so a crashed daemon cannot keep a successor out. release removes the pid
+// and metadata files if they are still this process's, then drops the lock.
+func ClaimIdentity(paths Paths, pid int, version string) (release func(), err error) {
+	lock, err := AcquireLock(paths)
+	if err != nil {
+		return nil, err
+	}
+	if err := EnsureSocketAvailable(paths, 100*time.Millisecond); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	if err := WritePIDFile(paths.PIDFile, pid); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	if err := WriteMetadata(paths, pid, version); err != nil {
+		_ = RemovePIDFileIfOwn(paths.PIDFile, pid)
+		_ = lock.Close()
+		return nil, err
+	}
+	return func() {
+		_ = RemovePIDFileIfOwn(paths.PIDFile, pid)
+		_ = RemoveMetadataFileIfOwn(paths, pid)
+		_ = lock.Close()
+	}, nil
+}
+
+type launchPlan int
+
+const (
+	launchNone launchPlan = iota
+	launchViaLaunchd
+	launchDetached
+)
+
+// launchPlanFor decides what EnsureRunning does for an observed status. A
+// live daemon is never replaced here, even one running a stale binary.
+func launchPlanFor(status Status) launchPlan {
+	switch {
+	case status.Live:
+		return launchNone
+	case status.Installed:
+		return launchViaLaunchd
+	default:
+		return launchDetached
+	}
+}
+
+// EnsureRunning starts the daemon when none is live and never stops or
+// restarts one. It is for clients that depend on the daemon but must not
+// manage it, such as read-only dashboards: several of them may call it at
+// once, and a restart from each would drop every other client's
+// subscriptions. Concurrent starts are safe because the daemon's process
+// lock admits one instance (ClaimIdentity) and launchd runs one instance of
+// its job. Replacing a stale daemon remains EnsureCurrent's job.
+func EnsureRunning(paths Paths, wait time.Duration) (Status, EnsureAction, error) {
+	status, err := CurrentStatus(paths)
+	if err != nil {
+		return status, EnsureNoop, err
+	}
+	switch launchPlanFor(status) {
+	case launchNone:
+		return status, EnsureNoop, nil
+	case launchViaLaunchd:
+		if err := Load(context.Background(), paths); err != nil {
+			return status, EnsureNoop, err
+		}
+	case launchDetached:
+		// Not StartDetached: its live-daemon check would turn a concurrent
+		// winner into an error, and the process lock already settles races.
+		if _, err := startDetachedProcess(paths); err != nil {
+			return status, EnsureNoop, err
+		}
+	}
+	status, err = WaitForLive(paths, wait)
+	return status, EnsureStarted, err
 }
 
 func EnsureCurrent(paths Paths, wait time.Duration) (Status, EnsureAction, error) {
@@ -495,7 +580,25 @@ func StartDetached(paths Paths) (int, error) {
 	return startDetachedProcess(paths)
 }
 
+// detachedStarter launches `<this executable> daemon run` in a new session.
+// Every daemon start (StartDetached, EnsureCurrent, recovery) goes through it.
+var detachedStarter = launchDetachedProcess
+
+// SetDetachedStarter replaces the daemon launcher and returns a function that
+// restores the original. Test binaries must install one: inside a Go test,
+// os.Executable is the test binary, so the real launcher would start a
+// detached copy of the whole test suite as `daemon run`.
+func SetDetachedStarter(fn func(Paths) (int, error)) func() {
+	original := detachedStarter
+	detachedStarter = fn
+	return func() { detachedStarter = original }
+}
+
 func startDetachedProcess(paths Paths) (int, error) {
+	return detachedStarter(paths)
+}
+
+func launchDetachedProcess(paths Paths) (int, error) {
 	if err := os.MkdirAll(filepath.Dir(paths.PIDFile), 0o755); err != nil {
 		return 0, err
 	}
@@ -522,7 +625,11 @@ func startDetachedProcess(paths Paths) (int, error) {
 		return 0, err
 	}
 	pid := cmd.Process.Pid
-	return pid, cmd.Process.Release()
+	// The daemon is intentionally detached from this caller, but retain a
+	// waiter so a fast daemon exit cannot leave a zombie under a long-lived
+	// CLI/TUI process.
+	go func() { _ = cmd.Wait() }()
+	return pid, nil
 }
 
 func EnsureSocketAvailable(paths Paths, timeout time.Duration) error {

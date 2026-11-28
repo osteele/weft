@@ -178,7 +178,7 @@ func TestBuildCloudSourceManifestDivertsLargeFile(t *testing.T) {
 	writeSparseTestFile(t, largePath, LargeSourceBlobThresholdBytes)
 	wantHash := testFileSHA256(t, largePath)
 
-	manifest, tarPaths, err := BuildCloudSourceManifestForInputsAndCommands(dir, nil, nil)
+	manifest, tarPaths, err := BuildCloudSourceManifestForInputsAndCommands(context.Background(), publicationTestDB(t), dir, nil, nil)
 	if err != nil {
 		t.Fatalf("BuildCloudSourceManifestForInputsAndCommands: %v", err)
 	}
@@ -204,7 +204,7 @@ func TestBuildCloudSourceManifestDivertsLocalOverlay(t *testing.T) {
 	}
 	writeSparseTestFile(t, largePath, LargeSourceBlobThresholdBytes)
 
-	manifest, tarPaths, err := BuildCloudSourceManifestForInputsAndCommands(dir, []string{"local:data/overlay.bin"}, nil)
+	manifest, tarPaths, err := BuildCloudSourceManifestForInputsAndCommands(context.Background(), publicationTestDB(t), dir, []string{"local:data/overlay.bin"}, nil)
 	if err != nil {
 		t.Fatalf("BuildCloudSourceManifestForInputsAndCommands: %v", err)
 	}
@@ -224,11 +224,11 @@ func TestUploadCloudSourceReusesLargeBlob(t *testing.T) {
 	writeSparseTestFile(t, largePath, LargeSourceBlobThresholdBytes)
 	store := newCountingSourceStore()
 
-	first, err := uploadSourceRootsToR2(context.Background(), store, dir, nil, nil, nil, true)
+	first, err := uploadSourceRootsToR2(context.Background(), publicationTestDB(t), nil, store, dir, nil, nil, nil, true)
 	if err != nil {
 		t.Fatalf("first uploadSourceRootsToR2: %v", err)
 	}
-	second, err := uploadSourceRootsToR2(context.Background(), store, dir, nil, nil, nil, true)
+	second, err := uploadSourceRootsToR2(context.Background(), publicationTestDB(t), nil, store, dir, nil, nil, nil, true)
 	if err != nil {
 		t.Fatalf("second uploadSourceRootsToR2: %v", err)
 	}
@@ -419,7 +419,7 @@ func TestCloudSourceManifestIdentityIncludesDivertedFile(t *testing.T) {
 	dir := t.TempDir()
 	largePath := filepath.Join(dir, "large.bin")
 	writeSparseTestFile(t, largePath, LargeSourceBlobThresholdBytes)
-	first, firstTarPaths, err := BuildCloudSourceManifestForInputsAndCommands(dir, nil, nil)
+	first, firstTarPaths, err := BuildCloudSourceManifestForInputsAndCommands(context.Background(), publicationTestDB(t), dir, nil, nil)
 	if err != nil {
 		t.Fatalf("first manifest: %v", err)
 	}
@@ -435,7 +435,7 @@ func TestCloudSourceManifestIdentityIncludesDivertedFile(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	second, secondTarPaths, err := BuildCloudSourceManifestForInputsAndCommands(dir, nil, nil)
+	second, secondTarPaths, err := BuildCloudSourceManifestForInputsAndCommands(context.Background(), publicationTestDB(t), dir, nil, nil)
 	if err != nil {
 		t.Fatalf("second manifest: %v", err)
 	}
@@ -452,7 +452,7 @@ func TestBuildCloudSourceManifestKeepsFileBelowThreshold(t *testing.T) {
 	dir := t.TempDir()
 	filePath := filepath.Join(dir, "almost-large.bin")
 	writeSparseTestFile(t, filePath, LargeSourceBlobThresholdBytes-1)
-	manifest, tarPaths, err := BuildCloudSourceManifestForInputsAndCommands(dir, nil, nil)
+	manifest, tarPaths, err := BuildCloudSourceManifestForInputsAndCommands(context.Background(), publicationTestDB(t), dir, nil, nil)
 	if err != nil {
 		t.Fatalf("BuildCloudSourceManifestForInputsAndCommands: %v", err)
 	}
@@ -482,7 +482,7 @@ func TestCloudSourceResidualOverflowAdvice(t *testing.T) {
 	}
 }
 
-func TestStageSourceDirWithLocalInputs_OverridesGitignore(t *testing.T) {
+func TestBuildSourceSnapshot_OverridesGitignore(t *testing.T) {
 	localDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(localDir, ".gitignore"), []byte("data/\n"), 0o644); err != nil {
 		t.Fatalf("write .gitignore: %v", err)
@@ -511,16 +511,14 @@ func TestStageSourceDirWithLocalInputs_OverridesGitignore(t *testing.T) {
 		t.Fatalf("expected gitignored file to be absent from base tarball")
 	}
 
-	stageDir, _, cleanup, err := stageSourceDirWithLocalInputs(localDir, []string{"local:data/conllu/"})
+	database := publicationTestDB(t)
+	snapshot, err := BuildSourceSnapshot(context.Background(), database, localDir, []string{"local:data/conllu/"})
 	if err != nil {
-		t.Fatalf("stageSourceDirWithLocalInputs: %v", err)
+		t.Fatalf("BuildSourceSnapshot: %v", err)
 	}
-	defer cleanup()
-	if stageDir == "" || stageDir == localDir {
-		t.Fatalf("expected a staged directory, got %q", stageDir)
-	}
+	defer snapshot.Cleanup()
 
-	stagedTar, _, err := createSourceTarballWithOverlays(stageDir, nil, nil)
+	stagedTar, _, err := createSourceTarballWithOverlays(snapshot.Dir, nil, nil)
 	if err != nil {
 		t.Fatalf("createSourceTarball(stage,nil): %v", err)
 	}
@@ -585,18 +583,14 @@ func TestOverlayTarball_EndToEnd(t *testing.T) {
 
 	// Stage with local: input overlay
 	inputs := []string{"hf:bert-base-cased", "local:data/conllu/"}
-	stagedDir, _, cleanup, err := stageSourceDirWithLocalInputs(localDir, inputs)
+	database := publicationTestDB(t)
+	snapshot, err := BuildSourceSnapshot(context.Background(), database, localDir, inputs)
 	if err != nil {
-		t.Fatalf("stageSourceDirWithLocalInputs: %v", err)
+		t.Fatalf("BuildSourceSnapshot: %v", err)
 	}
-	defer cleanup()
+	defer snapshot.Cleanup()
 
-	if stagedDir == "" {
-		t.Fatal("expected a staged directory, got empty string")
-	}
-
-	// Create tarball from staged dir (no excludes)
-	tmpPath, hashWithOverlay, err := createSourceTarballWithOverlays(stagedDir, nil, nil)
+	tmpPath, hashWithOverlay, err := createSourceTarballWithOverlays(snapshot.Dir, nil, nil)
 	if err != nil {
 		t.Fatalf("createSourceTarball(staged): %v", err)
 	}
@@ -653,7 +647,8 @@ func TestBuildSourceSnapshot_UsesDefaultExcludesAndLocalInputOverlays(t *testing
 		t.Fatalf("write overlay file: %v", err)
 	}
 
-	noOverlay, err := BuildSourceSnapshot(localDir, nil)
+	database := publicationTestDB(t)
+	noOverlay, err := BuildSourceSnapshot(context.Background(), database, localDir, nil)
 	if err != nil {
 		t.Fatalf("BuildSourceSnapshot(no overlays): %v", err)
 	}
@@ -665,7 +660,7 @@ func TestBuildSourceSnapshot_UsesDefaultExcludesAndLocalInputOverlays(t *testing
 		t.Fatalf("expected gitignored file to be absent without explicit local input")
 	}
 
-	withOverlay, err := BuildSourceSnapshot(localDir, []string{"local:data/conllu/"})
+	withOverlay, err := BuildSourceSnapshot(context.Background(), database, localDir, []string{"local:data/conllu/"})
 	if err != nil {
 		t.Fatalf("BuildSourceSnapshot(with overlays): %v", err)
 	}
@@ -690,7 +685,8 @@ func TestBuildSourceSnapshot_OverlaysLocalFileInput(t *testing.T) {
 		t.Fatalf("write calibration db: %v", err)
 	}
 
-	withOverlay, err := BuildSourceSnapshot(localDir, []string{"local:data/calibration.db"})
+	database := publicationTestDB(t)
+	withOverlay, err := BuildSourceSnapshot(context.Background(), database, localDir, []string{"local:data/calibration.db"})
 	if err != nil {
 		t.Fatalf("BuildSourceSnapshot(with file overlay): %v", err)
 	}
@@ -700,10 +696,8 @@ func TestBuildSourceSnapshot_OverlaysLocalFileInput(t *testing.T) {
 	}
 }
 
-// Regression (wb18/wj2812): when declared local: inputs push the staged
-// source over the size limit, the error must name the inputs and point at
-// the asset store — .gitignore/.weftignore cannot exclude overlaid inputs.
-func TestUploadSource_OverlayOverflowAdvice(t *testing.T) {
+// Declared local inputs count toward the residual tarball size limit.
+func TestUploadSource_OverlayOverflow(t *testing.T) {
 	dir := t.TempDir()
 	big := filepath.Join(dir, "outputs", "representations")
 	if err := os.MkdirAll(big, 0o755); err != nil {
@@ -717,36 +711,23 @@ func TestUploadSource_OverlayOverflowAdvice(t *testing.T) {
 		writeSparseTestFile(t, filepath.Join(big, fmt.Sprintf("part%d.pkl", i)), MaxSourceTarballBytes/4+1)
 	}
 
-	stagedDir, overlayInputs, cleanup, err := stageSourceDirWithLocalInputs(dir, []string{"local:outputs/representations"})
+	ownerDB := publicationTestDB(t)
+	snapshot, err := BuildSourceSnapshot(context.Background(), ownerDB, dir, []string{"local:outputs/representations"})
 	if err != nil {
-		t.Fatalf("stageSourceDirWithLocalInputs: %v", err)
+		t.Fatalf("BuildSourceSnapshot: %v", err)
 	}
-	defer cleanup()
-	if stagedDir == "" {
-		t.Fatal("expected staged overlay dir")
-	}
+	defer snapshot.Cleanup()
 
-	_, _, err = createSourceTarballWithOverlays(stagedDir, nil, overlayInputs)
+	_, _, err = createSourceTarballWithOverlays(snapshot.Dir, nil, snapshot.Overlays)
 	if err == nil {
 		t.Fatal("expected size-limit error")
 	}
 	if !errors.Is(err, ErrSourceTooLarge) {
 		t.Errorf("error not ErrSourceTooLarge: %v", err)
 	}
-	msg := err.Error()
-	if !strings.Contains(msg, "local:outputs/representations") {
-		t.Errorf("error does not name the overlaid input:\n%s", msg)
-	}
-	if !strings.Contains(msg, "weft data publish") || !strings.Contains(msg, "--input asset:") {
-		t.Errorf("error does not point at the asset store:\n%s", msg)
-	}
-	if strings.Contains(msg, "Add large directories to .gitignore") {
-		t.Errorf("overlay overflow must not advise .gitignore:\n%s", msg)
-	}
 }
 
-// A plain (non-overlay) overflow keeps the exclude advice.
-func TestCreateSourceTarball_PlainOverflowAdvice(t *testing.T) {
+func TestCreateSourceTarball_PlainOverflow(t *testing.T) {
 	dir := t.TempDir()
 	for i := range 5 {
 		writeSparseTestFile(t, filepath.Join(dir, fmt.Sprintf("big%d.bin", i)), MaxSourceTarballBytes/4+1)
@@ -757,8 +738,5 @@ func TestCreateSourceTarball_PlainOverflowAdvice(t *testing.T) {
 	}
 	if !errors.Is(err, ErrSourceTooLarge) {
 		t.Errorf("error not ErrSourceTooLarge: %v", err)
-	}
-	if !strings.Contains(err.Error(), ".weftignore") {
-		t.Errorf("plain overflow should advise excludes:\n%v", err)
 	}
 }

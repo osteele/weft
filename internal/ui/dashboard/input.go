@@ -23,6 +23,59 @@ import (
 	"github.com/osteele/weft/internal/ssh"
 )
 
+func readCachedJobLog(database *sql.DB, job *db.Job) (string, error) {
+	if job == nil {
+		return "", fmt.Errorf("job unavailable")
+	}
+	if job.LatestRunID != nil && *job.LatestRunID > 0 {
+		return logcache.ReadForRun(job.ID, *job.LatestRunID)
+	}
+	if database == nil {
+		return "", fmt.Errorf("job log authority unavailable")
+	}
+	hedged, err := db.IsHedgedJob(database, job.ID)
+	if err != nil {
+		return "", err
+	}
+	if hedged {
+		return "", fmt.Errorf("selected log authority unavailable")
+	}
+	return logcache.Read(job.ID)
+}
+
+func jobRunID(job *db.Job) int64 {
+	if job != nil && job.LatestRunID != nil && *job.LatestRunID > 0 {
+		return *job.LatestRunID
+	}
+	return 0
+}
+
+func (m Model) cachedJobLog(job *db.Job) (string, bool) {
+	if job == nil {
+		return "", false
+	}
+	runID := jobRunID(job)
+	if runID == 0 {
+		if m.database == nil {
+			return "", false
+		}
+		hedged, err := db.IsHedgedJob(m.database, job.ID)
+		if err != nil || hedged {
+			return "", false
+		}
+	}
+	content, ok := m.logCache[job.ID]
+	if !ok || m.logCacheRun[job.ID] != runID {
+		return "", false
+	}
+	return content, true
+}
+
+func (m *Model) rememberJobLog(jobID, runID int64, content string) {
+	m.logCache[jobID] = content
+	m.logCacheRun[jobID] = runID
+}
+
 func (m Model) createJob() tea.Cmd {
 	database := m.database
 	host := strings.TrimSpace(m.inputs[inputHost].Value())
@@ -305,10 +358,10 @@ func (m Model) fetchJobLog(job *db.Job) tea.Cmd {
 		if job.Backend == db.BackendSkyPilot {
 			binding, err := db.GetExternalJobBindingByJobID(m.database, job.ID)
 			if err != nil {
-				return logFetchedMsg{jobID: job.ID, err: err}
+				return logFetchedMsg{jobID: job.ID, runID: jobRunID(&job), err: err}
 			}
 			if binding == nil {
-				return logFetchedMsg{jobID: job.ID, err: fmt.Errorf("SkyPilot job has no external binding")}
+				return logFetchedMsg{jobID: job.ID, runID: jobRunID(&job), err: fmt.Errorf("SkyPilot job has no external binding")}
 			}
 			if ctx == nil {
 				ctx = context.Background()
@@ -321,14 +374,14 @@ func (m Model) fetchJobLog(job *db.Job) tea.Cmd {
 				if stderr.Len() > 0 {
 					err = fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 				}
-				return logFetchedMsg{jobID: job.ID, err: err}
+				return logFetchedMsg{jobID: job.ID, runID: jobRunID(&job), err: err}
 			}
 			content := stdout.String()
-			return logFetchedMsg{jobID: job.ID, content: content, progress: progress.FindLastProgressPreferExplicit(content)}
+			return logFetchedMsg{jobID: job.ID, runID: jobRunID(&job), content: content, progress: progress.FindLastProgressPreferExplicit(content)}
 		}
 		// For terminal jobs, try local cache first
 		if db.IsTerminalStatus(job.EffectiveStatus()) {
-			if cached, err := logcache.Read(job.ID); err == nil {
+			if cached, err := readCachedJobLog(m.database, &job); err == nil {
 				// Apply tail -500 equivalent
 				lines := strings.Split(cached, "\n")
 				if len(lines) > 500 {
@@ -338,6 +391,7 @@ func (m Model) fetchJobLog(job *db.Job) tea.Cmd {
 				prog := progress.FindLastProgressPreferExplicit(content)
 				return logFetchedMsg{
 					jobID:     job.ID,
+					runID:     jobRunID(&job),
 					content:   content,
 					progress:  prog,
 					fromCache: true,
@@ -359,9 +413,10 @@ func (m Model) fetchJobLog(job *db.Job) tea.Cmd {
 			// Check if it's a connection error
 			combined := stdout + stderr
 			if ssh.IsConnectionError(combined) {
-				if cached, err := logcache.Read(job.ID); err == nil {
+				if cached, err := readCachedJobLog(m.database, &job); err == nil {
 					return logFetchedMsg{
 						jobID:     job.ID,
+						runID:     jobRunID(&job),
 						content:   cached,
 						connError: true,
 						fromCache: true,
@@ -369,6 +424,7 @@ func (m Model) fetchJobLog(job *db.Job) tea.Cmd {
 				}
 				return logFetchedMsg{
 					jobID:     job.ID,
+					runID:     jobRunID(&job),
 					content:   fmt.Sprintf("Host %s unreachable", job.Host),
 					connError: true,
 				}
@@ -381,12 +437,14 @@ func (m Model) fetchJobLog(job *db.Job) tea.Cmd {
 				}
 				return logFetchedMsg{
 					jobID:   job.ID,
+					runID:   jobRunID(&job),
 					content: msg,
 				}
 			}
 			// Other SSH error
 			return logFetchedMsg{
 				jobID:   job.ID,
+				runID:   jobRunID(&job),
 				content: fmt.Sprintf("Error: %s", strings.TrimSpace(combined)),
 			}
 		}
@@ -398,6 +456,7 @@ func (m Model) fetchJobLog(job *db.Job) tea.Cmd {
 			}
 			return logFetchedMsg{
 				jobID:   job.ID,
+				runID:   jobRunID(&job),
 				content: msg,
 			}
 		}
@@ -407,6 +466,7 @@ func (m Model) fetchJobLog(job *db.Job) tea.Cmd {
 
 		return logFetchedMsg{
 			jobID:    job.ID,
+			runID:    jobRunID(&job),
 			content:  stdout,
 			progress: prog,
 		}

@@ -2,6 +2,7 @@ package artifacts
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -27,6 +28,43 @@ func TestCaptureAndReadSystemBlob(t *testing.T) {
 	}
 	if _, err := ReadSystemBlob(stored, size, digest); err == nil {
 		t.Fatal("tampered blob read succeeded")
+	}
+}
+
+func TestRemoveSystemBlobReleasesOnlyContentAddressedBlobs(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	stored, _, _, err := CaptureSystemBlob("telemetry", []byte("one\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, _, err := CaptureSystemBlob("telemetry", []byte("two\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, refused := range []string{"system/telemetry", "system", "1/output/result.json", "../system/telemetry/sha256/" + strings.Repeat("a", 64)} {
+		if err := RemoveSystemBlob(refused); err == nil {
+			t.Fatalf("RemoveSystemBlob(%q) accepted a non-blob path", refused)
+		}
+	}
+	if err := RemoveSystemBlob(stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveSystemBlob(stored); err != nil {
+		t.Fatalf("removing an absent blob: %v", err)
+	}
+	path, err := LocalPathFromStored(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("blob still present: %v", err)
+	}
+	otherPath, err := LocalPathFromStored(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(otherPath); err != nil {
+		t.Fatalf("unrelated blob removed: %v", err)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -11,10 +12,12 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/instanceintent"
+	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/ops"
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/r2keys"
@@ -182,6 +185,26 @@ type SyncInstanceStateOpts struct {
 	AgentVersionFetched bool
 }
 
+func recordSyncedGPUProbe(database *sql.DB, ci *db.Launch, text string, found bool, err error) {
+	if err != nil {
+		slog.Warn("GPU probe lookup failed; observation unknown", "instance_id", ci.ID, "error", err)
+		return
+	}
+	if !found {
+		return
+	}
+	var probe compat.GPUProbe
+	if err := json.Unmarshal([]byte(text), &probe); err != nil {
+		slog.Warn("invalid GPU probe observation", "instance_id", ci.ID, "error", err)
+		return
+	}
+	if err := db.RecordLaunchGPUProbe(database, ci.ID, probe); err != nil {
+		slog.Warn("persist GPU probe observation failed", "instance_id", ci.ID, "error", err)
+		return
+	}
+	ci.GPUProbe = &probe
+}
+
 // SyncInstanceState polls external sources (R2 markers) for a running cloud
 // instance and persists the observed state to launch_live_state. It also
 // performs side effects: marking queued jobs as running, detecting grace
@@ -209,7 +232,14 @@ func SyncInstanceState(
 		TerminationIntent: ci.TerminationIntent,
 	}
 
-	if r2Client == nil || (ci.Status != db.LaunchStatusRunning && ci.Status != db.LaunchStatusGrace) {
+	if r2Client == nil {
+		return s
+	}
+	if ci.Status != db.LaunchStatusRunning && ci.Status != db.LaunchStatusGrace {
+		if ci.GPUProbe == nil && (ci.Status == db.LaunchStatusFailed || ci.Status == db.LaunchStatusCompleted || ci.Status == db.LaunchStatusCancelled) {
+			text, found, err := fetchR2Marker(ctx, r2Client, r2keys.InstanceGPUProbe(ci.ID))
+			recordSyncedGPUProbe(database, ci, text, found, err)
+		}
 		return s
 	}
 
@@ -228,6 +258,18 @@ func SyncInstanceState(
 		intentErr     error
 	)
 	wave1.Add(2)
+	// Only a bootstrap observation may populate this field. Retry missing
+	// observations on later syncs; never promote advertised offer metadata.
+	var gpuProbeText string
+	var gpuProbeFound bool
+	var gpuProbeErr error
+	if ci.GPUProbe == nil {
+		wave1.Add(1)
+		go func() {
+			defer wave1.Done()
+			gpuProbeText, gpuProbeFound, gpuProbeErr = fetchR2Marker(ctx, r2Client, r2keys.InstanceGPUProbe(instanceID))
+		}()
+	}
 	go func() {
 		defer wave1.Done()
 		fetchedIntent, intentErr = syncFetchTermIntent(ctx, r2Client, instanceID)
@@ -246,11 +288,34 @@ func SyncInstanceState(
 		}()
 	}
 	wave1.Wait()
+	recordSyncedGPUProbe(database, ci, gpuProbeText, gpuProbeFound, gpuProbeErr)
 
 	if intentErr == nil && fetchedIntent != nil {
-		s.TerminationIntent = fetchedIntent
-		_ = db.UpdateLaunchTerminationIntent(database, instanceID, fetchedIntent)
-		ci.TerminationIntent = fetchedIntent
+		// The DB writer owns the merge: an R2 observation must not erase
+		// or rebind a provider-qualified destroy receipt the database
+		// already holds, and a receipt written after the observation was
+		// fetched must survive it. Agent markers often omit provider and
+		// provider-instance identity, so the raw marker is never written
+		// blindly over the persisted receipt.
+		receipt, applied, err := db.MergeObservedLaunchTerminationIntent(database, instanceID, fetchedIntent)
+		if err != nil {
+			if errors.Is(err, db.ErrTerminationIntentIdentityConflict) {
+				slog.Warn("refused conflicting termination-intent observation; keeping persisted receipt",
+					"component", "sync", "instance", instanceID, "error", err)
+			} else {
+				slog.Warn("persist observed termination intent", "component", "sync", "instance", instanceID, "error", err)
+			}
+		} else if !applied {
+			slog.Debug("termination-intent observation superseded by persisted receipt",
+				"component", "sync", "instance", instanceID)
+		}
+		if receipt != nil {
+			// Reflect the persisted receipt, never the unpersisted
+			// observation: a failed or deferred write must not look
+			// successful to the in-memory view.
+			s.TerminationIntent = receipt
+			ci.TerminationIntent = receipt
+		}
 	} else if ci.TerminationIntent != nil {
 		s.TerminationIntent = ci.TerminationIntent
 	}
@@ -402,8 +467,36 @@ func SyncInstanceState(
 						slog.Warn("failed to refresh phase job", "component", "sync", "job_id", phaseJobID, "error", err)
 					}
 				}
+				// staging:<job> precedes the job's .started marker. It must not
+				// move the job's status or stamp its start time: the
+				// reconciler's setup clock starts at .started, and a start
+				// time stamped here was never replaced by the marker's.
+				staging := verb == PhaseStaging
 				if j != nil {
-					if verb == PhaseSetup || verb == PhaseGPUWarmup {
+					// Re-link an orphaned job to this launch first: its attempt
+					// was reset (no launch_id) but the agent is still running it.
+					// The attach enforces the job's distinct group, so a late
+					// phase cannot put the job back on a machine another group
+					// member now holds. On that refusal the job stays unplaced,
+					// is not marked active, and the stale agent attempt is told
+					// to stop.
+					if j.LaunchID == nil || *j.LaunchID != instanceID {
+						if err := db.SetAttemptLaunch(database, phaseJobID, instanceID); err != nil {
+							if db.IsDistinctGroupViolation(err) {
+								slog.Warn("refused late-phase reattachment across distinct group", "component", "sync", "job_id", phaseJobID, "launch_id", instanceID, "error", err)
+								oplog.LogJob("job.reattach_refused", phaseJobID, db.LaunchHost(instanceID), oplog.WithDetail(err.Error()))
+								signalLivePhaseJobKill(phaseJobID, instanceID)
+								j = nil
+							} else {
+								slog.Warn("failed to re-associate job with launch", "component", "sync", "job_id", phaseJobID, "launch_id", instanceID, "error", err)
+							}
+						}
+					}
+				}
+				if j != nil {
+					if staging {
+						// Adoption and re-linking above still apply.
+					} else if verb == PhaseSetup || verb == PhaseGPUWarmup {
 						if j.Status == db.StatusQueued || j.Status == db.StatusPendingPlacement {
 							if err := db.MarkQueuedJobStarting(database, phaseJobID); err != nil {
 								slog.Warn("failed to mark job starting from R2 phase", "component", "sync", "job_id", phaseJobID, "error", err)
@@ -418,14 +511,9 @@ func SyncInstanceState(
 							s.JobsUpdated++
 						}
 					}
-					// Re-link orphaned job to this launch if its attempt
-					// was reset (no launch_id) but the agent is still running it.
-					if j.LaunchID == nil || *j.LaunchID != instanceID {
-						if err := db.SetAttemptLaunch(database, phaseJobID, instanceID); err != nil {
-							slog.Warn("failed to re-associate job with launch", "component", "sync", "job_id", phaseJobID, "launch_id", instanceID, "error", err)
-						}
+					if !staging {
+						jobState.HasStartedJob = true
 					}
-					jobState.HasStartedJob = true
 				}
 			}
 		}
@@ -554,7 +642,7 @@ func SyncInstanceState(
 
 func phaseAdoptsMoveTarget(verb string) bool {
 	switch verb {
-	case PhaseSetup, PhaseGPUWarmup, PhaseRunning, PhaseUploading, PhaseUploadingResults, PhaseFinalizing:
+	case PhaseStaging, PhaseSetup, PhaseGPUWarmup, PhaseRunning, PhaseUploading, PhaseUploadingResults, PhaseFinalizing:
 		return true
 	default:
 		return false
@@ -758,25 +846,11 @@ func stopMoveIntentSources(ctx context.Context, database *sql.DB, r2Client *r2.C
 		if stop.SourceLaunchID != nil && *stop.SourceLaunchID > 0 && stop.SourceAttemptID > 0 {
 			sourceLaunchID := *stop.SourceLaunchID
 			cancelByLaunch[sourceLaunchID] = append(cancelByLaunch[sourceLaunchID], stop.SourceAttemptID)
-			reset, err := ResetStrandedCloudAfterConsumers(database, stop.JobID, sourceLaunchID)
-			if err != nil {
-				slog.Warn("reset stranded cloud-after consumers after target ready",
-					"component", "sync", "job_id", ids.FormatJobID(stop.JobID), "source_launch_id", sourceLaunchID, "error", err)
-			} else if len(reset.AttemptIDs) > 0 {
-				cancelByLaunch[sourceLaunchID] = append(cancelByLaunch[sourceLaunchID], reset.AttemptIDs...)
-				slog.Info("reset stranded cloud-after consumers after target ready",
-					"component", "sync", "job_id", ids.FormatJobID(stop.JobID), "source_launch_id", sourceLaunchID, "consumer_job_ids", reset.JobIDs)
-			}
 			continue
 		}
-		if stop.SourceHost == "" || stop.SourceStartTime <= 0 {
-			continue
-		}
-		job := &db.Job{ID: stop.JobID, Host: stop.SourceHost, StartTime: stop.SourceStartTime}
-		if err := ops.KillQueueRunnerJob(job, 30*time.Second); err != nil {
-			slog.Warn("terminate move source after target ready",
-				"component", "sync", "job_id", ids.FormatJobID(stop.JobID), "host", stop.SourceHost, "error", err)
-		}
+		// The outbox was snapshotted at intent creation. A queued source
+		// has start_time=0 and may begin running during this handoff.
+		ops.ReportMoveInventorySourceStops(database, stop.SourceHost)
 	}
 	if r2Client == nil {
 		return
@@ -805,6 +879,40 @@ func syncObservedR2State(s *SyncedState) bool {
 		s.TerminationIntent != nil ||
 		s.JobProgressID > 0 ||
 		s.JobProgress >= 0
+}
+
+// preCommandSince returns the .started time of the job the agent is
+// preparing: the job a heartbeat or R2 phase names, else the started,
+// non-terminal job that started most recently. Nil when no such job has a
+// start_time. See CheckInstanceParams.PreCommandSince.
+func preCommandSince(jobs []*db.Job, heartbeat *HeartbeatSample, rawPhase string) *time.Time {
+	var named []string
+	if heartbeat != nil {
+		named = append(named, heartbeat.Phase)
+	}
+	named = append(named, rawPhase)
+	for _, phase := range named {
+		if _, jobID, ok := ParsePhaseJobID(strings.TrimSpace(phase)); ok {
+			if j := findJobInSlice(jobs, jobID); j != nil && j.StartTime > 0 {
+				t := time.Unix(j.StartTime, 0)
+				return &t
+			}
+		}
+	}
+	var latest int64
+	for _, j := range jobs {
+		if j == nil || j.StartTime <= 0 || db.IsTerminalStatus(j.Status) {
+			continue
+		}
+		if j.StartTime > latest {
+			latest = j.StartTime
+		}
+	}
+	if latest == 0 {
+		return nil
+	}
+	t := time.Unix(latest, 0)
+	return &t
 }
 
 func freshHeartbeatPhase(ci *db.Launch, heartbeat *HeartbeatSample, age time.Duration) string {
@@ -893,12 +1001,11 @@ func NewSurvivalThresholds(bootstrap *db.BootstrapSurvival, setup *db.SetupSurvi
 
 // CheckParams builds CheckInstanceParams from the synced state s carries and
 // the caller-provided context. Everything shared between the watch and
-// reconcile paths — provider fields, both survival curves, pause tolerance,
-// the last provider status change, and the running-phase terminal job — is
-// populated here; the caller adds only path-specific fields (e.g.
-// HedgeCohortHasReadySibling on reconcile). Nil provider and survival values
-// are legal and mean "unavailable"; the point of the positional parameters is
-// that the caller must state them, not that they be non-nil.
+// reconcile paths—provider fields, both survival curves, pause tolerance,
+// the last provider status change, the running-phase terminal job, and the
+// exact-attempt publication evidence—is populated here. Nil provider and
+// survival values are legal and mean "unavailable"; the positional arguments
+// ensure both callers state them.
 func (s *SyncedState) CheckParams(
 	database *sql.DB,
 	ci *db.Launch,
@@ -923,6 +1030,8 @@ func (s *SyncedState) CheckParams(
 		JobState:                  jobState,
 		PauseTolerant:             hasPreemptibleJobs(jobs),
 		InstancePhase:             instancePhase,
+		RawInstancePhase:          s.RawInstancePhase,
+		PreCommandSince:           preCommandSince(jobs, s.Heartbeat, s.RawInstancePhase),
 		BootstrapStage:            s.BootstrapStage,
 		HeartbeatAge:              s.HeartbeatAge,
 		Heartbeat:                 s.Heartbeat,
@@ -944,6 +1053,8 @@ func (s *SyncedState) CheckParams(
 		SetupSurvival:             survival.Setup,
 	}
 	resolveLastProviderStatusChange(database, &params, ci.ID)
+	populateRentalBudgetSpend(database, &params)
 	populateRunningPhaseTerminalJob(&params, jobs, attemptOutcomes)
+	populateLaunchPublicationEvidence(database, &params, ci, jobState)
 	return params
 }

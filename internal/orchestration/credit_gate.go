@@ -46,14 +46,12 @@ var providerCreditGateProbeVastai = func() (float64, error) {
 	return user.Credit, nil
 }
 
-// providerCreditGateProbeRunpod is overridable in tests; in production it
-// reads the credit balance from RunPod's ShowUser endpoint.
+// RunPod's REST v2 exposes no account balance, so this probe checks key
+// validity only and reports no balance. creditStatusFromProbe treats RunPod's
+// balance as unknown and never marks it exhausted: as for a failed probe, the
+// gate attempts placement and credit exhaustion surfaces from pod creation.
 var providerCreditGateProbeRunpod = func() (float64, error) {
-	user, err := runpod.NewCloudClient().ShowUser()
-	if err != nil || user == nil {
-		return 0, err
-	}
-	return user.ClientBalance, nil
+	return 0, runpod.NewCloudClient().CheckAPIKey()
 }
 
 // providerCreditGateState caches the most recent probe for each provider.
@@ -176,6 +174,10 @@ func creditStatusFromProbe(provider cloud.Provider, p providerCreditProbe) Provi
 		Balance:    p.balance,
 		ProbeError: p.err,
 	}
+	if provider == cloud.ProviderRunpod {
+		status.Balance = 0 // v2 does not provide a balance.
+		return status
+	}
 	if p.err == nil && p.balance <= CreditExhaustionThreshold {
 		status.Exhausted = true
 	}
@@ -244,7 +246,11 @@ func logProviderCreditGate(statuses []ProviderCreditStatus, rentalScopeSize int)
 		case s.Exhausted:
 			state = "exhausted"
 		}
-		parts = append(parts, fmt.Sprintf("%s=%s($%.2f)", s.Provider, state, s.Balance))
+		if s.Provider == cloud.ProviderRunpod {
+			parts = append(parts, fmt.Sprintf("%s=%s", s.Provider, state))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s=%s($%.2f)", s.Provider, state, s.Balance))
+		}
 	}
 	oplog.Log("auto_pilot.credit_gate",
 		oplog.WithDetailf("rental_scope=%d %s", rentalScopeSize, strings.Join(parts, " ")))

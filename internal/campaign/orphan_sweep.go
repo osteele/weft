@@ -1,7 +1,9 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -40,13 +42,29 @@ type cleanupInventoryClient interface {
 // own).
 // Only instances with the weft label/name prefix are considered — unlabeled
 // instances are never touched.
-func SweepOrphanedInstances(database *sql.DB, clients []cloud.Client) (destroyed int, err error) {
+//
+// Once ctx ends (the pass lost its lease or deadline) no further provider
+// call is started.
+func SweepOrphanedInstances(ctx context.Context, database *sql.DB, clients []cloud.Client) (destroyed int, err error) {
+	if ctx.Err() != nil {
+		return 0, nil
+	}
+	// Recover per-create identity before an orphan can disappear. Provider
+	// billing is refreshed only by explicit budget synchronization.
+	if reconcileErr := recoverRentalCreates(ctx, database, clients, 0); reconcileErr != nil {
+		slog.Warn("cumulative rental budget observations incomplete", "component", "orphan-sweep", "error", reconcileErr)
+	}
+	var sweepErrors []error
 	for _, client := range clients {
-		instances, listErr := listInstancesForOrphanSweep(client)
+		if ctx.Err() != nil {
+			break
+		}
+		instances, listErr := listInstancesForOrphanSweep(ctx, client)
 		if listErr != nil {
 			slog.Warn("ListAllInstances failed", "component", "orphan-sweep", "provider", client.Provider(), "error", listErr)
 			continue
 		}
+		provider := string(client.Provider())
 
 		for _, inst := range instances {
 			if !isWeftInstance(inst.Label) {
@@ -60,21 +78,56 @@ func SweepOrphanedInstances(database *sql.DB, clients []cloud.Client) (destroyed
 			if !shouldDestroy {
 				continue
 			}
+			attempt, custodyErr := db.FindRentalCreateAttemptForProviderInstance(database, provider, inst.ProviderID, inst.Label)
+			if custodyErr != nil {
+				slog.Warn("orphan rental custody unknown; destruction deferred", "component", "orphan-sweep", "provider_id", inst.ProviderID, "error", custodyErr)
+				sweepErrors = append(sweepErrors, fmt.Errorf("resolve orphan %s rental custody: %w", inst.ProviderID, custodyErr))
+				continue
+			}
+			if attempt != nil && attempt.ProviderInstanceID == "" {
+				if allocationErr := db.RecordRentalAttemptAllocation(database, attempt.ID, inst.ProviderID); allocationErr != nil {
+					slog.Warn("orphan rental identity not journalled; destruction deferred", "component", "orphan-sweep", "provider_id", inst.ProviderID, "error", allocationErr)
+					sweepErrors = append(sweepErrors, fmt.Errorf("journal orphan %s rental custody: %w", inst.ProviderID, allocationErr))
+					continue
+				}
+			}
 
 			slog.Info("destroying orphaned instance", "component", "orphan-sweep", "provider", client.Provider(), "provider_id", inst.ProviderID, "label", inst.Label, "reason", reason)
-			if destroyErr := client.DestroyInstance(inst.ProviderID); destroyErr != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			destroyErr := client.DestroyInstance(inst.ProviderID)
+			if destroyErr != nil && !errors.Is(destroyErr, cloud.ErrInstanceNotFound) {
 				slog.Warn("failed to destroy orphaned instance", "component", "orphan-sweep", "provider_id", inst.ProviderID, "error", destroyErr)
 				continue
 			}
-			destroyed++
+			destroyedAt := time.Now().UTC()
+			if destroyErr == nil {
+				destroyed++
+			}
+			if attempt != nil {
+				if settlementErr := SettleRentalTeardown(ctx, database, client, attempt.BudgetID, attempt.LaunchID, inst.ProviderID, destroyedAt); settlementErr != nil {
+					slog.Warn("orphan rental teardown status unknown; reservation retained", "component", "orphan-sweep", "provider_id", inst.ProviderID, "error", settlementErr)
+					sweepErrors = append(sweepErrors, fmt.Errorf("settle orphan %s rental teardown: %w", inst.ProviderID, settlementErr))
+				}
+			}
 		}
 	}
-	return destroyed, nil
+	return destroyed, errors.Join(sweepErrors...)
 }
 
-func listInstancesForOrphanSweep(client cloud.Client) ([]cloud.Instance, error) {
+func listInstancesForOrphanSweep(ctx context.Context, client cloud.Client) ([]cloud.Instance, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if cleanupClient, ok := client.(cleanupInventoryClient); ok {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return cleanupClient.ListInstancesForCleanup()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return client.ListAllInstances()
 }
@@ -191,6 +244,14 @@ func extractWeftLabelID(label, kind string) (int64, bool) {
 			return 0, false
 		}
 	}
+	if kind == "i" {
+		if launchID, attempt, hasAttempt := strings.Cut(idStr, "-a"); hasAttempt {
+			if attempt == "" {
+				return 0, false
+			}
+			idStr = launchID
+		}
+	}
 
 	id, err := strconv.ParseInt(idStr, 10, 64)
 	if err != nil {
@@ -208,7 +269,7 @@ func needsProviderDestroy(inst *cloud.Instance) bool {
 		return false // not found = already gone
 	}
 	switch inst.Status {
-	case cloud.ProviderStatusDestroyed, cloud.ProviderStatusDead:
+	case cloud.ProviderStatusDestroyed, cloud.ProviderStatusDead, cloud.ProviderStatusTerminated:
 		return false
 	}
 	return true
@@ -216,7 +277,10 @@ func needsProviderDestroy(inst *cloud.Instance) bool {
 
 // MaybeSweepOrphanedInstances runs SweepOrphanedInstances if at least
 // orphanSweepInterval has elapsed since the last sweep.
-func MaybeSweepOrphanedInstances(database *sql.DB, clients []cloud.Client) (int, error) {
+func MaybeSweepOrphanedInstances(ctx context.Context, database *sql.DB, clients []cloud.Client) (int, error) {
+	if ctx.Err() != nil {
+		return 0, nil
+	}
 	lastOrphanSweepMu.Lock()
 	if time.Since(lastOrphanSweep) < orphanSweepInterval {
 		lastOrphanSweepMu.Unlock()
@@ -225,7 +289,7 @@ func MaybeSweepOrphanedInstances(database *sql.DB, clients []cloud.Client) (int,
 	lastOrphanSweep = time.Now()
 	lastOrphanSweepMu.Unlock()
 
-	return SweepOrphanedInstances(database, clients)
+	return SweepOrphanedInstances(ctx, database, clients)
 }
 
 const stalePlannedLaunchAge = 24 * time.Hour

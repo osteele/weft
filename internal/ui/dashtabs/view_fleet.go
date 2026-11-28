@@ -1,6 +1,7 @@
 package dashtabs
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -177,7 +178,7 @@ func hostCard(h *hostinfo.Host, jobs []*db.Job) string {
 	sort.Slice(running, func(i, j int) bool { return running[i].StartTime < running[j].StartTime })
 
 	metrics := placement.HostMetricsFromHostInfo(h, nil)
-	overloaded := placement.AssessHostLoad(nil, h.Name, metrics, placement.DefaultHostLoadOptions()).State == placement.HostLoadOverloaded
+	overloaded := placement.AssessHostLoad(context.Background(), nil, h.Name, metrics, placement.DefaultHostLoadOptions()).State == placement.HostLoadOverloaded
 
 	header := titleStyle.Render(h.Name)
 	if overloaded {

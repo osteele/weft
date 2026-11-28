@@ -11,9 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osteele/weft/internal/config"
+	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/skypilot"
+	"github.com/osteele/weft/internal/workdir"
 	"github.com/spf13/cobra"
 )
 
@@ -44,6 +47,7 @@ var skySubmitGPUMem int
 var skySubmitEnv []string
 var skySubmitTags []string
 var skySubmitDryRun string
+var skySubmitNoVerify bool
 
 var skyClient = skypilot.Client{}
 
@@ -89,6 +93,7 @@ func init() {
 	submitCmd.Flags().StringArrayVarP(&skySubmitEnv, "env", "e", nil, "Environment variable KEY=VALUE")
 	submitCmd.Flags().StringArrayVarP(&skySubmitTags, "tag", "t", nil, "Tag to attach to the Weft job")
 	submitCmd.Flags().StringVar(&skySubmitDryRun, "dry-run-task", "", "Write generated SkyPilot task YAML and do not submit")
+	submitCmd.Flags().BoolVar(&skySubmitNoVerify, "no-verify", false, "Skip pre-submit hooks and source-snapshot checks")
 	skyCmd.AddCommand(submitCmd)
 }
 
@@ -186,7 +191,36 @@ func syncSkyBindingsAmbient(ctx context.Context, database *sql.DB, project strin
 // creates no ledger row.
 const skyDryRunTaskName = "weft-dry-run"
 
-func runSkySubmit(cmd *cobra.Command, args []string) error {
+func prepareSkySubmitChecks(w io.Writer, workingDir, command, project string, skip bool) (map[string]string, error) {
+	if skip {
+		return runPreSubmitChecksOrSkip(w, nil, workingDir, command, project, nil, nil, true, nil)
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	projectConfig, err := config.LoadProjectConfig(workingDir)
+	if err != nil {
+		return nil, fmt.Errorf("load project config: %w", err)
+	}
+	hooks := cfg.Submit.Hooks
+	inputs := config.ProjectInputs(workingDir)
+	scriptMeta, err := dataloc.ScanScriptMeta(workingDir, command)
+	if err != nil {
+		return nil, err
+	}
+	inputs = mergeDedup(inputs, scriptMetaInputs(scriptMeta))
+	if projectConfig != nil {
+		hooks = mergeSubmitHooks(hooks, projectConfig.Submit.Hooks)
+	}
+	projectName, err := workdir.ResolveProjectName(project, workingDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve project: %w", err)
+	}
+	return runPreSubmitChecksOrSkip(w, hooks, workingDir, command, projectName, inputs, nil, false, nil)
+}
+
+func runSkySubmit(cmd *cobra.Command, args []string) (retErr error) {
 	command := args[0]
 	gpuClass := firstNonEmptySkyFlag(skySubmitGPUClass, skySubmitGPU)
 	var gpuMem *int
@@ -197,6 +231,14 @@ func runSkySubmit(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("--gpu-mem is not supported for SkyPilot submissions; select a GPU class with --gpu instead")
 	}
 	workingDir := defaultSkyWorkingDir(skySubmitCWD)
+	var preSubmitAttributes map[string]string
+	if skySubmitDryRun == "" {
+		attributes, err := prepareSkySubmitChecks(cmd.ErrOrStderr(), workingDir, command, skySubmitProject, skySubmitNoVerify)
+		if err != nil {
+			return err
+		}
+		preSubmitAttributes = attributes
+	}
 	obs := db.ExternalJobObservation{
 		Executor:                db.ExternalExecutorSkyPilot,
 		RawStatus:               "submitted",
@@ -241,10 +283,31 @@ func runSkySubmit(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer database.Close()
+	sourceLease, err := db.BeginPublicationUse(cmd.Context(), database, db.PublicationUseRequest{
+		Project: skySubmitProject, ProjectRoot: workingDir, Kind: db.PublicationUseKindRead,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		var unconfirmed *skypilot.SubmissionUnconfirmedError
+		if errors.As(retErr, &unconfirmed) {
+			// An uncertain external launch may leave original-upload
+			// descendants alive. Retain unknown custody, not an EOF close.
+			retErr = fmt.Errorf("%w; local source-reader custody remains unknown", retErr)
+			return
+		}
+		retErr = errors.Join(retErr, sourceLease.Close())
+	}()
 
 	jobID, attemptID, err := db.CreateExternalPendingJob(database, obs)
 	if err != nil {
 		return err
+	}
+	if len(preSubmitAttributes) != 0 {
+		if err := db.SetJobMetadata(database, jobID, &db.JobMetadata{Attributes: preSubmitAttributes}); err != nil {
+			return fmt.Errorf("record pre-submit metadata: %w", err)
+		}
 	}
 	name := fmt.Sprintf("weft-%s", ids.FormatJobID(jobID))
 

@@ -3,10 +3,16 @@ package campaign
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +22,7 @@ import (
 	"github.com/osteele/weft/internal/instanceintent"
 	weftlogging "github.com/osteele/weft/internal/logging"
 	"github.com/osteele/weft/internal/r2"
+	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/runner"
 )
 
@@ -492,6 +499,56 @@ func TestReconcileLaunches_RaisesInterruptibleBidWhenProviderPaused(t *testing.T
 	}
 }
 
+func TestReconcileLaunchesCancellationDuringShowDoesNotRaiseBid(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+
+	bid, onDemand := 14, 20
+	launchedAt := time.Now().Add(-2 * time.Hour).Unix()
+	instanceID, err := db.CreateLaunch(database, &db.Launch{
+		Status:           db.LaunchStatusRunning,
+		Provider:         string(cloud.ProviderVastai),
+		GPUSpec:          "RTX_4090",
+		CostPerHourCents: bid,
+		InstanceType:     cloud.InstanceTypeInterruptible,
+		MaxBidPriceCents: &bid,
+		OnDemandRefCents: &onDemand,
+		CreatedAt:        launchedAt,
+		LaunchedAt:       &launchedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetLaunchProviderID(database, instanceID, "cancel-on-show"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bids := 0
+	client := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		ListAllInstancesFunc: func() ([]cloud.Instance, error) {
+			return []cloud.Instance{}, nil
+		},
+		ShowInstanceFunc: func(string) (*cloud.Instance, error) {
+			cancel()
+			return &cloud.Instance{Status: cloud.ProviderStatusStopped}, nil
+		},
+		ChangeBidFunc: func(string, float64) error {
+			bids++
+			return nil
+		},
+	}
+
+	if _, err := NewReconciler().ReconcileLaunches(ctx, database, []cloud.Client{client}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if bids != 0 {
+		t.Fatalf("ChangeBid calls = %d, want 0 after pass cancellation", bids)
+	}
+}
+
 func TestReconcileLaunches_GraceDetection(t *testing.T) {
 	database := setupTestDB(t)
 	defer database.Close()
@@ -562,10 +619,17 @@ func TestReconcileLaunches_GraceIgnoredWithActiveJobs(t *testing.T) {
 	if _, err := database.Exec(`INSERT INTO jobs (id, working_dir, command, tombstoned) VALUES (1, '/tmp', 'python train.py', 0)`); err != nil {
 		t.Fatalf("create job: %v", err)
 	}
-	if _, err := db.CreateAttempt(database, 1, "", &instanceID, db.StatusRunning); err != nil {
-		t.Fatalf("create attempt: %v", err)
+	priorAttemptID, err := db.CreateAttempt(database, 1, "", &instanceID, db.StatusFailed)
+	if err != nil {
+		t.Fatalf("create prior attempt: %v", err)
 	}
-	database.Exec(`UPDATE job_attempts SET start_time = ? WHERE job_id = 1 AND end_time IS NULL`, time.Now().Unix())
+	attemptID, err := db.CreateAttempt(database, 1, "", &instanceID, db.StatusRunning)
+	if err != nil {
+		t.Fatalf("create active attempt: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET start_time = ? WHERE id = ?`, time.Now().Unix(), attemptID); err != nil {
+		t.Fatalf("set active attempt start time: %v", err)
+	}
 
 	mockClient := &cloud.MockClient{
 		ProviderVal: cloud.ProviderVastai,
@@ -585,16 +649,10 @@ func TestReconcileLaunches_GraceIgnoredWithActiveJobs(t *testing.T) {
 		return true
 	}
 
-	// Override job completion sync to track which jobs were synced
-	var syncedJobIDs []int64
-	origSync := reconcileCheckAndSyncJobComplete
-	t.Cleanup(func() { reconcileCheckAndSyncJobComplete = origSync })
-	reconcileCheckAndSyncJobComplete = func(_ context.Context, _ *r2.Client, _ *sql.DB, jobID int64) bool {
-		syncedJobIDs = append(syncedJobIDs, jobID)
-		return true
-	}
+	r2Client, _ := newHedgeReconcileTestR2(t)
+	putHedgeTestObject(t, r2Client, r2keys.JobAttemptComplete(1, priorAttemptID), []byte("0"))
 
-	result, err := NewReconciler().ReconcileLaunches(context.Background(), database, []cloud.Client{mockClient}, &r2.Client{})
+	result, err := NewReconciler().ReconcileLaunches(context.Background(), database, []cloud.Client{mockClient}, r2Client)
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -615,16 +673,124 @@ func TestReconcileLaunches_GraceIgnoredWithActiveJobs(t *testing.T) {
 	if graceChecks != 0 {
 		t.Errorf("grace checks = %d, want 0", graceChecks)
 	}
-	// The proactive completion sync checks R2 for .complete markers on every
-	// reconcile pass, even when jobs appear active. This breaks the circular
-	// dependency where jobs stay "running" because no one reads the marker.
-	if len(syncedJobIDs) != 1 || syncedJobIDs[0] != 1 {
-		t.Errorf("synced job IDs = %v, want [1]", syncedJobIDs)
+
+	job, err := db.GetJobByID(database, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != db.StatusRunning {
+		t.Fatalf("active job changed without a completion record: %s", job.Status)
+	}
+	var activeAttemptStatus string
+	if err := database.QueryRow(`SELECT status FROM job_attempts WHERE id = ?`, attemptID).Scan(&activeAttemptStatus); err != nil {
+		t.Fatalf("read active physical attempt: %v", err)
+	}
+	if activeAttemptStatus != string(db.StatusRunning) {
+		t.Errorf("active attempt %d status = %q, want %q", attemptID, activeAttemptStatus, db.StatusRunning)
 	}
 	for _, message := range capture.Messages() {
 		if strings.Contains(message, "ignoring grace transition while launch has active jobs") {
 			t.Fatalf("unexpected warning-level grace-transition log: %q", message)
 		}
+	}
+}
+
+func TestReconcileLaunches_GraceIgnoredWithPartialCompletion(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+
+	instanceID, err := db.CreateLaunch(database, &db.Launch{
+		Status:   db.LaunchStatusRunning,
+		Provider: "vastai",
+		GPUSpec:  "RTX_4090",
+	})
+	if err != nil {
+		t.Fatalf("create instance: %v", err)
+	}
+	if err := db.SetLaunchProviderID(database, instanceID, "12345"); err != nil {
+		t.Fatalf("set provider id: %v", err)
+	}
+	if _, err := database.Exec(`INSERT INTO jobs (id, working_dir, command, tombstoned) VALUES
+		(1, '/tmp', 'python train.py', 0), (2, '/tmp', 'python train.py', 0)`); err != nil {
+		t.Fatalf("create jobs: %v", err)
+	}
+	completedAttemptID, err := db.CreateAttempt(database, 1, "", &instanceID, db.StatusRunning)
+	if err != nil {
+		t.Fatalf("create completed job attempt: %v", err)
+	}
+	activeAttemptID, err := db.CreateAttempt(database, 2, "", &instanceID, db.StatusRunning)
+	if err != nil {
+		t.Fatalf("create active peer attempt: %v", err)
+	}
+	startTime := time.Now().Unix()
+	if _, err := database.Exec(`UPDATE job_attempts SET start_time = ? WHERE id IN (?, ?)`, startTime, completedAttemptID, activeAttemptID); err != nil {
+		t.Fatalf("set attempt start times: %v", err)
+	}
+
+	r2Client, _ := newHedgeReconcileTestR2(t)
+	putHedgeTestObject(t, r2Client, r2keys.JobAttemptComplete(1, completedAttemptID), []byte("0"))
+
+	mockClient := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		ShowInstanceFunc: func(id string) (*cloud.Instance, error) {
+			return &cloud.Instance{Status: cloud.ProviderStatusRunning}, nil
+		},
+	}
+
+	origGrace := reconcileCheckR2GraceStatus
+	t.Cleanup(func() { reconcileCheckR2GraceStatus = origGrace })
+	graceChecks := 0
+	reconcileCheckR2GraceStatus = func(_ *r2.Client, _ *db.Launch, _ *sql.DB) bool {
+		graceChecks++
+		return true
+	}
+
+	result, err := NewReconciler().ReconcileLaunches(context.Background(), database, []cloud.Client{mockClient}, r2Client)
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if result.Reconciled != 0 {
+		t.Errorf("reconciled = %d, want 0", result.Reconciled)
+	}
+	if graceChecks != 0 {
+		t.Errorf("grace checks = %d, want 0 while the peer job is active", graceChecks)
+	}
+
+	launch, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatalf("get instance: %v", err)
+	}
+	if launch.Status != db.LaunchStatusRunning {
+		t.Errorf("instance status = %q, want %q", launch.Status, db.LaunchStatusRunning)
+	}
+
+	completedJob, err := db.GetJobByID(database, 1)
+	if err != nil {
+		t.Fatalf("get completed job: %v", err)
+	}
+	if completedJob.Status != db.StatusCompleted {
+		t.Errorf("completed job status = %q, want %q (must not be re-queued)", completedJob.Status, db.StatusCompleted)
+	}
+	activeJob, err := db.GetJobByID(database, 2)
+	if err != nil {
+		t.Fatalf("get active peer job: %v", err)
+	}
+	if activeJob.Status != db.StatusRunning {
+		t.Errorf("active peer job status = %q, want %q", activeJob.Status, db.StatusRunning)
+	}
+
+	var completedAttemptStatus, activeAttemptStatus string
+	if err := database.QueryRow(`SELECT status FROM job_attempts WHERE id = ?`, completedAttemptID).Scan(&completedAttemptStatus); err != nil {
+		t.Fatalf("read completed physical attempt: %v", err)
+	}
+	if err := database.QueryRow(`SELECT status FROM job_attempts WHERE id = ?`, activeAttemptID).Scan(&activeAttemptStatus); err != nil {
+		t.Fatalf("read active physical attempt: %v", err)
+	}
+	if completedAttemptStatus != string(db.StatusCompleted) {
+		t.Errorf("completed attempt %d status = %q, want %q", completedAttemptID, completedAttemptStatus, db.StatusCompleted)
+	}
+	if activeAttemptStatus != string(db.StatusRunning) {
+		t.Errorf("active peer attempt %d status = %q, want %q", activeAttemptID, activeAttemptStatus, db.StatusRunning)
 	}
 }
 
@@ -776,11 +942,11 @@ func TestReconcileLaunches_TerminalTransitionSyncsJobCompletions(t *testing.T) {
 	if _, err := database.Exec(`INSERT INTO jobs (id, working_dir, command, tombstoned) VALUES (1, '/tmp', 'python train.py', 0)`); err != nil {
 		t.Fatalf("create job: %v", err)
 	}
-	if _, err := db.CreateAttempt(database, 1, "", &instanceID, db.StatusRunning); err != nil {
+	attemptID, err := db.CreateAttempt(database, 1, "", &instanceID, db.StatusRunning)
+	if err != nil {
 		t.Fatalf("create attempt: %v", err)
 	}
 	database.Exec(`UPDATE job_attempts SET start_time = ? WHERE job_id = 1 AND end_time IS NULL`, time.Now().Unix())
-
 	// Provider reports instance as exited (dead)
 	mockClient := &cloud.MockClient{
 		ProviderVal: cloud.ProviderVastai,
@@ -789,21 +955,15 @@ func TestReconcileLaunches_TerminalTransitionSyncsJobCompletions(t *testing.T) {
 		},
 	}
 
-	// Override job completion sync to track calls and mark job completed in DB
-	var syncedJobIDs []int64
-	origSync := reconcileCheckAndSyncJobComplete
-	t.Cleanup(func() { reconcileCheckAndSyncJobComplete = origSync })
-	reconcileCheckAndSyncJobComplete = func(_ context.Context, _ *r2.Client, dbConn *sql.DB, jobID int64) bool {
-		syncedJobIDs = append(syncedJobIDs, jobID)
-		// Simulate recording the completion so ExecuteAction's ResetLaunchJobs skips it
-		dbConn.Exec(`UPDATE job_attempts SET status = ?, end_time = ? WHERE job_id = ? AND end_time IS NULL`,
-			db.StatusCompleted, time.Now().Unix(), jobID)
-		return true
-	}
+	r2Client, _ := newHedgeReconcileTestR2(t)
+	endTime := time.Now().Unix()
+	putHedgeTestObject(t, r2Client, r2keys.JobAttemptComplete(1, attemptID), []byte("0"))
+	completion := fmt.Sprintf(`{"run_id":%d,"exit_code":0,"start_time":%d,"end_time":%d}`, attemptID, endTime-1, endTime)
+	putHedgeTestObject(t, r2Client, r2keys.JobAttemptResultsPrefix(1, attemptID)+"1.completion.json", []byte(completion))
 
 	rec := NewReconciler()
 	rec.deadConfirmTime = -1 // skip hysteresis
-	result, err := rec.ReconcileLaunches(context.Background(), database, []cloud.Client{mockClient}, &r2.Client{})
+	result, err := rec.ReconcileLaunches(context.Background(), database, []cloud.Client{mockClient}, r2Client)
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -811,12 +971,7 @@ func TestReconcileLaunches_TerminalTransitionSyncsJobCompletions(t *testing.T) {
 		t.Errorf("reconciled = %d, want 1", result.Reconciled)
 	}
 
-	// Verify job completion sync was called for the running job
-	if len(syncedJobIDs) != 1 || syncedJobIDs[0] != 1 {
-		t.Errorf("synced job IDs = %v, want [1]", syncedJobIDs)
-	}
-
-	// Verify the job was NOT re-queued (it was marked completed by the mock sync)
+	// The completed command must survive the provider's terminal transition.
 	var jobStatus string
 	database.QueryRow(`SELECT status FROM job_attempts WHERE job_id = 1 ORDER BY id DESC LIMIT 1`).Scan(&jobStatus)
 	if jobStatus != string(db.StatusCompleted) {
@@ -971,7 +1126,7 @@ func TestReconcileLaunches_StaleHeartbeatWithoutAgentMarksFailed(t *testing.T) {
 	fetchReconcileHeartbeat = func(ctx context.Context, r2Client *r2.Client, instanceID int64) (*HeartbeatSample, time.Duration) {
 		return &HeartbeatSample{Ts: time.Now().Add(-10 * time.Minute).Unix()}, 10 * time.Minute
 	}
-	probeCampaignAgent = func(inst *cloud.Instance, timeout time.Duration) (bool, error) {
+	probeCampaignAgent = func(_ context.Context, inst *cloud.Instance, timeout time.Duration) (bool, error) {
 		return false, nil
 	}
 
@@ -1042,11 +1197,12 @@ func TestCheckStaleHeartbeat_UnknownObservationDoesNotProbe(t *testing.T) {
 	fetchReconcileHeartbeat = func(context.Context, *r2.Client, int64) (*HeartbeatSample, time.Duration) {
 		return &HeartbeatSample{observationUnknown: true}, 10 * time.Minute
 	}
-	probeCampaignAgent = func(*cloud.Instance, time.Duration) (bool, error) {
+	probeCampaignAgent = func(context.Context, *cloud.Instance, time.Duration) (bool, error) {
 		t.Fatal("SSH probe must not run when a liveness source is unreadable")
 		return false, nil
 	}
 	action := NewReconciler().checkStaleHeartbeat(
+		context.Background(),
 		&r2.Client{},
 		&db.Launch{ID: 1, Status: db.LaunchStatusRunning},
 		&cloud.Instance{ProviderID: "provider-1", Status: cloud.ProviderStatusRunning},
@@ -1101,7 +1257,7 @@ func TestReconcileLaunches_StaleHeartbeatWithLiveAgentDoesNotTerminate(t *testin
 	fetchReconcileHeartbeat = func(context.Context, *r2.Client, int64) (*HeartbeatSample, time.Duration) {
 		return staleSample, 10 * time.Minute
 	}
-	probeCampaignAgent = func(*cloud.Instance, time.Duration) (bool, error) {
+	probeCampaignAgent = func(context.Context, *cloud.Instance, time.Duration) (bool, error) {
 		return true, nil
 	}
 
@@ -1176,7 +1332,7 @@ func TestReconcileLaunches_StaleHeartbeatDestroyFailure_DefersFailedStatus(t *te
 	}
 	// Probe succeeds and reports the agent gone — positive evidence, so
 	// only the destroy failure holds the termination back.
-	probeCampaignAgent = func(inst *cloud.Instance, timeout time.Duration) (bool, error) {
+	probeCampaignAgent = func(_ context.Context, inst *cloud.Instance, timeout time.Duration) (bool, error) {
 		return false, nil
 	}
 
@@ -1561,7 +1717,7 @@ func TestReconcileLaunches_StaleHeartbeatUnreachableProbeRequiresRepeatedFailure
 	fetchReconcileHeartbeat = func(ctx context.Context, r2Client *r2.Client, instanceID int64) (*HeartbeatSample, time.Duration) {
 		return &HeartbeatSample{Ts: time.Now().Add(-10 * time.Minute).Unix()}, 10 * time.Minute
 	}
-	probeCampaignAgent = func(inst *cloud.Instance, timeout time.Duration) (bool, error) {
+	probeCampaignAgent = func(_ context.Context, inst *cloud.Instance, timeout time.Duration) (bool, error) {
 		return false, context.DeadlineExceeded
 	}
 
@@ -1638,12 +1794,12 @@ func TestCheckStaleHeartbeat_UsesEarlyLifeThreshold(t *testing.T) {
 		return &HeartbeatSample{Ts: now.Add(-6 * time.Minute).Unix()}, 6 * time.Minute
 	}
 	probeCalls := 0
-	probeCampaignAgent = func(*cloud.Instance, time.Duration) (bool, error) {
+	probeCampaignAgent = func(context.Context, *cloud.Instance, time.Duration) (bool, error) {
 		probeCalls++
 		return false, nil
 	}
 
-	action := NewReconciler().checkStaleHeartbeat(&r2.Client{}, ci, &cloud.Instance{}, time.Now())
+	action := NewReconciler().checkStaleHeartbeat(context.Background(), &r2.Client{}, ci, &cloud.Instance{}, time.Now())
 	if action.Kind != ActionNone {
 		t.Fatalf("action = %+v, want no stale-heartbeat action inside the 8-minute early-life threshold", action)
 	}
@@ -1683,7 +1839,7 @@ func TestReconcileLaunches_StaleHeartbeatDoesNotProbeWithoutProviderSnapshot(t *
 	syncFetchHeartbeat = staleHeartbeat
 	fetchReconcileHeartbeat = staleHeartbeat
 	probeCalls := 0
-	probeCampaignAgent = func(*cloud.Instance, time.Duration) (bool, error) {
+	probeCampaignAgent = func(context.Context, *cloud.Instance, time.Duration) (bool, error) {
 		probeCalls++
 		return false, context.DeadlineExceeded
 	}
@@ -1878,7 +2034,7 @@ func TestReconcileLaunches_StaleHeartbeatProbeWindowAloneDoesNotTerminate(t *tes
 	fetchReconcileHeartbeat = func(ctx context.Context, r2Client *r2.Client, instanceID int64) (*HeartbeatSample, time.Duration) {
 		return &HeartbeatSample{Ts: time.Now().Add(-10 * time.Minute).Unix()}, 10 * time.Minute
 	}
-	probeCampaignAgent = func(inst *cloud.Instance, timeout time.Duration) (bool, error) {
+	probeCampaignAgent = func(_ context.Context, inst *cloud.Instance, timeout time.Duration) (bool, error) {
 		return false, context.DeadlineExceeded
 	}
 
@@ -2863,5 +3019,410 @@ func TestRefreshBootstrapSurvival_RecomputesAfterExpiry(t *testing.T) {
 	}
 	if refreshed.SampleSize != 50 {
 		t.Errorf("SampleSize = %d, want 50 after recompute", refreshed.SampleSize)
+	}
+}
+
+func TestReconcileHedgeCohortExecutionEvidenceRetainsIndependentWork(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+	now := time.Now().Truncate(time.Second)
+
+	r2Client, objects := newHedgeReconcileTestR2(t)
+	launchIDs := make([]int64, 2)
+	for i := range launchIDs {
+		launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusLaunching, Provider: "vastai"})
+		if err != nil {
+			t.Fatalf("create launch %d: %v", i, err)
+		}
+		launchIDs[i] = launchID
+	}
+	cohortID := launchIDs[0]
+	if err := db.RegisterHedgeCohort(database, cohortID, launchIDs, 2, now.Add(10*time.Minute)); err != nil {
+		t.Fatalf("register cohort: %v", err)
+	}
+	for _, launchID := range launchIDs {
+		if err := db.SetLaunchHedgeCohort(database, launchID, cohortID); err != nil {
+			t.Fatalf("set cohort for launch %d: %v", launchID, err)
+		}
+	}
+	jobIDs := make([]int64, 2)
+	attemptIDs := make(map[int64][]int64)
+	for i := range jobIDs {
+		jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp", "echo work", fmt.Sprintf("job-%d", i), "nvidia")
+		if err != nil {
+			t.Fatalf("queue job %d: %v", i, err)
+		}
+		jobIDs[i] = jobID
+		attemptIDs[jobID] = make([]int64, len(launchIDs))
+		for slot, launchID := range launchIDs {
+			attemptID, err := db.CreateHedgeAttempt(database, jobID, launchID, cohortID)
+			if err != nil {
+				t.Fatalf("create hedge attempt job=%d launch=%d: %v", jobID, launchID, err)
+			}
+			attemptIDs[jobID][slot] = attemptID
+		}
+	}
+
+	// Warming-only members have no start proof: no cancellation, publication
+	// grant, or redundant-rental decision is allowed.
+	decision, err := reconcileHedgeCohort(database, r2Client, cohortID, now)
+	if err != nil {
+		t.Fatalf("reconcile startup-only cohort: %v", err)
+	}
+	if len(decision.CancelAttempts) != 0 || len(decision.RedundantLaunchIDs) != 0 {
+		t.Fatalf("startup-only decision = %+v, must not cull candidates", decision)
+	}
+
+	// J1 makes progress on A while J2 makes progress on B. The transaction
+	// retains both useful rentals and only cancels the corresponding losing
+	// attempts, rather than selecting one winner for the entire cohort.
+	for jobIndex, slot := range []int{0, 1} {
+		jobID := jobIDs[jobIndex]
+		attemptID := attemptIDs[jobID][slot]
+		marker, _ := json.Marshal(hedgeExecutionStarted{
+			JobID: jobID, AttemptID: attemptID,
+			StartedUnix: now.Add(-20 * time.Second).Unix(), ObservedLiveUnix: now.Unix(),
+		})
+		putHedgeTestObject(t, r2Client, r2keys.HedgeExecutionStarted(jobID, attemptID), marker)
+	}
+	decision, err = reconcileHedgeCohort(database, r2Client, cohortID, now)
+	if err != nil {
+		t.Fatalf("reconcile live cohort: %v", err)
+	}
+	if decision.Authorities[jobIDs[0]] != attemptIDs[jobIDs[0]][0] {
+		t.Fatalf("J1 authority = %d, want J1@A attempt %d", decision.Authorities[jobIDs[0]], attemptIDs[jobIDs[0]][0])
+	}
+	if decision.Authorities[jobIDs[1]] != attemptIDs[jobIDs[1]][1] {
+		t.Fatalf("J2 authority = %d, want J2@B attempt %d", decision.Authorities[jobIDs[1]], attemptIDs[jobIDs[1]][1])
+	}
+	if len(decision.RedundantLaunchIDs) != 0 {
+		t.Fatalf("useful rentals marked redundant: %v", decision.RedundantLaunchIDs)
+	}
+	attempts, err := db.HedgeAttemptsForCohort(database, cohortID)
+	if err != nil {
+		t.Fatalf("load attempts: %v", err)
+	}
+	for _, attempt := range attempts {
+		winner := decision.Authorities[attempt.JobID] == attempt.AttemptID
+		if winner {
+			if attempt.CancelRequestedAt != nil || attempt.CancelDeliveredAt != nil {
+				t.Errorf("selected attempt %d was canceled", attempt.AttemptID)
+			}
+			if objects.get(r2keys.HedgePublicationGrant(attempt.AttemptID)) == nil {
+				t.Errorf("selected attempt %d has no durable publication grant", attempt.AttemptID)
+			}
+		} else if attempt.CancelRequestedAt == nil || attempt.CancelDeliveredAt == nil {
+			t.Errorf("losing attempt %d cancellation is not durably delivered: %+v", attempt.AttemptID, attempt)
+		}
+	}
+}
+
+func TestReconcileHedgeCohortAdoptsFastCompletedAttemptBeforeFirstPass(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+	now := time.Now().Truncate(time.Second)
+	r2Client, objects := newHedgeReconcileTestR2(t)
+	launchIDs := make([]int64, 2)
+	for i := range launchIDs {
+		launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusLaunching, Provider: "vastai"})
+		if err != nil {
+			t.Fatalf("create launch %d: %v", i, err)
+		}
+		launchIDs[i] = launchID
+	}
+	cohortID := launchIDs[0]
+	if err := db.RegisterHedgeCohort(database, cohortID, launchIDs, 2, now.Add(10*time.Minute)); err != nil {
+		t.Fatalf("register cohort: %v", err)
+	}
+	for _, launchID := range launchIDs {
+		if err := db.SetLaunchHedgeCohort(database, launchID, cohortID); err != nil {
+			t.Fatalf("set cohort for launch %d: %v", launchID, err)
+		}
+	}
+	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp", "echo done", "fast completion", "nvidia")
+	if err != nil {
+		t.Fatalf("queue job: %v", err)
+	}
+	attemptIDs := make([]int64, len(launchIDs))
+	for slot, launchID := range launchIDs {
+		attemptID, err := db.CreateHedgeAttempt(database, jobID, launchID, cohortID)
+		if err != nil {
+			t.Fatalf("create attempt: %v", err)
+		}
+		attemptIDs[slot] = attemptID
+	}
+	finished := now.Add(-time.Second)
+	putHedgeTestObject(t, r2Client, r2keys.JobAttemptStarted(jobID, attemptIDs[1]), []byte(strconv.FormatInt(finished.Add(-time.Minute).Unix(), 10)))
+	putHedgeTestObject(t, r2Client, r2keys.JobAttemptComplete(jobID, attemptIDs[1]), []byte("0"))
+	result := fmt.Sprintf(`{"run_id":%d,"exit_code":0,"start_time":%d,"end_time":%d}`, attemptIDs[1], finished.Add(-time.Minute).Unix(), finished.Unix())
+	resultKey := r2keys.JobAttemptResultsPrefix(jobID, attemptIDs[1]) + fmt.Sprintf("%d.completion.json", jobID)
+	putHedgeTestObject(t, r2Client, resultKey, []byte(result))
+
+	// The second attempt completes before the first cohort adjudication. Its
+	// successful physical result must be retained without letting the stale
+	// initial authority erase it.
+	syncJobCompletionsFromR2(database, r2Client, launchIDs[1])
+	attemptRows, err := db.HedgeAttemptsForCohort(database, cohortID)
+	if err != nil {
+		t.Fatalf("load attempts after completion sync: %v", err)
+	}
+	var completed bool
+	for _, attempt := range attemptRows {
+		if attempt.AttemptID == attemptIDs[1] {
+			completed = attempt.Status == db.StatusCompleted && attempt.EndTime != nil
+		}
+	}
+	if !completed {
+		t.Fatalf("fast attempt %d completion was not retained before cohort reconciliation: %+v", attemptIDs[1], attemptRows)
+	}
+	decision, err := reconcileHedgeCohort(database, r2Client, cohortID, now)
+	if err != nil {
+		t.Fatalf("reconcile completed cohort: %v", err)
+	}
+	if decision.Authorities[jobID] != attemptIDs[1] {
+		t.Fatalf("authority = %d, want fast completed attempt %d", decision.Authorities[jobID], attemptIDs[1])
+	}
+	if objects.get(r2keys.HedgePublicationGrant(attemptIDs[1])) == nil {
+		t.Fatalf("fast completed attempt %d has no durable publication grant", attemptIDs[1])
+	}
+	if len(decision.RedundantLaunchIDs) != 0 {
+		t.Fatalf("completed authority launch unexpectedly redundant before cancellation is observed: %v", decision.RedundantLaunchIDs)
+	}
+}
+
+func TestReconcileHedgeCohortWaitsForFreshExecutionAfterObserverGap(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+	now := time.Now().Truncate(time.Second)
+	r2Client, _ := newHedgeReconcileTestR2(t)
+	launchIDs := make([]int64, 2)
+	for i := range launchIDs {
+		launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusLaunching, Provider: "vastai"})
+		if err != nil {
+			t.Fatalf("create launch %d: %v", i, err)
+		}
+		launchIDs[i] = launchID
+	}
+	cohortID := launchIDs[0]
+	if err := db.RegisterHedgeCohort(database, cohortID, launchIDs, 2, now.Add(10*time.Minute)); err != nil {
+		t.Fatalf("register cohort: %v", err)
+	}
+	for _, launchID := range launchIDs {
+		if err := db.SetLaunchHedgeCohort(database, launchID, cohortID); err != nil {
+			t.Fatalf("set cohort for launch %d: %v", launchID, err)
+		}
+	}
+	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp", "echo work", "job", "nvidia")
+	if err != nil {
+		t.Fatalf("queue job: %v", err)
+	}
+	attemptIDs := make([]int64, len(launchIDs))
+	for slot, launchID := range launchIDs {
+		attemptID, err := db.CreateHedgeAttempt(database, jobID, launchID, cohortID)
+		if err != nil {
+			t.Fatalf("create hedge attempt: %v", err)
+		}
+		attemptIDs[slot] = attemptID
+	}
+	stale, _ := json.Marshal(hedgeExecutionStarted{
+		JobID: jobID, AttemptID: attemptIDs[0],
+		StartedUnix: now.Add(-time.Minute).Unix(), ObservedLiveUnix: now.Add(-db.HedgeExecutionLiveFreshness - time.Second).Unix(),
+	})
+	putHedgeTestObject(t, r2Client, r2keys.HedgeExecutionStarted(jobID, attemptIDs[0]), stale)
+	decision, err := reconcileHedgeCohort(database, r2Client, cohortID, now)
+	if err != nil {
+		t.Fatalf("reconcile after observer gap: %v", err)
+	}
+	if len(decision.CancelAttempts) != 0 || len(decision.RedundantLaunchIDs) != 0 {
+		t.Fatalf("stale evidence decision = %+v, must defer destructive adjudication", decision)
+	}
+	if objects, err := db.PendingHedgeCancellations(database, cohortID); err != nil || len(objects) != 0 {
+		t.Fatalf("pending cancellations = %v, err=%v; stale evidence must not cancel", objects, err)
+	}
+	if got := r2keys.HedgePublicationGrant(attemptIDs[0]); getHedgeTestObject(t, r2Client, got) != nil {
+		t.Fatalf("stale attempt %d received a publication grant", attemptIDs[0])
+	}
+
+	fresh, _ := json.Marshal(hedgeExecutionStarted{
+		JobID: jobID, AttemptID: attemptIDs[1],
+		StartedUnix: now.Add(-time.Second).Unix(), ObservedLiveUnix: now.Unix(),
+	})
+	putHedgeTestObject(t, r2Client, r2keys.HedgeExecutionStarted(jobID, attemptIDs[1]), fresh)
+	decision, err = reconcileHedgeCohort(database, r2Client, cohortID, now)
+	if err != nil {
+		t.Fatalf("reconcile after fresh observer return: %v", err)
+	}
+	if decision.Authorities[jobID] != attemptIDs[1] {
+		t.Fatalf("authority after observer return = %d, want fresh attempt %d", decision.Authorities[jobID], attemptIDs[1])
+	}
+	if len(decision.RedundantLaunchIDs) != 0 {
+		t.Fatalf("winner rental unexpectedly redundant: %v", decision.RedundantLaunchIDs)
+	}
+}
+
+type hedgeReconcileTestObjects struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+	gets    map[string]int
+	lists   map[string]int
+}
+
+func newHedgeReconcileTestR2(t *testing.T) (*r2.Client, *hedgeReconcileTestObjects) {
+	t.Helper()
+	objects := &hedgeReconcileTestObjects{
+		objects: make(map[string][]byte),
+		gets:    make(map[string]int),
+		lists:   make(map[string]int),
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		key := strings.TrimPrefix(req.URL.Path, "/test/")
+		switch req.Method {
+		case http.MethodPut:
+			data, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Errorf("read R2 body: %v", err)
+				http.Error(w, "bad body", http.StatusBadRequest)
+				return
+			}
+			objects.mu.Lock()
+			objects.objects[key] = data
+			objects.mu.Unlock()
+			w.Header().Set("ETag", `"hedge-test"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			if req.URL.Query().Get("list-type") == "2" {
+				prefix := req.URL.Query().Get("prefix")
+				objects.mu.Lock()
+				objects.lists[prefix]++
+				keys := make([]string, 0, len(objects.objects))
+				for storedKey := range objects.objects {
+					if strings.HasPrefix(storedKey, prefix) {
+						keys = append(keys, storedKey)
+					}
+				}
+				objects.mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = fmt.Fprintf(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>test</Name><Prefix>%s</Prefix><KeyCount>%d</KeyCount><IsTruncated>false</IsTruncated>`, prefix, len(keys))
+				for _, listedKey := range keys {
+					data := objects.get(listedKey)
+					_, _ = fmt.Fprintf(w, `<Contents><Key>%s</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"hedge-test"</ETag><Size>%d</Size><StorageClass>STANDARD</StorageClass></Contents>`, listedKey, len(data))
+				}
+				_, _ = io.WriteString(w, `</ListBucketResult>`)
+				return
+			}
+			objects.mu.Lock()
+			objects.gets[key]++
+			objects.mu.Unlock()
+			data := objects.get(key)
+			if data == nil {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `<Error><Code>NoSuchKey</Code><Message>Object does not exist</Message></Error>`)
+				return
+			}
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodHead:
+			data := objects.get(key)
+			if data == nil {
+				http.NotFound(w, req)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := r2.New(r2.Config{Endpoint: server.URL, Bucket: "test", AccessKeyID: "test", SecretAccessKey: "test"})
+	if err != nil {
+		t.Fatalf("create R2 test client: %v", err)
+	}
+	return client, objects
+}
+
+func (o *hedgeReconcileTestObjects) get(key string) []byte {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]byte(nil), o.objects[key]...)
+}
+
+func putHedgeTestObject(t *testing.T, client *r2.Client, key string, body []byte) {
+	t.Helper()
+	if err := client.PutObject(context.Background(), key, strings.NewReader(string(body)), "application/json"); err != nil {
+		t.Fatalf("put R2 object %q: %v", key, err)
+	}
+}
+
+func getHedgeTestObject(t *testing.T, client *r2.Client, key string) []byte {
+	t.Helper()
+	data, err := client.GetObject(context.Background(), key)
+	if err != nil && !r2.IsNotFound(err) {
+		t.Fatalf("get R2 object %q: %v", key, err)
+	}
+	if r2.IsNotFound(err) {
+		return nil
+	}
+	return data
+}
+
+func TestHedgeLaunchBatchCreateFailureReleasesRegistrationBarrier(t *testing.T) {
+	batch := newHedgeLaunchBatch(nil, nil, nil, 2, time.Now().Add(time.Minute))
+	injected := errors.New("candidate creation failed before launch registration")
+	result := make(chan error, 1)
+	go func() {
+		_, err := batch.register(0, 101)
+		result <- err
+	}()
+	batch.abortUnregistered(1, injected)
+	select {
+	case err := <-result:
+		if !errors.Is(err, injected) {
+			t.Fatalf("register result = %v, want original launch error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("registration barrier remained blocked after a candidate failed before registration")
+	}
+}
+
+func TestReconcileLaunchesSafetyNetCancellationDuringShowSkipsDestroy(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+	instanceID, err := db.CreateLaunch(database, &db.Launch{
+		Status: db.LaunchStatusRunning, Provider: string(cloud.ProviderVastai), GPUSpec: "RTX_4090",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetLaunchProviderID(database, instanceID, "cancel-safety-net"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusFailed, db.TerminationReasonProviderFailure); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	shows, destroys := 0, 0
+	client := &cloud.MockClient{
+		ProviderVal:          cloud.ProviderVastai,
+		ListAllInstancesFunc: func() ([]cloud.Instance, error) { return nil, nil },
+		ShowInstanceFunc: func(string) (*cloud.Instance, error) {
+			shows++
+			cancel()
+			return &cloud.Instance{Status: cloud.ProviderStatusRunning}, nil
+		},
+		DestroyInstanceFunc: func(string) error {
+			destroys++
+			return nil
+		},
+	}
+	if _, err := NewReconciler().ReconcileLaunches(ctx, database, []cloud.Client{client}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if shows != 1 || destroys != 0 {
+		t.Fatalf("provider calls after cancellation: ShowInstance=%d DestroyInstance=%d; want (1, 0)", shows, destroys)
 	}
 }

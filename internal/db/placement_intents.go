@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -104,8 +105,8 @@ func JobIDsWithOpenPlacementIntents(database *sql.DB) (map[int64]struct{}, error
 // JobIDsWithOpenMoveOrPlacementIntents returns the union of job ids with an
 // open MoveIntent or PlacementIntent — the "autopilot, hands off" set. See
 // specs/job-move.allium § AutopilotIgnoresMovingJobs.
-func JobIDsWithOpenMoveOrPlacementIntents(database *sql.DB) (map[int64]struct{}, error) {
-	rows, err := database.Query(`
+func JobIDsWithOpenMoveOrPlacementIntents(ctx context.Context, database *sql.DB) (map[int64]struct{}, error) {
+	rows, err := database.QueryContext(ctx, `
 		SELECT job_id FROM move_intents WHERE state = 'open'
 		UNION
 		SELECT job_id FROM placement_intents WHERE state = 'open'`)

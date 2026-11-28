@@ -1,6 +1,7 @@
 package placement
 
 import (
+	"context"
 	"testing"
 
 	"github.com/osteele/weft/internal/db"
@@ -68,7 +69,7 @@ func TestSelectHostFromSnapshot_SkipsPinnedJob(t *testing.T) {
 	metrics := map[string]*HostMetrics{"host-alpha": {QueueDepth: 0}}
 
 	unpinned := &db.Job{ID: 1, GPUClass: "nvidia"}
-	host, ok := SelectHostFromSnapshot(database, hosts, metrics, unpinned, nil, nil)
+	host, ok := SelectHostFromSnapshot(context.Background(), database, hosts, metrics, unpinned, nil, nil)
 	if !ok || host != "host-alpha" {
 		t.Fatalf("unpinned job: SelectHostFromSnapshot = (%q, %v), want host-alpha — the host must be otherwise eligible for this test to bind on the pin", host, ok)
 	}
@@ -78,7 +79,7 @@ func TestSelectHostFromSnapshot_SkipsPinnedJob(t *testing.T) {
 		GPUClass:             "nvidia",
 		CLIResourceOverrides: &db.CLIResourceOverrides{MachineAffinity: []string{"49863"}},
 	}
-	if host, ok := SelectHostFromSnapshot(database, hosts, metrics, pinned, nil, nil); ok {
+	if host, ok := SelectHostFromSnapshot(context.Background(), database, hosts, metrics, pinned, nil, nil); ok {
 		t.Fatalf("pinned job placed on-prem on %q; a pin names a provider machine no on-prem host is", host)
 	}
 }
@@ -113,7 +114,7 @@ func TestScoreHost_HostAxes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			scores := ScoreHostListWithMetrics(database, []inventory.HostSpec{tc.host}, tc.constraints, metrics)
+			scores := mustHostScores(t, database, []inventory.HostSpec{tc.host}, tc.constraints, metrics, nil)
 			if len(scores) != 1 {
 				t.Fatalf("scores = %d, want 1", len(scores))
 			}
@@ -165,7 +166,7 @@ func TestSelectHostFromSnapshot_SkipsProviderRequestedJob(t *testing.T) {
 	metrics := map[string]*HostMetrics{"host-alpha": {QueueDepth: 0}}
 
 	job := &db.Job{ID: 3, GPUClass: "nvidia", Tags: []string{"provider:vastai"}}
-	if host, ok := SelectHostFromSnapshot(database, hosts, metrics, job, nil, nil); ok {
+	if host, ok := SelectHostFromSnapshot(context.Background(), database, hosts, metrics, job, nil, nil); ok {
 		t.Fatalf("provider-requesting job placed on-prem on %q", host)
 	}
 }

@@ -23,7 +23,8 @@ type DonorConfig struct {
 	DataCenter string
 	HFModels   []string // collected from jobs' --input hf:* declarations
 	HFDatasets []string // collected from jobs' --input hf-dataset:* declarations
-	SourceDirs []string // unique project dirs for uv sync
+	HFFiles    []string // canonical hf-file IDs from jobs' --input hf-file:* declarations
+	SourceDirs []string // unique project dirs staged to the donor's checkout
 }
 
 // dcWorker bundles a worker's offer and cost estimate for per-DC donor analysis.
@@ -144,6 +145,7 @@ func FindDonorOffer(client cloud.Client, workerOffers []cloud.Offer, estimates [
 		DataCenter: bestDC,
 		HFModels:   hfModels,
 		HFDatasets: hfDatasets,
+		HFFiles:    collectHFFiles(groups),
 		SourceDirs: sourceDirs,
 	}, nil
 }
@@ -168,7 +170,7 @@ func donorSavings(donorOffer cloud.Offer, workers []dcWorker) float64 {
 		if downloadTime > maxDownloadTime {
 			maxDownloadTime = downloadTime
 		}
-		cacheBytes := w.estimate.DownloadBytes + w.estimate.UVSyncBytes
+		cacheBytes := w.estimate.DownloadBytes
 		if cacheBytes > maxCacheBytes {
 			maxCacheBytes = cacheBytes
 		}
@@ -197,23 +199,20 @@ func donorSavings(donorOffer cloud.Offer, workers []dcWorker) float64 {
 	return costWithout - costWith
 }
 
-// workerDownloadTime estimates total download time for a worker from its cost estimate.
+// workerDownloadTime estimates total download time for a worker from its cost
+// estimate. Only HF inputs count: each attempt fills its own private uv
+// cache, so no donor copy can replace or shorten a worker's uv download.
 func workerDownloadTime(est CostEstimate) time.Duration {
-	downloadTime := est.DownloadTime
-	if est.UVSyncBytes > 0 && est.Offer.Offer != nil {
-		bps := cloud.MbpsToBytesPerSec(est.Offer.Offer.DownloadBandwidth)
-		if bps > 0 {
-			downloadTime += time.Duration(float64(est.UVSyncBytes) / bps * float64(time.Second))
-		}
-	}
-	return downloadTime
+	return est.DownloadTime
 }
 
 // collectHFAssets extracts HF model and dataset IDs from all jobs across all
-// groups. Only hf:/hf-dataset: inputs are collected: those are the asset kinds
-// the bootstrap script can download from the Hub. checkpoint:/corpus: inputs
-// have no cloud provisioning path and are rejected before launch by
-// validateGroupCloudProvisionable; job-output: inputs are handled via --needs.
+// groups. Only hf:/hf-dataset: inputs are collected here: those are the
+// whole-repo asset kinds the bootstrap script downloads as repository
+// snapshots. hf-file inputs are collected separately by collectHFFiles and
+// staged per file. checkpoint:/corpus: inputs have no cloud provisioning path
+// and are rejected before launch by validateGroupCloudProvisionable;
+// job-output: inputs are handled via --needs.
 func collectHFAssets(groups []InstanceGroup) ([]string, []string) {
 	seenModels := make(map[string]bool)
 	seenDatasets := make(map[string]bool)
@@ -252,6 +251,29 @@ func collectHFModels(groups []InstanceGroup) []string {
 func collectHFDatasets(groups []InstanceGroup) []string {
 	_, datasets := collectHFAssets(groups)
 	return datasets
+}
+
+// collectHFFiles extracts canonical exact-file IDs from all jobs across all
+// groups. hf-file inputs are staged per file with hf_hub_download so neither
+// the donor nor the worker bootstrap ever pulls the enclosing repository
+// wholesale.
+func collectHFFiles(groups []InstanceGroup) []string {
+	seen := make(map[string]bool)
+	var files []string
+	for _, g := range groups {
+		for _, ref := range g.AllInputs() {
+			asset, ok := dataloc.ParseAssetRef(ref)
+			if !ok || asset.Kind != dataloc.AssetHFFile {
+				continue
+			}
+			if seen[asset.ID] {
+				continue
+			}
+			seen[asset.ID] = true
+			files = append(files, asset.ID)
+		}
+	}
+	return files
 }
 
 // workerInfo holds the provider and DB IDs of a worker instance.
@@ -383,7 +405,7 @@ func estimateProvisionedInputBytes(inputs []string) int64 {
 	if len(inputs) == 0 {
 		return 0
 	}
-	bytes, _, err := dataloc.ResolveInputSizes(inputs, nil)
+	bytes, _, err := dataloc.ResolveInputSizes(context.Background(), inputs, nil)
 	if err != nil {
 		slog.Warn("failed to resolve donor transfer input sizes", "component", "donor", "error", err)
 	}
@@ -393,8 +415,16 @@ func estimateProvisionedInputBytes(inputs []string) int64 {
 // DefaultDonorReadyTimeout is how long to wait for donor to finish downloads.
 const DefaultDonorReadyTimeout = 30 * time.Minute
 
-// DefaultDonorCachePaths are the cache directories copied from donor to workers.
+// DefaultDonorCachePaths are the cache directories copied from donor to
+// workers: exactly the shared immutable download caches a worker attempt can
+// still consume. Only the HF cache qualifies: every physical attempt runs
+// with its own private uv cache inside its exact-attempt tree (the agent's
+// attempt environment guard), so no attempt could consume — or safely reuse —
+// a donor's uv cache, and copying one would only waste donor and worker
+// transfer time. The donor's project checkout and its environment are never
+// copied, and no worker attempt runs in or mutates a donor path: each
+// attempt materializes its own environment as independent copies
+// (UV_LINK_MODE=copy) inside its exact-attempt tree.
 var DefaultDonorCachePaths = []string{
-	"/root/.cache/uv",
-	"/root/.cache/huggingface",
+	cloud.RentalHFHomeDir,
 }

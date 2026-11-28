@@ -11,6 +11,7 @@ import (
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/ops"
+	"github.com/osteele/weft/internal/orchestration"
 	"github.com/osteele/weft/internal/queuejob"
 	"github.com/osteele/weft/internal/skypilot"
 )
@@ -626,6 +627,14 @@ func (m Model) cancelQueuedJob(job *db.Job) tea.Cmd {
 	return func() tea.Msg {
 		var result ops.Result
 		var err error
+		// Rental-bound jobs share the canonical cloud stop route: intent is
+		// recorded and the attempt an instance may hold is never closed with
+		// an invented end.
+		if message, cloudErr := orchestration.KillOrCancelCloudJob(m.database, jobID, db.StatusCanceled, ops.StopAttribution{}); cloudErr != nil {
+			return jobKilledMsg{jobID: jobID, err: cloudErr, cancelled: true}
+		} else if message != "" {
+			return jobKilledMsg{jobID: jobID, cancelled: true, message: message}
+		}
 		if job.EffectiveStatus() == db.StatusPendingPlacement {
 			operation, requestErr := m.coreService.RequestStatus(jobID, db.StatusCanceled, ops.TimeoutFast)
 			result, err = operation.Outcome, requestErr

@@ -17,7 +17,9 @@ import (
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/explain"
+	"github.com/osteele/weft/internal/gpucatalog"
 	"github.com/osteele/weft/internal/ids"
+	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/ops"
 	"github.com/osteele/weft/internal/placement"
@@ -25,6 +27,7 @@ import (
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/retrypolicy"
 	weftsync "github.com/osteele/weft/internal/sync"
+	"github.com/osteele/weft/internal/vastai"
 )
 
 type GroupedAutoPilotResult struct {
@@ -34,6 +37,9 @@ type GroupedAutoPilotResult struct {
 	AutoReplanned int
 	ReuseFilled   int
 	OverloadMoved int
+	// PoolRelocated counts automatic pool relocation progress: handoffs
+	// opened plus handoffs whose durable phase advanced in this pass.
+	PoolRelocated int
 	LaunchedClass string
 	// BlockedReasons holds the authoritative one-line reason per still-unplaced
 	// job (back-compat flat form).
@@ -73,16 +79,38 @@ var autoPilotSendSuccessHandoff = controlplane.SendSuccessHandoff
 
 const deferredDemandHandoffWindow = 2 * time.Minute
 
-var autoPilotPlaceComputeIntensive = placeComputeIntensiveOnPremBeforeRental
-var autoPilotPlaceInventory = placeInventoryOnPrem
+// autoPilotPlaceOnPremBeforeRental is overridable in tests; the real pass
+// probes inventory hosts for bounded live metrics.
+var autoPilotPlaceOnPremBeforeRental = placeOnPremBeforeRental
+
+// autoPilotLoadOnPremHostNames and autoPilotCollectOnPremMetrics seam the
+// bounded metrics collection behind the on-prem pre-rental pass (mirroring
+// the rental_onprem_rebalance hooks) so tests can drive the real scorer
+// without SSH.
+var autoPilotLoadOnPremHostNames = placement.LoadHostNames
+var autoPilotCollectOnPremMetrics = placement.CollectMetrics
 var autoPilotLaunchMoveIntentRetry = launchMoveIntentRetry
 var autoPilotDrainOverloadedInventoryHosts = drainOverloadedInventoryHosts
+var autoPilotRelocateCordonedPoolJobs = relocateCordonedPoolJobsForPass
 var autoPilotRebalanceQueuedRentalJobsToOnPrem = rebalanceQueuedRentalJobsToOnPrem
 var autoPilotRebalanceQueuedJobsAcrossInstances = RebalanceQueuedJobsAcrossInstances
 var autoPilotFillReusableInstances = fillReusableInstances
 var autoReplanUnplaceQueuedJob = ops.UnplaceQueuedJob
 var autoPilotPublishCheckpointToR2 = campaign.PublishCheckpointToR2
-var autoPilotReconcileStaleCloudAfterPins = campaign.ReconcileStaleCloudAfterPins
+
+// autoPilotFilterRentalNeedsReady removes rental --needs consumers whose
+// producer's exact attempt has no positively verified R2 publication before
+// any rental-planning side effect. A var so tests can observe the filter.
+var autoPilotFilterRentalNeedsReady = campaign.FilterRentalNeedsReady
+
+// autoPilotBuildR2Client builds the pass's R2 client from config. A var so
+// tests can point the pass at a fixture transport.
+var autoPilotBuildR2Client = BuildR2Client
+
+var needsDeferralState = struct {
+	sync.Mutex
+	reasons map[int64]string
+}{reasons: map[int64]string{}}
 
 // autoReplanConfigEnabled reports whether the autopilot should run
 // AutoReplanStuckInventoryDispatch this pass. Wrapped in a var so tests
@@ -104,8 +132,12 @@ const placementIntentProtectionWindow = 5 * time.Minute
 
 const autoPublishCheckpointCooldown = 10 * time.Minute
 
-func RunGroupedAutoPilotPass(ctx context.Context, database *sql.DB, scopedJobs []*db.Job) (out *GroupedAutoPilotResult, outErr error) {
-	return runGroupedAutoPilotPassWithOptions(ctx, database, scopedJobs, campaign.PlanOptions{})
+// RunGroupedAutoPilotPass runs one ungated autopilot pass. needs is how the
+// pass learns rental --needs readiness: a sustained loop passes
+// campaign.ObserveNeeds with the observer it owns, so the pass never waits
+// on R2 before planning; see campaign.FilterRentalNeedsReady.
+func RunGroupedAutoPilotPass(ctx context.Context, database *sql.DB, scopedJobs []*db.Job, needs campaign.NeedsSource) (out *GroupedAutoPilotResult, outErr error) {
+	return runGroupedAutoPilotPassWithOptions(ctx, database, scopedJobs, campaign.PlanOptions{}, needs)
 }
 
 func autoPublishMissingCheckpoints(ctx context.Context, database *sql.DB, cfg *config.Config, r2Client *r2.Client, jobs []*db.Job) (int, map[int64]string, error) {
@@ -165,7 +197,12 @@ func autoPublishMissingCheckpoints(ctx context.Context, database *sql.DB, cfg *c
 				reasons[job.ID] = fmt.Sprintf("checkpoint auto-publish deferred: could not record attempt for %s: %v", asset.Ref(), err)
 				continue
 			}
-			result, err := autoPilotPublishCheckpointToR2(ctx, database, r2Client, cfg.Vastai.R2.ToCloudR2Config(), asset)
+			r2Cfg, err := cfg.R2Settings().ToCloudR2Config()
+			if err != nil {
+				reasons[job.ID] = fmt.Sprintf("checkpoint auto-publish deferred: %v", err)
+				continue
+			}
+			result, err := autoPilotPublishCheckpointToR2(ctx, database, r2Client, r2Cfg, asset)
 			if err != nil {
 				if errors.Is(err, campaign.ErrCheckpointPublishDeferred) {
 					reasons[job.ID] = fmt.Sprintf("checkpoint auto-publish deferred: %v", err)
@@ -202,7 +239,7 @@ func jobNeedsCheckpoint(job *db.Job) bool {
 }
 
 func checkpointAutoPublishCandidate(database *sql.DB, asset dataloc.DataAsset, maxBytes int64) (dataloc.HostDataEntry, string, bool) {
-	entries, err := dataloc.FindAssetHosts(database, asset)
+	entries, err := dataloc.FindAssetHosts(context.Background(), database, asset)
 	if err != nil {
 		return dataloc.HostDataEntry{}, fmt.Sprintf("checkpoint auto-publish deferred: could not read inventory for %s: %v", asset.Ref(), err), false
 	}
@@ -316,6 +353,7 @@ type passAccum struct {
 	autoReplanned int
 	reuseFilled   int
 	overloadMoved int
+	poolRelocated int
 	launchedClass string
 
 	// verdicts holds the unsettled per-job blocked-reason builders; it
@@ -349,6 +387,7 @@ func (a *passAccum) result() *GroupedAutoPilotResult {
 		AutoReplanned:     a.autoReplanned,
 		ReuseFilled:       a.reuseFilled,
 		OverloadMoved:     a.overloadMoved,
+		PoolRelocated:     a.poolRelocated,
 		LaunchedClass:     a.launchedClass,
 		BlockedReasons:    a.blockedReasons,
 		StructuredBlocked: a.structuredBlocked,
@@ -477,18 +516,26 @@ func (a *passAccum) sampleFlatReason() string {
 	return ""
 }
 
-func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, scopedJobs []*db.Job, plannerOptions campaign.PlanOptions) (out *GroupedAutoPilotResult, outErr error) {
+func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, scopedJobs []*db.Job, plannerOptions campaign.PlanOptions, needs campaign.NeedsSource) (out *GroupedAutoPilotResult, outErr error) {
 	acc := &passAccum{}
 	if database == nil {
 		return acc.result(), nil
+	}
+	hostSpecs, err := inventory.LoadHosts()
+	if err != nil {
+		oplog.Log("auto_pilot.cordon_schedule_inventory_error", oplog.WithError(err))
+	} else if err := EvaluateInventoryCordonSchedules(ctx, database, hostSpecs, time.Now()); err != nil {
+		oplog.Log("auto_pilot.cordon_schedule_evaluation_error", oplog.WithError(err))
 	}
 	// Inventory-tagged unplaced jobs are surfaced via this map so every return
 	// path can attach a fresh "waiting for on-prem host" reason to them
 	// without each path needing to know about the inventory partition.
 	var inventoryAwaitingReasons map[int64]string
+	var needsWaitingReasons map[int64]string
 	defer func() {
-		if out != nil && len(inventoryAwaitingReasons) > 0 {
+		if out != nil {
 			mergeInventoryReasons(out, inventoryAwaitingReasons)
+			mergeNeedsWaitingReasons(out, needsWaitingReasons)
 		}
 	}()
 	scoped := make(map[int64]struct{}, len(scopedJobs))
@@ -517,12 +564,6 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 		}
 		oplog.Log("auto_pilot.stale_cloud_host_requeued",
 			oplog.WithDetailf("actions=%d job_ids=%v", len(stale.Actions), jobIDs))
-	}
-	if reset, err := autoPilotReconcileStaleCloudAfterPins(database); err != nil {
-		oplog.Log("auto_pilot.cloud_after_pin_reconcile_error", oplog.WithError(err))
-	} else if len(reset.JobIDs) > 0 {
-		oplog.Log("auto_pilot.cloud_after_pin_reconciled",
-			oplog.WithDetailf("jobs=%d job_ids=%v", len(reset.JobIDs), reset.JobIDs))
 	}
 	if skipped, err := queueblock.PropagateTerminalDependencySkips(database); err != nil {
 		oplog.Log("auto_pilot.dependency_skip_error", oplog.WithError(err))
@@ -555,6 +596,15 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 	} else if lifted > 0 {
 		oplog.Log("auto_pilot.source_sync_uncordon", oplog.WithDetailf("hosts=%d", lifted))
 	}
+
+	// Cordon hosts whose runner state has been unobserved for a sustained
+	// period and lift those that have been stable again. Unlike the wedge
+	// handler above, this needs no failed dispatch to trigger it.
+	if report, err := ops.HandleHostConnectivity(ctx, database, time.Now()); err != nil {
+		oplog.Log("auto_pilot.connectivity_cordon_error", oplog.WithError(err))
+	} else if report.Cordoned > 0 || report.Lifted > 0 {
+		oplog.Log("auto_pilot.connectivity_cordon", oplog.WithDetailf("cordoned=%d lifted=%d", report.Cordoned, report.Lifted))
+	}
 	moveRetryLaunches, err := fulfillOpenMoveToNewIntents(ctx, database, scoped)
 	acc.launched = moveRetryLaunches
 	if err != nil {
@@ -564,7 +614,7 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 	// Any job with an open intent (move or placement) is being handled by
 	// another path; the autopilot must not race it. See
 	// specs/job-move.allium § AutopilotIgnoresMovingJobs.
-	movingJobs, err := db.JobIDsWithOpenMoveOrPlacementIntents(database)
+	movingJobs, err := db.JobIDsWithOpenMoveOrPlacementIntents(context.Background(), database)
 	if err != nil {
 		return nil, err
 	}
@@ -576,7 +626,7 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 	// internal/config AutopilotConfig and specs/campaign-lifecycle.allium §
 	// AutoReplanStuckInventoryDispatch.
 	if autoReplanConfigEnabled() {
-		acc.autoReplanned, err = autoReplanStuckInventoryJobs(database, scoped, movingJobs)
+		acc.autoReplanned, err = autoReplanStuckInventoryJobs(ctx, database, scoped, movingJobs)
 		if err != nil {
 			oplog.Log("auto_pilot.auto_replan_error", oplog.WithError(err))
 		}
@@ -589,12 +639,18 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 	if err != nil {
 		oplog.Log("auto_pilot.overload_drain_error", oplog.WithError(err))
 	}
+	// Automatic pool relocation off acknowledged cordons: resume every
+	// outstanding handoff, then open a bounded number of new ones.
+	acc.poolRelocated, err = autoPilotRelocateCordonedPoolJobs(ctx, database, cfg, scoped, movingJobs)
+	if err != nil {
+		oplog.Log("auto_pilot.pool_relocation_error", oplog.WithError(err))
+	}
 	onPremRebalanced, err := autoPilotRebalanceQueuedRentalJobsToOnPrem(ctx, database, cfg, scoped, movingJobs)
 	if err != nil {
 		oplog.Log("auto_pilot.rebalance_onprem_error", oplog.WithError(err))
 	}
 
-	unplacedJobs, err := db.ListUnplacedJobs(database)
+	unplacedJobs, err := db.ListUnplacedJobs(ctx, database)
 	if err != nil {
 		return nil, err
 	}
@@ -625,24 +681,41 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 		// execute because the rentalScope filter at line 337 — and
 		// relaunch.go:1756/2041 — correctly exclude inventory jobs from
 		// cloud launches. The autopilot pass itself assigns them on-prem
-		// below (autoPilotPlaceInventory); the interactive hostsync worker
-		// (internal/app/hostsync/worker.go) remains a secondary path for
-		// when a TUI is open.
+		// below (autoPilotPlaceOnPremBeforeRental); the interactive hostsync
+		// worker (internal/app/hostsync/worker.go) remains a secondary path
+		// for when a TUI is open.
 		if job.HasTag(db.TagInventory) {
 			inventoryAwaiting = append(inventoryAwaiting, job)
 			continue
 		}
 		unplaced = append(unplaced, job)
 	}
-	// Assign inventory jobs to an eligible on-prem host in the always-on
-	// daemon pass. Only jobs no host can take remain to receive the
-	// "waiting for on-prem host" reason. Without this, inventory placement
-	// depended entirely on the interactive hostsync worker, so jobs sat
-	// unplaced whenever no TUI was open or its single sync goroutine was
-	// starved by a hung cloud sync.
-	inventoryAwaiting, inventoryPlaced := autoPilotPlaceInventory(database, cfg, inventoryAwaiting)
-	acc.placed = inventoryPlaced
+	// Consider eligible inventory hosts before the rental planner, in the
+	// order documented in docs/guides/placement.md: inventory hosts first,
+	// then existing rentals, then new rentals. Inventory-tagged jobs are
+	// on-prem-only and never reach the cloud planner; ordinary hostless
+	// jobs take an eligible on-prem host unless the existing scorer expects
+	// a faster rental (cpu-intensive keeps its wider spill margin). Only
+	// jobs no host can take remain for rental planning. Without this pass,
+	// on-prem placement of ordinary jobs depended entirely on the
+	// interactive hostsync worker, so they sat unplaced whenever no TUI was
+	// open or its single sync goroutine was starved by a hung cloud sync.
+	inventoryAwaiting, unplaced, onPremPlaced := autoPilotPlaceOnPremBeforeRental(ctx, database, cfg, inventoryAwaiting, unplaced)
+	acc.placed = onPremPlaced
+	if err := ctx.Err(); err != nil {
+		return acc.result(), err
+	}
 	inventoryAwaitingReasons = persistInventoryAwaitingReasons(database, inventoryAwaiting)
+	r2Client, _ := autoPilotBuildR2Client(cfg)
+	// Rental --needs consumers without a completed ready observation stay out
+	// of planning. Preserve their in-memory reasons for pass/status displays;
+	// never persist a consumer-side placement block. The owning observer keeps
+	// R2 work off this pass and only a completed observation of the current
+	// dependency generation can admit a consumer.
+	needsCandidates := unplaced
+	var waiting []*db.Job
+	unplaced, waiting, needsWaitingReasons = autoPilotFilterRentalNeedsReady(ctx, database, r2Client, needs, unplaced)
+	logNeedsDeferralChanges(needsCandidates, waiting, needsWaitingReasons)
 	if len(unplaced) == 0 {
 		persistBlockedReasonsForUnplaced(database, inventoryAwaitingReasons, nil)
 		rebalanceResult, rebErr := autoPilotRebalanceQueuedJobsAcrossInstances(ctx, database, QueueRebalanceOptions{
@@ -656,24 +729,6 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 		acc.rebalanced = onPremRebalanced + len(rebalanceResult.Moves)
 		return acc.result(), nil
 	}
-
-	unplaced, prePlaced := autoPilotPlaceComputeIntensive(database, cfg, unplaced)
-	prePlaced += inventoryPlaced
-	acc.placed = prePlaced
-	if len(unplaced) == 0 {
-		persistBlockedReasonsForUnplaced(database, inventoryAwaitingReasons, nil)
-		rebalanceResult, err := autoPilotRebalanceQueuedJobsAcrossInstances(ctx, database, QueueRebalanceOptions{
-			Apply:      true,
-			Operation:  "auto_pilot.rebalance",
-			MovingJobs: movingJobs,
-		})
-		if err != nil {
-			return acc.result(), err
-		}
-		acc.rebalanced = onPremRebalanced + len(rebalanceResult.Moves)
-		return acc.result(), nil
-	}
-	r2Client, _ := BuildR2Client(cfg)
 	checkpointPublishReasons := map[int64]string{}
 	if cfg.AutoPublishCheckpointsEnabled() {
 		published, reasons, publishErr := autoPublishMissingCheckpoints(ctx, database, cfg, r2Client, unplaced)
@@ -693,7 +748,7 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 			plannedCandidateIDs[job.ID] = struct{}{}
 		}
 	}
-	for jobID, detail := range logAutoPilotOnPremDiagnostics(database, unplaced) {
+	for jobID, detail := range logAutoPilotOnPremDiagnostics(ctx, database, unplaced) {
 		acc.setOnPremDetail(jobID, detail)
 	}
 
@@ -711,7 +766,7 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 			capacities = append(capacities, cap)
 		}
 	}
-	if handoffCapacities, handoffErr := campaign.FindReusableInstances(database); handoffErr != nil {
+	if handoffCapacities, handoffErr := campaign.FindReusableInstances(ctx, database); handoffErr != nil {
 		oplog.Log("auto_pilot.success_handoff_capacity_error", oplog.WithError(handoffErr))
 	} else {
 		sendDeferredDemandHandoffs(ctx, database, r2Client, unplaced, handoffCapacities)
@@ -719,9 +774,9 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 
 	var plan campaign.AutoPlacementPlan
 	if plannerOptions.CachedOffersOnly {
-		plan, err = autoPilotBuildPlanWithOptions(database, cfg, unplaced, capacities, plannerOptions)
+		plan, err = autoPilotBuildPlanWithOptions(ctx, database, cfg, unplaced, capacities, plannerOptions)
 	} else {
-		plan, err = autoPilotBuildPlan(database, cfg, unplaced, capacities)
+		plan, err = autoPilotBuildPlan(ctx, database, cfg, unplaced, capacities)
 	}
 	if err != nil {
 		oplog.Log("auto_pilot.planner_error",
@@ -772,6 +827,30 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 		if s := liftStructured(jobID); s != nil {
 			s.Fingerprint = fp
 		}
+	}
+	// Record the planner's diagnosis and fill the reuse avenue the planner
+	// cannot see: the running instances that refused the job, with their
+	// mismatch codes. It rides on the job's verdict rather than creating a
+	// planner form, so a job without one still gets Settle's reuse probe;
+	// summary and fingerprint are mirrored in at settle time.
+	jobsByID := make(map[int64]*db.Job, len(unplaced))
+	for _, job := range unplaced {
+		if job != nil {
+			jobsByID[job.ID] = job
+		}
+	}
+	for jobID, d := range plan.BlockedDiagnoses {
+		if d == nil {
+			continue
+		}
+		if _, blocked := acc.flatReason(jobID); !blocked {
+			continue
+		}
+		diag := plannerDiagnosis(d)
+		if job := jobsByID[jobID]; job != nil {
+			diag.RejectedInstances = reuseDiagnosisInstances(job, capacities, r2Client)
+		}
+		acc.verdict(jobID).SetPlannerDiagnosis(diag)
 	}
 	for jobID, s := range structuredBlocked {
 		if s != nil {
@@ -856,7 +935,7 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 						if plannerOptions.CachedOffersOnly {
 							retryOptions = mergeCachedOfferOptions(retryOptions, plannerOptions)
 						}
-						retryPlan, retryErr := autoPilotBuildPlanWithOptions(database, cfg, unplaced, capacities, retryOptions)
+						retryPlan, retryErr := autoPilotBuildPlanWithOptions(ctx, database, cfg, unplaced, capacities, retryOptions)
 						if retryErr == nil && len(retryPlan.ReuseAssignments) > 0 {
 							reusePreferredFallback = true
 							plan.ReuseAssignments = retryPlan.ReuseAssignments
@@ -869,6 +948,13 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 									// The retry planner re-evaluated the job just now;
 									// its verdict supersedes the first plan's.
 									acc.replaceLaunchBlocker(jobID, blockreason.KindMarket, reason)
+									if d := retryPlan.BlockedDiagnoses[jobID]; d != nil {
+										diag := plannerDiagnosis(d)
+										if job := jobsByID[jobID]; job != nil {
+											diag.RejectedInstances = reuseDiagnosisInstances(job, capacities, r2Client)
+										}
+										acc.verdict(jobID).SetPlannerDiagnosis(diag)
+									}
 								}
 							}
 							for _, job := range unplaced {
@@ -910,7 +996,7 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 		}
 	}
 
-	acc.placed = prePlaced + submitAutoPilotReuseAssignments(ctx, database, r2Client, plan.ReuseAssignments, acc)
+	acc.placed = onPremPlaced + submitAutoPilotReuseAssignments(ctx, database, r2Client, plan.ReuseAssignments, acc)
 
 	rebalanceResult, err := autoPilotRebalanceQueuedJobsAcrossInstances(ctx, database, QueueRebalanceOptions{
 		Apply:      true,
@@ -929,7 +1015,7 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 	}
 	acc.placed += acc.reuseFilled
 
-	remaining, err := db.ListUnplacedJobs(database)
+	remaining, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		return acc.result(), err
 	}
@@ -994,7 +1080,7 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 		oplog.WithDetailf("rental_scope=%d", len(rentalScope)))
 
 	failedInstanceByJob := BuildFailedInstanceByJob(database, rentalScope)
-	result, err := autoPilotRelaunch(database, cfg, 0, nil, rentalScope, "", false, true)
+	result, err := autoPilotRelaunch(ctx, database, cfg, 0, nil, rentalScope, "", false, true, needs)
 	if err != nil {
 		oplog.Log("auto_pilot.launch_error",
 			oplog.WithError(err),
@@ -1021,7 +1107,7 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 			if plannerOptions.CachedOffersOnly {
 				retryOptions = mergeCachedOfferOptions(retryOptions, plannerOptions)
 			}
-			retryPlan, retryErr := autoPilotBuildPlanWithOptions(database, cfg, fallbackJobs, capacities, retryOptions)
+			retryPlan, retryErr := autoPilotBuildPlanWithOptions(ctx, database, cfg, fallbackJobs, capacities, retryOptions)
 			if retryErr == nil && len(retryPlan.ReuseAssignments) > 0 {
 				fallbackPlaced := submitAutoPilotReuseAssignments(ctx, database, r2Client, retryPlan.ReuseAssignments, acc)
 				if fallbackPlaced > 0 {
@@ -1056,7 +1142,7 @@ func runGroupedAutoPilotPassWithOptions(ctx context.Context, database *sql.DB, s
 			floorByJob[jobID] = floor
 		}
 	}
-	eventReasons := RelaunchBlockedReasonsFromEventsWithFloor(database, floorByJob)
+	eventReasons := RelaunchBlockedReasonsFromEventsWithFloor(ctx, database, floorByJob)
 	for jobID, reason := range eventReasons {
 		if strings.TrimSpace(reason) == "" {
 			continue
@@ -1084,11 +1170,11 @@ func fillReusableInstances(
 	movingJobs map[int64]struct{},
 	acc *passAccum,
 ) (int, error) {
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		return 0, fmt.Errorf("list unplaced jobs for reuse fill: %w", err)
 	}
-	capacities, err := campaign.FindReusableInstances(database)
+	capacities, err := campaign.FindReusableInstances(ctx, database)
 	if err != nil {
 		return 0, fmt.Errorf("find reusable instances: %w", err)
 	}
@@ -1109,6 +1195,15 @@ func fillReusableInstances(
 			acc.addBlocker(job.ID, blockreason.KindPrecondition, reason)
 			oplog.LogJob("auto_pilot.reuse_fill_blocked", job.ID, "",
 				oplog.WithDetail(reason))
+			continue
+		}
+		// Coverage jobs relaunch on a fresh distinct machine through
+		// RelaunchOrphanedJobs; they never fill an existing rental.
+		if c, err := campaign.JobCoverageCampaign(database, job); err != nil || c != nil {
+			if err != nil {
+				oplog.LogJob("auto_pilot.reuse_fill_skipped", job.ID, "", oplog.WithError(err),
+					oplog.WithDetail("coverage status unknown"))
+			}
 			continue
 		}
 		candidates = append(candidates, job)
@@ -1199,11 +1294,9 @@ func reuseRejectionReason(job *db.Job, capacities []campaign.InstanceCapacity, r
 	return "could not reuse running instances: " + strings.Join(reasons, "; ")
 }
 
-// inventoryAwaitingReason is the authoritative blocked reason for an
-// inventory-tagged unplaced job. Inventory jobs belong on on-prem hosts,
-// not cloud rentals; placement onto an inventory host happens in
-// internal/app/hostsync/worker.go. The autopilot's job here is just to
-// surface the wait, not to act on it.
+// inventoryAwaitingReason describes inventory-tagged jobs that no eligible
+// on-prem host could accept in the autopilot's inventory-first pass.
+// Hostsync may also assign them; inventory-tagged jobs never enter rental planning.
 const inventoryAwaitingReason = "inventory-tagged: waiting for on-prem host"
 
 // persistInventoryAwaitingReasons writes the "waiting for on-prem host"
@@ -1223,6 +1316,57 @@ func persistInventoryAwaitingReasons(database *sql.DB, jobs []*db.Job) map[int64
 		appendPlacementReason(database, job.ID, inventoryAwaitingReason)
 	}
 	return reasons
+}
+
+// logNeedsDeferralChanges emits one entry when a candidate enters or changes
+// its in-memory rental-needs deferral state. Jobs outside this pass's
+// candidate set retain their last state until observed again.
+func logNeedsDeferralChanges(candidates, waiting []*db.Job, reasons map[int64]string) {
+	needsDeferralState.Lock()
+	defer needsDeferralState.Unlock()
+	active := make(map[int64]struct{}, len(waiting))
+	observed := make(map[int64]struct{}, len(candidates))
+	for _, job := range candidates {
+		if job != nil {
+			observed[job.ID] = struct{}{}
+		}
+	}
+	for _, job := range waiting {
+		if job == nil {
+			continue
+		}
+		active[job.ID] = struct{}{}
+		reason := reasons[job.ID]
+		if previous, exists := needsDeferralState.reasons[job.ID]; exists && previous == reason {
+			continue
+		}
+		needsDeferralState.reasons[job.ID] = reason
+		oplog.LogJob("auto_pilot.needs_deferred", job.ID, "", oplog.WithDetailf("reason=%q", reason))
+	}
+	for jobID := range needsDeferralState.reasons {
+		if _, wasObserved := observed[jobID]; wasObserved {
+			if _, stillWaiting := active[jobID]; !stillWaiting {
+				delete(needsDeferralState.reasons, jobID)
+			}
+		}
+	}
+}
+
+// mergeNeedsWaitingReasons adds pass-local deferral reasons to the result
+// without persisting them to consumer rows.
+func mergeNeedsWaitingReasons(result *GroupedAutoPilotResult, waiting map[int64]string) *GroupedAutoPilotResult {
+	if result == nil || len(waiting) == 0 {
+		return result
+	}
+	if result.BlockedReasons == nil {
+		result.BlockedReasons = make(map[int64]string, len(waiting))
+	}
+	for jobID, reason := range waiting {
+		if _, exists := result.BlockedReasons[jobID]; !exists {
+			result.BlockedReasons[jobID] = reason
+		}
+	}
+	return result
 }
 
 // mergeInventoryReasons folds inventory-awaiting reasons into an
@@ -1248,7 +1392,7 @@ func persistBlockedReasonsForUnplaced(database *sql.DB, blockedReasons map[int64
 	if database == nil {
 		return
 	}
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		return
 	}
@@ -1310,8 +1454,8 @@ func finalizeUnplacedBlockedReasons(
 		if !ok || job == nil {
 			continue
 		}
-		probe := func(launch string) *blockreason.Structured {
-			return placementFailureStructured(job, capacities, r2Client, launch)
+		probe := func(kind blockreason.BlockerKind, launch string) *blockreason.Structured {
+			return placementFailureStructured(job, capacities, r2Client, kind, launch)
 		}
 		reason, s := vb.Settle(probe)
 		if reason != "" {
@@ -1321,6 +1465,7 @@ func finalizeUnplacedBlockedReasons(
 			}
 		}
 		if s != nil {
+			attachStructuralProof(job, s)
 			structured[jobID] = s
 		}
 	}
@@ -1329,7 +1474,7 @@ func finalizeUnplacedBlockedReasons(
 	// with no settled verdict is an orchestration defect, not a blocked
 	// reason. A failed re-list means the invariant cannot be checked, not
 	// that it holds — surface the error rather than silently passing.
-	currentUnplaced, listErr := db.ListUnplacedJobs(database)
+	currentUnplaced, listErr := db.ListUnplacedJobs(context.Background(), database)
 	if listErr != nil {
 		return flat, structured, need, nil, fmt.Errorf("verify autopilot outcomes: %w", listErr)
 	}
@@ -1350,6 +1495,49 @@ func finalizeUnplacedBlockedReasons(
 	return flat, structured, need, unclassified, nil
 }
 
+// attachStructuralProof sets the structural verdict the pass can prove from
+// the job spec alone: its per-GPU memory floor exceeds every catalogued GPU
+// its class matches. The proof outranks the by-construction-transient default
+// — it is a property of the job spec and stays true even when the current
+// blocker is also transient. Market emptiness is never structural: it cannot
+// prove that an H200 offer will not appear.
+func attachStructuralProof(job *db.Job, s *blockreason.Structured) {
+	if job == nil || s == nil || s.Diagnosis == nil {
+		return
+	}
+	if s.Diagnosis.Structural != nil && *s.Diagnosis.Structural {
+		return
+	}
+	constraints := placement.ConstraintsFromJob(job)
+	if strings.TrimSpace(constraints.GPUClass) == "" {
+		return
+	}
+	// The floor placement enforces, not the stored one: a historical +2GB
+	// headroom is rolled back before both search and reuse compare it.
+	floor := max(constraints.GPUCapacityGB, vastai.StoredMemFloorGB(constraints.GPUClass, constraints.GPUMemGB))
+	if basis := blockreason.StructuralBasisForMemoryFloor(constraints.GPUClass, floor, catalogPartsMatching(constraints.GPUClass)); basis != "" {
+		s.Diagnosis.SetStructuralProof(basis)
+	}
+}
+
+// catalogPartsMatching returns the catalogued part names that placement's
+// class matcher accepts for class, so families ("nvidia") and generations
+// ("ampere+") resolve exactly as they do for offers.
+func catalogPartsMatching(class string) []string {
+	constraint := placement.ParseGPUConstraint(strings.TrimSpace(class))
+	seen := map[string]bool{}
+	var parts []string
+	for _, norm := range gpucatalog.KnownNormalizedClasses() {
+		for _, name := range gpucatalog.NamesForNormalizedClass(norm) {
+			if !seen[name] && constraint.MatchesGPUFullName(name) {
+				seen[name] = true
+				parts = append(parts, name)
+			}
+		}
+	}
+	return parts
+}
+
 func remainingLaunchCandidates(database *sql.DB, launchJobIDs []int64) (map[int64]*db.Job, []int64) {
 	remainingByID := map[int64]*db.Job{}
 	if database == nil || len(launchJobIDs) == 0 {
@@ -1359,7 +1547,7 @@ func remainingLaunchCandidates(database *sql.DB, launchJobIDs []int64) (map[int6
 	for _, jobID := range launchJobIDs {
 		launchScope[jobID] = struct{}{}
 	}
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		return remainingByID, nil
 	}
@@ -1376,7 +1564,11 @@ func remainingLaunchCandidates(database *sql.DB, launchJobIDs []int64) (map[int6
 	return remainingByID, candidateIDs
 }
 
-func autoReplanStuckInventoryJobs(database *sql.DB, scoped map[int64]struct{}, movingJobs map[int64]struct{}) (int, error) {
+// autoReplanStuckInventoryJobs unplaces inventory-host queued jobs whose
+// dispatch has been blocked past the replan threshold. ctx is the owning
+// pass context: the per-job explanation reads producer declarations, so the
+// scan must stop when the pass is canceled.
+func autoReplanStuckInventoryJobs(ctx context.Context, database *sql.DB, scoped map[int64]struct{}, movingJobs map[int64]struct{}) (int, error) {
 	jobs, err := db.ListJobs(database, db.StatusQueued, "", 0, nil, "unprocessed")
 	if err != nil {
 		return 0, fmt.Errorf("list queued jobs for auto-replan: %w", err)
@@ -1384,6 +1576,9 @@ func autoReplanStuckInventoryJobs(database *sql.DB, scoped map[int64]struct{}, m
 	now := time.Now()
 	replanned := 0
 	for _, job := range jobs {
+		if ctx.Err() != nil {
+			return replanned, ctx.Err()
+		}
 		if job == nil || !job.HasInventoryHost() || job.EffectiveStatus() != db.StatusQueued {
 			continue
 		}
@@ -1395,8 +1590,16 @@ func autoReplanStuckInventoryJobs(database *sql.DB, scoped map[int64]struct{}, m
 		if _, moving := movingJobs[job.ID]; moving {
 			continue
 		}
-		x := explain.ForJob(database, job, now)
+		x := explain.ForJob(ctx, database, job, now)
 		if !x.AutoReplanAllowed {
+			continue
+		}
+		// A pool-intent job has no host pin to bring it back to the same host, so
+		// unplacing it would let ordinary placement choose any host without
+		// qualification. It stays queued here, and its placement reason says why
+		// it was not replanned.
+		if job.CLIResourceOverrides.BindsPoolIntent() {
+			appendPlacementReason(database, job.ID, db.PoolIntentHeldReason(job.Host, "dispatch is blocked"))
 			continue
 		}
 		oldTarget := job.TargetDisplay()
@@ -1457,6 +1660,7 @@ func fulfillOpenMoveToNewIntents(ctx context.Context, database *sql.DB, scoped m
 			if err := db.ConfirmMoveTargetAccepted(database, intent.ID, "target accepted job before terminal"); err != nil {
 				return launched, err
 			}
+			ops.ReportMoveInventorySourceStopForIntent(database, intent.ID)
 			continue
 		case moveIntentActionExhaust:
 			if err := db.ResolveMoveIntent(database, intent.ID, db.MoveIntentStateCanceled, fmt.Sprintf("move-to-new exhausted %d launch attempts", intent.MaxAttempts)); err != nil {
@@ -1680,102 +1884,95 @@ func launchMoveIntentRetry(ctx context.Context, database *sql.DB, intent *db.Mov
 	return 1, nil
 }
 
-func placeComputeIntensiveOnPremBeforeRental(database *sql.DB, cfg *config.Config, jobs []*db.Job) ([]*db.Job, int) {
-	if database == nil || len(jobs) == 0 {
-		return jobs, 0
+// placeOnPremBeforeRental considers eligible inventory hosts for unplaced
+// jobs before the rental planner sees them, in the order documented in
+// docs/guides/placement.md: inventory hosts first, then existing rentals,
+// then new rentals. It returns the inventory-tagged jobs still awaiting an
+// on-prem host (for the caller to mark "waiting for on-prem host"), the
+// remaining hostless jobs for rental planning, and the number placed.
+//
+// One bounded metrics collection allows up to a minute for SSH pool readiness
+// and status collection, capped by the remaining pass deadline. Hosts are
+// probed in parallel; missing metrics never imply confirmed eligibility.
+// Assigned jobs enter their host queue through the existing on-prem sync path.
+//
+// Inventory-tagged jobs are on-prem-only: they are never compared against a
+// rental estimate. The remaining hostless jobs — ordinary and cpu-intensive
+// alike — take an eligible on-prem host unless the existing scorer expects a
+// faster rental: ShouldSpillToRental keeps the wider 30-minute margin for
+// cpu-intensive jobs and defers ordinary jobs to rental planning when a
+// rental is estimated strictly faster. Rental-tagged and provider-pinned
+// jobs pass through untouched (the shared eligibility predicate also rejects
+// provider pins and machine affinity for any job it does evaluate).
+func placeOnPremBeforeRental(ctx context.Context, database *sql.DB, cfg *config.Config, inventoryAwaiting []*db.Job, unplaced []*db.Job) ([]*db.Job, []*db.Job, int) {
+	if database == nil || (len(inventoryAwaiting) == 0 && len(unplaced) == 0) {
+		return inventoryAwaiting, unplaced, 0
 	}
-	hostNames, err := placement.LoadHostNames()
+	hostNames, err := autoPilotLoadOnPremHostNames()
 	if err != nil || len(hostNames) == 0 {
-		return jobs, 0
+		return inventoryAwaiting, unplaced, 0
 	}
-	metrics := placement.CollectMetrics(database, hostNames, 5*time.Second)
+	hostNames = placement.FilterUncordonedHostNames(ctx, database, hostNames)
+	if len(hostNames) == 0 {
+		return inventoryAwaiting, unplaced, 0
+	}
+	probeBudget := time.Minute
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < probeBudget {
+			probeBudget = remaining
+		}
+	}
+	if ctx.Err() != nil || probeBudget <= 0 {
+		return inventoryAwaiting, unplaced, 0
+	}
+	metrics := autoPilotCollectOnPremMetrics(database, hostNames, probeBudget)
 	if len(metrics) == 0 {
-		return jobs, 0
+		return inventoryAwaiting, unplaced, 0
 	}
-	onPremSource := &placement.OnPremSource{Metrics: metrics}
-	remaining := make([]*db.Job, 0, len(jobs))
+	r2Client, _ := autoPilotBuildR2Client(cfg)
+	onPremSource := &placement.OnPremSource{Metrics: metrics, R2Client: r2Client}
 	placed := 0
-	for _, job := range jobs {
-		if job == nil || !job.HasTag(db.TagComputeIntensive) {
-			remaining = append(remaining, job)
-			continue
-		}
-		constraints := placement.ConstraintsFromJob(job)
-		if db.HasRentalTag(constraints.Tags) || constraints.Provider != "" {
-			remaining = append(remaining, job)
-			continue
-		}
-		predict := placement.BuildJobPredictorFromConfig(cfg, constraints)
-		plan, err := placement.Evaluate(placement.EvaluateRequest{
-			Constraints: constraints,
-			Predictor:   predict,
-			Sources:     []placement.CandidateSource{onPremSource},
-			Database:    database,
-		})
-		if err != nil || plan == nil || plan.Unplaced {
-			remaining = append(remaining, job)
-			continue
-		}
-		pick := plan.Fast
-		if pick == nil {
-			pick = plan.Cheap
-		}
-		if pick == nil || pick.Kind != placement.CandidateOnPrem || pick.OnPrem == nil || pick.OnPrem.Host == "" {
-			remaining = append(remaining, job)
-			continue
-		}
-		onPrem := pick.OnPrem
-		rental := placement.EstimateRentalCompletion(database, constraints, predict)
-		if rental != nil && placement.ShouldSpillToRental(onPrem.CompletionEst, rental.Total, constraints.Tags) {
-			remaining = append(remaining, job)
-			continue
-		}
-		assigned, err := db.AssignJobHost(database, job.ID, onPrem.Host)
-		if err != nil || !assigned {
-			remaining = append(remaining, job)
-			continue
-		}
-		placed++
-		oplog.LogJob("auto_pilot.compute_intensive_onprem", job.ID, onPrem.Host,
-			oplog.WithDetailf("onprem_min=%.0f", onPrem.CompletionEst.Mean.Minutes()))
-	}
-	return remaining, placed
+	inventoryAwaiting, n := placeOnPremCandidates(ctx, database, cfg, onPremSource, inventoryAwaiting, false)
+	placed += n
+	unplaced, n = placeOnPremCandidates(ctx, database, cfg, onPremSource, unplaced, true)
+	placed += n
+	return inventoryAwaiting, unplaced, placed
+
 }
 
-// placeInventoryOnPrem assigns inventory-tagged jobs to an eligible on-prem
-// host during the autopilot pass, so the always-on daemon — not just the
-// interactive hostsync worker — performs the assignment. Returns the
-// still-unplaced jobs (for the caller to mark "waiting for on-prem host")
-// and the number placed.
-//
-// Inventory jobs never spill to rental, so unlike
-// placeComputeIntensiveOnPremBeforeRental there is no rental-estimate
-// comparison: a job is either placed on an eligible host or left waiting.
-// Dispatch of the assigned job to its host queue then happens through the
-// same sync path that already serves daemon-assigned compute-intensive
-// on-prem jobs.
-func placeInventoryOnPrem(database *sql.DB, cfg *config.Config, jobs []*db.Job) ([]*db.Job, int) {
-	if database == nil || len(jobs) == 0 {
-		return jobs, 0
-	}
-	hostNames, err := placement.LoadHostNames()
-	if err != nil || len(hostNames) == 0 {
-		return jobs, 0
-	}
-	metrics := placement.CollectMetrics(database, hostNames, 5*time.Second)
-	if len(metrics) == 0 {
-		return jobs, 0
-	}
-	onPremSource := &placement.OnPremSource{Metrics: metrics}
+// placeOnPremCandidates assigns each job to an eligible on-prem host scored
+// by the shared placement engine. When beforeRental is set, rental-only and
+// provider-pinned jobs pass through and the scorer's spill comparison may
+// leave a job for rental planning instead; inventory jobs (beforeRental
+// false) are assigned on-prem or left waiting, never spilled.
+func placeOnPremCandidates(ctx context.Context, database *sql.DB, cfg *config.Config, onPremSource *placement.OnPremSource, jobs []*db.Job, beforeRental bool) ([]*db.Job, int) {
 	remaining := make([]*db.Job, 0, len(jobs))
 	placed := 0
 	for _, job := range jobs {
 		if job == nil {
 			continue
 		}
+		if _, blocked := queueblock.WaitingOnJobDependencyReason(database, job); blocked {
+			remaining = append(remaining, job)
+			continue
+		}
 		constraints := placement.ConstraintsFromJob(job)
+		excluded, err := db.FailedStagingTimeoutHosts(database, job.ID)
+		if err != nil {
+			// Unknown history must never send this job to a possibly failed host.
+			remaining = append(remaining, job)
+			continue
+		}
+		for host := range excluded {
+			constraints.ExcludedHosts = append(constraints.ExcludedHosts, host)
+		}
+		sort.Strings(constraints.ExcludedHosts)
+		if beforeRental && (db.HasRentalTag(constraints.Tags) || constraints.Provider != "") {
+			remaining = append(remaining, job)
+			continue
+		}
 		predict := placement.BuildJobPredictorFromConfig(cfg, constraints)
-		plan, err := placement.Evaluate(placement.EvaluateRequest{
+		plan, err := placement.Evaluate(ctx, placement.EvaluateRequest{
 			Constraints: constraints,
 			Predictor:   predict,
 			Sources:     []placement.CandidateSource{onPremSource},
@@ -1792,6 +1989,13 @@ func placeInventoryOnPrem(database *sql.DB, cfg *config.Config, jobs []*db.Job) 
 		if pick == nil || pick.Kind != placement.CandidateOnPrem || pick.OnPrem == nil || pick.OnPrem.Host == "" {
 			remaining = append(remaining, job)
 			continue
+		}
+		if beforeRental {
+			rental := placement.EstimateRentalCompletion(database, constraints, predict)
+			if rental != nil && placement.ShouldSpillToRental(pick.OnPrem.CompletionEst, rental.Total, constraints.Tags) {
+				remaining = append(remaining, job)
+				continue
+			}
 		}
 		assigned, err := db.AssignJobHost(database, job.ID, pick.OnPrem.Host)
 		if err != nil || !assigned {
@@ -1799,17 +2003,25 @@ func placeInventoryOnPrem(database *sql.DB, cfg *config.Config, jobs []*db.Job) 
 			continue
 		}
 		placed++
-		oplog.LogJob("auto_pilot.inventory_onprem", job.ID, pick.OnPrem.Host,
+		label := "auto_pilot.inventory_onprem"
+		if beforeRental {
+			label = "auto_pilot.compute_intensive_onprem"
+			if !job.HasTag(db.TagComputeIntensive) {
+				label = "auto_pilot.onprem_before_rental"
+			}
+		}
+		oplog.LogJob(label, job.ID, pick.OnPrem.Host,
 			oplog.WithDetailf("onprem_min=%.0f", pick.OnPrem.CompletionEst.Mean.Minutes()))
 	}
 	return remaining, placed
+
 }
 
 // logAutoPilotOnPremDiagnostics logs per-job on-prem eligibility and returns
 // the per-job rejection detail for jobs no inventory host would take, so the
 // caller can persist it on the structured blocked reason (the oplog line
 // alone does not survive into weft info/explain).
-func logAutoPilotOnPremDiagnostics(database *sql.DB, jobs []*db.Job) map[int64]string {
+func logAutoPilotOnPremDiagnostics(ctx context.Context, database *sql.DB, jobs []*db.Job) map[int64]string {
 	if database == nil || len(jobs) == 0 {
 		return nil
 	}
@@ -1832,7 +2044,7 @@ func logAutoPilotOnPremDiagnostics(database *sql.DB, jobs []*db.Job) map[int64]s
 		if constraints.Provider != "" {
 			continue
 		}
-		scores, err := placement.ScoreHostsWithPredictor(database, constraints, metrics, nil)
+		scores, err := placement.ScoreHostsWithPredictor(ctx, database, constraints, metrics, nil)
 		if err != nil {
 			oplog.LogJob("auto_pilot.onprem_diagnostics_error", job.ID, "", oplog.WithError(err))
 			continue
@@ -1853,6 +2065,7 @@ func logAutoPilotOnPremDiagnostics(database *sql.DB, jobs []*db.Job) map[int64]s
 		oplog.LogJob("auto_pilot.onprem_diagnostics", job.ID, "", oplog.WithDetail("eligible_onprem=false "+detail))
 	}
 	return details
+
 }
 
 func submitAutoPilotReuseAssignments(ctx context.Context, database *sql.DB, r2Client *r2.Client, assignments []campaign.ReuseAssignment, acc *passAccum) int {
@@ -1893,7 +2106,13 @@ func submitAutoPilotReuseAssignments(ctx context.Context, database *sql.DB, r2Cl
 				oplog.WithDetailf("instance=%d reason=%s", assignment.Instance.Instance.ID, reason))
 			continue
 		}
-		if err := autoPilotSubmitJobsToInstance(ctx, database, r2Client, assignment.Instance.Instance.ID, []*db.Job{assignment.Job}); err != nil {
+		submitResult, err := autoPilotSubmitJobsToInstance(ctx, database, r2Client, assignment.Instance.Instance.ID, []*db.Job{assignment.Job})
+		if errors.Is(err, db.ErrJobCanceled) {
+			oplog.LogJob("auto_pilot.reuse_skipped", assignment.Job.ID, "",
+				oplog.WithDetailf("instance=%d reason=job canceled before claim", assignment.Instance.Instance.ID))
+			continue
+		}
+		if err != nil {
 			oplog.LogJob("auto_pilot.reuse_failed", assignment.Job.ID, "",
 				oplog.WithError(err),
 				oplog.WithDetailf("instance=%d", assignment.Instance.Instance.ID))
@@ -1919,12 +2138,22 @@ func submitAutoPilotReuseAssignments(ctx context.Context, database *sql.DB, r2Cl
 			})
 			continue
 		}
+		if len(submitResult.SubmittedJobIDs) != 1 || submitResult.SubmittedJobIDs[0] != assignment.Job.ID {
+			continue
+		}
 		reuseBackoffEventEmitted.Delete(assignment.Job.ID)
-		_ = db.InsertLifecycleEvent(database, &db.LifecycleEvent{
-			EventKind: db.EventReuseSubmitOK,
-			JobID:     assignment.Job.ID,
-			LaunchID:  assignment.Instance.Instance.ID,
-		})
+		// A delivered request whose receipt is still pending is not yet a
+		// success: campaign.ReconcilePendingReuseJobsRequests records
+		// reuse.submit_ok when the destination admits it and
+		// reuse.submit_failed when it rejects it, so the existing reuse
+		// backoff streak reflects the receiver's actual decision.
+		if submitResult.ReceiptConfirmed {
+			_ = db.InsertLifecycleEvent(database, &db.LifecycleEvent{
+				EventKind: db.EventReuseSubmitOK,
+				JobID:     assignment.Job.ID,
+				LaunchID:  assignment.Instance.Instance.ID,
+			})
+		}
 		recordAutoPilotReuseDecision(database, assignment.Job, assignment.Instance, acc.verdict(assignment.Job.ID).RecordedReuse())
 		placed++
 	}
@@ -2130,7 +2359,36 @@ func blockReasonBase(launch string) string {
 }
 
 func noRentalHeadroomReason(job *db.Job, capacities []campaign.InstanceCapacity, r2Client *r2.Client) string {
-	return placementFailureStructured(job, capacities, r2Client, noRentalHeadroomLaunchReason).Flat()
+	return placementFailureStructured(job, capacities, r2Client, blockreason.KindBudget, noRentalHeadroomLaunchReason).Flat()
+}
+
+// reuseDiagnosisInstances re-probes the running-instance avenue for a
+// planner-blocked job and returns the coded per-instance diagnosis entries.
+func reuseDiagnosisInstances(job *db.Job, capacities []campaign.InstanceCapacity, r2Client *r2.Client) []blockreason.DiagnosisRejectedInstance {
+	_, instances := reuseDiagnosisRejections(job, capacities, r2Client)
+	return instances
+}
+
+// plannerDiagnosis composes the versioned diagnosis from the planner's
+// carrier. campaign cannot import blockreason (the import runs the other
+// way), so the enum-to-code mapping and the search projection live here.
+func plannerDiagnosis(d *campaign.BlockDiagnosis) *blockreason.Diagnosis {
+	diag := blockreason.NewDiagnosis()
+	switch d.Category {
+	case campaign.PlannerBlockNoOffers:
+		diag.Category = blockreason.CategoryNoOffers
+	case campaign.PlannerBlockOfferFetchUnavailable:
+		diag.Category = blockreason.CategoryOfferFetchUnavailable
+	}
+	diag.Search = blockreason.DiagnosisSearchFromOfferConstraints(d.Search, d.SearchProvider, d.OffersFound, d.SearchCompleted)
+	diag.FilterStage = d.FilterStage
+	if d.FilterStage == campaign.FilterStageSurvival && d.SurvivalThreshold > 0 {
+		diag.Survival = &blockreason.DiagnosisSurvival{
+			Threshold:    d.SurvivalThreshold,
+			BestRejected: d.SurvivalBestRejected,
+		}
+	}
+	return diag
 }
 
 // placementFailureStructured builds the full launch/reuse breakdown for a job
@@ -2140,14 +2398,44 @@ func noRentalHeadroomReason(job *db.Job, capacities []campaign.InstanceCapacity,
 // contributes a secondary reuse-rejection entry. When any running instance is
 // compatible, the launch reason is the whole story and no reuse detail is
 // attached.
-func placementFailureStructured(job *db.Job, capacities []campaign.InstanceCapacity, r2Client *r2.Client, launchReason string) *blockreason.Structured {
+//
+// The structured form also carries the versioned placement diagnosis: the
+// category the blocker kind maps to (when it maps to one) and the coded
+// per-instance reuse rejections.
+func placementFailureStructured(job *db.Job, capacities []campaign.InstanceCapacity, r2Client *r2.Client, kind blockreason.BlockerKind, launchReason string) *blockreason.Structured {
 	summary := blockReasonBase(launchReason)
 	s := &blockreason.Structured{
 		Summary: summary,
 		Launch:  launchReason,
 	}
-	if job == nil || len(capacities) == 0 {
+	rejections, instances := reuseDiagnosisRejections(job, capacities, r2Client)
+	if rejections == nil {
 		return s
+	}
+	s.Reuse = rejections
+	for _, r := range rejections {
+		if r.Reason != "" {
+			s.Summary = summary + ": " + r.Reason
+			break
+		}
+	}
+	if category := blockreason.CategoryForKind(kind); category != "" || len(instances) > 0 {
+		diag := blockreason.NewDiagnosis()
+		diag.Category = category
+		diag.RejectedInstances = instances
+		s.Diagnosis = diag
+	}
+	return s
+}
+
+// reuseDiagnosisRejections re-probes the reuse avenue: it matches the job
+// against every candidate instance in instance-ID order and returns the prose
+// rejections alongside their coded diagnosis form. A compatible instance
+// short-circuits to (nil, nil) — reuse was blocked elsewhere, so there is
+// nothing per-instance to report.
+func reuseDiagnosisRejections(job *db.Job, capacities []campaign.InstanceCapacity, r2Client *r2.Client) ([]blockreason.ReuseRejection, []blockreason.DiagnosisRejectedInstance) {
+	if job == nil || len(capacities) == 0 {
+		return nil, nil
 	}
 	sorted := append([]campaign.InstanceCapacity(nil), capacities...)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -2161,36 +2449,35 @@ func placementFailureStructured(job *db.Job, capacities []campaign.InstanceCapac
 		}
 		return a < b
 	})
-	firstReason := ""
 	rejections := make([]blockreason.ReuseRejection, 0, len(sorted))
+	instances := make([]blockreason.DiagnosisRejectedInstance, 0, len(sorted))
 	for _, cap := range sorted {
 		ok := false
 		reason := ""
+		var code campaign.MismatchCode
 		if r2Client != nil {
-			ok, reason = campaign.MatchJobToInstanceWithUV(job, cap, r2Client)
+			ok, reason, code = campaign.MatchJobToInstanceWithUVDiagnosed(job, cap, r2Client)
 		} else {
-			ok, reason = campaign.MatchJobToInstance(job, cap)
+			ok, reason, code = campaign.MatchJobToInstanceDiagnosed(job, cap)
 		}
 		if ok {
 			// A running instance is compatible; reuse was blocked elsewhere,
 			// so the launch reason is the whole story.
-			return &blockreason.Structured{Summary: summary, Launch: launchReason}
+			return nil, nil
 		}
-		instLabel := ""
+		inst := blockreason.DiagnosisRejectedInstance{
+			Reason: string(code),
+			Detail: strings.TrimSpace(reason),
+		}
 		if cap.Instance != nil {
-			instLabel = ids.FormatInstanceID(cap.Instance.ID)
+			inst.InstanceID = ids.FormatInstanceID(cap.Instance.ID)
+			inst.Label = strings.TrimSpace(cap.Instance.DisplayGPUBrief())
 		}
-		reason = strings.TrimSpace(reason)
-		rejections = append(rejections, blockreason.ReuseRejection{Instance: instLabel, Reason: reason})
-		if firstReason == "" && reason != "" {
-			firstReason = reason
-		}
+		entry := blockreason.ReuseRejection{Instance: inst.InstanceID, Reason: strings.TrimSpace(reason)}
+		rejections = append(rejections, entry)
+		instances = append(instances, inst)
 	}
-	s.Reuse = rejections
-	if firstReason != "" {
-		s.Summary = summary + ": " + firstReason
-	}
-	return s
+	return rejections, instances
 }
 
 func countRunningJobs(jobs []*db.Job) int {

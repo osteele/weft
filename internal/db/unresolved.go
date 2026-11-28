@@ -69,9 +69,9 @@ func ObserveQueueWorkerAbsent(database *sql.DB, jobID, attemptID int64, now time
 	}
 	result, err := tx.Exec(`
 		UPDATE job_attempts
-		   SET status = ?, job_metadata = ?, session_name = CASE WHEN ? THEN NULL ELSE session_name END
+		   SET status = ?, job_metadata = `+preserveAttemptRuntimeSQL+`, session_name = CASE WHEN ? THEN NULL ELSE session_name END
 		 WHERE id = ? AND job_id = ? AND end_time IS NULL AND status = ?`,
-		targetStatus, encoded, becameUnresolved, attemptID, jobID, fromStatus,
+		targetStatus, encoded, encoded, becameUnresolved, attemptID, jobID, fromStatus,
 	)
 	if err != nil {
 		return false, err

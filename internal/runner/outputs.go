@@ -1,6 +1,11 @@
 package runner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -138,6 +143,194 @@ func DiscoverJobOutputs(workDir string, dirs, refs []string) ([]OutputFile, erro
 	return deduped, nil
 }
 
+// FilterStagedInputOutputs excludes unchanged staged inputs from discovered outputs.
+// staged maps workspace-relative paths to SHA-256 identities; directory needs
+// are represented by every member path. A missing identity is unknown and is
+// retained so collection fails toward publishing. Explicit declarations win.
+func FilterStagedInputOutputs(workDir string, files []OutputFile, staged map[string]string, explicit []string) []OutputFile {
+	if len(files) == 0 || len(staged) == 0 {
+		return files
+	}
+	workDir = ExpandTilde(workDir)
+	keep := make([]OutputFile, 0, len(files))
+	for _, file := range files {
+		rel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(file.RelPath)))
+		if OutputRefsContain(explicit, rel) {
+			keep = append(keep, file)
+			continue
+		}
+		identity, ok := staged[rel]
+		if !ok {
+			keep = append(keep, file)
+			continue
+		}
+		if identity == "" {
+			fmt.Fprintf(os.Stderr, "weft: staged input identity unknown for %s; publishing possible output\n", rel)
+			keep = append(keep, file)
+			continue
+		}
+		f, err := os.Open(filepath.Join(workDir, filepath.FromSlash(rel)))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "weft: cannot verify staged input identity for %s: %v; publishing possible output\n", rel, err)
+			keep = append(keep, file)
+			continue
+		}
+		h := sha256.New()
+		_, hashErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if hashErr != nil || closeErr != nil {
+			keep = append(keep, file)
+			continue
+		}
+		if hex.EncodeToString(h.Sum(nil)) != identity {
+			keep = append(keep, file)
+		}
+	}
+	return keep
+}
+
+// StagedInputIdentitiesRelPath is the identity manifest's path relative to
+// the attempt's working directory.
+const StagedInputIdentitiesRelPath = ".weft/staged-input-identities.json"
+
+// StagedInputIdentitiesPath is the attempt's staged-input identity manifest
+// under workDir. Publication custody copies it beside the mirrored outputs so
+// uploads from the mirror filter the same staged inputs.
+func StagedInputIdentitiesPath(workDir string) string {
+	return filepath.Join(ExpandTilde(workDir), filepath.FromSlash(StagedInputIdentitiesRelPath))
+}
+
+// ResetStagedInputIdentities clears staged-input identities before a new attempt.
+func ResetStagedInputIdentities(workDir string) error {
+	workDir = ExpandTilde(workDir)
+	if workDir == "" {
+		return nil
+	}
+	err := os.Remove(filepath.Join(workDir, filepath.FromSlash(StagedInputIdentitiesRelPath)))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
+// RecordStagedInputPaths records SHA-256 identities after inputs have been
+// materialized. Directory paths contribute every regular-file member.
+func RecordStagedInputPaths(workDir string, paths []string) error {
+	workDir = ExpandTilde(workDir)
+	if workDir == "" || len(paths) == 0 {
+		return nil
+	}
+	manifest := filepath.Join(workDir, filepath.FromSlash(StagedInputIdentitiesRelPath))
+	identities := map[string]string{}
+	if data, err := os.ReadFile(manifest); err == nil {
+		if err := json.Unmarshal(data, &identities); err != nil {
+			return fmt.Errorf("decode staged input identities: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	for _, raw := range paths {
+		rel := filepath.Clean(filepath.FromSlash(raw))
+		if rel == "." || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		abs := filepath.Join(workDir, rel)
+		info, err := os.Stat(abs)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() {
+			err = filepath.WalkDir(abs, func(p string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if d.IsDir() {
+					return nil
+				}
+				fi, statErr := d.Info()
+				if statErr != nil || !fi.Mode().IsRegular() {
+					return statErr
+				}
+				return recordStagedIdentity(workDir, p, identities)
+			})
+			if err != nil {
+				return err
+			}
+		} else if info.Mode().IsRegular() {
+			if err := recordStagedIdentity(workDir, abs, identities); err != nil {
+				return err
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(manifest), 0o755); err != nil {
+		return err
+	}
+	data, err := json.Marshal(identities)
+	if err != nil {
+		return err
+	}
+	tmp := manifest + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, manifest)
+}
+
+func recordStagedIdentity(workDir, file string, identities map[string]string) error {
+	f, err := os.Open(file)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(h, f)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	rel, err := filepath.Rel(workDir, file)
+	if err != nil {
+		return err
+	}
+	identities[filepath.ToSlash(rel)] = hex.EncodeToString(h.Sum(nil))
+	return nil
+}
+
+// LoadStagedInputIdentities returns recorded workspace-relative staged hashes.
+func LoadStagedInputIdentities(workDir string) (map[string]string, error) {
+	data, err := os.ReadFile(filepath.Join(ExpandTilde(workDir), filepath.FromSlash(StagedInputIdentitiesRelPath)))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var identities map[string]string
+	if err := json.Unmarshal(data, &identities); err != nil {
+		return nil, err
+	}
+	return identities, nil
+}
+
+// OutputRefsContain reports whether rel is, or lies under, a declared
+// filesystem output reference. A reference to the workspace root (".")
+// contains every workspace-relative path.
+func OutputRefsContain(refs []string, rel string) bool {
+	for _, ref := range refs {
+		path, ok := FilesystemOutputRefPath(ref)
+		if !ok {
+			continue
+		}
+		path = filepath.ToSlash(filepath.Clean(filepath.FromSlash(path)))
+		if path == "." || rel == path || strings.HasPrefix(rel, strings.TrimSuffix(path, "/")+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // AttemptOutputThreshold returns the attempt-window lower bound for
 // attributing output files to an attempt: start − 1s of mtime slack, or zero
 // time (no bound) when startUnix is unknown or the window is disabled (<= 0).
@@ -159,7 +352,13 @@ func DiscoverJobOutputsSince(workDir string, dirs, refs []string, threshold time
 	if err != nil {
 		return nil, err
 	}
-	return FilterOutputFilesSince(workDir, files, threshold), nil
+	files = FilterOutputFilesSince(workDir, files, threshold)
+	staged, err := LoadStagedInputIdentities(workDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "weft: cannot read staged input identities: %v; retaining discovered outputs\n", err)
+		return files, nil
+	}
+	return FilterStagedInputOutputs(workDir, files, staged, refs), nil
 }
 
 // FilterOutputFilesSince keeps output files whose mtime is at or after

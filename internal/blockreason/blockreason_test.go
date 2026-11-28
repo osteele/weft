@@ -271,7 +271,6 @@ func TestReasonKindUnavailableProducerWaitsRemainBlocked(t *testing.T) {
 		`waiting for "output/model.pt" from wj1570 (failed)`,
 		`waiting for "output/model.pt" from wj1570 (canceled)`,
 		`waiting for "output/model.pt" from wj1570 (producer not found)`,
-		`waiting for "output/model.pt" from wj1570 (on-prem, not in R2)`,
 	} {
 		if got := ReasonKind(reason); got != KindBlocked {
 			t.Fatalf("ReasonKind(%q) = %q, want %q", reason, got, KindBlocked)

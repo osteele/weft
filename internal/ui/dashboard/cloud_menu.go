@@ -171,8 +171,9 @@ func (m *Model) fetchCloudOffers(job *db.Job) tea.Cmd {
 
 		// Build constraints from job metadata
 		localDir := workdir.ResolveLocal(job.EffectiveWorkingDir())
-		img, jobFloor, imagePullSecret := campaign.ResolveJobImageSettings(localDir, job.Command)
+		img, jobFloor, imagePullSecret := campaign.ResolveJobImageSettings(localDir, job.Command, job.SetupPolicy, job.EnvVars)
 		group := campaign.ApplyImageMetadataRequirements(m.appConfig, []campaign.InstanceGroup{{
+			RentalBudgetID:   job.RentalBudgetID,
 			Image:            img,
 			MinDriverVersion: jobFloor.Req.MinDriverVersion,
 			MinCUDAVersion:   jobFloor.Req.MinCUDAVersion,
@@ -248,11 +249,11 @@ func (m *Model) launchCloudJob(job *db.Job, offering placement.CloudOffering) te
 		}
 
 		// Check R2 config
-		r2Cfg := m.appConfig.Vastai.R2
+		r2Cfg := m.appConfig.R2Settings()
 		if r2Cfg.Bucket == "" || r2Cfg.AccessKeyID == "" {
 			return cloudJobLaunchedMsg{
 				jobID: job.ID,
-				err:   fmt.Errorf("R2 not configured (set vastai.r2 in config.toml)"),
+				err:   fmt.Errorf("R2 not configured (set [r2] in config.toml)"),
 			}
 		}
 
@@ -281,15 +282,19 @@ func (m *Model) launchCloudJob(job *db.Job, offering placement.CloudOffering) te
 			return cloudJobLaunchedMsg{jobID: job.ID, err: err}
 		}
 
-		cloudR2 := r2Cfg.ToCloudR2Config()
+		cloudR2, err := r2Cfg.ToCloudR2Config()
+		if err != nil {
+			return cloudJobLaunchedMsg{jobID: job.ID, err: err}
+		}
 
 		gpuMemGB := 0
 		if job.GPUMemGB != nil {
 			gpuMemGB = *job.GPUMemGB
 		}
 		localDir := workdir.ResolveLocal(job.EffectiveWorkingDir())
-		img, jobFloor, imagePullSecret := campaign.ResolveJobImageSettings(localDir, job.Command)
+		img, jobFloor, imagePullSecret := campaign.ResolveJobImageSettings(localDir, job.Command, job.SetupPolicy, job.EnvVars)
 		group := campaign.ApplyImageMetadataRequirements(m.appConfig, []campaign.InstanceGroup{{
+			RentalBudgetID:   job.RentalBudgetID,
 			GPUClass:         job.GPUClass,
 			GPUMemGB:         gpuMemGB,
 			Image:            img,
@@ -325,7 +330,7 @@ func (m *Model) launchCloudJob(job *db.Job, offering placement.CloudOffering) te
 		sourceManifests := make(map[string]weftsync.SourceManifest)
 		inputsByDir := campaign.SourceInputsByDir(group.Jobs)
 		for _, d := range group.SourceDirs() {
-			result, err := weftsync.UploadSourceRootsToR2WithProgressForInputs(ctx, r2Client, d, inputsByDir[d], nil)
+			result, err := weftsync.UploadSourceRootsToR2WithProgressForInputs(ctx, m.database, []int64{job.ID}, r2Client, d, inputsByDir[d], nil)
 			if err != nil {
 				return cloudJobLaunchedMsg{jobID: job.ID, err: fmt.Errorf("upload source: %w", err)}
 			}
@@ -337,7 +342,7 @@ func (m *Model) launchCloudJob(job *db.Job, offering placement.CloudOffering) te
 
 		launchOpts := campaign.LaunchOpts{GPUWarmup: m.appConfig.Campaign.GPUWarmup}
 		campaignID, err := campaign.LaunchInstance(
-			client, nil, m.database, nil, group, offer, launchOpts, cloudR2, createOpts,
+			ctx, client, nil, m.database, nil, group, offer, launchOpts, cloudR2, createOpts,
 			campaign.R2Assets{Client: r2Client, AgentR2Key: agentR2Key, SourceR2Keys: sourceR2Keys, SourceManifests: sourceManifests},
 			nil,
 			func(phase string) {

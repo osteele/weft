@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/osteele/weft/internal/compat"
+	weftdb "github.com/osteele/weft/internal/db"
 	toml "github.com/pelletier/go-toml"
 )
 
@@ -18,12 +19,14 @@ type ScriptMeta struct {
 	GPUClass      string // GPU class/generation
 	GPUCount      int    // Exact number of GPUs requested on one host
 	GPUMemGB      int    // Requested GPU memory in GB (headroom may be applied by CLI)
+	GPUMemMaxGB   *int   // Requested GPU memory upper bound in GB (nil = no ceiling)
 	GPUMemStrict  *bool  // Exact gpu-mem matching (no headroom), when explicitly set
 	Interconnect  string // Requested intra-host interconnect; see placement.InterconnectValues
 	Platform      string // Required workload OS/architecture
 	CPUCores      int    // Minimum effective CPU cores/vCPUs
-	CPUMemGB      int    // Minimum host/system RAM in GB (headroom may be applied by CLI)
+	CPUMemGB      int    // Minimum workload RAM in GiB (headroom may be applied by CLI)
 	CPUMemStrict  *bool  // Exact cpu-mem matching (no headroom), when explicitly set
+	HostMemGB     int    // Minimum reported host RAM capacity in GiB, without headroom
 	DiskGB        int    // Total rental disk floor in GB
 	WallTime      string // Maximum job wall-clock time including setup (for example, "2h")
 	DiskMaxGB     int    // Total rental disk ceiling in GB; caps the estimator (see below)
@@ -55,6 +58,11 @@ type ScriptMeta struct {
 	Isolated             bool              // Skip project-level uv sync; script runs in an isolated PEP 723 environment
 	Preemptible          bool              // Allow interruptible cloud placement (also accepts legacy "preemptible" key)
 	HFOffline            *bool             // Run the job with HF_HUB_OFFLINE=1 (declared inputs are pre-staged), when explicitly set
+	// DuplicateRunRisk is the job's own duplicate-run-risk policy, "accept"
+	// or "avoid" (canonical lowercase), overriding the global [autopilot]
+	// duplicate_run_risk for this job. Empty means the key is absent. Any
+	// other value is rejected when the metadata is parsed.
+	DuplicateRunRisk string
 }
 
 // isEmpty reports whether the [tool.weft] block carries any user intent.
@@ -67,9 +75,9 @@ type ScriptMeta struct {
 // for any deps-only script.
 func (m *ScriptMeta) isEmpty() bool {
 	return m.GPU == "" && m.GPUClass == "" && m.GPUCount == 0 && m.GPUMemGB == 0 && m.GPUMemStrict == nil &&
-		m.Interconnect == "" && m.Platform == "" && m.CPUCores == 0 && m.CPUMemGB == 0 && m.CPUMemStrict == nil &&
+		m.Interconnect == "" && m.Platform == "" && m.CPUCores == 0 && m.CPUMemGB == 0 && m.CPUMemStrict == nil && m.HostMemGB == 0 &&
 		m.DiskGB == 0 && m.DiskMaxGB == 0 && m.RuntimeDiskGB == 0 && m.WallTime == "" &&
-		m.GPUArchMax == "" && m.GPUIdleTimeout == "" && m.StdoutSilenceTimeout == "" &&
+		m.GPUArchMax == "" && m.GPUIdleTimeout == "" && m.StdoutSilenceTimeout == "" && m.DuplicateRunRisk == "" &&
 		len(m.Inputs) == 0 && len(m.Outputs) == 0 && len(m.Tags) == 0 && m.Image == "" &&
 		m.MinDriver == "" && m.MinCUDA == "" && m.ImagePullSecret == "" && m.RunpodCloudType == "" &&
 		len(m.VastCapAdd) == 0 && len(m.UvArgs) == 0 && len(m.Env) == 0 &&
@@ -85,7 +93,10 @@ var (
 // ParseScriptMeta extracts [tool.weft] from a PEP 723 inline metadata block.
 // Returns nil if no metadata block or no [tool.weft] table is found.
 func ParseScriptMeta(content string) (*ScriptMeta, error) {
-	block := extractPEP723Block(content)
+	block, err := extractPEP723Block(content)
+	if err != nil {
+		return nil, err
+	}
 	if block == "" {
 		return nil, nil
 	}
@@ -113,6 +124,9 @@ func ParseScriptMeta(content string) (*ScriptMeta, error) {
 			}
 			meta.GPUCount = parsePositiveInt(firstPresent(wt, "gpus", "gpu-count", "gpu_count"))
 			meta.GPUMemGB = parseGPUMem(wt.Get("gpu-mem"))
+			if v := parseGPUMem(firstPresent(wt, "gpu-mem-max", "gpu_mem_max")); v > 0 {
+				meta.GPUMemMaxGB = &v
+			}
 			if v, ok := wt.Get("gpu-mem-strict").(bool); ok {
 				meta.GPUMemStrict = &v
 			}
@@ -131,6 +145,7 @@ func ParseScriptMeta(content string) (*ScriptMeta, error) {
 			}
 			meta.CPUCores = parsePositiveInt(firstPresent(wt, "cpu-cores", "cpu_cores"))
 			meta.CPUMemGB = parseDiskGB(firstPresent(wt, "cpu-mem", "cpu-mem-gb", "cpu_mem_gb"))
+			meta.HostMemGB = parseDiskGB(firstPresent(wt, "host-mem", "host-mem-gb", "host_mem_gb"))
 			meta.WallTime = firstStringValue(wt, "wall-time", "wall_time")
 			if v, ok := wt.Get("cpu-mem-strict").(bool); ok {
 				meta.CPUMemStrict = &v
@@ -138,11 +153,26 @@ func ParseScriptMeta(content string) (*ScriptMeta, error) {
 			meta.DiskGB = parseDiskGB(firstPresent(wt, "disk", "disk-gb", "disk_gb"))
 			meta.DiskMaxGB = parseDiskGB(firstPresent(wt, "disk-max", "disk-max-gb", "disk_max_gb"))
 			meta.RuntimeDiskGB = parseDiskGB(firstPresent(wt, "runtime-disk", "runtime-disk-gb", "runtime_disk_gb"))
-			if v, ok := wt.Get("gpu-arch-max").(string); ok {
+			if value := wt.Get("gpu-arch-max"); value != nil {
+				v, ok := value.(string)
+				if !ok {
+					return nil, fmt.Errorf("script metadata gpu-arch-max must be a string")
+				}
 				meta.GPUArchMax = v
 			}
 			meta.GPUIdleTimeout = firstStringValue(wt, "gpu-idle-timeout", "gpu_idle_timeout")
 			meta.StdoutSilenceTimeout = firstStringValue(wt, "stdout-silence-timeout", "stdout_silence_timeout")
+			if value := firstPresent(wt, "duplicate-run-risk", "duplicate_run_risk"); value != nil {
+				raw, ok := value.(string)
+				if !ok {
+					return nil, fmt.Errorf("script metadata duplicate-run-risk must be the string \"accept\" or \"avoid\"; got %v", value)
+				}
+				policy, policyErr := weftdb.ParseJobDuplicateRunRisk(raw)
+				if policyErr != nil {
+					return nil, fmt.Errorf("script metadata: %w", policyErr)
+				}
+				meta.DuplicateRunRisk = string(policy)
+			}
 			meta.Inputs = tomlStringSlice(wt, "inputs")
 			meta.Outputs = tomlStringSlice(wt, "outputs")
 			meta.Tags = tomlStringSlice(wt, "tags")
@@ -173,6 +203,8 @@ func ParseScriptMeta(content string) (*ScriptMeta, error) {
 			if v, ok := wt.Get("hf-offline").(bool); ok {
 				meta.HFOffline = &v
 			}
+		} else {
+			return nil, fmt.Errorf("script metadata tool.weft must be a table")
 		}
 	}
 
@@ -221,15 +253,25 @@ func firstPresent(tree *toml.Tree, keys ...string) interface{} {
 	return nil
 }
 
-// ScanScriptMeta extracts PEP 723 [tool.weft] metadata from the first Python
-// script referenced in a shell command. Returns nil if no script is found or
-// the script has no weft metadata.
+// ScanScriptMeta extracts PEP 723 [tool.weft] metadata from the first readable
+// Python script referenced in a shell command. It is a best-effort discovery
+// scan; callers replacing recorded architecture bounds must use
+// ResolveScriptTorchMaxComputeCapForPersistence to distinguish unavailable
+// metadata from a confirmed absence of a bound.
 func ScanScriptMeta(dir, command string) (*ScriptMeta, error) {
-	content := readFirstPythonScript(dir, command)
-	if content == "" {
-		return nil, nil
+	for _, script := range ExtractPythonScriptsInDir(dir, command) {
+		path := resolveScriptPath(dir, command, script)
+		content, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		meta, err := ParseScriptMeta(string(content))
+		if err != nil {
+			return nil, fmt.Errorf("script metadata %s: %w", path, err)
+		}
+		return meta, nil
 	}
-	return ParseScriptMeta(content)
+	return nil, nil
 }
 
 // ScanScriptDependencies returns the PEP 723 standard top-level
@@ -298,7 +340,8 @@ func ScriptHasPEP723Metadata(dir, command, script string) bool {
 	if err != nil {
 		return false
 	}
-	return extractPEP723Block(string(content)) != ""
+	block, err := extractPEP723Block(string(content))
+	return err == nil && block != ""
 }
 
 func ScanScriptTorchRequirement(dir, command string) *TorchRequirement {
@@ -353,31 +396,46 @@ type CommandTorchEnvs struct {
 
 // ScanCommandTorchEnvs returns the torch environments of command's scripts
 // and whether the project environment also runs Python.
-func ScanCommandTorchEnvs(dir, command string) CommandTorchEnvs {
-	parsed, projectPython := scanShellPythonSteps(dir, command)
-	out := CommandTorchEnvs{ProjectPython: projectPython}
+func ScanCommandTorchEnvs(dir, command string, envVars []string) CommandTorchEnvs {
+	parsed, projectPython, projectImports := scanShellPythonSteps(dir, command)
+	out := CommandTorchEnvs{ProjectPython: projectPython || projectImports || declaresPythonEnvironment(envVars, nil)}
 	seen := map[string]bool{}
+	metadataRead := false
 	for _, script := range append(ExtractPythonScriptsInDir(dir, command), parsed...) {
 		key := filepath.Clean(script)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		if env := scriptTorchEnv(dir, command, script); env != nil {
+		env, imports, readable := scriptTorchEnv(dir, command, script)
+		if !metadataRead && readable {
+			out.ProjectPython = out.ProjectPython || imports
+			metadataRead = true
+		}
+		if env != nil {
 			out.Scripts = append(out.Scripts, *env)
 		}
 	}
 	return out
 }
 
-func scriptTorchEnv(dir, command, script string) *ScriptTorchEnv {
-	tree := scriptPEP723Tree(dir, command, script)
+func scriptTorchEnv(dir, command, script string) (*ScriptTorchEnv, bool, bool) {
+	tree, readable := scriptPEP723Tree(dir, command, script)
 	if tree == nil {
-		return nil
+		return nil, false, readable
+	}
+	imports := false
+	if envTree, ok := tree.Get("tool.weft.env").(*toml.Tree); ok {
+		for _, name := range pythonEnvironmentVariables {
+			if envTree.Has(name) {
+				imports = true
+				break
+			}
+		}
 	}
 	req := scriptTorchRequirementFromTree(tree)
 	if req == nil {
-		return nil
+		return nil, imports, readable
 	}
 	env := &ScriptTorchEnv{Script: script, Req: req}
 	version := req.Ceiling
@@ -385,7 +443,7 @@ func scriptTorchEnv(dir, command, script string) *ScriptTorchEnv {
 		version = req.Version
 	}
 	if version == "" {
-		return env
+		return env, imports, readable
 	}
 	cuda := ""
 	if uvTree := tree.Get("tool.uv"); uvTree != nil {
@@ -399,7 +457,7 @@ func scriptTorchEnv(dir, command, script string) *ScriptTorchEnv {
 		}
 	}
 	env.Pin = &TorchPin{Version: version, CudaVariant: cuda}
-	return env
+	return env, imports, readable
 }
 
 func ScriptUsesTorch(dir, command string) bool {
@@ -421,27 +479,27 @@ func DepsUseTorch(deps []DepSpec) bool {
 func scanScriptPEP723Trees(dir, command string) []*toml.Tree {
 	var out []*toml.Tree
 	for _, script := range ExtractPythonScriptsInDir(dir, command) {
-		if tree := scriptPEP723Tree(dir, command, script); tree != nil {
+		if tree, _ := scriptPEP723Tree(dir, command, script); tree != nil {
 			out = append(out, tree)
 		}
 	}
 	return out
 }
 
-func scriptPEP723Tree(dir, command, script string) *toml.Tree {
+func scriptPEP723Tree(dir, command, script string) (*toml.Tree, bool) {
 	content, err := os.ReadFile(resolveScriptPath(dir, command, script))
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	block := extractPEP723Block(string(content))
-	if block == "" {
-		return nil
+	block, err := extractPEP723Block(string(content))
+	if err != nil || block == "" {
+		return nil, true
 	}
 	tree, err := toml.Load(block)
 	if err != nil {
-		return nil
+		return nil, true
 	}
-	return tree
+	return tree, true
 }
 
 func scriptTorchRequirementFromTree(tree *toml.Tree) *TorchRequirement {
@@ -461,24 +519,44 @@ func scriptTorchRequirementFromTree(tree *toml.Tree) *TorchRequirement {
 	return nil
 }
 
-// readFirstPythonScript reads and returns the content of the first readable
-// .py file referenced in a shell command. Returns "" if none is found.
-func readFirstPythonScript(dir, command string) string {
-	for _, script := range ExtractPythonScriptsInDir(dir, command) {
-		abs := resolveScriptPath(dir, command, script)
-		content, err := os.ReadFile(abs)
-		if err != nil {
-			continue
-		}
-		return string(content)
+// ReadScriptPEP723Source returns the resolved script path and its complete
+// metadata comment block, preserving uv source, index and interpreter settings.
+// The bytes exclude the experiment body; nil means no script metadata exists.
+func ReadScriptPEP723Source(dir, command, script string) (string, []byte, error) {
+	path := resolveScriptPath(dir, command, script)
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return path, nil, fmt.Errorf("read script metadata: %w", err)
 	}
-	return ""
+	blockStart := -1
+	for lineStart := 0; lineStart < len(content); {
+		lineEnd := lineStart
+		for lineEnd < len(content) && content[lineEnd] != '\n' {
+			lineEnd++
+		}
+		line := content[lineStart:lineEnd]
+		if blockStart < 0 {
+			if pep723StartRe.Match(line) {
+				blockStart = lineStart
+			}
+		} else if pep723EndRe.Match(line) {
+			if lineEnd < len(content) {
+				lineEnd++
+			}
+			return path, content[blockStart:lineEnd], nil
+		}
+		lineStart = lineEnd + 1
+	}
+	if blockStart < 0 {
+		return path, nil, nil
+	}
+	return path, nil, fmt.Errorf("script %s has no complete PEP 723 metadata block", script)
 }
 
 // extractPEP723Block returns the TOML content from a PEP 723 inline metadata
 // block (between `# /// script` and `# ///`), stripping the `# ` prefix from
 // each line.
-func extractPEP723Block(content string) string {
+func extractPEP723Block(content string) (string, error) {
 	lines := strings.Split(content, "\n")
 	var inBlock bool
 	var blockLines []string
@@ -491,6 +569,7 @@ func extractPEP723Block(content string) string {
 			continue
 		}
 		if pep723EndRe.MatchString(line) {
+			inBlock = false
 			break
 		}
 		// Strip "# " prefix (PEP 723 convention)
@@ -500,11 +579,14 @@ func extractPEP723Block(content string) string {
 			blockLines = append(blockLines, "")
 		}
 	}
+	if inBlock {
+		return "", fmt.Errorf("incomplete PEP 723 script metadata block")
+	}
 
 	if len(blockLines) == 0 {
-		return ""
+		return "", nil
 	}
-	return strings.Join(blockLines, "\n")
+	return strings.Join(blockLines, "\n"), nil
 }
 
 // parseGPUMem interprets a gpu-mem value as an integer GB count.

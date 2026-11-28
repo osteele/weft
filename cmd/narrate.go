@@ -17,6 +17,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
 	"github.com/osteele/weft/internal/app/dbwatch"
+	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/llmusage"
@@ -102,6 +103,10 @@ type narrateRunner struct {
 	lastSlackPost    time.Time
 	slackPost        func(string) error
 	now              func() time.Time
+	// needs is the rental --needs source for this runner's autopilot passes:
+	// the observer the narrate loop owns, or AwaitNeeds for --once.
+	needs     campaign.NeedsSource
+	needsWake <-chan struct{}
 }
 
 func runNarrate(cmd *cobra.Command, _ []string) error {
@@ -116,12 +121,19 @@ func runNarrate(cmd *cobra.Command, _ []string) error {
 	}
 
 	slackEnabled := cfg.NarrateSlackEnabled() || narrateSlackFlag
-	if err := validateNarrateSlackConfig(slackEnabled, slack.GetWebhook()); err != nil {
+	slackWebhook, err := slack.GetWebhook()
+	if err != nil {
+		return fmt.Errorf("read Slack webhook: %w", err)
+	}
+	if err := validateNarrateSlackConfig(slackEnabled, slackWebhook); err != nil {
 		return err
 	}
 
 	provider := cfg.NarrateProvider()
-	apiKey := narrate.LookupProviderAPIKey(provider, cfg.LLM.APIKey)
+	apiKey, err := narrate.LookupProviderAPIKey(provider, cfg.LLM.APIKey)
+	if err != nil {
+		return fmt.Errorf("resolve %s API key: %w", provider, err)
+	}
 	if apiKey == "" {
 		fmt.Fprintf(os.Stderr, "weft narrate: %s API key not set; narration disabled\n", provider)
 		fmt.Fprintln(os.Stderr, "  Set the provider key in env or config; OpenRouter uses OPENROUTER_API_KEY.")
@@ -196,6 +208,15 @@ func runNarrate(cmd *cobra.Command, _ []string) error {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer cancel()
+	// The narrate loop owns rental --needs observation for its autopilot
+	// passes; Close joins every observation before the deferred database
+	// close above. --once is a single manual pass and classifies inline.
+	needsObserver := campaign.NewNeedsObserver(ctx, campaign.NeedsObserverOptions{})
+	defer needsObserver.Close()
+	needs := campaign.ObserveNeeds(needsObserver)
+	if narrateOnceFlag {
+		needs = campaign.AwaitNeeds()
+	}
 	restoreRaw := enableNarrateRawQuit(cancel)
 	defer restoreRaw()
 	shutdownDone := make(chan struct{})
@@ -207,7 +228,7 @@ func runNarrate(cmd *cobra.Command, _ []string) error {
 			return
 		case <-time.After(2 * time.Second):
 			restoreRaw()
-			os.Exit(130)
+			exitCLI(130)
 		}
 	}()
 
@@ -227,12 +248,14 @@ func runNarrate(cmd *cobra.Command, _ []string) error {
 		slackMinInterval: slackMin,
 		slackPost:        slack.Post,
 		now:              time.Now,
+		needs:            needs,
+		needsWake:        needsObserver.Wake(),
 	}
 
 	// Prime with the actual current snapshot and print it before the first
 	// sync/autopilot pass, so startup status appears immediately even when
 	// cloud sync is slow.
-	initial, err := narrate.BuildSnapshot(database, r.opts)
+	initial, err := narrate.BuildSnapshot(cmd.Context(), database, r.opts)
 	if err != nil {
 		return err
 	}
@@ -260,7 +283,7 @@ func runNarrate(cmd *cobra.Command, _ []string) error {
 		if wait <= 0 {
 			wait = tick
 		}
-		changed, done := waitForDBChangeOrTimeout(ctx, changeSource, wait, "narrate")
+		changed, done := waitForDBChangeWakeOrTimeout(ctx, changeSource, r.needsWake, wait, "narrate")
 		if done {
 			fmt.Fprintln(os.Stderr, "weft narrate: stopping")
 			return nil
@@ -387,7 +410,7 @@ func (r *narrateRunner) driveSyncAndAutopilot(ctx context.Context) {
 	if perr == nil && paused {
 		return
 	}
-	_, runErr := orchestration.RunGroupedAutoPilotPassGated(ctx, r.database, nil, r.apLabel)
+	_, runErr := orchestration.RunGroupedAutoPilotPassGated(ctx, r.database, nil, r.apLabel, r.needs)
 	if runErr != nil && !errors.Is(runErr, orchestration.ErrAutopilotBusy) && !errors.Is(runErr, orchestration.ErrAutopilotPaused) {
 		r.debugf("weft narrate: autopilot pass: %v\n", runErr)
 	}
@@ -417,15 +440,15 @@ func (r *narrateRunner) emitStartupOverview(out io.Writer, snap *narrate.Snapsho
 func (r *narrateRunner) tick(ctx context.Context) error {
 	r.driveSyncAndAutopilot(ctx)
 
-	snap, err := narrate.BuildSnapshot(r.database, r.opts)
+	snap, err := narrate.BuildSnapshot(ctx, r.database, r.opts)
 	if err != nil {
 		return err
 	}
 	delta := narrate.DiffSnapshots(r.session.Prev(), snap)
-	if err := delta.ResolveRemovedJobs(r.database); err != nil {
+	if err := delta.ResolveRemovedJobs(ctx, r.database); err != nil {
 		return fmt.Errorf("resolve removed jobs: %w", err)
 	}
-	if err := delta.AddRecentTerminalJobs(r.database, r.session.Prev(), r.opts.Project); err != nil {
+	if err := delta.AddRecentTerminalJobs(ctx, r.database, r.session.Prev(), r.opts.Project); err != nil {
 		return fmt.Errorf("resolve recent terminal jobs: %w", err)
 	}
 	if err := delta.ResolveRemovedInstances(r.database); err != nil {

@@ -79,6 +79,80 @@ weft instance status <id>
 Shows instance metadata, timing, cost, and per-job outcomes including upload
 times and failure messages.
 
+`weft diagnose instance <id>` adds the startup timeline and per-job diagnostics.
+Its upload failures belong to the latest attempt **on that instance**, even if a
+job later ran elsewhere. A job-wide legacy marker is shown only when its embedded
+job and attempt IDs establish that attribution. No upload-failure line means no
+matching marker was retrieved; it does not establish upload success.
+
+Startup markers report observed progress. An OnStart probe or stage establishes
+that OnStart ran, but a missing bootstrap marker leaves the failing step unknown:
+the script may have run without publishing progress. The last observed stage
+does not establish where execution stopped. Container inspection establishes
+whether the script is present, not whether it executed. Historical termination
+reasons remain the reasons recorded when the instance was stopped.
+
+#### Startup trace (`weft-startup-trace/v1`)
+
+Instrumented launches write a bounded startup trace: one JSONL header
+(launch ID, provider, provider-instance ID, per-attempt trace ID) followed by
+the most recent 128 step checkpoints, capped at 32 KiB. Each create attempt
+gets its own trace object and presigned PUT destination, so failed or retried
+create attempts cannot overwrite the winning attempt's trace; a pointer object
+written after a successful create names the winning attempt's trace:
+
+```
+instance/<id>/startup-trace                  # pointer: body is the trace key below
+instance/<id>/startup-trace-<trace-id>.jsonl # the trace for one create attempt
+```
+
+Instrumented steps: prerequisite installation (apt/uv/rclone), bootstrap
+configuration, each bootstrap fetch retry, bootstrap execution, the startup
+acceptance wait, bootstrap marker-publication attempts, agent install,
+ready-marker publication (donor), and agent start. A `start` checkpoint is
+emitted before its command runs and an `end` after; an event carries optional
+retry, elapsed seconds, exit code, and a failure category (`timeout`,
+`not-found`, `auth`, `transport`, `local-filesystem`, `other`). Categories
+derived from stderr are hints, not verified causes. A start with no end means
+completion was not observed.
+Elapsed seconds are omitted when the wall clock moves backwards; the duration
+is unknown, not zero.
+
+Deliberate limits:
+
+- **No raw output.** The trace never contains environment dumps, script or
+  command text, signed URLs, tokens, or raw stderr. When a failing step's
+  stderr is captured for category derivation, the end event records
+  `stderr_omitted: true`. Only a bounded prefix (4 KiB) is captured for
+  classification; command stderr continues to the provider's own logs.
+- **Bounded delay.** Each upload is a dedicated presigned HTTP PUT (not
+  rclone) with a hard 2 s bound and no fallback chaining. Regular uploads
+  share a 20 s cumulative budget across the OnStart shell and the child
+  bootstrap (tracked in a file next to the trace, so a child shell cannot
+  reset it); one terminal flush of at most 3 s is allowed on top, used on
+  startup failure before self-destruction and at agent start. When the
+  budget or the `timeout` tool is unavailable, the trace stays local
+  (`/tmp/weft-startup-trace.jsonl`, mode 0600) and events are still mirrored
+  to the script's stderr as `weft-trace:` lines.
+- **Best-effort.** Tracing cannot change startup results or exit codes. If
+  diagnostic presigning is unavailable the launch proceeds without a remote
+  trace (logged as unavailable, not a launch failure). RunPod's SSH
+  bootstrap path runs no provider OnStart script, so OnStart-stage
+  checkpoints do not exist there; the bootstrap-stage checkpoints are
+  supplied through the SSH environment instead.
+
+`weft diagnose instance <id>` renders the trace with its provenance (trace
+ID, identity) when the pointer and object validate against the launch.
+Lookup failures and missing pointers leave retained trace presence unknown.
+Only a confirmed 404 for the selected trace object establishes its absence.
+Malformed, oversized, unsupported-schema traces and identity mismatches
+are explicit diagnostics.
+
+A completion belongs to one attempt, not every execution of its job. Backfilling
+an older completion preserves newer attempts' status, exit code, and timestamps.
+A completed attempt with an unknown start time remains completed and eligible
+for metadata backfill; missing timing information does not authorize a rerun.
+
 ### 2. Check the local operations log
 
 ```bash
@@ -107,6 +181,15 @@ If no local log file exists for a job, first check the job state with
 cloud job, missing local/R2 logs can mean the live log has not uploaded yet. For
 a terminal job, absence of a log is evidence that the instance may have died
 before the job started or before log upload completed.
+
+HF prewarm failures are recorded in the job log, including stdout/stderr from
+each download attempt. Use `weft log <job-id> --full` or `--attempt N` to read
+them. An infrastructure prewarm failure stops the job sequence and passes its
+diagnostic snapshot through the bounded upload-drain gate before rental
+teardown. Later jobs remain unstarted, and the failed rental skips warm grace.
+If the instance dies or uploads fail before the snapshot reaches R2, the
+original download error may be unavailable; a generic exit code alone does
+not identify its cause.
 
 ### 4. Check the Vast.ai provider
 
@@ -255,6 +338,56 @@ and the failure is closer to `infra_failure` than over-provisioning. New
 instances catch this proactively at boot via the disk-cap probe; pre-fix
 runs need this manual check.
 
+### Recorded GPU compatibility
+
+`weft instance info <id>` and `weft instance diagnose <id>` show the NVIDIA
+driver, driver-supported CUDA API version, and each GPU's model and compute
+capability observed at agent startup. These observations are stored separately
+from advertised offer metadata and remain available after teardown.
+
+```bash
+weft instance info <id> --no-sync       # read the retained observation
+weft instance info <id> --json          # identity, GPU observation, lifetime and billing
+weft instance diagnose <id> --json      # observation plus diagnosis summary
+```
+
+JSON output accepts cloud instance IDs, not inventory host names.
+
+The JSON schema is `weft.instance.gpu-probe/v1`. It preserves the `gpu_probe`
+observation alongside `launched_at`, `ended_at`, `uptime_seconds`,
+`rate_usd_per_hour` (`rate_basis`: `provider_live` or `recorded_rate`), and
+`cost_usd` (`cost_basis`: `rate_x_uptime` or `recorded_spend`). Billing and
+lifetime metrics follow the same evidence and calculation as text instance
+info; unavailable evidence is JSON `null`, never a fabricated zero. Older Weft
+versions omit these fields; treat an absent field as unknown.
+`gpu_probe` is `null` when no observation is recorded. Its status is `ok`,
+`failed` (with an error), or `not_applicable` for a CPU-only manifest. Lookup
+errors produce a warning; they do not establish that the instance lacked a GPU.
+A RunPod rejection before agent startup can retain only the observed driver,
+with CUDA support and GPU details unrecorded.
+
+The CUDA API version describes what the **host driver supports**, not the CUDA
+toolkit in the image or the runtime bundled with the torch wheel. Compare it
+with the job's recorded driver floor and wheel requirements. Reuse admission
+prefers a usable observed driver over the advertised version.
+
+A CUDA preflight failure with positive evidence of a driver below the job's
+floor or an unsupported GPU architecture is reported as
+`torch_preflight_placement_defect`, outside the infrastructure retry policy.
+Other CUDA-stage failures retain bounded infrastructure recovery. A driver
+meeting its floor does not establish the cause of a generic CUDA error.
+An explicit retry excludes the known-incompatible provider machine when its
+identity was recorded; the failure also appears in the infrastructure-suspected
+session inbox.
+
+Retries can select either enabled provider when the job is not provider-pinned.
+Known-compatible offers take precedence over unknown-compatible offers.
+Infrastructure outcomes also affect provider/GPU reliability estimates, but
+Weft has no environment-specific rule that forces a switch from RunPod to
+Vast.ai after repeated failures. CUDA-preflight recovery stops after three
+distinct failed instances for the same job; submitting a new job creates a
+separate attempt history.
+
 ### Torch driver too old (`cuda_driver_too_old`)
 
 Job fails seconds into the run with:
@@ -305,7 +438,7 @@ against the driver's CUDA compatibility.
    newer-driver) host:
    ```bash
    weft instance release <id>
-   weft start instance --gpu nvidia>=24GB ...
+   weft start instance --gpu 'nvidia>=24GB' ...
    ```
 
 **Prevention (before submit):**
@@ -408,36 +541,31 @@ rclone configuration problems.
 **Action:** Check if the agent binary was stale (`just build` rebuilds
 agents). Check R2 for bootstrap script artifacts.
 
-### OnStart died before bootstrap.sh ran (`infra_failure`, no R2 markers)
+### Startup progress not observed (`infra_failure`, no bootstrap marker)
 
-Symptom: launch hits `empty_status_timeout` after 25 minutes; R2 has only
-`instance/<id>/agent-version` (written when the instance is created)
-and **no** `bootstrap/<id>/stage` marker. The agent never wrote anything.
+An instance can reach a startup deadline without a `bootstrap/<id>/stage`
+marker. The OnStart chain may have failed during prerequisite installation,
+configuration, or bootstrap retrieval. The bootstrap may also have executed
+without successfully publishing its progress. Missing markers alone do not
+distinguish these cases.
 
-This means Vast's `--onstart-cmd` chain failed before reaching
-`bash /tmp/bootstrap.sh`. The chain installs apt packages and downloads
-uv + rclone via `curl`. Any one of those failing — DNS hiccup on
-`archive.ubuntu.com`, `astral.sh`, or `rclone.org`, or a transient apt
-mirror outage — used to abort the chain via `set -e`. Vast then destroyed
-the rental and weft only noticed at the watchdog.
-
-Mitigation in `internal/cloud/types.go:DefaultOnStartCmd`: each install
-step is now skipped when the binary is already on `PATH`, and otherwise
-retried up to three times with backoff. Pre-baked images
-(`deploy/cloud-base.Dockerfile`) make every step a no-op once published.
-Hard requirement: `rclone` must end up installed; if all retries fail
-the command exits non-zero and the rental is reaped immediately rather
-than wedging.
+OnStart skips installed prerequisites and retries installation failures.
+Bootstrap retrieval and progress uploads have bounded attempts. These bounds
+limit individual waits; they do not guarantee that progress reaches R2.
+Inspect `weft diagnose instance <id>` for the last observed OnStart and
+bootstrap markers, then collect container output while the instance still
+exists.
 
 To diagnose a future occurrence:
 
 ```bash
-# Was bootstrap.sh reached at all?
+# Read the last published bootstrap progress.
 rclone cat <r2-remote>:weft-results/bootstrap/<id>/stage
 
-# Empty/missing → OnStart failed before downloading bootstrap.sh.
-# Anything else → bootstrap.sh started; the value names the last stage
-# completed (e.g. agent_installed, sources_extracted, deps_installing).
+# Missing marker: bootstrap execution and the failing step remain unknown.
+# Fetch error: marker availability is unknown.
+# A stage value establishes observed progress (e.g. agent_installed,
+# sources_extracted, deps_installing), not where execution stopped.
 ```
 
 ### First worker registration stalled

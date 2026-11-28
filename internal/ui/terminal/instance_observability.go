@@ -1,14 +1,14 @@
 package terminal
 
 import (
+	"database/sql"
 	"fmt"
-	"strings"
-	"time"
-
 	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/logcache"
+	"strings"
+	"time"
 )
 
 type observedActivity struct {
@@ -182,11 +182,32 @@ func formatUploadStats(bytes int64, files int, durationMS int64, retries int) st
 	return strings.Join(parts, ", ")
 }
 
-func readCachedJobFailureExcerpt(jobID int64) string {
-	content, err := logcache.Read(jobID)
+func readCachedJobFailureExcerpt(database *sql.DB, job *db.Job) string {
+	if job == nil {
+		return ""
+	}
+	if job.LatestRunID != nil && *job.LatestRunID > 0 {
+		content, err := logcache.ReadForRun(job.ID, *job.LatestRunID)
+		if err != nil {
+			return ""
+		}
+		return failureExcerpt(content)
+	}
+	if database == nil {
+		return ""
+	}
+	hedged, err := db.IsHedgedJob(database, job.ID)
+	if err != nil || hedged {
+		return ""
+	}
+	content, err := logcache.Read(job.ID)
 	if err != nil {
 		return ""
 	}
+	return failureExcerpt(content)
+}
+
+func failureExcerpt(content string) string {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 	candidates := make([]string, 0, 4)
 	for i := len(lines) - 1; i >= 0; i-- {

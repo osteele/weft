@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"testing"
 )
 
@@ -12,7 +13,7 @@ func TestListUnsyncedQueuedJobs_ReturnsUnsynced(t *testing.T) {
 		t.Fatalf("record job: %v", err)
 	}
 
-	jobs, err := ListUnsyncedQueuedJobs(database, "test-host")
+	jobs, err := ListUnsyncedQueuedJobs(context.Background(), database, "test-host")
 	if err != nil {
 		t.Fatalf("list unsynced: %v", err)
 	}
@@ -35,7 +36,7 @@ func TestListUnsyncedQueuedJobs_ExcludesSynced(t *testing.T) {
 		t.Fatalf("update synced status: %v", err)
 	}
 
-	jobs, err := ListUnsyncedQueuedJobs(database, "test-host")
+	jobs, err := ListUnsyncedQueuedJobs(context.Background(), database, "test-host")
 	if err != nil {
 		t.Fatalf("list unsynced: %v", err)
 	}
@@ -55,7 +56,7 @@ func TestListUnsyncedQueuedJobs_ExcludesPending(t *testing.T) {
 		t.Fatalf("set pending: %v", err)
 	}
 
-	jobs, err := ListUnsyncedQueuedJobs(database, "test-host")
+	jobs, err := ListUnsyncedQueuedJobs(context.Background(), database, "test-host")
 	if err != nil {
 		t.Fatalf("list unsynced: %v", err)
 	}
@@ -75,7 +76,7 @@ func TestListUnsyncedQueuedJobs_IncludesPendingQueued(t *testing.T) {
 		t.Fatalf("set pending queued: %v", err)
 	}
 
-	jobs, err := ListUnsyncedQueuedJobs(database, "test-host")
+	jobs, err := ListUnsyncedQueuedJobs(context.Background(), database, "test-host")
 	if err != nil {
 		t.Fatalf("list unsynced: %v", err)
 	}
@@ -99,7 +100,7 @@ func TestListUnsyncedQueuedJobs_FiltersByHost(t *testing.T) {
 		t.Fatalf("record job: %v", err)
 	}
 
-	jobs, err := ListUnsyncedQueuedJobs(database, "host-a")
+	jobs, err := ListUnsyncedQueuedJobs(context.Background(), database, "host-a")
 	if err != nil {
 		t.Fatalf("list unsynced: %v", err)
 	}

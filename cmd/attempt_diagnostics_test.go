@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/db"
-	"github.com/spf13/cobra"
 )
 
 func createUnstartedRetryWithFailedCloudAttempt(t *testing.T, database *sql.DB) (*db.Job, db.JobAttempt) {
@@ -77,49 +76,12 @@ func TestAttemptDisplayProvenanceFindsLatestStartedAttempt(t *testing.T) {
 	}
 }
 
-func TestRunLogForJobShowsLatestStartedAttemptForUnstartedRetry(t *testing.T) {
-	resetLogModeState()
-	defer resetLogModeState()
-
-	database := db.SetupTestDB(t)
-	job, failed := createUnstartedRetryWithFailedCloudAttempt(t, database)
-
-	originalFetch := fetchAndDisplayLogFromR2Func
-	defer func() { fetchAndDisplayLogFromR2Func = originalFetch }()
-	var fetchedRunID int64
-	fetchAndDisplayLogFromR2Func = func(_ *cobra.Command, _ *sql.DB, _ *db.Job, runID int64) error {
-		fetchedRunID = runID
-		fmt.Println("attempt log")
-		return nil
-	}
-
-	cmd := &cobra.Command{Use: "log"}
-	addLogFlags(cmd)
-	out := captureStdout(t, func() {
-		if err := runLogForJob(cmd, database, job.ID); err != nil {
-			t.Fatalf("runLogForJob: %v", err)
-		}
-	})
-	if fetchedRunID != failed.ID {
-		t.Fatalf("fetched run ID = %d, want failed attempt ID %d", fetchedRunID, failed.ID)
-	}
-	if !strings.Contains(out, fmt.Sprintf("Current retry has not started; showing attempt #%d", failed.AttemptNumber)) {
-		t.Fatalf("output = %q, want selected-attempt notice", out)
-	}
-	if !strings.Contains(out, "attempt log") {
-		t.Fatalf("output = %q, want fetched attempt log", out)
-	}
-	if !logFull || logFrom != 1 {
-		t.Fatalf("default range = full:%t from:%d, want full failed-attempt log", logFull, logFrom)
-	}
-}
-
 func TestAttemptProvenanceSurfacesExplicitLogCommand(t *testing.T) {
 	database := db.SetupTestDB(t)
 	job, failed := createUnstartedRetryWithFailedCloudAttempt(t, database)
 
 	statusOut := captureStdout(t, func() {
-		printJobStatus(database, job, false)
+		printJobStatus(t.Context(), database, job, false)
 	})
 	if !strings.Contains(statusOut, "Attempt:  current retry has not started") {
 		t.Fatalf("status output = %q, want current-attempt provenance", statusOut)
@@ -134,5 +96,27 @@ func TestAttemptProvenanceSurfacesExplicitLogCommand(t *testing.T) {
 	wantLogCommand := fmt.Sprintf("weft log wj%d --attempt %d", job.ID, failed.AttemptNumber)
 	if !strings.Contains(infoOut, wantLogCommand) {
 		t.Fatalf("attempt output = %q, want %q", infoOut, wantLogCommand)
+	}
+}
+
+func TestHedgeAttemptProvenanceUsesAuthorityInsteadOfNewerSibling(t *testing.T) {
+	database, job, siblingID := setupHedgedArtifactJob(t)
+	selectedID := *job.LatestRunID
+	if _, err := database.Exec(`UPDATE job_attempts SET status = ?, start_time = 100, end_time = 130, exit_code = 0 WHERE id = ?`, db.StatusCompleted, selectedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET status = ?, start_time = 101, end_time = 120, exit_code = 1 WHERE id = ?`, db.StatusCanceled, siblingID); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provenance, err := loadAttemptDisplayProvenance(database, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provenance.latest == nil || provenance.latest.ID != selectedID || provenance.latestStarted == nil || provenance.latestStarted.ID != selectedID {
+		t.Fatalf("completed winner %d was replaced by sibling %d in diagnostic provenance: %+v", selectedID, siblingID, provenance)
 	}
 }

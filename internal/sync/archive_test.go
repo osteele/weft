@@ -4,11 +4,37 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestTarballFailureRemovesTemporaryArchive(t *testing.T) {
+	project := t.TempDir()
+	temporary := t.TempDir()
+	t.Setenv("TMPDIR", temporary)
+	if err := os.WriteFile(filepath.Join(project, "main.py"), []byte("print(1)\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	path, hash, err := createSourceTarballWithWorkers(project, nil, nil, nil, 1, 1)
+	if !errors.Is(err, ErrSourceTooLarge) {
+		t.Fatalf("snapshot error = %v, want source size refusal", err)
+	}
+	if path != "" || hash != "" {
+		t.Fatalf("failed snapshot returned usable identity: path=%q hash=%q", path, hash)
+	}
+	entries, err := os.ReadDir(temporary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("failed snapshot leaked temporary files: %v", entries)
+	}
+}
 
 // TestTarballRoundTripPreservesSymlink is a regression test: source tarballs
 // used to silently drop symlinks, so projects with a symlinked data/ worked
@@ -353,11 +379,13 @@ func TestProvenanceHashChangesWithSymlinkTarget(t *testing.T) {
 		return dir
 	}
 
-	hashA, err := ComputeSourceSHA256(makeTree("a"))
+	database := publicationTestDB(t)
+	ctx := context.Background()
+	hashA, err := ComputeSourceSHA256(ctx, database, makeTree("a"), 0)
 	if err != nil {
 		t.Fatalf("ComputeSourceSHA256(a): %v", err)
 	}
-	hashB, err := ComputeSourceSHA256(makeTree("b"))
+	hashB, err := ComputeSourceSHA256(ctx, database, makeTree("b"), 0)
 	if err != nil {
 		t.Fatalf("ComputeSourceSHA256(b): %v", err)
 	}
@@ -365,7 +393,7 @@ func TestProvenanceHashChangesWithSymlinkTarget(t *testing.T) {
 		t.Errorf("hashes identical (%s) despite differing symlink targets", hashA)
 	}
 
-	hashA2, err := ComputeSourceSHA256(makeTree("a"))
+	hashA2, err := ComputeSourceSHA256(ctx, database, makeTree("a"), 0)
 	if err != nil {
 		t.Fatalf("ComputeSourceSHA256(a) again: %v", err)
 	}

@@ -172,6 +172,29 @@ func localProjectDir(dir string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
+// DetectRepoRootMarkers returns the nearest enclosing repository root found
+// using filesystem markers only. Unlike DetectRepoRoot, it never starts a
+// subprocess and is suitable for startup repair.
+
+func DetectRepoRootMarkers(dir string) string {
+	canonical, err := CanonicalPath(dir)
+	if err != nil {
+		return ""
+	}
+	for current := canonical; ; current = filepath.Dir(current) {
+		for _, marker := range []string{".jj", ".git"} {
+			if _, err := os.Lstat(filepath.Join(current, marker)); err == nil {
+				return current
+			}
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+	}
+	return ""
+}
+
 // DetectRepoRoot returns the root directory of the repository containing dir,
 // trying jj, repo, and git in order. Returns "" if no repo root is found.
 func DetectRepoRoot(dir string) string {

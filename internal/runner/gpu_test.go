@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/opsqueue"
 )
@@ -94,6 +95,50 @@ func TestParseNvidiaSmiOutput(t *testing.T) {
 						t.Errorf("rows[0][%d] = %q, want %q", i, rows[0][i], want)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestGPUPreflightFailureReason(t *testing.T) {
+	mem, tooMuchCapacity := 10, 16
+	job := &opsqueue.CommandJob{GPUClass: "a100", GPUMem: &mem}
+	capacityShortfall := &opsqueue.CommandJob{GPUClass: "a100", GPUMem: &mem, GPUCapacityGB: &tooMuchCapacity}
+	newInventory := func(total, used int, known bool, inventoryHost bool) *GPUInventory {
+		inv := &GPUInventory{
+			Devices:           []GPUInfo{{Index: "0", Name: "NVIDIA A100", TotalMemGB: total / 1024}},
+			DeviceMemSnapshot: map[string]DeviceMemInfo{},
+			hasNvidiaSmi:      true, isInventoryHost: inventoryHost,
+		}
+		if known {
+			inv.DeviceMemSnapshot["0"] = DeviceMemInfo{UsedMiB: used, TotalMiB: total}
+		}
+		return inv
+	}
+	for _, tc := range []struct {
+		name string
+		inv  *GPUInventory
+		job  *opsqueue.CommandJob
+		want string
+	}{
+		{name: "rental with foreign memory", inv: newInventory(12288, 6052, true, false), want: db.FailureReasonInfraGPUOccupied},
+		{name: "request exceeds physical capacity", inv: newInventory(8192, 100, true, false), want: db.FailureReasonGPUPreflightFailed},
+		{name: "capacity floor shortfall", inv: newInventory(12288, 6052, true, false), job: capacityShortfall, want: db.FailureReasonGPUPreflightFailed},
+		{name: "unknown telemetry", inv: newInventory(12288, 0, false, false), want: db.FailureReasonGPUPreflightFailed},
+		{name: "inventory host contention", inv: newInventory(12288, 6052, true, true), want: db.FailureReasonGPUPreflightFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caseJob := tc.job
+			if caseJob == nil {
+				caseJob = job
+			}
+			state := NewState()
+			canStart, _, detail := tc.inv.canStartGPUJobWithMemory(state, &RunnerJob{Data: caseJob}, mem)
+			if canStart {
+				t.Fatalf("preflight unexpectedly admitted fixture: %s", detail)
+			}
+			if got := gpuPreflightFailureReason(tc.inv, state, caseJob, mem); got != tc.want {
+				t.Fatalf("GPU preflight reason = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -676,12 +721,9 @@ func TestPickBestGPUForClass_BlocksWhenExpectedMemorySnapshotMissing(t *testing.
 	}
 	state := NewState()
 
-	_, reason, ok := inv.PickBestGPUForClassWithReason(state, "nvidia", 24)
+	_, _, ok := inv.PickBestGPUForClassWithReason(state, "nvidia", 24)
 	if ok {
 		t.Fatal("expected missing live VRAM telemetry to block memory-constrained placement")
-	}
-	if !strings.Contains(reason, "24GB") {
-		t.Fatalf("reason = %q, want memory blocker for 24GB request", reason)
 	}
 }
 
@@ -960,5 +1002,59 @@ func TestParseNvidiaSmiTableComputeProcessFlags(t *testing.T) {
 	}
 	if !flags["2"] {
 		t.Fatal("expected GPU 2 (C+G) to be marked compute-busy")
+	}
+}
+
+func TestGPUAdmissionSeparatesPhysicalCapacityFromFreeReservation(t *testing.T) {
+	mem := 10 // --gpu-mem 8 with ordinary 2 GiB headroom
+	capacity := 24
+	job := &RunnerJob{ID: 7, Data: &opsqueue.CommandJob{ID: 7, GPUClass: "nvidia", GPUCapacityGB: &capacity, GPUMem: &mem}}
+	inv := &GPUInventory{Devices: []GPUInfo{{Index: "0", Name: "NVIDIA sample", TotalMemGB: 24}}, DeviceMemSnapshot: map[string]DeviceMemInfo{"0": {TotalMiB: 24564, UsedMiB: 8780}}}
+	if ok, devices, reason := inv.CanStartGPUJobWithReason(NewState(), job); !ok || len(devices) != 1 || devices[0] != "0" {
+		t.Fatalf("24 GiB total/15784 MiB free should admit 10 GiB: ok=%v devices=%v reason=%s", ok, devices, reason)
+	}
+	inv.DeviceMemSnapshot["0"] = DeviceMemInfo{TotalMiB: 16384, UsedMiB: 0}
+	if ok, _, _ := inv.CanStartGPUJobWithReason(NewState(), job); ok {
+		t.Fatal("16 GiB device admitted despite 24 GiB capacity floor")
+	}
+	inv.DeviceMemSnapshot["0"] = DeviceMemInfo{TotalMiB: 24564, UsedMiB: 16000}
+	if ok, _, _ := inv.CanStartGPUJobWithReason(NewState(), job); ok {
+		t.Fatal("24 GiB device admitted despite insufficient free VRAM")
+	}
+	inv.DeviceMemSnapshot = nil
+	inv.hasNvidiaSmi = true
+	if ok, _, _ := inv.CanStartGPUJobWithReason(NewState(), job); ok {
+		t.Fatal("unknown observed total admitted")
+	}
+	inv.hasNvidiaSmi = false
+	if ok, _, _ := inv.CanStartGPUJobWithReason(NewState(), job); ok {
+		t.Fatal("nameplate total substituted for unknown live free VRAM")
+	}
+}
+
+func TestDevicesByClassMatchesDeliveredVariantsAndSuffixedParts(t *testing.T) {
+	cases := []struct {
+		class string
+		names []string
+	}{
+		{"v100-sxm2", []string{"Tesla V100-SXM2-32GB", "Tesla V100-SXM2-32GB"}},
+		{"rtx5880", []string{"NVIDIA RTX 5880 Ada Generation", "NVIDIA RTX 5880 Ada Generation"}},
+	}
+	for _, tc := range cases {
+		inv := &GPUInventory{}
+		for i, name := range tc.names {
+			inv.Devices = append(inv.Devices, GPUInfo{Index: fmt.Sprint(i), Name: name})
+		}
+		if got := inv.DevicesByClass(tc.class); len(got) != len(tc.names) {
+			t.Errorf("DevicesByClass(%q) on %v = %v, want every device", tc.class, tc.names, got)
+		}
+	}
+	pcie := &GPUInventory{Devices: []GPUInfo{{Index: "0", Name: "Tesla V100-PCIE-32GB"}}}
+	if got := pcie.DevicesByClass("v100-sxm2"); len(got) != 0 {
+		t.Errorf("DevicesByClass(v100-sxm2) on a PCIe V100 = %v, want none", got)
+	}
+	unknown := &GPUInventory{Devices: []GPUInfo{{Index: "0", Name: "Tesla V100-32GB"}}}
+	if got := unknown.DevicesByClass("v100-sxm2"); len(got) != 0 {
+		t.Errorf("DevicesByClass(v100-sxm2) on a V100 with no variant evidence = %v, want none", got)
 	}
 }

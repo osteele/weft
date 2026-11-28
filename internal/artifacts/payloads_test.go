@@ -24,16 +24,18 @@ func TestValidatePayloadName(t *testing.T) {
 	}
 }
 
-func TestCapturePayloadIsIndependentOfSource(t *testing.T) {
+func TestCapturePayloadStageIsIndependentOfSource(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	source := filepath.Join(t.TempDir(), "input.bin")
 	if err := os.WriteFile(source, []byte("admitted bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stored, size, digest, err := CapturePayload(source)
+	stage, err := CapturePayloadStage(source)
 	if err != nil {
-		t.Fatalf("CapturePayload: %v", err)
+		t.Fatalf("CapturePayloadStage: %v", err)
 	}
+	t.Cleanup(func() { _ = stage.Release() })
+	stored, size, digest := stage.StoredPath, stage.Size, stage.SHA256
 	wantDigest := fmt.Sprintf("%x", sha256.Sum256([]byte("admitted bytes")))
 	if size != 14 || digest != wantDigest {
 		t.Fatalf("capture metadata = size %d digest %s", size, digest)

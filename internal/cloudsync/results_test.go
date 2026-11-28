@@ -11,52 +11,48 @@ import (
 	"github.com/osteele/weft/internal/logcache"
 )
 
-func TestWriteVastaiLogsToCache_AgentFormat(t *testing.T) {
+func TestWriteVastaiLogsToCacheForRun_AgentFormat(t *testing.T) {
 	tmpDir := t.TempDir()
-	// Redirect HOME so logcache writes to a temp location
 	t.Setenv("HOME", tmpDir)
 
-	jobID := int64(999)
+	jobID, runID := int64(999), int64(99001)
 	logContent := "epoch 1/10 loss=0.5\nepoch 2/10 loss=0.3\n"
-
-	// Create agent-format log file: {jobID}.log
 	resultsDir := t.TempDir()
 	logPath := filepath.Join(resultsDir, fmt.Sprintf("%d.log", jobID))
 	if err := os.WriteFile(logPath, []byte(logContent), 0644); err != nil {
 		t.Fatal(err)
 	}
 
-	WriteVastaiLogsToCache(jobID, resultsDir)
-
-	// Verify the log was cached
-	cached, err := logcache.Read(jobID)
+	WriteVastaiLogsToCacheForRun(jobID, runID, resultsDir)
+	cached, err := logcache.ReadForRun(jobID, runID)
 	if err != nil {
-		t.Fatalf("logcache.Read() error: %v", err)
+		t.Fatalf("logcache.ReadForRun() error: %v", err)
 	}
 	if cached != logContent {
 		t.Errorf("cached content = %q, want %q", cached, logContent)
 	}
-	if !logcache.IsComplete(jobID) {
-		t.Error("expected log to be marked as complete")
+	if !logcache.IsCompleteForRun(jobID, runID) {
+		t.Error("expected run log to be marked as complete")
 	}
 }
 
-func TestWriteVastaiLogsToCache_LegacyFormat(t *testing.T) {
+func TestWriteVastaiLogsToCacheForRun_LegacyFormat(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
 
-	jobID := int64(1000)
+	jobID, runID := int64(1000), int64(99002)
 	resultsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(resultsDir, "stdout.log"), []byte("stdout output\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resultsDir, "stderr.log"), []byte("stderr output\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
 
-	// Create legacy format files
-	os.WriteFile(filepath.Join(resultsDir, "stdout.log"), []byte("stdout output\n"), 0644)
-	os.WriteFile(filepath.Join(resultsDir, "stderr.log"), []byte("stderr output\n"), 0644)
-
-	WriteVastaiLogsToCache(jobID, resultsDir)
-
-	cached, err := logcache.Read(jobID)
+	WriteVastaiLogsToCacheForRun(jobID, runID, resultsDir)
+	cached, err := logcache.ReadForRun(jobID, runID)
 	if err != nil {
-		t.Fatalf("logcache.Read() error: %v", err)
+		t.Fatalf("logcache.ReadForRun() error: %v", err)
 	}
 	if !strings.Contains(cached, "stdout output") {
 		t.Error("cached log should contain stdout")

@@ -135,7 +135,7 @@ func LaunchNewInstanceWithRebalance(ctx context.Context, database *sql.DB, cfg *
 		return NewInstanceResult{}, fmt.Errorf("no cloud providers available")
 	}
 
-	group, anchorID, err := planNewInstanceGroup(database, cfg, r2Client, opts.JobScope, opts.Project)
+	group, anchorID, err := planNewInstanceGroup(ctx, database, cfg, r2Client, opts.JobScope, opts.Project)
 	if err != nil {
 		return NewInstanceResult{}, err
 	}
@@ -174,6 +174,10 @@ func LaunchNewInstanceWithRebalance(ctx context.Context, database *sql.DB, cfg *
 		}
 	}
 	groups := []campaign.InstanceGroup{group}
+	r2Config, err := cfg.R2Settings().ToCloudR2Config()
+	if err != nil {
+		return result, fmt.Errorf("resolve R2 credentials: %w", err)
+	}
 	execution, err := executeNewInstanceLaunchWithMoveIntents(newInstanceLaunchExecutionOptions{
 		Database:      database,
 		Clients:       clients,
@@ -185,7 +189,7 @@ func LaunchNewInstanceWithRebalance(ctx context.Context, database *sql.DB, cfg *
 			Strategy:           strategy,
 			MinSurvival:        minSurvival,
 		},
-		R2Config:          cfg.Vastai.R2.ToCloudR2Config(),
+		R2Config:          r2Config,
 		CreateOptions:     createOptions,
 		OnEvent:           opts.OnEvent,
 		OnCampaignCreated: opts.OnCampaign,
@@ -223,13 +227,13 @@ func LaunchNewInstanceWithRebalance(ctx context.Context, database *sql.DB, cfg *
 	return result, nil
 }
 
-func planNewInstanceGroup(database *sql.DB, cfg *config.Config, r2Client *r2.Client, jobScope map[int64]struct{}, project string) (campaign.InstanceGroup, int64, error) {
+func planNewInstanceGroup(ctx context.Context, database *sql.DB, cfg *config.Config, r2Client *r2.Client, jobScope map[int64]struct{}, project string) (campaign.InstanceGroup, int64, error) {
 	statuses := []string{db.StatusQueued, db.StatusPendingPlacement}
 	jobs, err := db.ListJobsByStatuses(database, statuses, "", strings.TrimSpace(project), 0, nil, "")
 	if err != nil {
 		return campaign.InstanceGroup{}, 0, fmt.Errorf("list queued jobs: %w", err)
 	}
-	blocked, err := db.JobIDsWithOpenMoveOrPlacementIntents(database)
+	blocked, err := db.JobIDsWithOpenMoveOrPlacementIntents(context.Background(), database)
 	if err != nil {
 		return campaign.InstanceGroup{}, 0, err
 	}
@@ -255,13 +259,19 @@ func planNewInstanceGroup(database *sql.DB, cfg *config.Config, r2Client *r2.Cli
 		return db.SchedulingLess(candidates[i], candidates[j])
 	})
 	selected := []*db.Job{candidates[0]}
-	best, ok := prepareSingleNewInstanceGroup(database, cfg, r2Client, selected)
+	best, ok, err := prepareSingleNewInstanceGroup(ctx, database, cfg, r2Client, selected)
+	if err != nil {
+		return campaign.InstanceGroup{}, 0, err
+	}
 	if !ok {
 		return campaign.InstanceGroup{}, 0, fmt.Errorf("anchor job %s cannot form a launch group", ids.FormatJobID(candidates[0].ID))
 	}
 	for _, candidate := range candidates[1:] {
 		trial := append(append([]*db.Job(nil), selected...), candidate)
-		group, ok := prepareSingleNewInstanceGroup(database, cfg, r2Client, trial)
+		group, ok, err := prepareSingleNewInstanceGroup(ctx, database, cfg, r2Client, trial)
+		if err != nil {
+			return campaign.InstanceGroup{}, 0, err
+		}
 		if !ok {
 			continue
 		}
@@ -271,12 +281,15 @@ func planNewInstanceGroup(database *sql.DB, cfg *config.Config, r2Client *r2.Cli
 	return best, candidates[0].ID, nil
 }
 
-func prepareSingleNewInstanceGroup(database *sql.DB, cfg *config.Config, r2Client *r2.Client, jobs []*db.Job) (campaign.InstanceGroup, bool) {
-	groups := campaign.PrepareGroupsWithConfig(jobsForGrouping(jobs), database, cfg, "", r2Client)
-	if len(groups) != 1 || len(groups[0].Jobs) != len(jobs) {
-		return campaign.InstanceGroup{}, false
+func prepareSingleNewInstanceGroup(ctx context.Context, database *sql.DB, cfg *config.Config, r2Client *r2.Client, jobs []*db.Job) (campaign.InstanceGroup, bool, error) {
+	groups, err := campaign.PrepareGroupsWithConfig(ctx, jobsForGrouping(jobs), database, cfg, "", r2Client)
+	if err != nil {
+		return campaign.InstanceGroup{}, false, err
 	}
-	return groups[0], true
+	if len(groups) != 1 || len(groups[0].Jobs) != len(jobs) {
+		return campaign.InstanceGroup{}, false, nil
+	}
+	return groups[0], true, nil
 }
 
 func waitForLaunchedInstanceReady(

@@ -9,6 +9,12 @@ Each queue payload carries a reservation equal to the larger of:
 - the effective `--cpu-mem` requirement, including its normal safety headroom;
 - the predictor's peak-RSS upper confidence bound, when available.
 
+`--host-mem` is an independent reported-capacity placement floor. It contributes
+no per-job RAM reservation. Placement uses
+`max(host capacity floor, effective workload RAM)`, while queue admission uses
+workload RAM and prediction. A capacity-only job with no prediction reserves
+no future growth; measured host usage still counts against the 90% target.
+
 At dispatch, the runner reads live host memory and current RSS for each running
 job. Live usage already includes resident job pages and unrelated processes, so
 the projected total is:

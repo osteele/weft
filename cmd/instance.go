@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,9 @@ import (
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
+	"github.com/osteele/weft/internal/instanceintent"
+	"github.com/osteele/weft/internal/ops"
+	"github.com/osteele/weft/internal/opsqueue"
 	"github.com/osteele/weft/internal/orchestration"
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/retrypolicy"
@@ -92,6 +96,8 @@ var instanceSSHPrint bool
 var instanceSubmitCommand string
 var instanceStatusSync bool
 var instanceStatusNoSync bool
+var instanceInfoJSON bool
+var instanceAuditJSON bool
 
 var instanceSubmitCmd = &cobra.Command{
 	Use:   "submit <instance-id> <job-id>",
@@ -127,7 +133,15 @@ var instanceCordonCmd = &cobra.Command{
 	Long: `Cordon flags an execution target as ineligible for new placements. The
 target keeps running and any active job continues to completion, but autopilot
 and explicit reuse paths will skip it when placing new jobs. Use 'uncordon' to
-clear the flag.`,
+clear the flag.
+
+For an inventory host the cordon (or uncordon) is committed first and then sent
+once to the host's queue runner over its configured transport. The command
+reports the runner enforcement state: acknowledged (the runner's fresh state
+shows exactly this cordon), published (sent, not yet acknowledged), unknown
+(the runner could not be reached or its state was stale or malformed; host sync
+retries), or not enforced (the runner predates queue protocol 7). A failed send
+never undoes the cordon.`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: runInstanceCordon,
 }
@@ -203,6 +217,7 @@ func init() {
 	instanceCmd.AddCommand(instanceAuditCmd)
 	instanceCmd.AddCommand(instanceTerminateCmd)
 	instanceCmd.AddCommand(instanceSSHCmd)
+	instanceAuditCmd.Flags().BoolVar(&instanceAuditJSON, "json", false, "Emit versioned JSON audit")
 	instanceCmd.AddCommand(instanceSubmitCmd)
 	instanceCmd.AddCommand(instanceExtendCmd)
 	instanceCmd.AddCommand(instanceReleaseCmd)
@@ -215,8 +230,11 @@ func init() {
 	instanceCmd.AddCommand(instanceDiskReportCmd)
 	instanceCmd.AddCommand(instanceMarkCreditExhaustedCmd)
 	instanceCmd.AddCommand(instanceMarkWeftBugCmd)
+	instanceCmd.AddCommand(instanceReconcileTeardownCmd)
 
 	instanceSSHCmd.Flags().BoolVar(&instanceSSHPrint, "print", false, "Print the SSH command instead of connecting")
+	instanceDiagnoseCmd.Flags().BoolVar(&instanceDiagnoseJSON, "json", false, "Output instance diagnosis as JSON")
+	instanceInfoCmd.Flags().BoolVar(&instanceInfoJSON, "json", false, "Output instance identity, GPU probe, lifetime, and billing as JSON")
 	instanceSubmitCmd.Flags().StringVar(&instanceSubmitCommand, "command", "", "Override the job command")
 	instanceCordonCmd.Flags().StringVar(&instanceCordonReason, "reason", "", "Optional human-readable reason (recorded with the cordon)")
 	for _, cmd := range []*cobra.Command{instanceStatusCmd, instanceInfoCmd} {
@@ -230,29 +248,35 @@ func init() {
 }
 
 type instanceAuditProviderObservation struct {
-	status string
-	err    error
+	status     string
+	providerID string
+	attempted  bool
+	observedAt time.Time
+	err        error
 }
+
+var instanceAuditCloudClientForProvider = cloudClientForDBInstance
 
 var instanceAuditObserveProvider = func(launch *db.Launch) instanceAuditProviderObservation {
 	if launch == nil || strings.TrimSpace(launch.EffectiveProviderID()) == "" {
 		return instanceAuditProviderObservation{status: "not_recorded"}
 	}
-	client := cloudClientForDBInstance(launch.Provider)
+	client := instanceAuditCloudClientForProvider(launch.Provider)
 	if client == nil {
-		return instanceAuditProviderObservation{err: fmt.Errorf("no client for provider %q", launch.Provider)}
+		return instanceAuditProviderObservation{status: "unknown", err: fmt.Errorf("no client for provider %q", launch.Provider)}
 	}
+	attemptedAt := time.Now().UTC()
 	inst, err := client.ShowInstance(launch.EffectiveProviderID())
 	if errors.Is(err, cloud.ErrInstanceNotFound) {
-		return instanceAuditProviderObservation{status: "not_found"}
+		return instanceAuditProviderObservation{status: "not_found", attempted: true, observedAt: attemptedAt}
 	}
 	if err != nil {
-		return instanceAuditProviderObservation{err: err}
+		return instanceAuditProviderObservation{err: err, attempted: true, observedAt: attemptedAt}
 	}
 	if inst == nil {
-		return instanceAuditProviderObservation{status: "unknown"}
+		return instanceAuditProviderObservation{status: "unknown", attempted: true, observedAt: attemptedAt}
 	}
-	return instanceAuditProviderObservation{status: inst.Status}
+	return instanceAuditProviderObservation{status: inst.Status, providerID: inst.ProviderID, attempted: true, observedAt: attemptedAt}
 }
 
 func runInstanceAudit(cmd *cobra.Command, args []string) error {
@@ -282,25 +306,34 @@ func runInstanceAudit(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	audits, err := inspectInstanceAuditLaunches(cmd.Context(), database, launches)
+	if err != nil {
+		return err
+	}
+	if instanceAuditJSON {
+		return writeInstanceAuditResultsJSON(cmd.OutOrStdout(), job, audits)
+	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Job %s cleanup audit\n", ids.FormatJobID(job.ID))
 	fmt.Fprintf(cmd.OutOrStdout(), "Status: %s\n", job.EffectiveStatus())
 	if !jobstatus.IsTerminal(job.EffectiveStatus()) {
 		fmt.Fprintln(cmd.OutOrStdout(), "Note: job is not terminal; resources may still be expected.")
 	}
-	if len(launches) == 0 {
+	if len(audits) == 0 {
 		fmt.Fprintln(cmd.OutOrStdout(), "Rental resources: none recorded")
 		return nil
 	}
 
+	gone := 0
 	remaining := 0
 	unknown := 0
-	for _, launch := range launches {
-		obs := instanceAuditObserveProvider(launch)
-		state := auditResourceState(obs)
-		switch state {
+	for _, audit := range audits {
+		launch := audit.launch
+		switch audit.resource {
 		case "remaining":
 			remaining++
-		case "unknown":
+		case "gone":
+			gone++
+		default:
 			unknown++
 		}
 		lifecycle := fmt.Sprintf("Instance %s: provider=%s provider_instance_id=%s db_status=%s provider_status=%s resource=%s teardown_policy=%s teardown_started_at=%s teardown_completed_at=%s",
@@ -308,16 +341,226 @@ func runInstanceAudit(cmd *cobra.Command, args []string) error {
 			lifecycleValue(launch.Provider),
 			lifecycleValue(launch.EffectiveProviderID()),
 			lifecycleValue(launch.Status),
-			auditProviderStatusLabel(obs),
-			state,
+			auditProviderStatusLabel(audit.observation),
+			audit.resource,
 			lifecycleTeardownPolicy(launch),
 			lifecycleUnixValue(lifecycleTeardownStartedAt(launch)),
 			lifecycleUnixValue(lifecycleTeardownCompletedAt(launch)),
 		)
 		fmt.Fprintln(cmd.OutOrStdout(), lifecycle+lifecycleTeardownDiagnostics(launch))
+		if audit.custody != nil {
+			fmt.Fprintf(cmd.OutOrStdout(), "Create custody: source=%s resource=%s provider_instance_id=%s detail=%s\n",
+				canonicalCreateAttemptEvidenceSource, audit.custody.Resource, lifecycleValue(audit.custody.ProviderInstanceID), audit.custody.Detail)
+			writeCreateCustodyAttemptsText(cmd.OutOrStdout(), audit.custody.CreateAttempts)
+			if audit.custodyErr != nil {
+				fmt.Fprintf(cmd.OutOrStdout(), "Create custody error: %s\n", audit.custodyErr)
+			}
+		}
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Summary: %d instance(s), %d remaining, %d unknown\n", len(launches), remaining, unknown)
+	fmt.Fprintf(cmd.OutOrStdout(), "Summary: %d instance(s), %d remaining, %d gone, %d unknown\n", len(audits), remaining, gone, unknown)
 	return nil
+}
+
+type instanceAuditLaunchResult struct {
+	launch      *db.Launch
+	observation instanceAuditProviderObservation
+	resource    string
+	custody     *campaign.FailedCreateCustodyReport
+	custodyErr  error
+}
+
+// inspectInstanceAuditLaunches preserves the legacy primary-teardown check,
+// except when canonical create attempts make this a failed-create custody
+// question. In that case the core read-only report is authoritative for the
+// aggregate launch resource, including every unresolved partial allocation.
+func inspectInstanceAuditLaunches(ctx context.Context, database *sql.DB, launches []*db.Launch) ([]instanceAuditLaunchResult, error) {
+	ordered := append([]*db.Launch(nil), launches...)
+	slices.SortFunc(ordered, func(a, b *db.Launch) int {
+		if a.ID < b.ID {
+			return -1
+		}
+		if a.ID > b.ID {
+			return 1
+		}
+		return 0
+	})
+	results := make([]instanceAuditLaunchResult, 0, len(ordered))
+	for _, launch := range ordered {
+		providerID := launch.EffectiveProviderID()
+		obs := instanceAuditProviderObservation{status: "not_recorded"}
+		if strings.TrimSpace(providerID) != "" {
+			obs = instanceAuditObserveProvider(launch)
+		}
+		result := instanceAuditLaunchResult{
+			launch:      launch,
+			observation: obs,
+			resource:    auditResourceState(launch.TerminationIntent, providerID, obs),
+		}
+		if database != nil && launch.Status == db.LaunchStatusFailed {
+			attempts, err := db.ListRentalCreateAttempts(database, db.RentalCreateAttemptFilter{LaunchID: launch.ID})
+			if err != nil {
+				return nil, fmt.Errorf("list create-attempt custody for %s: %w", ids.FormatInstanceID(launch.ID), err)
+			}
+			execution, err := db.FailedCreateExecutionEvidence(ctx, database, launch)
+			if err != nil {
+				return nil, fmt.Errorf("inspect execution evidence for %s: %w", ids.FormatInstanceID(launch.ID), err)
+			}
+			// An executed primary uses its bound teardown proof. A distinct
+			// allocation still needs aggregate custody, even with an old gone receipt.
+			needsCreateCustody := !execution || providerID == ""
+			for _, attempt := range attempts {
+				primary := attempt.Provider == launch.Provider && attempt.ProviderInstanceID == providerID
+				noAllocation := attempt.State == db.RentalAttemptNoAllocation && attempt.ProviderInstanceID == "" &&
+					strings.TrimSpace(attempt.LastError) != "" && attempt.DestroySucceededAt.IsZero() && attempt.AbsentObservedAt.IsZero()
+				if !primary && !noAllocation {
+					needsCreateCustody = true
+				}
+			}
+			if len(attempts) > 0 && needsCreateCustody {
+				clients := createCustodyClients(launch, attempts, instanceAuditCloudClientForProvider)
+				custody, custodyErr := campaign.ReconcileFailedCreateCustody(ctx, database, clients, launch.ID, false)
+				result.custody = &custody
+				result.custodyErr = custodyErr
+				result.resource = "unknown"
+				if custodyErr == nil {
+					switch custody.Resource {
+					case "gone", "remaining", "unknown":
+						result.resource = custody.Resource
+					}
+				}
+			}
+		}
+		results = append(results, result)
+	}
+	return results, nil
+}
+
+type instanceAuditJSONReport struct {
+	APIVersion string                   `json:"api_version"`
+	JobID      string                   `json:"job_id"`
+	JobStatus  string                   `json:"job_status"`
+	AuditedAt  string                   `json:"audited_at"`
+	Instances  []instanceAuditJSONRow   `json:"instances"`
+	Summary    instanceAuditJSONSummary `json:"summary"`
+}
+
+type instanceAuditJSONSummary struct {
+	InstanceCount int `json:"instance_count"`
+	Remaining     int `json:"remaining"`
+	Gone          int `json:"gone"`
+	Unknown       int `json:"unknown"`
+}
+
+type instanceAuditJSONRow struct {
+	InstanceID         string                            `json:"instance_id"`
+	Provider           string                            `json:"provider"`
+	ProviderInstanceID string                            `json:"provider_instance_id"`
+	DBStatus           string                            `json:"db_status"`
+	ProviderStatus     string                            `json:"provider_status"`
+	Resource           string                            `json:"resource"`
+	Observation        instanceAuditJSONObserved         `json:"observation"`
+	Teardown           instanceAuditJSONTeardown         `json:"teardown"`
+	CreationCustody    *instanceAuditJSONCreationCustody `json:"creation_custody,omitempty"`
+}
+
+type instanceAuditJSONObserved struct {
+	ObservedAt string `json:"observed_at,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+type instanceAuditJSONTeardown struct {
+	State              string `json:"state"`
+	ProviderInstanceID string `json:"provider_instance_id"`
+	SucceededAt        string `json:"succeeded_at"`
+}
+
+type instanceAuditJSONCreationCustody struct {
+	EvidenceSource     string                     `json:"evidence_source"`
+	Resource           string                     `json:"resource"`
+	Detail             string                     `json:"detail"`
+	ProviderInstanceID string                     `json:"provider_instance_id"`
+	CreateAttempts     []createCustodyAttemptJSON `json:"create_attempts"`
+	Error              string                     `json:"error,omitempty"`
+}
+
+func writeInstanceAuditResultsJSON(out io.Writer, job *db.Job, audits []instanceAuditLaunchResult) error {
+	report := instanceAuditJSONReport{APIVersion: "weft.instance.audit.v1",
+		JobID: ids.FormatJobID(job.ID), JobStatus: job.EffectiveStatus(),
+		AuditedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Instances: make([]instanceAuditJSONRow, 0, len(audits))}
+	for _, audit := range audits {
+		launch := audit.launch
+		marker := launch.TerminationIntent
+		providerID := launch.EffectiveProviderID()
+		row := instanceAuditJSONRow{InstanceID: ids.FormatInstanceID(launch.ID), Provider: launch.Provider,
+			ProviderInstanceID: providerID, DBStatus: launch.Status, ProviderStatus: audit.observation.status, Resource: audit.resource}
+		if marker != nil {
+			row.Teardown.State = string(marker.EffectiveState())
+			row.Teardown.ProviderInstanceID = marker.ProviderInstanceID
+			if marker.DestroySucceededAtUnix != 0 {
+				row.Teardown.SucceededAt = time.Unix(marker.DestroySucceededAtUnix, 0).UTC().Format(time.RFC3339Nano)
+			}
+		}
+		if strings.TrimSpace(providerID) == "" {
+			row.Observation.Error = "provider instance ID not recorded"
+		} else {
+			if audit.observation.attempted && !audit.observation.observedAt.IsZero() {
+				row.Observation.ObservedAt = audit.observation.observedAt.UTC().Format(time.RFC3339Nano)
+			}
+			if audit.observation.err != nil {
+				row.Observation.Error = audit.observation.err.Error()
+			}
+		}
+		if audit.custody != nil {
+			row.CreationCustody = &instanceAuditJSONCreationCustody{
+				EvidenceSource:     canonicalCreateAttemptEvidenceSource,
+				Resource:           audit.custody.Resource,
+				Detail:             audit.custody.Detail,
+				ProviderInstanceID: audit.custody.ProviderInstanceID,
+				CreateAttempts:     createCustodyEvidenceJSON(audit.custody.CreateAttempts),
+			}
+			if audit.custodyErr != nil {
+				row.CreationCustody.Error = audit.custodyErr.Error()
+			}
+		}
+		switch row.Resource {
+		case "remaining":
+			report.Summary.Remaining++
+		case "gone":
+			report.Summary.Gone++
+		default:
+			report.Summary.Unknown++
+		}
+		report.Instances = append(report.Instances, row)
+	}
+	report.Summary.InstanceCount = len(report.Instances)
+	return json.NewEncoder(out).Encode(report)
+}
+
+func auditResourceState(marker *instanceintent.Marker, providerID string, obs instanceAuditProviderObservation) string {
+	if strings.TrimSpace(providerID) == "" || obs.err != nil || !obs.attempted || obs.observedAt.IsZero() ||
+		strings.TrimSpace(obs.status) == "" || obs.status == "unknown" || obs.status == "not_recorded" {
+		return "unknown"
+	}
+	if obs.status == "not_found" {
+		if marker != nil && marker.ProviderInstanceID == providerID &&
+			marker.EffectiveState() == instanceintent.StateSucceeded && marker.DestroySucceededAtUnix != 0 &&
+			!obs.observedAt.Before(time.Unix(marker.DestroySucceededAtUnix, 0)) {
+			return "gone"
+		}
+		return "unknown"
+	}
+	if obs.providerID == "" || obs.providerID != providerID {
+		return "unknown"
+	}
+	switch obs.status {
+	case cloud.ProviderStatusCreated, cloud.ProviderStatusCreating, cloud.ProviderStatusLoading,
+		cloud.ProviderStatusRunning, cloud.ProviderStatusExited, cloud.ProviderStatusStopped,
+		cloud.ProviderStatusOffline, cloud.ProviderStatusError:
+		return "remaining"
+	default:
+		return "unknown"
+	}
 }
 
 func jobAuditLaunches(database *sql.DB, job *db.Job) ([]*db.Launch, error) {
@@ -362,18 +605,6 @@ func auditProviderStatusLabel(obs instanceAuditProviderObservation) string {
 		return "unknown"
 	}
 	return lifecycleValue(obs.status)
-}
-
-func auditResourceState(obs instanceAuditProviderObservation) string {
-	if obs.err != nil || obs.status == "" || obs.status == "unknown" || obs.status == "not_recorded" {
-		return "unknown"
-	}
-	switch obs.status {
-	case "not_found", cloud.ProviderStatusDestroyed, cloud.ProviderStatusDead:
-		return "gone"
-	default:
-		return "remaining"
-	}
 }
 
 func addInstanceNewFlags(cmd *cobra.Command) {
@@ -876,18 +1107,23 @@ func runInstanceStatus(cmd *cobra.Command, args []string) error {
 	defer database.Close()
 
 	forceLive, noLive := instanceStatusSyncMode(cmd)
-	for i, arg := range args {
-		if i > 0 {
+	// Resolve every target before producing any output, so an invalid or
+	// unknown later target is rejected up front instead of being silently
+	// dropped after earlier targets have already been reported.
+	targets, err := resolveInstanceTargets(database, args, instanceInfoJSON)
+	if err != nil {
+		return err
+	}
+
+	for i, target := range targets {
+		if i > 0 && !instanceInfoJSON {
 			fmt.Println()
 		}
-
-		id, err := ids.ParseInstanceID(arg)
-		if err != nil {
-			if handled, hostErr := printInventoryTargetStatus(database, arg); handled || hostErr != nil {
-				return hostErr
-			}
-			return fmt.Errorf("invalid instance ID or host %q: %w", arg, err)
+		if target.inventoryTarget != nil {
+			printInventoryTargetStatus(target.inventoryTarget)
+			continue
 		}
+		id := target.instanceID
 
 		ci, err := db.GetLaunch(database, id)
 		if err != nil {
@@ -927,6 +1163,17 @@ func runInstanceStatus(cmd *cobra.Command, args []string) error {
 			}
 		}
 
+		if !noLive {
+			if err := hydrateInstanceGPUProbe(database, ci); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: GPU probe lookup for %s failed; observation unknown: %v\n", ids.FormatInstanceID(ci.ID), err)
+			}
+		}
+		if instanceInfoJSON {
+			if err := json.NewEncoder(cmd.OutOrStdout()).Encode(instanceGPUProbeJSON(ci, inst)); err != nil {
+				return err
+			}
+			continue
+		}
 		statusLabel := instanceInfoStatusLabel(ci, inst)
 		fmt.Printf("Instance %s — %s — %s\n", ids.FormatInstanceID(ci.ID), ci.DisplayGPUBrief(), statusLabel)
 		if ci.TerminationReason != "" {
@@ -961,7 +1208,13 @@ func runInstanceStatus(cmd *cobra.Command, args []string) error {
 		} else {
 			fmt.Printf("  Instance: (provisioning...)\n")
 		}
+		if machine := lifecycleMachineID(ci); machine == "not_recorded" {
+			fmt.Printf("  Machine:  not recorded\n")
+		} else {
+			fmt.Printf("  Machine:  %s\n", machine)
+		}
 
+		fmt.Print(formatInstanceGPUProbe(ci))
 		if ci.DataCenter != "" {
 			fmt.Printf("  Location: %s\n", ci.DataCenter)
 		}
@@ -1067,7 +1320,7 @@ func runInstanceStatus(cmd *cobra.Command, args []string) error {
 				if displayStatus == db.StatusFailed || displayStatus == db.AttemptOutcomeFailed || displayStatus == db.AttemptOutcomeOrphaned {
 					excerpt := diagnosisSummaryFromJSON(j.ErrorDiagnosis)
 					if excerpt == "" && displayStatus != db.AttemptOutcomeOrphaned {
-						excerpt = terminal.ReadCachedJobFailureExcerpt(j.ID)
+						excerpt = terminal.ReadCachedJobFailureExcerpt(database, j)
 					}
 					if excerpt == "" {
 						excerpt = util.Truncate(joinNonEmpty([]string{j.FailureReason, j.ErrorMessage, j.ErrorDiagnosis}, " | "), 180)
@@ -1115,36 +1368,79 @@ func shouldRefreshInstanceLiveState(database *sql.DB, ci *db.Launch, forceLive, 
 	return forceLive
 }
 
-func printInventoryTargetStatus(database *sql.DB, host string) (bool, error) {
+// instanceTarget is one `instance status/info` argument resolved to a cloud
+// instance ID or an inventory execution target.
+type instanceTarget struct {
+	instanceID      int64
+	inventoryTarget *db.ExecutionTarget
+}
+
+// resolveInstanceTargets classifies every argument before any output is
+// produced: cloud instance IDs stay IDs, a non-ID argument must resolve to an
+// inventory execution target, and anything else is a usage error. --json only
+// accepts cloud instance IDs. Resolving up front implements the documented
+// `info <id> [id...]` cardinality — every named target is reported — without
+// doing partial work for a command line that must be rejected anyway.
+func resolveInstanceTargets(database *sql.DB, args []string, jsonOutput bool) ([]instanceTarget, error) {
+	targets := make([]instanceTarget, 0, len(args))
+	for _, arg := range args {
+		id, parseErr := ids.ParseInstanceID(arg)
+		if parseErr == nil {
+			targets = append(targets, instanceTarget{instanceID: id})
+			continue
+		}
+		if jsonOutput {
+			return nil, fmt.Errorf("--json requires cloud instance IDs; invalid ID %q: %w", arg, parseErr)
+		}
+		target, err := inventoryExecutionTarget(database, arg)
+		if err != nil {
+			return nil, err
+		}
+		if target == nil {
+			return nil, fmt.Errorf("invalid instance ID or host %q: %w", arg, parseErr)
+		}
+		targets = append(targets, instanceTarget{inventoryTarget: target})
+	}
+	return targets, nil
+}
+
+// inventoryExecutionTarget resolves an argument to an inventory execution
+// target row, returning nil when the argument does not name one.
+func inventoryExecutionTarget(database *sql.DB, host string) (*db.ExecutionTarget, error) {
 	if strings.TrimSpace(host) == "" {
-		return false, nil
+		return nil, nil
 	}
 	targets, err := db.ListExecutionTargets(database)
 	if err != nil {
-		return true, err
+		return nil, err
 	}
 	for _, target := range targets {
-		if target == nil || target.Kind != db.ExecutionTargetInventoryHost || target.Host != host {
-			continue
+		if target != nil && target.Kind == db.ExecutionTargetInventoryHost && target.Host == host {
+			return target, nil
 		}
-		statusStr := string(target.Status)
-		if target.Cordoned {
-			statusStr += " [cordoned]"
-		}
-		fmt.Printf("Target %s — %s\n", target.Host, statusStr)
-		if target.CordonReason != "" {
-			fmt.Printf("  Cordon: %s\n", target.CordonReason)
-		}
-		if target.CurrentJobID != nil {
-			fmt.Printf("  Current job: %s\n", ids.FormatJobID(*target.CurrentJobID))
-		}
-		fmt.Printf("  Queue depth: %d\n", target.QueueDepth)
-		if target.LastObservedAt != nil {
-			fmt.Printf("  Last observed: %s\n", util.FormatCLITime(time.Unix(*target.LastObservedAt, 0), "2006-01-02 15:04:05"))
-		}
-		return true, nil
 	}
-	return false, nil
+	return nil, nil
+}
+
+// printInventoryTargetStatus renders one inventory execution target. Callers
+// resolve all arguments first, so every named target reaches this printer and
+// none is silently skipped.
+func printInventoryTargetStatus(target *db.ExecutionTarget) {
+	statusStr := string(target.Status)
+	if target.Cordoned {
+		statusStr += " [cordoned]"
+	}
+	fmt.Printf("Target %s — %s\n", target.Host, statusStr)
+	if target.CordonReason != "" {
+		fmt.Printf("  Cordon: %s\n", target.CordonReason)
+	}
+	if target.CurrentJobID != nil {
+		fmt.Printf("  Current job: %s\n", ids.FormatJobID(*target.CurrentJobID))
+	}
+	fmt.Printf("  Queue depth: %d\n", target.QueueDepth)
+	if target.LastObservedAt != nil {
+		fmt.Printf("  Last observed: %s\n", util.FormatCLITime(time.Unix(*target.LastObservedAt, 0), "2006-01-02 15:04:05"))
+	}
 }
 
 // walkReplacementChain follows ReplacedInstanceID links to build a predecessor chain.
@@ -1330,8 +1626,12 @@ func runInstanceSubmit(cmd *cobra.Command, args []string) error {
 	ctx := context.Background()
 	fmt.Printf("Re-syncing sources and submitting job %s to instance %s...\n", ids.FormatJobID(jobID), ids.FormatInstanceID(instanceID))
 
-	if err := campaign.SubmitJobsToInstance(ctx, database, r2Client, instanceID, []*db.Job{job}); err != nil {
+	result, err := campaign.SubmitJobsToInstance(ctx, database, r2Client, instanceID, []*db.Job{job})
+	if err != nil {
 		return err
+	}
+	if len(result.SubmittedJobIDs) != 1 || result.SubmittedJobIDs[0] != jobID {
+		return db.ErrJobCanceled
 	}
 
 	// Persist command override to DB (SubmitJobsToInstance resets status to queued first)
@@ -1425,14 +1725,17 @@ func runInstanceRelease(cmd *cobra.Command, args []string) error {
 }
 
 func runInstanceCordon(cmd *cobra.Command, args []string) error {
-	return setInstanceCordon(args, true, instanceCordonReason)
+	return setInstanceCordon(cmd.Context(), cmd.OutOrStdout(), args, true, instanceCordonReason)
 }
 
 func runInstanceUncordon(cmd *cobra.Command, args []string) error {
-	return setInstanceCordon(args, false, "")
+	return setInstanceCordon(cmd.Context(), cmd.OutOrStdout(), args, false, "")
 }
 
-func setInstanceCordon(args []string, cordoned bool, reason string) error {
+func setInstanceCordon(ctx context.Context, out io.Writer, args []string, cordoned bool, reason string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	database, err := db.Open()
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
@@ -1442,18 +1745,26 @@ func setInstanceCordon(args []string, cordoned bool, reason string) error {
 	for _, arg := range args {
 		id, err := ids.ParseInstanceID(arg)
 		if err != nil {
-			if err := db.SetInventoryExecutionTargetCordoned(database, arg, cordoned, reason); err != nil {
+			setHostCordon := db.SetInventoryExecutionTargetCordoned
+			if !cordoned {
+				setHostCordon = db.SetInventoryExecutionTargetCordonedManually
+			}
+			if err := setHostCordon(database, arg, cordoned, reason); err != nil {
 				return fmt.Errorf("set cordon on host %s: %w", arg, err)
 			}
 			if !cordoned {
-				fmt.Printf("Host %s uncordoned.\n", arg)
-				continue
+				fmt.Fprintf(out, "Host %s uncordoned.\n", arg)
+			} else {
+				suffix := ""
+				if reason != "" {
+					suffix = " (" + reason + ")"
+				}
+				fmt.Fprintf(out, "Host %s cordoned%s. Autopilot will not route new jobs to it.\n", arg, suffix)
 			}
-			suffix := ""
-			if reason != "" {
-				suffix = " (" + reason + ")"
-			}
-			fmt.Printf("Host %s cordoned%s. Autopilot will not route new jobs to it.\n", arg, suffix)
+			// The cordon is committed above; delivery only reports how far
+			// it has reached the host's runner and never fails the command.
+			enforcement := ops.DeliverHostAdmissionPromptly(ctx, database, arg, ops.TimeoutFast.Duration())
+			fmt.Fprintln(out, formatHostAdmissionEnforcement(arg, enforcement))
 			continue
 		}
 		err = db.SetLaunchCordoned(database, id, cordoned, reason)
@@ -1464,16 +1775,44 @@ func setInstanceCordon(args []string, cordoned bool, reason string) error {
 			return fmt.Errorf("set cordon on %s: %w", ids.FormatInstanceID(id), err)
 		}
 		if !cordoned {
-			fmt.Printf("Instance %s uncordoned.\n", ids.FormatInstanceID(id))
+			fmt.Fprintf(out, "Instance %s uncordoned.\n", ids.FormatInstanceID(id))
 			continue
 		}
 		suffix := ""
 		if reason != "" {
 			suffix = " (" + reason + ")"
 		}
-		fmt.Printf("Instance %s cordoned%s. Autopilot will not route new jobs to it.\n", ids.FormatInstanceID(id), suffix)
+		fmt.Fprintf(out, "Instance %s cordoned%s. Autopilot will not route new jobs to it.\n", ids.FormatInstanceID(id), suffix)
 	}
 	return nil
+}
+
+// formatHostAdmissionEnforcement renders the runner enforcement line printed
+// after an inventory host cordon or uncordon. Only an exact fresh runner read
+// is reported as acknowledged; a successful send is reported as published.
+func formatHostAdmissionEnforcement(host string, enforcement *db.HostAdmissionEnforcement) string {
+	if enforcement == nil {
+		return fmt.Sprintf("Runner admission on %s: open (no cordon policy has been issued for this host).", host)
+	}
+	policy := "cordon"
+	if !enforcement.Cordoned {
+		policy = "uncordon"
+	}
+	switch enforcement.State {
+	case db.HostAdmissionEnforcementAcknowledged:
+		return fmt.Sprintf("Runner enforcement: acknowledged (the runner on %s reports %s generation %d).", host, policy, enforcement.Generation)
+	case db.HostAdmissionEnforcementPublished:
+		return fmt.Sprintf("Runner enforcement: published (%s generation %d was sent to the runner on %s; not yet acknowledged, host sync checks again).",
+			policy, enforcement.Generation, host)
+	case db.HostAdmissionEnforcementNotEnforced:
+		return fmt.Sprintf("Runner enforcement: not enforced (the runner on %s is older than queue protocol %d; nothing was sent): %s",
+			host, opsqueue.QueueProtocolVersionHostAdmission, enforcement.Reason)
+	case db.HostAdmissionEnforcementPending:
+		return fmt.Sprintf("Runner enforcement: pending (%s generation %d has not reached the runner on %s; will retry at next sync).",
+			policy, enforcement.Generation, host)
+	default:
+		return fmt.Sprintf("Runner enforcement: unknown (%s); will retry at next sync.", enforcement.Reason)
+	}
 }
 
 func markReleasedInstanceFailed(database *sql.DB, instanceID int64) error {

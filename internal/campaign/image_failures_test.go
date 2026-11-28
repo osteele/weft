@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"strings"
@@ -97,7 +98,7 @@ func TestApplyTorchPreflightMachineBlocks_ExcludesFailedMachine(t *testing.T) {
 		},
 	}}
 
-	got := applyTorchPreflightMachineBlocks(database, raw)
+	got := applyGPUAdmissionMachineBlocks(database, raw)
 
 	if got[0].Err != nil {
 		t.Fatalf("Err = %v, want nil with a fresh machine still available", got[0].Err)
@@ -120,10 +121,10 @@ func TestApplyTorchPreflightMachineBlocks_ReportsExhausted(t *testing.T) {
 		},
 	}}
 
-	got := applyTorchPreflightMachineBlocks(database, raw)
+	got := applyGPUAdmissionMachineBlocks(database, raw)
 
-	if !errors.Is(got[0].Err, ErrTorchPreflightMachinesExhausted) {
-		t.Fatalf("Err = %v, want ErrTorchPreflightMachinesExhausted", got[0].Err)
+	if !errors.Is(got[0].Err, ErrGPUAdmissionMachinesExhausted) {
+		t.Fatalf("Err = %v, want ErrGPUAdmissionMachinesExhausted", got[0].Err)
 	}
 	if len(got[0].Offers) != 0 {
 		t.Fatalf("Offers = %+v, want none after all machines are blocked", got[0].Offers)
@@ -182,4 +183,84 @@ func insertTorchPreflightFailureFixture(t *testing.T, database *sql.DB, provider
 		t.Fatalf("GetJobByID: %v", err)
 	}
 	return job
+}
+
+func TestGPUAdmissionEvidenceControlsOffersAndWarmReuse(t *testing.T) {
+	for _, reason := range []string{db.FailureReasonInfraGPUOccupied, db.FailureReasonInfraTorchPreflightFailed, db.FailureReasonGPUOOM, db.FailureReasonBenchmarkNotIdle} {
+		t.Run(reason, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			job := insertTorchPreflightFailureFixture(t, database, "vastai", "same-machine")
+			if _, err := database.Exec(`UPDATE job_attempts SET failure_reason = ? WHERE job_id = ?`, reason, job.ID); err != nil {
+				t.Fatal(err)
+			}
+			block := reason == db.FailureReasonInfraGPUOccupied || reason == db.FailureReasonInfraTorchPreflightFailed
+			raw := []GroupRawOffers{{
+				Group: InstanceGroup{GPUClass: "L40S", Jobs: []*db.Job{job}},
+				Offers: []cloud.Offer{
+					{Provider: cloud.ProviderVastai, ProviderID: "same", MachineID: "same-machine"},
+					{Provider: cloud.ProviderRunpod, ProviderID: "other-provider", MachineID: "same-machine"},
+					{Provider: cloud.ProviderVastai, ProviderID: "different", MachineID: "new-machine"},
+				},
+			}}
+			got := applyGPUAdmissionMachineBlocks(database, raw)
+			wantOffers := 3
+			if block {
+				wantOffers = 2
+			}
+			if got[0].Err != nil || len(got[0].Offers) != wantOffers {
+				t.Fatalf("offer filter=%+v, want %d", got, wantOffers)
+			}
+			if raw[0].Offers[0].ProviderID != "same" {
+				t.Fatal("filter mutated the shared offer snapshot")
+			}
+			err := validateGPUAdmissionMachine(database, []*db.Job{job}, "vastai", "same-machine")
+			if errors.Is(err, ErrGPUAdmissionMachinesExhausted) != block {
+				t.Fatalf("final machine admission=%v, block=%t", err, block)
+			}
+			if err := validateGPUAdmissionMachine(database, []*db.Job{job}, "runpod", "same-machine"); err != nil {
+				t.Fatalf("provider namespace crossed: %v", err)
+			}
+			if err := validateGPUAdmissionMachine(database, []*db.Job{job}, "vastai", ""); err != nil {
+				t.Fatalf("unknown identity treated as confirmed match: %v", err)
+			}
+
+			// The same rental is unavailable to everybody after positive
+			// occupancy, even before termination has propagated to the DB.
+			failed, err := db.GetLaunch(database, *job.LaunchID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			failed.Status = db.LaunchStatusRunning
+			_, ok, err := newInstanceCapacityFromDB(context.Background(), database, failed, 0)
+			if err != nil || ok == (reason == db.FailureReasonInfraGPUOccupied) {
+				t.Fatalf("original rental capacity ok=%t err=%v", ok, err)
+			}
+			if reason == db.FailureReasonInfraGPUOccupied {
+				if ok, detail := instanceAcceptsReuseWithCachedLiveState(database, failed, time.Now()); ok {
+					t.Fatalf("final reuse boundary=(%t,%q)", ok, detail)
+				}
+			}
+			// A different warm rental on that machine is excluded only for
+			// the affected job, not globally blacklisted.
+			freshID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai", MachineID: "same-machine"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := db.GetLaunch(database, freshID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cap, ok, err := newInstanceCapacityFromDB(context.Background(), database, fresh, 0)
+			if err != nil || !ok {
+				t.Fatalf("fresh capacity ok=%t err=%v", ok, err)
+			}
+			_, _, code := MatchJobToInstanceDiagnosed(job, cap)
+			if (code == MismatchGPUAdmission) != block {
+				t.Fatalf("warm machine admission code=%q block=%t", code, block)
+			}
+			if cap.GPUAdmissionBlockedJobs[job.ID+1] {
+				t.Fatal("machine exclusion leaked to an unrelated job")
+			}
+		})
+	}
 }

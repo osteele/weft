@@ -15,13 +15,9 @@ import (
 )
 
 const (
-	hostAgentStatusSchemaVersion = 2
-	// Observations are recorded by the daemon's host-sync passes. During
-	// quiet periods those passes run on daemonQuietSyncInterval (5m), so a
-	// healthy observation can legitimately lag several minutes; a bound
-	// tighter than the recording cadence renders normal hosts stale around
-	// the clock (wb162). Twice the quiet interval absorbs one skipped pass
-	// on both the publish and sync sides.
+	hostAgentStatusSchemaVersion = 3
+	// Quiet host-sync passes run every five minutes. Allow one skipped pass
+	// before treating an identity observation as stale.
 	hostAgentRuntimeFreshness = 10 * time.Minute
 )
 
@@ -43,16 +39,31 @@ func init() {
 }
 
 type hostAgentStatusRow struct {
-	Host                 string `json:"host"`
-	Status               string `json:"status"`
-	Reason               string `json:"reason"`
-	DesiredVersion       string `json:"desired_version"`
-	DesiredError         string `json:"desired_error,omitempty"`
-	DeployedVersion      string `json:"deployed_version"`
-	DeployedObservedAt   int64  `json:"deployed_observed_at"`
-	RunningVersion       string `json:"running_version"`
-	QueueProtocolVersion int    `json:"queue_protocol_version"`
-	RunningObservedAt    int64  `json:"running_observed_at"`
+	Host   string `json:"host"`
+	Status string `json:"status"`
+	Reason string `json:"reason"`
+	// LocalSource compares this checkout against what is deployed. It is a
+	// separate question from Status, which describes the host: a second
+	// worktree on another revision changes this field and must not change
+	// that one.
+	LocalSource               string `json:"local_source"`
+	LocalSourceReason         string `json:"local_source_reason"`
+	DesiredVersion            string `json:"desired_version"`
+	DesiredError              string `json:"desired_error,omitempty"`
+	DeployedVersion           string `json:"deployed_version"`
+	DeployedObservedAt        int64  `json:"deployed_observed_at"`
+	RunningVersion            string `json:"running_version"`
+	QueueProtocolVersion      int    `json:"queue_protocol_version"`
+	RunningObservedAt         int64  `json:"running_observed_at"`
+	DeployTargetVersion       string `json:"deploy_target_version,omitempty"`
+	DeployAttempts            int    `json:"deploy_attempts,omitempty"`
+	DeployLastAttemptAt       int64  `json:"deploy_last_attempt_at,omitempty"`
+	DeployLastError           string `json:"deploy_last_error,omitempty"`
+	DeployFailedAt            int64  `json:"deploy_failed_at,omitempty"`
+	DeployNextRetryAt         int64  `json:"deploy_next_retry_at,omitempty"`
+	QueueSupervisorState      string `json:"queue_supervisor_state,omitempty"`
+	QueueSupervisorObservedAt int64  `json:"queue_supervisor_observed_at,omitempty"`
+	QueueSupervisorDetail     string `json:"queue_supervisor_detail,omitempty"`
 }
 
 type hostAgentStatusDocument struct {
@@ -112,24 +123,46 @@ func buildHostAgentStatusRows(
 			desired.version, desired.err = resolveDesired(host.OS, host.Arch)
 			desiredByTarget[key] = desired
 		}
+		supervisorState := observation.QueueSupervisorState
+		if supervisorState == "" {
+			supervisorState = db.HostQueueSupervisorUnknown
+		}
 		row := hostAgentStatusRow{
-			Host:                 host.Name,
-			DesiredVersion:       desired.version,
-			DeployedVersion:      observation.DeployedVersion,
-			DeployedObservedAt:   observation.DeployedObservedAt,
-			RunningVersion:       observation.RunningVersion,
-			QueueProtocolVersion: observation.QueueProtocolVersion,
-			RunningObservedAt:    observation.RunningObservedAt,
+			Host:                      host.Name,
+			DesiredVersion:            desired.version,
+			DeployedVersion:           observation.DeployedVersion,
+			DeployedObservedAt:        observation.DeployedObservedAt,
+			RunningVersion:            observation.RunningVersion,
+			QueueProtocolVersion:      observation.QueueProtocolVersion,
+			RunningObservedAt:         observation.RunningObservedAt,
+			DeployTargetVersion:       observation.DeployTargetVersion,
+			DeployAttempts:            observation.DeployAttempts,
+			DeployLastAttemptAt:       observation.DeployLastAttemptAt,
+			DeployLastError:           observation.DeployLastError,
+			DeployFailedAt:            observation.DeployFailedAt,
+			DeployNextRetryAt:         observation.DeployNextRetryAt,
+			QueueSupervisorState:      supervisorState,
+			QueueSupervisorObservedAt: observation.QueueSupervisorObservedAt,
+			QueueSupervisorDetail:     formatQueueSupervisorDetail(observation.QueueSupervisorState, observation.QueueSupervisorObservedAt, observation.QueueSupervisorDetail, now),
 		}
 		if desired.err != nil {
 			row.DesiredError = desired.err.Error()
 		}
 		row.Status, row.Reason = classifyHostAgentStatus(row, now)
+		row.LocalSource, row.LocalSourceReason = classifyHostLocalSource(row)
 		rows = append(rows, row)
 	}
 	return rows
 }
 
+// classifyHostAgentStatus answers a question about the HOST: is the agent it is
+// running the one that was deployed to it, and was that observed recently
+// enough to believe. It deliberately does not consult DesiredVersion, which is
+// computed from whichever checkout the command runs in — folding that in made
+// the verdict depend on the caller's working tree, so the same host read
+// `current` from one worktree and `stale` from another, and a check comparing
+// running against desired could be satisfied by desired moving rather than by
+// the runner adopting anything.
 func classifyHostAgentStatus(row hostAgentStatusRow, now time.Time) (string, string) {
 	if row.RunningObservedAt == 0 {
 		return "unknown", "runner identity has not been observed"
@@ -147,31 +180,68 @@ func classifyHostAgentStatus(row hostAgentStatusRow, now time.Time) (string, str
 	if row.QueueProtocolVersion < opsqueue.QueueProtocolVersion {
 		return "stale", fmt.Sprintf("runner protocol %d is older than required version %d", row.QueueProtocolVersion, opsqueue.QueueProtocolVersion)
 	}
+	if row.DeployedVersion == "" {
+		return "unknown", "deployed binary has not been verified"
+	}
+	if row.RunningVersion != row.DeployedVersion {
+		return "stale", "runner is executing a different build than the one deployed"
+	}
+	return "current", "the runner is executing the deployed build"
+}
+
+// classifyHostLocalSource answers a question about THIS CHECKOUT: would
+// deploying from here change the host. A `differs` verdict says the tree is out
+// of step, not that the deployment is broken.
+func classifyHostLocalSource(row hostAgentStatusRow) (string, string) {
 	if row.DesiredError != "" {
 		return "unknown", "desired agent version unavailable: " + row.DesiredError
 	}
 	if row.DesiredVersion == "" {
 		return "unknown", "desired agent version is unavailable"
 	}
-	// A revision fallback names the tree, not its bytes, so it disagrees with
-	// a source hash of the same tree. Reporting that as staleness would accuse
-	// a current host of running an old build because this process could not
-	// run `go list`.
+	// Compare against whatever of the host is actually known. When the
+	// deployed binary was never verified, the running identity still tells us
+	// what is on the host, and a checkout that disagrees with it would still
+	// change the host — losing that to "unknown" would discard a signal we
+	// have.
+	onHost, source := row.DeployedVersion, "deployed"
+	if onHost == "" {
+		onHost, source = row.RunningVersion, "running"
+	}
+	if onHost == "" {
+		return "unknown", "nothing has been observed on the host to compare against"
+	}
 	if agentdeploy.AgentVersionKindOf(row.DesiredVersion) == agentdeploy.AgentVersionRevisionFallback &&
-		(agentdeploy.AgentVersionKindOf(row.RunningVersion) == agentdeploy.AgentVersionSourceHash ||
-			agentdeploy.AgentVersionKindOf(row.DeployedVersion) == agentdeploy.AgentVersionSourceHash) {
-		return "unknown", "desired agent version is a revision fallback and cannot be compared with a source-hash build"
+		agentdeploy.AgentVersionKindOf(onHost) == agentdeploy.AgentVersionSourceHash {
+		return "unknown", "revision fallback cannot be compared with a source-hash build"
 	}
-	if row.RunningVersion != row.DesiredVersion {
-		return "stale", "running agent differs from the desired build"
+	if row.DesiredVersion != onHost {
+		return "differs", fmt.Sprintf("this checkout would deploy a different build than the %s one", source)
 	}
-	if row.DeployedVersion == "" {
-		return "unknown", "deployed binary has not been verified"
+	return "matches", fmt.Sprintf("this checkout matches the %s build", source)
+}
+
+func formatQueueSupervisorDetail(state string, observedAt int64, detail string, now time.Time) string {
+	if state == "" {
+		return "boot supervisor unknown (not observed)"
 	}
-	if row.DeployedVersion != row.DesiredVersion {
-		return "stale", "deployed binary differs from the desired build"
+	label := "boot supervisor unknown"
+	switch state {
+	case db.HostQueueSupervisorLoadedCurrent:
+		label = "boot supervisor loaded-current"
+	case db.HostQueueSupervisorLoadedOutdated:
+		label = "boot supervisor loaded-outdated"
+	case db.HostQueueSupervisorNotInstalled:
+		label = "boot supervisor not installed"
+	case db.HostQueueSupervisorNeedsGUI:
+		label = "boot supervisor needs an auto-login GUI session for " + detail
+	case db.HostQueueSupervisorUnknown:
+		label = "boot supervisor unknown"
 	}
-	return "current", "desired, deployed, and running versions agree"
+	if observedAt > 0 {
+		label += " (observed " + formatAgentObservationAge(now.Sub(time.Unix(observedAt, 0))) + " ago)"
+	}
+	return label
 }
 
 func writeHostAgentStatusJSON(w io.Writer, rows []hostAgentStatusRow, now time.Time) error {
@@ -186,17 +256,30 @@ func writeHostAgentStatusJSON(w io.Writer, rows []hostAgentStatusRow, now time.T
 
 func writeHostAgentStatusTable(w io.Writer, rows []hostAgentStatusRow, now time.Time) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "HOST\tSTATUS\tDESIRED\tDEPLOYED\tDEPLOYED AGE\tRUNNING\tPROTOCOL\tRUNNING AGE\tDETAIL")
+	fmt.Fprintln(tw, "HOST\tSTATUS\tLOCAL SOURCE\tDESIRED\tDEPLOYED\tDEPLOYED AGE\tRUNNING\tPROTOCOL\tRUNNING AGE\tDEPLOY RETRY\tDETAIL")
 	for _, row := range rows {
 		protocol := "-"
 		if row.RunningObservedAt > 0 {
 			protocol = fmt.Sprintf("%d", row.QueueProtocolVersion)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			row.Host, row.Status, row.DesiredVersion,
+		detail := row.Reason
+		// Only the surprising case earns column width: a checkout that would
+		// deploy something else is the reading a caller is most likely to
+		// misattribute to the host.
+		if row.LocalSource == "differs" {
+			detail = row.Reason + "; " + row.LocalSourceReason
+		}
+		if row.QueueSupervisorDetail != "" {
+			if detail != "" {
+				detail += "; "
+			}
+			detail += row.QueueSupervisorDetail
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			row.Host, row.Status, row.LocalSource, row.DesiredVersion,
 			versionOrUnknown(row.DeployedVersion), agentObservationAge(row.DeployedObservedAt, now),
 			versionOrUnknown(row.RunningVersion), protocol,
-			agentObservationAge(row.RunningObservedAt, now), row.Reason)
+			agentObservationAge(row.RunningObservedAt, now), formatAgentDeployRetry(row, now), detail)
 	}
 	return tw.Flush()
 }
@@ -220,4 +303,18 @@ func formatAgentObservationAge(age time.Duration) string {
 		return "in the future"
 	}
 	return age.Round(time.Second).String()
+}
+
+func formatAgentDeployRetry(row hostAgentStatusRow, now time.Time) string {
+	if row.DeployLastError == "" {
+		return "-"
+	}
+	if row.DeployNextRetryAt == 0 {
+		return "retry due"
+	}
+	next := time.Unix(row.DeployNextRetryAt, 0)
+	if !next.After(now) {
+		return "retry due"
+	}
+	return "retry in " + formatAgentObservationAge(next.Sub(now))
 }

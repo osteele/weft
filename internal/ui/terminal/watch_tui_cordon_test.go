@@ -79,7 +79,7 @@ func TestRequestWatchJobCordon_InventoryHost(t *testing.T) {
 		t.Errorf("targetLabel = %q, want %q", msg.targetLabel, "host cool30")
 	}
 
-	cordoned, _, err := db.IsInventoryExecutionTargetCordoned(database, "cool30")
+	cordoned, _, err := db.IsInventoryExecutionTargetCordoned(t.Context(), database, "cool30")
 	if err != nil {
 		t.Fatalf("IsInventoryExecutionTargetCordoned: %v", err)
 	}

@@ -1,6 +1,10 @@
 package vastai
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +13,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/secrets"
 )
 
 // CloudClient adapts the Vast.ai VastaiClient to the cloud.Client interface.
@@ -17,6 +22,7 @@ type CloudClient struct {
 }
 
 var _ cloud.Client = (*CloudClient)(nil)
+var _ cloud.BillingClient = (*CloudClient)(nil)
 
 // NewCloudClient wraps a VastaiClient as a cloud.Client.
 func NewCloudClient(inner VastaiClient) *CloudClient {
@@ -76,10 +82,10 @@ func (c *CloudClient) CreateInstance(offerID string, opts cloud.CreateOpts) (*cl
 		PublicKeyFile: opts.SSHPublicKeyFile,
 	}
 	inst, err := c.inner.CreateInstance(id, vopts)
-	if err != nil {
-		return nil, err
+	if inst != nil {
+		return instanceToCloud(inst), err
 	}
-	return instanceToCloud(inst), nil
+	return nil, err
 }
 
 func (c *CloudClient) CreateInstanceWithProgress(offerID string, opts cloud.CreateOpts, progress cloud.ProgressFunc) (*cloud.Instance, error) {
@@ -90,10 +96,18 @@ func (c *CloudClient) CreateInstanceWithProgress(offerID string, opts cloud.Crea
 	inst, err := c.CreateInstance(offerID, opts)
 	if err != nil {
 		progress("vastai: create request failed")
-		return nil, err
+		return inst, err
 	}
 	progress("vastai: create request accepted")
 	return inst, nil
+}
+
+func (c *CloudClient) GetInstanceBilling(ctx context.Context, providerIDs []string, since time.Time) (map[string]cloud.InstanceBilling, error) {
+	client, ok := c.inner.(cloud.BillingClient)
+	if !ok {
+		return nil, errors.New("vastai billing is unsupported by the configured client")
+	}
+	return client.GetInstanceBilling(ctx, providerIDs, since)
 }
 
 func (c *CloudClient) ListAllInstances() ([]cloud.Instance, error) {
@@ -160,48 +174,79 @@ func (c *CloudClient) CopyBetweenInstances(srcInstanceID, srcPath, dstInstanceID
 	return c.inner.CopyBetweenInstances(srcID, srcPath, dstID, dstPath)
 }
 
-func (c *CloudClient) SelfDestructCmd(providerInstanceID string) string {
-	return c.selfDestructCmdWithKey(providerInstanceID, ReadAPIKey())
+func (c *CloudClient) SelfDestructCmd(providerInstanceID, rentalAPIKey string) string {
+	return c.selfDestructCmdWithKey(providerInstanceID, rentalAPIKey)
 }
 
-// selfDestructCmdWithKey tries the per-instance Vast credentials first and
-// falls back to the user key on *any* failure (auth, network, missing var) —
-// not just when CONTAINER_API_KEY is unset. On HTTP failure the helper writes
+// selfDestructCmdWithKey tries the per-instance Vast credentials first. When a
+// rental-scoped key is supplied it falls back to that key on *any* failure
+// (auth, network, missing var) — not just when CONTAINER_API_KEY is unset,
+// because Vast has been observed issuing unauthorized container keys (wi1517).
+// With no rental key the command uses only CONTAINER_API_KEY: the account key
+// that creates instances never reaches one. On HTTP failure the helper writes
 // "HTTP=<code> url=<url> body=<body>" to stderr so termination-intent.json's
 // LastError distinguishes 401/403/404/5xx instead of all looking like
 // "exit status 22".
 //
-// The user API key is passed through the WEFT_VAST_API_KEY environment variable
-// rather than interpolated into the command string. This keeps the literal key
+// The rental key is passed through the WEFT_VAST_API_KEY environment variable
+// rather than interpolated into the curl invocation. This keeps the literal key
 // out of argv/process listings on the instance and prevents shell metacharacters
-// in the key from breaking the curl invocation. The container-key path overrides
-// the variable for that single _d call.
-func (c *CloudClient) selfDestructCmdWithKey(providerInstanceID, userKey string) string {
-	return fmt.Sprintf(
-		`WEFT_VAST_API_KEY=%s; `+
-			`_d() { `+
-			`local url=$1 body code; body=$(mktemp); `+
-			`code=$(curl -sS -o "$body" -w '%%{http_code}' -X DELETE "$url" `+
-			`-H "Authorization: Bearer ${WEFT_VAST_API_KEY:-}" 2>>"$body"); `+
-			`case "$code" in `+
-			`2*) rm -f "$body"; return 0;; `+
-			`*) printf 'HTTP=%%s url=%%s body=%%s\n' "$code" "$url" `+
-			`"$(tr -d "\n" < "$body" | head -c 500)" >&2; rm -f "$body"; return 22;; `+
-			`esac; `+
-			`}; `+
-			`{ [ -n "${CONTAINER_API_KEY:-}" ] && `+
-			`WEFT_VAST_API_KEY="$CONTAINER_API_KEY" _d "https://console.vast.ai/api/v0/instances/${CONTAINER_ID:-%s}/"; } || `+
-			`_d "https://console.vast.ai/api/v0/instances/%s/"`,
-		shellQuoteSingle(userKey), providerInstanceID, providerInstanceID,
+// in the key from breaking the request. The container-key path overrides the
+// variable for that single _d call.
+func (c *CloudClient) selfDestructCmdWithKey(providerInstanceID, rentalKey string) string {
+	helper := `_d() { ` +
+		`local url=$1 body code; body=$(mktemp); ` +
+		`code=$(curl -sS -o "$body" -w '%{http_code}' -X DELETE "$url" ` +
+		`-H "Authorization: Bearer ${WEFT_VAST_API_KEY:-}" 2>>"$body"); ` +
+		`case "$code" in ` +
+		`2*) rm -f "$body"; return 0;; ` +
+		`*) printf 'HTTP=%s url=%s body=%s\n' "$code" "$url" ` +
+		`"$(tr -d "\n" < "$body" | head -c 500)" >&2; rm -f "$body"; return 22;; ` +
+		`esac; ` +
+		`}; `
+	containerAttempt := fmt.Sprintf(
+		`{ [ -n "${CONTAINER_API_KEY:-}" ] && `+
+			`WEFT_VAST_API_KEY="$CONTAINER_API_KEY" _d "https://console.vast.ai/api/v0/instances/${CONTAINER_ID:-%s}/"; }`,
+		providerInstanceID,
 	)
+	if rentalKey == "" {
+		return helper + containerAttempt
+	}
+	return fmt.Sprintf(`WEFT_VAST_API_KEY=%s; `, shellQuoteSingle(rentalKey)) +
+		helper + containerAttempt +
+		fmt.Sprintf(` || _d "https://console.vast.ai/api/v0/instances/%s/"`, providerInstanceID)
 }
 
-// ReadAPIKey reads the API key from the vastai config file.
-// Checks ~/.config/vastai/vast_api_key first, then ~/.vast_api_key (legacy).
-func ReadAPIKey() string {
+// VastLauncherKeySecret names the stored weft secret holding the launcher's
+// own Vast.ai key. It is what `weft secret migrate` writes when it imports a
+// plaintext key file, and `weft secret doctor` validates it with the
+// read-only current-user probe. The rental-scoped key is campaign's
+// "vast-rental" secret and is never used here.
+const VastLauncherKeySecret = "vast"
+
+// ReadAPIKey reads the launcher's Vast.ai API key: the stored `vast` secret
+// first, then the vastai CLI's own config files (~/.config/vastai/vast_api_key,
+// then ~/.vastai legacy). The CLI files belong to the vastai tool, not weft;
+// weft never rewrites or removes them. A confirmed-missing stored secret
+// falls through to the CLI files (documented precedence); an unreadable
+// store is an error, because silently reading a different key from a file
+// would change which account acts without anyone noticing.
+func ReadAPIKey() (string, error) {
+	key, err := secrets.Get(VastLauncherKeySecret)
+	switch {
+	case err == nil:
+		if strings.TrimSpace(key) == "" {
+			return "", fmt.Errorf("stored %s secret is empty", VastLauncherKeySecret)
+		}
+		return strings.TrimSpace(key), nil
+	case errors.Is(err, secrets.ErrNotFound):
+		// Confirmed absent: the CLI files remain the fallback.
+	default:
+		return "", fmt.Errorf("read stored %s secret: %w", VastLauncherKeySecret, err)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("locate Vast key home: %w", err)
 	}
 	for _, path := range []string{
 		filepath.Join(home, ".config", "vastai", "vast_api_key"),
@@ -209,11 +254,60 @@ func ReadAPIKey() string {
 	} {
 		data, err := os.ReadFile(path)
 		if err == nil {
-			return strings.TrimSpace(string(data))
+			return strings.TrimSpace(string(data)), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("read Vast key file %s: %w", path, err)
 		}
 	}
-	return ""
+	return "", nil
 }
+
+// accountIdentityDomain versions the account fingerprint below.
+const accountIdentityDomain = "weft.vastai.account.v1"
+
+// AccountIdentity names the Vast.ai account and CLI configuration this client
+// acts as, without contacting Vast.ai: a domain-separated SHA-256 fingerprint
+// of the launcher credential that every CLI invocation resolves
+// (ReadAPIKey, else the inherited VAST_API_KEY) and of the CLI path. The
+// credential itself is never returned. Independently constructed clients
+// that resolve the same credential and CLI share the identity; a different
+// account never does. An unreadable or absent credential is an unknown
+// identity (error), never a shared one.
+func (c *Client) AccountIdentity() (string, error) {
+	if c == nil {
+		return "", errors.New("vastai client is nil")
+	}
+	key, err := ReadAPIKey()
+	if err != nil {
+		return "", fmt.Errorf("vastai account identity: %w", err)
+	}
+	if key == "" {
+		key = strings.TrimSpace(os.Getenv(vastCredentialEnv))
+	}
+	if key == "" {
+		return "", errors.New("vastai account identity: no launcher credential configured")
+	}
+	sum := sha256.Sum256([]byte(accountIdentityDomain + "\x00" + c.CLIPath + "\x00" + key))
+	return "vastai:" + hex.EncodeToString(sum[:16]), nil
+}
+
+// AccountIdentity delegates to the wrapped client. Inner clients that cannot
+// name their account (test doubles, custom adapters) report an unknown
+// identity rather than inventing one.
+func (c *CloudClient) AccountIdentity() (string, error) {
+	if c == nil || c.inner == nil {
+		return "", errors.New("vastai cloud client has no inner client")
+	}
+	identifier, ok := c.inner.(cloud.AccountIdentifier)
+	if !ok {
+		return "", fmt.Errorf("vastai client %T exposes no account identity", c.inner)
+	}
+	return identifier.AccountIdentity()
+}
+
+var _ cloud.AccountIdentifier = (*CloudClient)(nil)
+var _ cloud.AccountIdentifier = (*Client)(nil)
 
 // Inner returns the underlying VastaiClient for Vast.ai-specific operations.
 func (c *CloudClient) Inner() VastaiClient {
@@ -255,7 +349,7 @@ func offerToCloud(o Offer) cloud.Offer {
 		DiskSpaceGB:       o.DiskSpace,
 		CPUCores:          int(o.CPUCores),
 		CPUName:           o.CPUName,
-		RAMGB:             (int(o.CPURAMMB) + 512) / 1024,
+		RAMGB:             ramGBFromMB(o.CPURAMMB),
 		DownloadBandwidth: o.DownloadBandwidth,
 		UploadBandwidth:   o.UploadBandwidth,
 		NVLinkBandwidth:   o.NVLinkBandwidth,
@@ -281,7 +375,14 @@ func instanceToCloud(inst *Instance) *cloud.Instance {
 		Label:          inst.Label,
 		CPUCores:       int(inst.CPUCores),
 		CPUName:        inst.CPUName,
-		RAMGB:          (int(inst.CPURAMMB) + 512) / 1024,
+		RAMGB:          ramGBFromMB(inst.CPURAMMB),
 		MachineID:      machineIDToString(inst.MachineID),
 	}
+}
+
+func ramGBFromMB(ramMB float64) int {
+	if ramMB <= 0 {
+		return 0
+	}
+	return int(ramMB / 1024)
 }

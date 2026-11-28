@@ -17,7 +17,11 @@ var secretCmd = &cobra.Command{
 
 Secrets are stored in the macOS Keychain when available. Other platforms use
 a local file with owner-only permissions. Jobs store references such as
-HF_TOKEN=secret:hf; weft resolves them only when launching the job.`,
+HF_TOKEN=secret:hf; weft resolves them only when launching the job. Config
+credential fields accept the same secret:NAME references.
+
+Use 'weft secret migrate' to move plaintext credentials into the store, and
+'weft secret doctor' to check each stored credential against its provider.`,
 }
 
 var secretSetCmd = &cobra.Command{
@@ -42,7 +46,7 @@ var secretSetCmd = &cobra.Command{
 			}
 			value = strings.TrimRight(string(data), "\r\n")
 		}
-		if err := secrets.Set(args[0], value); err != nil {
+		if err := withSecretStoreLock(func() error { return secrets.Set(args[0], value) }); err != nil {
 			return err
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "Secret %q stored\n", args[0])
@@ -72,7 +76,7 @@ var secretRemoveCmd = &cobra.Command{
 	Short:   "Remove a stored secret",
 	Args:    usageArgs(cobra.ExactArgs(1)),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := secrets.Remove(args[0]); err != nil {
+		if err := withSecretStoreLock(func() error { return secrets.Remove(args[0]) }); err != nil {
 			return err
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "Secret %q removed\n", args[0])

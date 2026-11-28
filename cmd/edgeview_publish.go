@@ -14,6 +14,7 @@ import (
 	"github.com/osteele/weft/internal/appdirs"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/edgeview"
+	"github.com/osteele/weft/internal/issuer"
 	"github.com/osteele/weft/internal/secrets"
 )
 
@@ -23,6 +24,12 @@ import (
 type edgeViewDeps struct {
 	DB  *sql.DB
 	Cfg *config.Config
+	// HubHost is the publishing hub's own name (os.Hostname, the manifest's
+	// hub_host). Empty means os.Hostname at observation.
+	HubHost string
+	// Issuer is observed once per publication by edgeViewProducers and
+	// attached unchanged to every job section; nil publishes no issuer.
+	Issuer *issuer.Envelope
 }
 
 // edgeViewStaticProducers builds each static view section on the hub. Every
@@ -109,6 +116,9 @@ func saveEdgeViewPublishState(state edgeViewPublishState) error {
 }
 
 func edgeViewProducers(ctx context.Context, deps edgeViewDeps) map[string]edgeview.Producer {
+	if deps.Issuer == nil {
+		deps.Issuer = observeLedgerIssuer(ctx, deps.DB, deps.HubHost, os.Stderr)
+	}
 	producers := make(map[string]edgeview.Producer, len(edgeViewStaticProducers))
 	for name, produce := range edgeViewStaticProducers {
 		produce := produce
@@ -157,7 +167,7 @@ func runEdgeViewPublisher(ctx context.Context, database *sql.DB, cfg *config.Con
 		return
 	}
 	publisher := edgeview.NewPublisher(transport, hostname, Version)
-	deps := edgeViewDeps{DB: database, Cfg: cfg}
+	deps := edgeViewDeps{DB: database, Cfg: cfg, HubHost: hostname}
 	changeSource := openDBChangeSource("edge view publisher")
 	if changeSource != nil {
 		defer changeSource.Close()

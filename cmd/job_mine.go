@@ -433,7 +433,7 @@ func jobsWithReason(anomalies []minedJob, needle string) []string {
 
 func hasHFInputs(rec *normalizedJobRecord) bool {
 	for _, input := range rec.Inputs {
-		if strings.HasPrefix(input, "hf:") || strings.HasPrefix(input, "hf-dataset:") {
+		if strings.HasPrefix(input, "hf:") || strings.HasPrefix(input, "hf-dataset:") || strings.HasPrefix(input, "hf-file:") {
 			return true
 		}
 	}

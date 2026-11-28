@@ -2,14 +2,17 @@
 package ops
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/hooks"
+	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/opsqueue"
 	"github.com/osteele/weft/internal/session"
@@ -26,6 +29,12 @@ type ReconcileResult struct {
 	Conflict   bool
 	Resolution string
 	Error      error
+	// StatusUnobserved reports that reconciliation did not observe the job's
+	// remote status: the queue writer was unknown, or the runner state was
+	// inconclusive about the attempt.
+	StatusUnobserved bool
+	// NoRemoteContact reports that nothing remote was read.
+	NoRemoteContact bool
 }
 
 // ReconcileOptions configures reconciliation behavior.
@@ -36,21 +45,20 @@ type ReconcileOptions struct {
 }
 
 var queueSourceSync = syncQueueJobSources
-var queueNeedsStager = stageArtifactNeedsForHost
 var queueAppender = AppendJobToQueueWithSourceAndR2
 
-func syncQueueJobSources(job *db.Job, timeout time.Duration) (string, error) {
+func syncQueueJobSources(database *sql.DB, job *db.Job, timeout time.Duration) (string, error) {
 	if job.WorkingDir == "" {
 		return "", nil
 	}
 	localDir := workdir.ResolveLocal(job.WorkingDir)
 	remoteDir := workdir.ToTildeRelative(job.WorkingDir)
 	sourceSHA256 := ""
-	hash, hashErr := srcsync.ComputeSourceSHA256ForCommands(localDir, []string{job.Command})
+	hash, hashErr := srcsync.ComputeSourceSHA256ForCommands(context.Background(), database, localDir, []string{job.Command}, job.ID)
 	if hashErr == nil {
 		sourceSHA256 = hash
 	}
-	if err := srcsync.SyncSourcesToHostForCommands(job.Host, localDir, remoteDir, job.Inputs, []string{job.Command}); err != nil {
+	if err := srcsync.SyncSourcesToHostForCommands(context.Background(), database, job.Host, localDir, remoteDir, job.Inputs, []string{job.Command}, job.ID); err != nil {
 		return "", fmt.Errorf("sync sources: %w", err)
 	}
 	if sourceSHA256 != "" {
@@ -88,6 +96,23 @@ func Reconcile(database *sql.DB, job *db.Job, remoteStatus string, opts Reconcil
 	}
 	oplog.LogJob(oplog.OpJobSync, job.ID, job.Host,
 		oplog.WithDetailf("reconcile-input: base=%s pending=%s remote=%s", base, pendingStr, remote))
+	// Terminal job intent cannot rewrite a finished attempt. Clear the stale
+	// request regardless of the remote observation; the job-level requested
+	// status already carries the user's cancellation or kill.
+	if local != nil && (*local == db.StatusCanceled || *local == db.StatusKilled) &&
+		db.LatestAttemptHasRecordedOutcome(database, job.ID) {
+		if err := db.ClearPendingStatus(database, job.ID); err != nil {
+			return nil, err
+		}
+		oplog.LogJob(oplog.OpJobSync, job.ID, job.Host,
+			oplog.WithDetailf("cleared stale %s intent on a finished attempt", *local))
+		return &ReconcileResult{
+			Action:     "update_db",
+			OldStatus:  base,
+			NewStatus:  remote,
+			Resolution: fmt.Sprintf("cleared stale %s intent on a finished attempt", *local),
+		}, nil
+	}
 
 	// Case 1: No local intent and remote unchanged from base
 	if local == nil && base == remote {
@@ -119,6 +144,12 @@ func Reconcile(database *sql.DB, job *db.Job, remoteStatus string, opts Reconcil
 					Error:  err,
 				}, nil
 			}
+			if errors.Is(err, ErrPinnedHostDispatchHeld) {
+				return &ReconcileResult{
+					Action:     "none",
+					Resolution: "deferred: " + err.Error(),
+				}, nil
+			}
 			// The intent was stamped on an attempt that had already
 			// finished. Leaving it in place would re-offer the same
 			// no-op every pass; the attempt's outcome is what stands.
@@ -142,6 +173,21 @@ func Reconcile(database *sql.DB, job *db.Job, remoteStatus string, opts Reconcil
 
 	// Case 4: Both changed to same state (convergence)
 	if local != nil && *local == remote {
+		// A terminal request stamped on an attempt that already has an
+		// outcome is complete at the job level; do not rewrite that attempt
+		// (Failed -> Canceled is intentionally not a lifecycle transition).
+		if (*local == db.StatusCanceled || *local == db.StatusKilled) &&
+			db.LatestAttemptHasRecordedOutcome(database, job.ID) {
+			if err := db.ClearPendingStatus(database, job.ID); err != nil {
+				return nil, err
+			}
+			return &ReconcileResult{
+				Action:     "update_db",
+				OldStatus:  base,
+				NewStatus:  remote,
+				Resolution: fmt.Sprintf("cleared stale %s intent on a finished attempt", *local),
+			}, nil
+		}
 		if err := db.ClearPendingAndUpdateStatus(database, job.ID, remote); err != nil {
 			return nil, err
 		}
@@ -157,6 +203,12 @@ func Reconcile(database *sql.DB, job *db.Job, remoteStatus string, opts Reconcil
 	// Case 5: Job is queued locally but does not exist remotely
 	if job.Status == db.StatusQueued && remoteStatus == "" {
 		if err := applyQueueToRemote(database, job, opts.Timeout); err != nil {
+			if errors.Is(err, ErrPinnedHostDispatchHeld) {
+				return &ReconcileResult{
+					Action:     "none",
+					Resolution: "deferred: " + err.Error(),
+				}, nil
+			}
 			return nil, err
 		}
 		// Set queued_at when job is successfully added to the remote queue
@@ -189,6 +241,12 @@ func resolveConflict(database *sql.DB, job *db.Job, base, local, remote string, 
 				result.Conflict = true
 				result.Resolution = fmt.Sprintf("requeued over stale terminal state %s", remote)
 				return result, nil
+			case errors.Is(err, ErrPinnedHostDispatchHeld):
+				return &ReconcileResult{
+					Action:     "none",
+					Conflict:   true,
+					Resolution: "deferred: " + err.Error(),
+				}, nil
 			case ssh.IsConnectionError(err.Error()):
 				return &ReconcileResult{
 					Action:     "none",
@@ -222,6 +280,13 @@ func resolveConflict(database *sql.DB, job *db.Job, base, local, remote string, 
 	// Remote not terminal - keep trying for local intent
 	result, err := applyPendingToRemote(database, job, local, opts)
 	if err != nil {
+		if errors.Is(err, ErrPinnedHostDispatchHeld) {
+			return &ReconcileResult{
+				Action:     "none",
+				Conflict:   true,
+				Resolution: "deferred: " + err.Error(),
+			}, nil
+		}
 		if ssh.IsConnectionError(err.Error()) {
 			return &ReconcileResult{
 				Action:     "none",
@@ -531,7 +596,47 @@ func applyDraftToRemote(job *db.Job, timeout time.Duration) error {
 
 // applyQueueToRemote adds a job to the remote queue file.
 func applyQueueToRemote(database *sql.DB, job *db.Job, timeout time.Duration) error {
+	if job != nil && job.UsesSlurm() {
+		if err := pinnedDispatchCordonGate(context.Background(), database, job, nil, db.IsInventoryExecutionTargetCordoned); err != nil {
+			return err
+		}
+	}
+	if job.Host != "" && jobReusesRecordedSource(job) {
+		// The row's stored backend chooses the branch below, but the
+		// destination may since have been configured differently; admit
+		// source reuse only against the destination as resolved now.
+		destination, err := resolveSourceReuseDestinationBackend(job.Host, timeout)
+		if err != nil {
+			return err
+		}
+		if err := sourceReuseAdmissionError(job, destination); err != nil {
+			return err
+		}
+		if job.UsesSlurm() {
+			return fmt.Errorf("%w: job %s is recorded for the slurm backend, whose submission path syncs the live working tree; resubmit it to host %s",
+				ErrSourceReuseUnsupported, ids.FormatJobID(job.ID), job.Host)
+		}
+	}
 	if job.UsesSlurm() {
+		var sourceWrites map[string]bool
+		var beforeSourceWrite func(string)
+		if len(job.Needs) > 0 {
+			sourceWrites = make(map[string]bool)
+			beforeSourceWrite = func(remotePath string) {
+				sourceWrites[path.Clean(workdir.ToTildeRelative(remotePath))] = true
+			}
+		}
+		if job.WorkingDir != "" {
+			if err := srcsync.SyncSourcesToHostWithTimeout(context.Background(), database, job.Host, workdir.ResolveLocal(job.WorkingDir), workdir.ToTildeRelative(job.WorkingDir), job.Inputs, timeout, beforeSourceWrite, job.ID); err != nil {
+				return fmt.Errorf("sync sources: %w", err)
+			}
+		}
+		if failures := stageArtifactNeedsForHost(database, job.Host, db.BackendSlurm, []*db.Job{job}, timeout, defaultR2Client, sourceWrites); len(failures) > 0 {
+			if err := failures[job.ID]; err != nil {
+				return fmt.Errorf("stage artifact needs: %w", err)
+			}
+			return fmt.Errorf("stage artifact needs: unknown failure")
+		}
 		_, _, err := submitSlurmJob(database, job, timeout)
 		return err
 	}
@@ -541,12 +646,18 @@ func applyQueueToRemote(database *sql.DB, job *db.Job, timeout time.Duration) er
 	if job.Host == "" {
 		return nil
 	}
-	sourceSHA256, err := queueSourceSync(job, timeout)
-	if err != nil {
-		return err
+	sourceSHA256 := ""
+	if !jobReusesRecordedSource(job) {
+		// A source-reuse entry runs from its recorded manifest (attached by
+		// the appender), so the live tree is never synced for it.
+		var err error
+		sourceSHA256, err = queueSourceSync(database, job, timeout)
+		if err != nil {
+			return err
+		}
 	}
 	if !hostUsesR2Queue(job.Host) {
-		if failures := queueNeedsStager(database, job.Host, []*db.Job{job}, timeout, defaultR2Client); len(failures) > 0 {
+		if failures := stageArtifactNeedsForHost(database, job.Host, db.BackendQueueRunner, []*db.Job{job}, timeout, defaultR2Client, nil); len(failures) > 0 {
 			if err := failures[job.ID]; err != nil {
 				return fmt.Errorf("stage artifact needs: %w", err)
 			}
@@ -579,7 +690,7 @@ func applyStartToRemote(database *sql.DB, job *db.Job, timeout time.Duration) er
 		// Update job status to queued for startQueuedJobNow.
 		// Don't clear pending_status yet - startQueuedJobNow will clear it on success,
 		// and we need it preserved for retry if startQueuedJobNow fails.
-		if err := db.UpdateStatusAndLastSynced(database, job.ID, db.StatusQueued); err != nil {
+		if err := db.QueueDraftForStart(database, job.ID); err != nil {
 			return fmt.Errorf("update status to queued: %w", err)
 		}
 	} else if job.Status != db.StatusQueued {
@@ -742,28 +853,25 @@ func SyncAndReconcile(database *sql.DB, job *db.Job, opts ReconcileOptions) (*Re
 	// Probe remote state
 	remoteStatus := ""
 	var err error
-	writerEvidence := observeExactQueueWriter(job)
-	if writerEvidence == exactQueueWriterUnknown && job.PendingStatus != nil {
-		// A start could launch a second writer, and a terminal or pause intent
-		// could accept a false remote status read from the tentative tmux
-		// handoff. Keep the durable intent pending through the bounded
-		// observation window. Past it, preserve the open attempt as unresolved
-		// only when the intent remains reachable from unresolved; terminal
-		// intents stay retryable because no Unresolved -> killed/canceled
-		// transition exists.
-		pendingStart := *job.PendingStatus == db.StatusRunning
+	writerEvidence, writerContacted := observeExactQueueWriterContact(job)
+	if writerEvidence == exactQueueWriterUnknown {
+		// Preserve the open attempt and any durable intent through the bounded
+		// observation window. With no intent or a start intent, the attempt
+		// becomes unresolved at the bound. Terminal and pause intents stay
+		// pending until ownership can be observed safely.
+		mayBecomeUnresolved := job.PendingStatus == nil || *job.PendingStatus == db.StatusRunning
 		becameUnresolved := false
 		var observeErr error
-		if pendingStart {
-			becameUnresolved, observeErr = observeQueueOutcomeUnresolved(database, job, syncNow(opts.Now), effectiveQueueUnknownAfter(opts.QueueUnknownAfter))
+		if mayBecomeUnresolved {
+			becameUnresolved, observeErr = observeQueueOutcomeUnresolved(database, job, syncNow(opts.Now), effectiveQueueUnknownAfter(opts.QueueUnknownAfter), queueOutcomeWriterUnknownReason)
 			if observeErr != nil {
 				return nil, observeErr
 			}
 		}
 		if becameUnresolved {
-			return &ReconcileResult{Action: "update_db", OldStatus: oldStatus, NewStatus: db.StatusUnresolved, Resolution: queueOutcomeUnresolvedReason}, nil
+			return &ReconcileResult{Action: "update_db", OldStatus: oldStatus, NewStatus: db.StatusUnresolved, Resolution: queueOutcomeWriterUnknownReason, StatusUnobserved: true, NoRemoteContact: !writerContacted}, nil
 		}
-		return &ReconcileResult{Action: "none", Resolution: "queue writer observation unknown"}, nil
+		return &ReconcileResult{Action: "none", Resolution: "queue writer observation unknown", StatusUnobserved: true, NoRemoteContact: !writerContacted}, nil
 	}
 	if writerEvidence == exactQueueWriterActive {
 		if err := db.ClearSessionName(database, job.ID); err != nil {
@@ -799,14 +907,14 @@ func SyncAndReconcile(database *sql.DB, job *db.Job, opts ReconcileOptions) (*Re
 		err = probeErr
 		remoteStatus = observation.Status
 		if err == nil && observation.UnresolvedCandidate {
-			becameUnresolved, observeErr := observeQueueOutcomeUnresolved(database, job, syncNow(opts.Now), effectiveQueueUnknownAfter(opts.QueueUnknownAfter))
+			becameUnresolved, observeErr := observeQueueOutcomeUnresolved(database, job, syncNow(opts.Now), effectiveQueueUnknownAfter(opts.QueueUnknownAfter), queueOutcomeUnresolvedReason)
 			if observeErr != nil {
 				return nil, observeErr
 			}
 			if becameUnresolved {
-				return &ReconcileResult{Action: "update_db", OldStatus: oldStatus, NewStatus: db.StatusUnresolved, Resolution: queueOutcomeUnresolvedReason}, nil
+				return &ReconcileResult{Action: "update_db", OldStatus: oldStatus, NewStatus: db.StatusUnresolved, Resolution: queueOutcomeUnresolvedReason, StatusUnobserved: true}, nil
 			}
-			return &ReconcileResult{Action: "none"}, nil
+			return &ReconcileResult{Action: "none", StatusUnobserved: true}, nil
 		}
 		if err == nil && !observation.UnresolvedCandidate {
 			// Positive evidence resolves the observation. Unknown evidence

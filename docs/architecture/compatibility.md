@@ -145,9 +145,13 @@ failed with CUDA forward-compat error 804. Fail-open vs fail-closed semantics
 per bound, scoring, and observability are covered in
 [placement.md](placement.md).
 
-Torch-derived GPU-runtime constraints apply **only to jobs that request a
-GPU**; CPU-only jobs ignore CUDA/driver and compute-cap floors, but still
-screen against known host toolchain floors such as GLIBCXX.
+Torch-derived GPU-runtime constraints follow the command's environment,
+including for jobs without a GPU request. An installed worker with
+`--setup none` can inspect a torch project without inheriting its pin.
+Project-Python steps and unknown execution scope retain conservative bounds;
+PEP 723 environments and explicit runtime requirements still bind. See
+[placement.md](placement.md) for ownership and override precedence.
+Host toolchain floors such as GLIBCXX apply independently.
 
 ## Surface 4: failure diagnosis
 

@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"testing"
@@ -33,6 +34,8 @@ func TestIsLocalHost(t *testing.T) {
 
 func TestSyncSourcesToHostSkipsLocalHost(t *testing.T) {
 	hostname, _ := os.Hostname()
+	database := publicationTestDB(t)
+	localDir := t.TempDir()
 
 	synced := false
 	cleanup := SetSyncFunc(func(host, localDir, remoteDir string, excludes []string) error {
@@ -42,7 +45,7 @@ func TestSyncSourcesToHostSkipsLocalHost(t *testing.T) {
 	defer cleanup()
 
 	// Should skip sync when host is localhost
-	if err := SyncSourcesToHost(hostname, "/tmp/test", "~/test", nil); err != nil {
+	if err := SyncSourcesToHost(context.Background(), database, hostname, localDir, "~/test", nil, 0); err != nil {
 		t.Errorf("SyncSourcesToHost for localhost returned unexpected error: %v", err)
 	}
 	if synced {
@@ -50,7 +53,7 @@ func TestSyncSourcesToHostSkipsLocalHost(t *testing.T) {
 	}
 
 	// Should sync when host is remote
-	if err := SyncSourcesToHost("host-beta", "/tmp/test", "~/test", nil); err != nil {
+	if err := SyncSourcesToHost(context.Background(), database, "host-beta", localDir, "~/test", nil, 0); err != nil {
 		t.Errorf("SyncSourcesToHost for remote host returned unexpected error: %v", err)
 	}
 	if !synced {
@@ -59,19 +62,22 @@ func TestSyncSourcesToHostSkipsLocalHost(t *testing.T) {
 }
 
 func TestSyncSourcesToHostReturnsError(t *testing.T) {
+	database := publicationTestDB(t)
+	localDir := t.TempDir()
 	cleanup := SetSyncFunc(func(host, localDir, remoteDir string, excludes []string) error {
 		return fmt.Errorf("connection timeout")
 	})
 	defer cleanup()
 
-	err := SyncSourcesToHost("host-beta", "/tmp/test", "~/test", nil)
+	err := SyncSourcesToHost(context.Background(), database, "host-beta", localDir, "~/test", nil, 0)
 	if err == nil {
 		t.Error("SyncSourcesToHost should return error when sync fails")
 	}
 }
 
 func TestSyncSourcesToHostEmptyLocalDir(t *testing.T) {
-	err := SyncSourcesToHost("host-beta", "", "~/test", nil)
+	database := publicationTestDB(t)
+	err := SyncSourcesToHost(context.Background(), database, "host-beta", "", "~/test", nil, 0)
 	if err != nil {
 		t.Errorf("SyncSourcesToHost with empty localDir should return nil, got: %v", err)
 	}

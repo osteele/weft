@@ -66,7 +66,11 @@ enum DiagnosisPattern {
                                 -- mismatch during model/tokenizer load
     | disk_full                 -- environment: no space left / quota
     | cuda_image_wheel_mismatch -- environment: image CUDA older than the
-                                -- resolved Python CUDA wheels
+                                -- resolved Python CUDA wheels; requires an
+                                -- explicit image/wheel or CUDA/torch-build
+                                -- conflict within one diagnostic line.
+                                -- Package names and a later unrelated failure
+                                -- do not establish this diagnosis.
     | cuda_driver_too_old       -- environment: NVIDIA driver too old for
                                 -- the selected CUDA runtime
     | tempdir_unusable          -- environment: no writable TMPDIR
@@ -80,6 +84,8 @@ enum DiagnosisPattern {
 
     -- environment-signal failure patterns (tier 3)
     | preempted                 -- environment: cloud instance preempted
+                                -- Evidence matches whole words, not substrings
+                                -- in identifiers, test names or plural counters.
     | gpu_oom                   -- environment: GPU out of memory
     | cuda_error                -- environment: CUDA runtime error
     | ssh_disconnect            -- environment: SSH connection lost

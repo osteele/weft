@@ -66,6 +66,29 @@ func TestProjectNameUsesRepoRoot(t *testing.T) {
 	}
 }
 
+func TestDetectRepoRootMarkersNeverStartsSubprocesses(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	called := filepath.Join(t.TempDir(), "called")
+	fakeJJ := filepath.Join(bin, "jj")
+	script := "#!/bin/sh\nprintf called > \"$CALL_LOG\"\nprintf '%s\\n' \"$REPO_ROOT\"\n"
+	if err := os.WriteFile(fakeJJ, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("CALL_LOG", called)
+	t.Setenv("REPO_ROOT", dir)
+	if got := DetectRepoRootMarkers(dir); got != "" {
+		t.Fatalf("marker-only resolver = %q, want no root", got)
+	}
+	if _, err := os.Stat(called); !os.IsNotExist(err) {
+		t.Fatalf("fake jj command was invoked (stat error %v)", err)
+	}
+}
+
 func TestResolveProjectNameExplicitOverride(t *testing.T) {
 	got, err := ResolveProjectName("exp-123", "")
 	if err != nil {

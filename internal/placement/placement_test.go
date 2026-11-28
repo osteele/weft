@@ -1,6 +1,7 @@
 package placement
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -16,69 +17,45 @@ import (
 	dbpkg "github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/estimate"
 	"github.com/osteele/weft/internal/inventory"
+	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/transferbw"
-	_ "modernc.org/sqlite"
 )
 
 func setupTestDB(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
+	database := dbpkg.SetupTestDB(t)
+	if err := dataloc.InitSchema(database); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
-	if err := dataloc.InitSchema(db); err != nil {
+	if err := transferbw.InitSchema(database); err != nil {
 		t.Fatal(err)
 	}
-	if err := transferbw.InitSchema(db); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS named_assets (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		name TEXT NOT NULL UNIQUE,
-		content_hash TEXT NOT NULL,
-		size_bytes INTEGER NOT NULL DEFAULT 0,
-		content_type TEXT NOT NULL DEFAULT 'file',
-		target_path TEXT NOT NULL,
-		source_job_id INTEGER,
-		created_at INTEGER NOT NULL,
-		updated_at INTEGER NOT NULL
-	)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_named_assets_hash ON named_assets(content_hash)`); err != nil {
-		t.Fatal(err)
-	}
-	// Create contention observations table so ContentionFactor can query it
-	// (without this, it falls back to DefaultContentionFactor for all hosts).
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS host_contention_obs (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		host TEXT NOT NULL,
-		gpu_pct INTEGER,
-		cpu_pct INTEGER,
-		queue_depth INTEGER,
-		gpu_jobs_queued INTEGER,
-		observed_at INTEGER NOT NULL
-	)`); err != nil {
-		t.Fatal(err)
-	}
-	return db
+	return database
 }
 
 func testHosts() []inventory.HostSpec {
 	return inventory.TestHosts()
 }
 
-func scoreTestHosts(db *sql.DB, constraints Constraints) []Score {
-	return ScoreHostListWithMetrics(db, testHosts(), constraints, nil)
+func mustHostScores(t *testing.T, database *sql.DB, hosts []inventory.HostSpec, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor) []Score {
+	t.Helper()
+	scores, err := ScoreHostListWithPredictor(t.Context(), database, hosts, constraints, metrics, predict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return scores
 }
 
-func scoreTestHostsWithMetrics(db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics) []Score {
-	return ScoreHostListWithMetrics(db, testHosts(), constraints, metrics)
+func scoreTestHosts(t *testing.T, db *sql.DB, constraints Constraints) []Score {
+	return mustHostScores(t, db, testHosts(), constraints, nil, nil)
 }
 
-func scoreTestHostsWithPredictor(db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor) []Score {
-	return ScoreHostListWithPredictor(db, testHosts(), constraints, metrics, predict)
+func scoreTestHostsWithMetrics(t *testing.T, db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics) []Score {
+	return mustHostScores(t, db, testHosts(), constraints, metrics, nil)
+}
+
+func scoreTestHostsWithPredictor(t *testing.T, db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor) []Score {
+	return mustHostScores(t, db, testHosts(), constraints, metrics, predict)
 }
 
 func setPlacementTestConfig(t *testing.T, content string) {
@@ -94,7 +71,7 @@ func setPlacementTestConfig(t *testing.T, content string) {
 
 func TestScoreHosts_NoConstraints(t *testing.T) {
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{})
+	scores := scoreTestHosts(t, db, Constraints{})
 	if len(scores) < 3 {
 		t.Fatalf("expected at least 3 hosts, got %d", len(scores))
 	}
@@ -107,7 +84,7 @@ func TestScoreHosts_NoConstraints(t *testing.T) {
 
 func TestScoreHosts_GPUClass_A100(t *testing.T) {
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{GPUClass: "a100"})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "a100"})
 
 	// cool100 should be eligible (has A100s), others should not
 	for _, s := range scores {
@@ -130,7 +107,7 @@ func TestScoreHosts_GPUClass_A100(t *testing.T) {
 
 func TestScoreHosts_GPUClass_RTX3090(t *testing.T) {
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{GPUClass: "rtx3090"})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "rtx3090"})
 
 	for _, s := range scores {
 		if s.Host == "host-beta" && !s.Eligible {
@@ -144,7 +121,7 @@ func TestScoreHosts_GPUClass_RTX3090(t *testing.T) {
 
 func TestScoreHosts_GPUMemory(t *testing.T) {
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{GPUMemGB: 48})
+	scores := scoreTestHosts(t, db, Constraints{GPUMemGB: 48})
 
 	for _, s := range scores {
 		switch s.Host {
@@ -182,7 +159,7 @@ func TestScoreHosts_GPUClassAndMemoryMustMatchSameDevice(t *testing.T) {
 		},
 	}
 
-	scores := ScoreHostListWithMetrics(db, hosts, Constraints{GPUClass: "a100", GPUMemGB: 24}, nil)
+	scores := mustHostScores(t, db, hosts, Constraints{GPUClass: "a100", GPUMemGB: 24}, nil, nil)
 	split := findScore(scores, "split-host")
 	if split.Eligible {
 		t.Fatalf("split-host should be ineligible when class and memory match different GPUs; reasons=%v", split.Reasons)
@@ -206,11 +183,11 @@ func TestScoreHosts_RequiresRecordedCUDAVersion(t *testing.T) {
 		}},
 	}}
 
-	scores := ScoreHostListWithMetrics(db, hosts, Constraints{
+	scores := mustHostScores(t, db, hosts, Constraints{
 		GPUClass:       "nvidia",
 		GPUMemGB:       20,
 		MinCUDAVersion: "12.4",
-	}, nil)
+	}, nil, nil)
 	score := findScore(scores, "old-yaml")
 	if score.Eligible {
 		t.Fatalf("host without cuda_version should be ineligible")
@@ -234,12 +211,12 @@ func TestScoreHosts_RejectsOldNVIDIADriver(t *testing.T) {
 		}},
 	}}
 
-	scores := ScoreHostListWithMetrics(db, hosts, Constraints{
+	scores := mustHostScores(t, db, hosts, Constraints{
 		GPUClass:         "nvidia",
 		GPUMemGB:         20,
 		MinCUDAVersion:   "12.8",
 		MinDriverVersion: 570,
-	}, nil)
+	}, nil, nil)
 	score := findScore(scores, "old-driver")
 	if score.Eligible {
 		t.Fatalf("host with old driver should be ineligible")
@@ -254,7 +231,7 @@ func TestScoreHosts_GPUMemOnly_UsesGPUScoring(t *testing.T) {
 	// When only GPUMemGB is set (no GPUClass), scoring should use GPU performance
 	// factors, not CPU factors. This ensures cool30 (gpu_factor=0.6) is scored
 	// as a GPU host rather than being penalized by its low cpu_factor=0.5.
-	scores := scoreTestHosts(db, Constraints{GPUMemGB: 24})
+	scores := scoreTestHosts(t, db, Constraints{GPUMemGB: 24})
 
 	for _, s := range scores {
 		switch s.Host {
@@ -287,7 +264,7 @@ func TestScoreHosts_DataLocality(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	scores := scoreTestHosts(db, Constraints{
+	scores := scoreTestHosts(t, db, Constraints{
 		Inputs: []string{"hf:meta-llama/Llama-3-8B"},
 	})
 
@@ -342,7 +319,7 @@ func TestScoreHosts_DataLocality_MultipleInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	scores := scoreTestHosts(db, Constraints{
+	scores := scoreTestHosts(t, db, Constraints{
 		Inputs: []string{"hf:meta-llama/Llama-3-8B", "hf-dataset:wikitext"},
 	})
 
@@ -366,7 +343,7 @@ func TestScoreHosts_CheckpointInputPinsToHolderEvenWithZeroSize(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	scores := scoreTestHosts(db, Constraints{
+	scores := scoreTestHosts(t, db, Constraints{
 		Inputs: []string{"checkpoint:trace"},
 		Tags:   []string{dbpkg.TagCPUIntensive},
 	})
@@ -410,7 +387,7 @@ func TestScoreHosts_PublishedCheckpointIsLocalityPreferenceNotHardPin(t *testing
 		t.Fatal(err)
 	}
 
-	scores := scoreTestHosts(db, Constraints{
+	scores := scoreTestHosts(t, db, Constraints{
 		Inputs: []string{"checkpoint:trace"},
 		Tags:   []string{dbpkg.TagCPUIntensive},
 	})
@@ -433,7 +410,7 @@ func TestScoreHosts_PublishedCheckpointIsLocalityPreferenceNotHardPin(t *testing
 
 func TestScoreHosts_CheckpointInputWithoutKnownHolderBlocksPlacement(t *testing.T) {
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{Inputs: []string{"checkpoint:trace"}})
+	scores := scoreTestHosts(t, db, Constraints{Inputs: []string{"checkpoint:trace"}})
 
 	for _, score := range scores {
 		if score.Eligible {
@@ -457,7 +434,7 @@ func TestScoreHosts_MultipleCheckpointInputsRequireSameHolder(t *testing.T) {
 		}
 	}
 
-	scores := scoreTestHosts(db, Constraints{Inputs: []string{"checkpoint:a", "checkpoint:b"}})
+	scores := scoreTestHosts(t, db, Constraints{Inputs: []string{"checkpoint:a", "checkpoint:b"}})
 	for _, score := range scores {
 		if score.Eligible {
 			t.Fatalf("%s should be ineligible without all checkpoint inputs", score.Host)
@@ -477,7 +454,7 @@ func TestScoreHosts_CombinedConstraints(t *testing.T) {
 	}
 
 	// Require A100 (cool100 only) + data locality (cool30 only)
-	scores := scoreTestHosts(db, Constraints{
+	scores := scoreTestHosts(t, db, Constraints{
 		GPUClass: "a100",
 		Inputs:   []string{"hf:model"},
 	})
@@ -493,62 +470,7 @@ func TestScoreHosts_CombinedConstraints(t *testing.T) {
 	}
 }
 
-func TestPlaceWithFallback_ReachableHostsUsePredictor(t *testing.T) {
-	db := setupTestDB(t)
-
-	oldLoadHosts := loadHosts
-	oldCollectMetrics := collectMetrics
-	t.Cleanup(func() {
-		loadHosts = oldLoadHosts
-		collectMetrics = oldCollectMetrics
-	})
-
-	loadHosts = func() ([]inventory.HostSpec, error) {
-		return testHosts(), nil
-	}
-	collectMetrics = func(*sql.DB, []string, time.Duration) map[string]*HostMetrics {
-		return map[string]*HostMetrics{
-			"host-alpha": {CPUPercent: 5, GPUPercent: 5},
-			"host-beta":  {CPUPercent: 5, GPUPercent: 5},
-			"host-gamma": {CPUPercent: 5, GPUPercent: 5},
-		}
-	}
-
-	predict := NewJobPredictor(func(host string) *RawPrediction {
-		switch host {
-		case "host-beta":
-			return &RawPrediction{
-				DurationS: &RawPredictionField{Mean: 60, Lower: 50, Upper: 70},
-			}
-		default:
-			return &RawPrediction{
-				DurationS: &RawPredictionField{Mean: 600, Lower: 500, Upper: 700},
-			}
-		}
-	})
-
-	result, err := PlaceWithFallback(db, Constraints{Command: "python train.py", Project: "proj"}, predict)
-	if err != nil {
-		t.Fatalf("PlaceWithFallback: %v", err)
-	}
-
-	// With predictor, the selected host should have an MC reason indicating
-	// the prediction was considered. The base time score includes CPU perf factors
-	// which may override the MC bonus, so verify the predictor was used rather
-	// than insisting on a specific host.
-	hasMCReason := false
-	for _, r := range result.Reasons {
-		if strings.Contains(r, "MC:") || strings.Contains(r, "predicted") {
-			hasMCReason = true
-			break
-		}
-	}
-	if !hasMCReason {
-		t.Fatalf("PlaceWithFallback result should have prediction reason, got: %v", result.Reasons)
-	}
-}
-
-func TestPlaceWithFallback_NoStaticFallbackWithoutMetrics(t *testing.T) {
+func TestPlaceOnPremRequiresReachability(t *testing.T) {
 	db := setupTestDB(t)
 
 	oldLoadHosts := loadHosts
@@ -565,13 +487,13 @@ func TestPlaceWithFallback_NoStaticFallbackWithoutMetrics(t *testing.T) {
 		return nil
 	}
 
-	_, err := PlaceWithFallback(db, Constraints{Command: "python train.py", Project: "proj"}, nil)
+	_, err := PlaceOnPrem(context.Background(), db, Constraints{Command: "python train.py", Project: "proj"}, nil)
 	if !errors.Is(err, ErrNoReachableHost) {
 		t.Fatalf("PlaceWithFallback err = %v, want ErrNoReachableHost", err)
 	}
 }
 
-func TestPlaceWithFallback_ReachableHostsApplyPredictedGPUMemFit(t *testing.T) {
+func TestPlaceOnPremRejectsInsufficientPredictedGPUMemory(t *testing.T) {
 	db := setupTestDB(t)
 
 	oldLoadHosts := loadHosts
@@ -597,7 +519,7 @@ func TestPlaceWithFallback_ReachableHostsApplyPredictedGPUMemFit(t *testing.T) {
 		}
 	})
 
-	_, err := PlaceWithFallback(db, Constraints{GPUClass: "rtx3090", Command: "python train.py", Project: "proj"}, predict)
+	_, err := PlaceOnPrem(context.Background(), db, Constraints{GPUClass: "rtx3090", Command: "python train.py", Project: "proj"}, predict)
 	if !errors.Is(err, ErrNoEligibleHost) {
 		t.Fatalf("PlaceWithFallback err = %v, want ErrNoEligibleHost", err)
 	}
@@ -606,7 +528,7 @@ func TestPlaceWithFallback_ReachableHostsApplyPredictedGPUMemFit(t *testing.T) {
 func TestBestHost_NoConstraints(t *testing.T) {
 	inventory.UseTestHosts(t)
 	db := setupTestDB(t)
-	result, err := BestHost(db, Constraints{})
+	result, err := BestHost(context.Background(), db, Constraints{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -621,7 +543,7 @@ func TestBestHost_NoConstraints(t *testing.T) {
 func TestBestHost_Impossible(t *testing.T) {
 	inventory.UseTestHosts(t)
 	db := setupTestDB(t)
-	_, err := BestHost(db, Constraints{GPUClass: "nonexistent"})
+	_, err := BestHost(context.Background(), db, Constraints{GPUClass: "nonexistent"})
 	if err == nil {
 		t.Error("expected error for impossible constraints")
 	}
@@ -630,7 +552,7 @@ func TestBestHost_Impossible(t *testing.T) {
 func TestBestHost_NoEligibleHostError(t *testing.T) {
 	inventory.UseTestHosts(t)
 	db := setupTestDB(t)
-	_, err := BestHost(db, Constraints{GPUClass: "nonexistent"})
+	_, err := BestHost(context.Background(), db, Constraints{GPUClass: "nonexistent"})
 	if !errors.Is(err, ErrNoEligibleHost) {
 		t.Errorf("expected ErrNoEligibleHost, got %v", err)
 	}
@@ -704,7 +626,7 @@ func TestTransferCostScoring(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	scores := scoreTestHosts(db, Constraints{
+	scores := scoreTestHosts(t, db, Constraints{
 		Inputs: []string{"hf:big-model/15gb"},
 	})
 
@@ -756,7 +678,7 @@ func TestTransferCostScoring_AllLocal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	scores := scoreTestHosts(db, Constraints{
+	scores := scoreTestHosts(t, db, Constraints{
 		Inputs: []string{"hf:model-a"},
 	})
 
@@ -781,7 +703,7 @@ func TestUtilizationScoring_PrefersIdleHost(t *testing.T) {
 		"host-gamma": {GPUPercent: 50, CPUPercent: 40},
 	}
 
-	scores := scoreTestHostsWithMetrics(db, Constraints{}, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, Constraints{}, metrics)
 
 	cool30 := findScore(scores, "host-beta")
 	cool100 := findScore(scores, "host-alpha")
@@ -800,7 +722,7 @@ func TestUtilizationScoring_QueueDepth(t *testing.T) {
 		"host-gamma": {QueueDepth: 2},
 	}
 
-	scores := scoreTestHostsWithMetrics(db, Constraints{}, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, Constraints{}, metrics)
 
 	cool30 := findScore(scores, "host-beta")
 	cool100 := findScore(scores, "host-alpha")
@@ -827,8 +749,8 @@ func TestUtilizationScoring_NilMetrics(t *testing.T) {
 	db := setupTestDB(t)
 
 	// Nil metrics should work the same as ScoreHosts
-	scoresWithNil := scoreTestHostsWithMetrics(db, Constraints{}, nil)
-	scoresWithout := scoreTestHosts(db, Constraints{})
+	scoresWithNil := scoreTestHostsWithMetrics(t, db, Constraints{}, nil)
+	scoresWithout := scoreTestHosts(t, db, Constraints{})
 
 	for i := range scoresWithNil {
 		if scoresWithNil[i].Total != scoresWithout[i].Total {
@@ -846,7 +768,7 @@ func TestUtilizationScoring_CombinedWithConstraints(t *testing.T) {
 		"host-alpha": {GPUPercent: 95, CPUPercent: 90, QueueDepth: 3},
 	}
 
-	scores := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100"}, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100"}, metrics)
 
 	// cool100 should still be the only eligible host despite load
 	cool100 := findScore(scores, "host-alpha")
@@ -872,7 +794,7 @@ func TestPerformanceFactor_GPUJob(t *testing.T) {
 	// Use RTX 3090 class — cool30 is the only eligible host, but
 	// we test the performance penalty is applied by checking reasons.
 	// For a broader GPU test, use GPUMemGB to keep multiple hosts eligible.
-	scores := scoreTestHosts(db, Constraints{GPUClass: "rtx3090"})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "rtx3090"})
 
 	cool30 := findScore(scores, "host-beta")
 	if !cool30.Eligible {
@@ -894,7 +816,7 @@ func TestPerformanceFactor_GPUJob(t *testing.T) {
 func TestPerformanceFactor_CPUOnlyJob(t *testing.T) {
 	db := setupTestDB(t)
 
-	scores := scoreTestHosts(db, Constraints{})
+	scores := scoreTestHosts(t, db, Constraints{})
 
 	cool100 := findScore(scores, "host-alpha")
 	cool30 := findScore(scores, "host-beta")
@@ -918,7 +840,7 @@ func TestPerformanceFactor_StudioWinsWithBacklog(t *testing.T) {
 		"host-gamma": {QueueDepth: 0, GPUPercent: 0},
 	}
 
-	scores := scoreTestHostsWithMetrics(db, Constraints{}, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, Constraints{}, metrics)
 
 	studio := findScore(scores, "host-gamma")
 	cool30 := findScore(scores, "host-beta")
@@ -967,7 +889,7 @@ func TestPredictorDurationScoring(t *testing.T) {
 		return nil
 	}
 
-	scores := scoreTestHostsWithPredictor(db, Constraints{Command: "test cmd"}, nil, predict)
+	scores := scoreTestHostsWithPredictor(t, db, Constraints{Command: "test cmd"}, nil, predict)
 
 	studio := findScore(scores, "host-gamma")
 	cool30 := findScore(scores, "host-beta")
@@ -1004,8 +926,8 @@ func TestPredictorDurationScoring_SingleHostSkipped(t *testing.T) {
 		return nil
 	}
 
-	scoresWithPredictor := scoreTestHostsWithPredictor(db, Constraints{Command: "test"}, nil, predict)
-	scoresWithout := scoreTestHosts(db, Constraints{})
+	scoresWithPredictor := scoreTestHostsWithPredictor(t, db, Constraints{Command: "test"}, nil, predict)
+	scoresWithout := scoreTestHosts(t, db, Constraints{})
 
 	// With only 1 prediction, scores should be the same as without predictor
 	cool30With := findScore(scoresWithPredictor, "host-beta")
@@ -1031,7 +953,7 @@ func TestPredictorResourceHardConstraint_RSS(t *testing.T) {
 		return nil
 	}
 
-	scores := scoreTestHostsWithPredictor(db, Constraints{Command: "test"}, nil, predict)
+	scores := scoreTestHostsWithPredictor(t, db, Constraints{Command: "test"}, nil, predict)
 
 	cool30 := findScore(scores, "host-beta")
 	if cool30.Eligible {
@@ -1065,7 +987,7 @@ func TestPredictorResourceSoftConstraint_TightRAM(t *testing.T) {
 		"host-alpha": {FreeRAMKB: 60 * 1024 * 1024}, // 60 GiB free
 	}
 
-	scores := scoreTestHostsWithPredictor(db, Constraints{Command: "test"}, metrics, predict)
+	scores := scoreTestHostsWithPredictor(t, db, Constraints{Command: "test"}, metrics, predict)
 
 	cool100 := findScore(scores, "host-alpha")
 	// 50/60 = 83% > 80% threshold, should get penalty
@@ -1084,8 +1006,8 @@ func TestPredictorNilPredictor(t *testing.T) {
 	db := setupTestDB(t)
 
 	// Nil predictor should behave identically to ScoreHostsWithMetrics
-	scoresWithPredictor := scoreTestHostsWithPredictor(db, Constraints{}, nil, nil)
-	scoresWithout := scoreTestHostsWithMetrics(db, Constraints{}, nil)
+	scoresWithPredictor := scoreTestHostsWithPredictor(t, db, Constraints{}, nil, nil)
+	scoresWithout := scoreTestHostsWithMetrics(t, db, Constraints{}, nil)
 
 	for i := range scoresWithPredictor {
 		if scoresWithPredictor[i].Total != scoresWithout[i].Total {
@@ -1114,7 +1036,7 @@ func TestPredictorRemovesStaticPerfPenalty(t *testing.T) {
 		return nil
 	}
 
-	scores := scoreTestHostsWithPredictor(db, Constraints{Command: "test"}, nil, predict)
+	scores := scoreTestHostsWithPredictor(t, db, Constraints{Command: "test"}, nil, predict)
 
 	// Hosts with predictions should not have CPU perf reasons
 	for _, s := range scores {
@@ -1140,7 +1062,7 @@ func TestGPUMemoryPressure_PenalizesLoadedHost(t *testing.T) {
 		},
 	}
 
-	scoresLoaded := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsLoaded)
+	scoresLoaded := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsLoaded)
 
 	// Same host but with both devices having plenty of free VRAM
 	metricsFree := map[string]*HostMetrics{
@@ -1152,7 +1074,7 @@ func TestGPUMemoryPressure_PenalizesLoadedHost(t *testing.T) {
 		},
 	}
 
-	scoresFree := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsFree)
+	scoresFree := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsFree)
 
 	cool100Loaded := findScore(scoresLoaded, "host-alpha")
 	cool100Free := findScore(scoresFree, "host-alpha")
@@ -1191,7 +1113,7 @@ func TestGPUMemoryPressure_NoDeviceHasEnough(t *testing.T) {
 		},
 	}
 
-	scores := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metrics)
 
 	cool100 := findScore(scores, "host-alpha")
 	// Should still be eligible (defeasible) but with a strong penalty
@@ -1215,8 +1137,8 @@ func TestGPUMemoryPressure_NilMetrics(t *testing.T) {
 	db := setupTestDB(t)
 
 	// No metrics at all — should not add any GPU memory penalty
-	scoresWithNil := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100"}, nil)
-	scoresWithout := scoreTestHosts(db, Constraints{GPUClass: "a100"})
+	scoresWithNil := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100"}, nil)
+	scoresWithout := scoreTestHosts(t, db, Constraints{GPUClass: "a100"})
 
 	cool100Nil := findScore(scoresWithNil, "host-alpha")
 	cool100Without := findScore(scoresWithout, "host-alpha")
@@ -1237,8 +1159,8 @@ func TestGPUJobsQueued_Penalty(t *testing.T) {
 		"host-alpha": {GPUJobsQueued: 0},
 	}
 
-	scoresQueued := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100"}, metricsQueued)
-	scoresEmpty := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100"}, metricsEmpty)
+	scoresQueued := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100"}, metricsQueued)
+	scoresEmpty := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100"}, metricsEmpty)
 
 	cool100Queued := findScore(scoresQueued, "host-alpha")
 	cool100Empty := findScore(scoresEmpty, "host-alpha")
@@ -1261,7 +1183,7 @@ func TestGPUJobsQueued_Penalty(t *testing.T) {
 
 func TestScoreHosts_GPUGeneration_Ampere(t *testing.T) {
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{GPUClass: "ampere"})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "ampere"})
 
 	for _, s := range scores {
 		switch s.Host {
@@ -1286,7 +1208,7 @@ func TestScoreHosts_GPUGeneration_Ampere(t *testing.T) {
 
 func TestScoreHosts_GPUGeneration_AmpereMin(t *testing.T) {
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{GPUClass: "ampere+"})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "ampere+"})
 
 	for _, s := range scores {
 		switch s.Host {
@@ -1311,7 +1233,7 @@ func TestScoreHosts_GPUGeneration_AmpereMin(t *testing.T) {
 
 func TestScoreHosts_GPUGeneration_Turing(t *testing.T) {
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{GPUClass: "turing"})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "turing"})
 
 	for _, s := range scores {
 		switch s.Host {
@@ -1337,7 +1259,7 @@ func TestScoreHosts_GPUGeneration_ModelPromotedToGen(t *testing.T) {
 	db := setupTestDB(t)
 
 	// "a100+" should promote A100 to Ampere generation, matching Ampere and newer
-	scores := scoreTestHosts(db, Constraints{GPUClass: "a100+"})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "a100+"})
 
 	for _, s := range scores {
 		switch s.Host {
@@ -1360,7 +1282,7 @@ func TestScoreHosts_GPUGeneration_ModelPromotedToGen(t *testing.T) {
 
 func TestScoreHosts_GPUFamily_Nvidia(t *testing.T) {
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{GPUClass: "nvidia"})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "nvidia"})
 
 	for _, s := range scores {
 		switch s.Host {
@@ -1382,7 +1304,7 @@ func TestScoreHosts_GPUFamily_Nvidia(t *testing.T) {
 
 func TestScoreHosts_GPUFamily_Apple(t *testing.T) {
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{GPUClass: "apple"})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "apple"})
 
 	for _, s := range scores {
 		switch s.Host {
@@ -1406,7 +1328,7 @@ func TestScoreHosts_GPUClass_BackwardCompat(t *testing.T) {
 	db := setupTestDB(t)
 
 	// Plain "a100" (no +) should still exact-match only A100
-	scores := scoreTestHosts(db, Constraints{GPUClass: "a100"})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "a100"})
 
 	for _, s := range scores {
 		switch s.Host {
@@ -1445,7 +1367,7 @@ func TestScoreHosts_GPUClass_A100_MixedHost_OnlyCountsMatchingGPUs(t *testing.T)
 		},
 	}
 
-	scores := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metrics)
 
 	cool100 := findScore(scores, "host-alpha")
 	if !cool100.Eligible {
@@ -1517,7 +1439,7 @@ func TestPredictorDurationScoring_UncertaintyAffectsScoring(t *testing.T) {
 		return nil
 	}
 
-	scores := scoreTestHostsWithPredictor(db, Constraints{Command: "test"}, nil, predict)
+	scores := scoreTestHostsWithPredictor(t, db, Constraints{Command: "test"}, nil, predict)
 
 	// Verify MC is active on all hosts
 	for _, s := range scores {
@@ -1587,7 +1509,7 @@ func TestPredictorResourceSoftConstraint_UpperBound(t *testing.T) {
 		"host-alpha": {FreeRAMKB: 60 * 1024 * 1024}, // 60 GiB free
 	}
 
-	scores := scoreTestHostsWithPredictor(db, Constraints{Command: "test"}, metrics, predict)
+	scores := scoreTestHostsWithPredictor(t, db, Constraints{Command: "test"}, metrics, predict)
 
 	cool100 := findScore(scores, "host-alpha")
 	hasTightRAM := false
@@ -1635,7 +1557,7 @@ func TestBenchmarkTag_NoMetrics_Ineligible(t *testing.T) {
 	constraints := Constraints{Tags: []string{dbpkg.TagBenchmark}}
 
 	// Without metrics, benchmark jobs should be ineligible (can't verify idle)
-	scores := scoreTestHosts(db, constraints)
+	scores := scoreTestHosts(t, db, constraints)
 
 	for _, s := range scores {
 		if s.Eligible {
@@ -1663,7 +1585,7 @@ func TestBenchmarkTag_IdleHost_Eligible(t *testing.T) {
 		"host-gamma": {CPUPercent: 3, GPUPercent: 0, RAMPercent: 15},
 	}
 
-	scores := scoreTestHostsWithMetrics(db, constraints, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, constraints, metrics)
 
 	for _, s := range scores {
 		if !s.Eligible {
@@ -1682,7 +1604,7 @@ func TestBenchmarkTag_BusyHost_Ineligible(t *testing.T) {
 		"host-gamma": {CPUPercent: 1, GPUPercent: 0, RAMPercent: 50},  // RAM too high
 	}
 
-	scores := scoreTestHostsWithMetrics(db, constraints, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, constraints, metrics)
 
 	for _, s := range scores {
 		if s.Eligible {
@@ -1701,7 +1623,7 @@ func TestBenchmarkTag_MixedHosts_OnlyIdleEligible(t *testing.T) {
 		"host-gamma": {CPUPercent: 2, GPUPercent: 0, RAMPercent: 10},   // idle
 	}
 
-	scores := scoreTestHostsWithMetrics(db, constraints, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, constraints, metrics)
 
 	cool30 := findScore(scores, "host-beta")
 	cool100 := findScore(scores, "host-alpha")
@@ -1731,7 +1653,7 @@ shared = true
 		"host-gamma": {CPUPercent: 1, GPUPercent: 0, RAMPercent: 5},
 	}
 
-	scores := scoreTestHostsWithMetrics(db, constraints, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, constraints, metrics)
 	shared := findScore(scores, "host-beta")
 	if shared.Eligible {
 		t.Fatal("shared host should be ineligible for benchmark auto-placement")
@@ -1754,7 +1676,7 @@ shared = true
 		"host-gamma": {CPUPercent: 1, GPUPercent: 0, RAMPercent: 5},
 	}
 
-	shared := findScore(scoreTestHostsWithMetrics(db, constraints, metrics), "host-beta")
+	shared := findScore(scoreTestHostsWithMetrics(t, db, constraints, metrics), "host-beta")
 	if !shared.Eligible {
 		t.Fatalf("shared host should remain eligible for inventory-tagged benchmark: %v", shared.Reasons)
 	}
@@ -1765,7 +1687,7 @@ func TestNonBenchmarkTag_IgnoresIdleCheck(t *testing.T) {
 	constraints := Constraints{Tags: []string{"exclusive"}}
 
 	// Even without metrics, non-benchmark tagged jobs should be eligible
-	scores := scoreTestHosts(db, constraints)
+	scores := scoreTestHosts(t, db, constraints)
 
 	for _, s := range scores {
 		if !s.Eligible {
@@ -1782,7 +1704,7 @@ shared = true
 `)
 	constraints := Constraints{Tags: []string{"exclusive"}}
 
-	shared := findScore(scoreTestHosts(db, constraints), "host-beta")
+	shared := findScore(scoreTestHosts(t, db, constraints), "host-beta")
 	if !shared.Eligible {
 		t.Fatalf("shared flag should not affect non-benchmark job: %v", shared.Reasons)
 	}
@@ -1792,7 +1714,7 @@ func TestRentalTag_SkipsLocalPlacement(t *testing.T) {
 	db := setupTestDB(t)
 	constraints := Constraints{Tags: []string{dbpkg.TagRental}}
 
-	_, err := PlaceWithFallback(db, constraints, nil)
+	_, err := PlaceOnPrem(context.Background(), db, constraints, nil)
 	if !errors.Is(err, ErrNoEligibleHost) {
 		t.Errorf("rental tag should skip local placement, got err=%v", err)
 	}
@@ -1802,7 +1724,7 @@ func TestLegacyCloudTag_SkipsLocalPlacement(t *testing.T) {
 	db := setupTestDB(t)
 	constraints := Constraints{Tags: []string{dbpkg.TagCloudLegacy}}
 
-	_, err := PlaceWithFallback(db, constraints, nil)
+	_, err := PlaceOnPrem(context.Background(), db, constraints, nil)
 	if !errors.Is(err, ErrNoEligibleHost) {
 		t.Errorf("legacy cloud tag should skip local placement, got err=%v", err)
 	}
@@ -1825,7 +1747,7 @@ func TestInventoryTag_DoesNotSkipLocalPlacement(t *testing.T) {
 		}
 	}
 
-	result, err := PlaceWithFallback(db, constraints, nil)
+	result, err := PlaceOnPrem(context.Background(), db, constraints, nil)
 	if err != nil {
 		t.Fatalf("inventory placement returned err=%v", err)
 	}
@@ -1841,7 +1763,7 @@ func TestScoreHosts_CPUMemGate(t *testing.T) {
 	// CPU-only job (no GPU constraint) requiring 128 GB host RAM. The gate must
 	// apply outside the NeedsGPU() block. Test hosts: host-alpha 256GB,
 	// host-beta 64GB, host-gamma 96GB.
-	scores, err := ScoreHosts(db, Constraints{CPUMemGB: 128})
+	scores, err := ScoreHosts(context.Background(), db, Constraints{CPUMemGB: 128})
 	if err != nil {
 		t.Fatalf("ScoreHosts: %v", err)
 	}
@@ -1870,7 +1792,7 @@ func TestScoreHosts_CPUMemGate(t *testing.T) {
 	}
 
 	// No floor -> all hosts eligible on the RAM dimension.
-	noFloor, err := ScoreHosts(db, Constraints{CPUMemGB: 0})
+	noFloor, err := ScoreHosts(context.Background(), db, Constraints{CPUMemGB: 0})
 	if err != nil {
 		t.Fatalf("ScoreHosts(no floor): %v", err)
 	}
@@ -1884,7 +1806,7 @@ func TestComputeIntensiveTag_PrefersMoreCores(t *testing.T) {
 	db := setupTestDB(t)
 	constraints := Constraints{Tags: []string{dbpkg.TagComputeIntensive}}
 
-	scores, err := ScoreHosts(db, constraints)
+	scores, err := ScoreHosts(context.Background(), db, constraints)
 	if err != nil {
 		t.Fatalf("ScoreHosts: %v", err)
 	}
@@ -1925,7 +1847,7 @@ func TestComputeIntensiveTag_WithMetrics_PrefersIdleCores(t *testing.T) {
 		"host-gamma": {CPUPercent: 0},
 	}
 
-	scores, err := ScoreHostsWithMetrics(db, constraints, metrics)
+	scores, err := ScoreHostsWithMetrics(context.Background(), db, constraints, metrics)
 	if err != nil {
 		t.Fatalf("ScoreHostsWithMetrics: %v", err)
 	}
@@ -1962,7 +1884,7 @@ func TestComputeIntensiveTag_ReasonIncluded(t *testing.T) {
 	db := setupTestDB(t)
 	constraints := Constraints{Tags: []string{dbpkg.TagComputeIntensive}}
 
-	scores, err := ScoreHosts(db, constraints)
+	scores, err := ScoreHosts(context.Background(), db, constraints)
 	if err != nil {
 		t.Fatalf("ScoreHosts: %v", err)
 	}
@@ -2018,7 +1940,7 @@ shared = true
 shared = true
 `)
 
-	reasons, err := ExplainUnplaced(db, Constraints{Tags: []string{dbpkg.TagBenchmark}})
+	reasons, err := ExplainUnplaced(context.Background(), db, Constraints{Tags: []string{dbpkg.TagBenchmark}})
 	if err != nil {
 		t.Fatalf("ExplainUnplaced: %v", err)
 	}
@@ -2059,7 +1981,7 @@ func TestTransferCostScoring_LearnedBandwidth(t *testing.T) {
 		}
 	}
 
-	scores := scoreTestHosts(db, Constraints{
+	scores := scoreTestHosts(t, db, Constraints{
 		Inputs: []string{"hf:big-model/15gb"},
 	})
 
@@ -2096,7 +2018,7 @@ func TestTimeBasedScoring_CompletionEstimate(t *testing.T) {
 	inventory.UseTestHosts(t)
 	db := setupTestDB(t)
 
-	scores := scoreTestHosts(db, Constraints{GPUClass: "a100", GPUMemGB: 40})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "a100", GPUMemGB: 40})
 	alpha := findScore(scores, "host-alpha")
 	if !alpha.Eligible {
 		t.Fatal("host-alpha should be eligible for a100")
@@ -2130,14 +2052,14 @@ func TestTimeBasedScoring_QueueDrainIncreasesCompletion(t *testing.T) {
 	metricsIdle := map[string]*HostMetrics{
 		"host-alpha": {GPUPercent: 0, QueueDepth: 0},
 	}
-	scoresIdle := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsIdle)
+	scoresIdle := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsIdle)
 	alphaIdle := findScore(scoresIdle, "host-alpha")
 
 	// Deep queue
 	metricsBusy := map[string]*HostMetrics{
 		"host-alpha": {GPUPercent: 0, QueueDepth: 4, GPUJobsQueued: 4},
 	}
-	scoresBusy := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsBusy)
+	scoresBusy := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsBusy)
 	alphaBusy := findScore(scoresBusy, "host-alpha")
 
 	if alphaBusy.CompletionEst.Mean <= alphaIdle.CompletionEst.Mean {
@@ -2161,7 +2083,7 @@ func TestTimeBasedScoring_FasterHostScoresHigher(t *testing.T) {
 		"host-alpha": {GPUPercent: 0, QueueDepth: 0},
 		"host-beta":  {GPUPercent: 0, QueueDepth: 6, GPUJobsQueued: 6},
 	}
-	scores := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "nvidia"}, metrics)
+	scores := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "nvidia"}, metrics)
 	alpha := findScore(scores, "host-alpha")
 	beta := findScore(scores, "host-beta")
 
@@ -2185,8 +2107,8 @@ func TestTimeBasedScoring_ContentionInflatesRunTime(t *testing.T) {
 		"host-alpha": {GPUPercent: 80},
 	}
 
-	scoresIdle := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsIdle)
-	scoresLoaded := scoreTestHostsWithMetrics(db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsLoaded)
+	scoresIdle := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsIdle)
+	scoresLoaded := scoreTestHostsWithMetrics(t, db, Constraints{GPUClass: "a100", GPUMemGB: 40}, metricsLoaded)
 
 	alphaIdle := findScore(scoresIdle, "host-alpha")
 	alphaLoaded := findScore(scoresLoaded, "host-alpha")
@@ -2207,7 +2129,7 @@ func TestTimeBasedScoring_ReasonIncludesEstimate(t *testing.T) {
 	inventory.UseTestHosts(t)
 	db := setupTestDB(t)
 
-	scores := scoreTestHosts(db, Constraints{GPUClass: "a100", GPUMemGB: 40})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "a100", GPUMemGB: 40})
 	alpha := findScore(scores, "host-alpha")
 
 	hasEstReason := false
@@ -2229,7 +2151,7 @@ func TestScoreHosts_MaxComputeCap_Hopper(t *testing.T) {
 	// GPU-agnostic job onto CPU, so the non-CUDA host stays eligible. (With a GPU
 	// request the unknown cap fails closed; see TestScoreHosts_MaxComputeCap_Ampere.)
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{MaxComputeCap: "9.0"})
+	scores := scoreTestHosts(t, db, Constraints{MaxComputeCap: "9.0"})
 	for _, s := range scores {
 		if !s.Eligible {
 			t.Errorf("host %s should be eligible at cap 9.0: %v", s.Host, s.Reasons)
@@ -2244,7 +2166,7 @@ func TestScoreHosts_MaxComputeCap_Ampere(t *testing.T) {
 	// fails closed on unknown caps, symmetric with the MinComputeCap floor and
 	// the cloud-offer filter (wb42 / wj2365).
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{GPUMemGB: 1, MaxComputeCap: "8.0"})
+	scores := scoreTestHosts(t, db, Constraints{GPUMemGB: 1, MaxComputeCap: "8.0"})
 	var alpha, beta, gamma *Score
 	for i := range scores {
 		switch scores[i].Host {
@@ -2273,7 +2195,7 @@ func TestScoreHosts_MinComputeCap_Turing(t *testing.T) {
 	// correctly rejected — MinComputeCap fails closed on unknown CUDA caps,
 	// matching the cloud-offer filter and the EXP-179 regression fix.
 	db := setupTestDB(t)
-	scores := scoreTestHosts(db, Constraints{GPUMemGB: 1, MinComputeCap: "7.5"})
+	scores := scoreTestHosts(t, db, Constraints{GPUMemGB: 1, MinComputeCap: "7.5"})
 	for _, s := range scores {
 		switch s.Host {
 		case "host-alpha", "host-beta":
@@ -2317,6 +2239,9 @@ func TestConstraintsFromJob_TorchArchCapsApplyToCPUTorchJob(t *testing.T) {
 	// "no kernel image". Regression for wj3229 (GTX 1080 Ti, sm_61, below the
 	// torch sm_75 floor) landing on a generic fleet worker.
 	torchDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(torchDir, "script.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(torchDir, "pyproject.toml"),
 		[]byte("[project]\ndependencies = [\"torch\"]\n"), 0o644); err != nil {
 		t.Fatalf("write pyproject.toml: %v", err)
@@ -2472,8 +2397,85 @@ print("train")
 	}
 }
 
+func TestHostMemCapacityIsIndependentOfWorkloadMem(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte(`# /// script
+# [tool.weft]
+# cpu-mem = 32
+# host-mem = 64
+# ///
+print("train")
+`), 0o644); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	resolved, err := ResolveConstraints(ConstraintSource{LocalDir: dir, Command: "uv run train.py"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resolved.Constraints.CPUMemGB; got != 64 {
+		t.Fatalf("metadata workload/capacity floor = %d, want capacity floor 64", got)
+	}
+
+	cpu40, host32 := 40, 32
+	resolved, err = ResolveConstraints(ConstraintSource{
+		LocalDir: dir, Command: "uv run train.py",
+		CPUMemGB:  dbpkg.EffectiveCPUMemGB(cpu40, false),
+		HostMemGB: host32,
+		CLIOverrides: &dbpkg.CLIResourceOverrides{
+			CPUMemGB: &cpu40, HostMemGB: &host32,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resolved.Constraints.CPUMemGB; got != 42 {
+		t.Fatalf("fresh combined floor = %d, want 42 without double headroom", got)
+	}
+
+	clearedHost := 0
+	resolved, err = ResolveConstraints(ConstraintSource{
+		LocalDir: dir, Command: "uv run train.py",
+		CLIOverrides: &dbpkg.CLIResourceOverrides{HostMemGB: &clearedHost},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resolved.Constraints.CPUMemGB; got != 34 {
+		t.Fatalf("explicit host-mem clear floor = %d, want workload floor 34", got)
+	}
+
+	clearedCPU := 0
+	resolved, err = ResolveConstraints(ConstraintSource{
+		LocalDir: dir, Command: "uv run train.py",
+		CLIOverrides: &dbpkg.CLIResourceOverrides{CPUMemGB: &clearedCPU},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resolved.Constraints.CPUMemGB; got != 64 {
+		t.Fatalf("explicit cpu-mem clear floor = %d, want metadata capacity 64", got)
+	}
+
+	cpuMem, hostMem := 16, 64
+	job := &dbpkg.Job{
+		WorkingDir: dir, Command: "uv run train.py",
+		CLIResourceOverrides: &dbpkg.CLIResourceOverrides{CPUMemGB: &cpuMem, HostMemGB: &hostMem},
+	}
+	persisted := ConstraintsFromJob(job)
+	if got := persisted.CPUMemGB; got != 64 {
+		t.Fatalf("persisted combined floor = %d, want 64", got)
+	}
+	if got := job.RequestedCPUWorkloadMemGB(); got != 18 {
+		t.Fatalf("persisted workload reservation = %d, want 18", got)
+	}
+}
+
 func TestResolveConstraintsPrefersFreshConcreteMaxComputeCap(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "uv.lock"), []byte(`
 [[package]]
 name = "torch"
@@ -2621,14 +2623,14 @@ func TestScoreHosts_GPUCountEligibility(t *testing.T) {
 	// 2x A100, so a 2xA100 job is eligible there but a 3xA100 job is not.
 	db := setupTestDB(t)
 
-	scores := scoreTestHosts(db, Constraints{GPUClass: "a100", NumGPUs: 2})
+	scores := scoreTestHosts(t, db, Constraints{GPUClass: "a100", NumGPUs: 2})
 	for _, s := range scores {
 		if s.Host == "host-alpha" && !s.Eligible {
 			t.Fatalf("host-alpha should be eligible for 2x a100: %v", s.Reasons)
 		}
 	}
 
-	scores = scoreTestHosts(db, Constraints{GPUClass: "a100", NumGPUs: 3})
+	scores = scoreTestHosts(t, db, Constraints{GPUClass: "a100", NumGPUs: 3})
 	for _, s := range scores {
 		if s.Eligible {
 			t.Fatalf("host %s should be ineligible for 3x a100: %v", s.Host, s.Reasons)
@@ -2785,5 +2787,106 @@ func TestInterconnectSatisfiedMeasurementPrecedence(t *testing.T) {
 				t.Errorf("InterconnectSatisfied() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+func TestScoreHostExcludesPerJobStagingTimeoutHost(t *testing.T) {
+	score := scoreHost(context.Background(), nil, inventory.HostSpec{Name: "host-alpha"},
+		Constraints{ExcludedHosts: []string{"host-alpha"}}, nil, nil)
+	if score.Eligible {
+		t.Fatal("staging-timeout host is eligible for the same job")
+	}
+	if !strings.Contains(strings.Join(score.Reasons, " "), "excluded for this job after staging timeout") {
+		t.Fatalf("reason line = %v, want staging-timeout exclusion", score.Reasons)
+	}
+}
+func TestNeedBytesFeedInventoryTransferEstimate(t *testing.T) {
+	database := setupTestDB(t)
+	host := testHosts()[0]
+	for range transferbw.MinObservations {
+		if err := transferbw.RecordObservation(database, transferbw.R2Endpoint(), transferbw.OnPremEndpoint(host.Name), 1000, time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prior := estimateNeedSizes
+	estimateNeedSizes = func(context.Context, *sql.DB, *r2.Client, []string) (int64, string) { return 6000, "" }
+	t.Cleanup(func() { estimateNeedSizes = prior })
+	scores, err := ScoreHostListWithPredictorAndR2(t.Context(), database, []inventory.HostSpec{host}, Constraints{Needs: []string{"model:v1"}}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scores) != 1 || scores[0].TransferEst.Mean <= 0 {
+		t.Fatalf("need bytes did not affect transfer estimate: %+v", scores)
+	}
+}
+
+func TestNeedTransferGateRequiresKnownSlowSpeedAndSize(t *testing.T) {
+	database := setupTestDB(t)
+	host := testHosts()[0]
+	for range transferbw.MinObservations {
+		if err := transferbw.RecordObservation(database, transferbw.R2Endpoint(), transferbw.OnPremEndpoint(host.Name), 1, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prior := estimateNeedSizes
+	estimateNeedSizes = func(context.Context, *sql.DB, *r2.Client, []string) (int64, string) { return 6000, "" }
+	t.Cleanup(func() { estimateNeedSizes = prior })
+	scores, err := ScoreHostListWithPredictorAndR2(t.Context(), database, []inventory.HostSpec{host}, Constraints{Needs: []string{"model:v1"}}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scores) != 1 || scores[0].Eligible {
+		t.Fatalf("slow known transfer remained eligible: %+v", scores)
+	}
+	if !strings.Contains(strings.Join(scores[0].Reasons, "; "), "staging estimate") {
+		t.Fatalf("gate reason missing: %v", scores[0].Reasons)
+	}
+}
+
+func TestUnknownNeedSpeedOrSizeDoesNotExcludeHost(t *testing.T) {
+	host := testHosts()[0]
+	for _, tc := range []struct {
+		name      string
+		speed     bool
+		sizeKnown bool
+	}{
+		{name: "unknown speed", sizeKnown: true},
+		{name: "unknown size", speed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := setupTestDB(t)
+			if tc.speed {
+				for range transferbw.MinObservations {
+					if err := transferbw.RecordObservation(database, transferbw.R2Endpoint(), transferbw.OnPremEndpoint(host.Name), 1, time.Hour); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			prior := estimateNeedSizes
+			estimateNeedSizes = func(context.Context, *sql.DB, *r2.Client, []string) (int64, string) {
+				if tc.sizeKnown {
+					return 6000, ""
+				}
+				return 0, "publication unavailable"
+			}
+			t.Cleanup(func() { estimateNeedSizes = prior })
+			scores, err := ScoreHostListWithPredictorAndR2(t.Context(), database, []inventory.HostSpec{host}, Constraints{Needs: []string{"model:v1"}}, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(scores) != 1 || !scores[0].Eligible {
+				t.Fatalf("unknown evidence excluded host: %+v", scores)
+			}
+		})
+	}
+}
+
+func TestScoreHostLoadUnknownWithoutEvidence(t *testing.T) {
+	database := setupTestDB(t)
+	if hostLoadEvidenceKnown(t.Context(), database, "host-alpha", nil) {
+		t.Fatal("LoadKnown=true without metrics or a recent database sample")
+	}
+	score := scoreHost(t.Context(), database, inventory.HostSpec{Name: "host-alpha"}, Constraints{}, nil, nil)
+	if !score.Eligible {
+		t.Fatalf("scoreHost rejected host with unknown load: %+v", score)
 	}
 }

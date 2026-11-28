@@ -1,5 +1,4 @@
-// Package runpod wraps the runpodctl CLI for searching GPU pods,
-// creating instances, template management, and provider diagnostics.
+// Package runpod implements RunPod cloud operations and diagnostics.
 package runpod
 
 // Pod represents a RunPod pod from the CLI/API.
@@ -16,21 +15,12 @@ type Pod struct {
 	MachineID   string  `json:"machineId"`
 }
 
-// User represents RunPod account information returned by `runpodctl user`.
-type User struct {
-	ClientBalance    float64 `json:"clientBalance"`
-	CurrentSpendHr   float64 `json:"currentSpendPerHr"`
-	SpendLimit       float64 `json:"spendLimit"`
-	NotifyLowBalance bool    `json:"notifyLowBalance"`
-}
-
 // TemplateInfo captures the subset of template fields we care about.
 type TemplateInfo struct {
 	ID             string
 	Name           string
 	Image          string
 	DockerStartCmd string
-	Readme         string
 }
 
 // BootstrapTemplateSpec is the desired managed-template configuration.
@@ -39,7 +29,6 @@ type BootstrapTemplateSpec struct {
 	SpecHash     string
 	Image        string
 	StartCommand string
-	Readme       string
 }
 
 // Check is a single readiness check emitted by doctor/setup.
@@ -51,21 +40,16 @@ type Check struct {
 
 // Diagnosis captures RunPod readiness for search and launch workflows.
 type Diagnosis struct {
-	Enabled               bool
-	CLIPath               string
-	Version               string
-	SearchCommand         string
-	PodCommandFamily      string
-	TemplateCommandFamily string
-	RequiredStartCommand  string
-	DefaultImage          string
-	TemplateID            string
-	Template              *TemplateInfo
-	TemplateCompatible    bool
-	SearchReady           bool
-	LaunchReady           bool
-	SearchChecks          []Check
-	LaunchChecks          []Check
+	Enabled              bool
+	RequiredStartCommand string
+	DefaultImage         string
+	TemplateID           string
+	Template             *TemplateInfo
+	TemplateCompatible   bool
+	SearchReady          bool
+	LaunchReady          bool
+	SearchChecks         []Check
+	LaunchChecks         []Check
 }
 
 // SetupResult describes what runpod setup changed.

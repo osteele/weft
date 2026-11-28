@@ -62,31 +62,44 @@ func TestWriteWithMetaPartial(t *testing.T) {
 	}
 }
 
-func TestWriteForRunStoresRunIDMetadata(t *testing.T) {
+func TestRunScopedCachesKeepBytesAndCompletenessIsolated(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-
-	if err := WriteForRun(201, 77, "run data"); err != nil {
-		t.Fatalf("WriteForRun: %v", err)
+	const jobID int64 = 201
+	selectedRun := int64(77)
+	loserRun := int64(78)
+	if err := WriteWithMetaForRun(jobID, &selectedRun, "selected bytes", true); err != nil {
+		t.Fatal(err)
 	}
-
-	runID, ok := RunID(201)
-	if !ok {
-		t.Fatal("expected RunID metadata to be present")
+	if err := WriteWithMetaForRun(jobID, &loserRun, "late loser bytes", false); err != nil {
+		t.Fatal(err)
 	}
-	if runID != 77 {
-		t.Fatalf("RunID = %d, want 77", runID)
+	got, err := ReadForRun(jobID, selectedRun)
+	if err != nil || got != "selected bytes" {
+		t.Fatalf("selected run read = %q, %v", got, err)
+	}
+	if !IsCompleteForRun(jobID, selectedRun) {
+		t.Fatal("selected run completeness changed after loser write")
+	}
+	got, err = ReadForRun(jobID, loserRun)
+	if err != nil || got != "late loser bytes" {
+		t.Fatalf("loser run read = %q, %v", got, err)
+	}
+	if IsCompleteForRun(jobID, loserRun) {
+		t.Fatal("loser partial cache became complete")
+	}
+	if _, err := Read(jobID); !os.IsNotExist(err) {
+		t.Fatalf("run-scoped bytes leaked into unscoped read: %v", err)
 	}
 }
 
-func TestRunIDMissingWhenMetaDoesNotIncludeRun(t *testing.T) {
+func TestWriteWithMetaWithoutRunUsesLegacyCache(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-
-	if err := WriteWithMeta(202, "legacy cache", true); err != nil {
-		t.Fatalf("WriteWithMeta: %v", err)
+	if err := WriteWithMetaForRun(202, nil, "legacy bytes", true); err != nil {
+		t.Fatal(err)
 	}
-
-	if _, ok := RunID(202); ok {
-		t.Fatal("expected no RunID for legacy cache metadata")
+	got, err := Read(202)
+	if err != nil || got != "legacy bytes" {
+		t.Fatalf("legacy read = %q, %v", got, err)
 	}
 }
 
@@ -98,22 +111,25 @@ func TestIsCompleteReturnsFalseForMissing(t *testing.T) {
 	}
 }
 
-func TestDeleteRemovesMetaFile(t *testing.T) {
+func TestDeleteRemovesLegacyAndRunScopedCaches(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-
-	if err := Write(300, "data"); err != nil {
+	if err := Write(300, "legacy data"); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-
+	if err := WriteForRun(300, 9, "attempt data"); err != nil {
+		t.Fatalf("WriteForRun: %v", err)
+	}
 	if err := Delete(300); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-
-	if Exists(300) {
-		t.Fatal("expected log file to be removed")
+	if Exists(300) || ExistsForRun(300, 9) {
+		t.Fatal("expected all job cache files to be removed")
 	}
 	if _, err := os.Stat(metaPath(300)); !os.IsNotExist(err) {
-		t.Fatal("expected meta file to be removed")
+		t.Fatal("expected legacy metadata to be removed")
+	}
+	if _, err := os.Stat(metaPathForRun(300, 9)); !os.IsNotExist(err) {
+		t.Fatal("expected run metadata to be removed")
 	}
 }
 
@@ -131,24 +147,33 @@ func TestPruneRemovesOldMetaFiles(t *testing.T) {
 	if err := Write(400, "old data"); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-
-	// Backdate the log file
+	if err := WriteForRun(400, 12, "old attempt data"); err != nil {
+		t.Fatalf("WriteForRun: %v", err)
+	}
 	oldTime := time.Now().Add(-48 * time.Hour)
-	os.Chtimes(CachePath(400), oldTime, oldTime)
+	if err := os.Chtimes(CachePath(400), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(CachePathForRun(400, 12), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
 
 	pruned, err := Prune(24 * time.Hour)
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
 	}
-	if pruned != 1 {
-		t.Fatalf("expected 1 pruned, got %d", pruned)
+	if pruned != 2 {
+		t.Fatalf("expected 2 pruned logs, got %d", pruned)
 	}
 
-	if Exists(400) {
-		t.Fatal("expected log file to be pruned")
+	if Exists(400) || ExistsForRun(400, 12) {
+		t.Fatal("expected legacy and attempt log files to be pruned")
 	}
 	if _, err := os.Stat(metaPath(400)); !os.IsNotExist(err) {
-		t.Fatal("expected meta file to be pruned")
+		t.Fatal("expected legacy metadata to be pruned")
+	}
+	if _, err := os.Stat(metaPathForRun(400, 12)); !os.IsNotExist(err) {
+		t.Fatal("expected run metadata to be pruned")
 	}
 }
 

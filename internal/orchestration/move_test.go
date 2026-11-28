@@ -328,7 +328,7 @@ func TestBuildOnPremOptionsIncludesEligibleAndIneligibleHosts(t *testing.T) {
 		GPUMemGB: &memGB,
 	}
 
-	options := BuildOnPremOptions(database, nil, job)
+	options := BuildOnPremOptions(t.Context(), database, nil, job)
 	if len(options) != 3 {
 		t.Fatalf("options len = %d, want 3: %+v", len(options), options)
 	}
@@ -1198,8 +1198,8 @@ func TestExecuteOption_RentalToHostDispatchesAfterMoveIntent(t *testing.T) {
 		return nil
 	})
 	defer restoreQueue()
-	restoreTerminate := stubTerminateMoveForcedSources(t, func(*sql.DB, []SourceSnapshot, func(string)) {})
-	defer restoreTerminate()
+	restoreDelivery := stubDeliverMoveInventorySourceStops(t, func(*sql.DB, string, time.Duration) error { return nil })
+	defer restoreDelivery()
 
 	desc, err := ExecuteOption(context.Background(), database, nil, nil, nil, jobID, Option{
 		Kind:     OptionKindOnPrem,
@@ -1301,11 +1301,11 @@ func stubQueueHostMoveJob(t *testing.T, fn func(*sql.DB, *db.Job, time.Duration)
 	}
 }
 
-func stubTerminateMoveForcedSources(t *testing.T, fn func(*sql.DB, []SourceSnapshot, func(string))) func() {
+func stubDeliverMoveInventorySourceStops(t *testing.T, fn func(*sql.DB, string, time.Duration) error) func() {
 	t.Helper()
-	previous := terminateMoveForcedSources
-	terminateMoveForcedSources = fn
+	previous := deliverMoveInventorySourceStops
+	deliverMoveInventorySourceStops = fn
 	return func() {
-		terminateMoveForcedSources = previous
+		deliverMoveInventorySourceStops = previous
 	}
 }

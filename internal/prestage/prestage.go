@@ -58,8 +58,17 @@ func BuildPlan(db *sql.DB, targetHost string, hfCacheDir string, inputs []string
 		if !ok {
 			continue
 		}
+		if asset.Kind == dataloc.AssetHFFile {
+			// Donor rsync granularity is a whole repo-cache directory, which
+			// can neither prove the pinned revision/file is present nor avoid
+			// copying far more than the declared input. Exact-file inputs are
+			// staged by the direct hf_hub_download rung (DownloadAssetToHost,
+			// hf-file kind), which fetches only the pinned filename at the
+			// pinned revision and verifies it before recording readiness.
+			continue
+		}
 
-		entries, err := dataloc.FindAssetHosts(db, asset)
+		entries, err := dataloc.FindAssetHosts(context.Background(), db, asset)
 		if err != nil {
 			slog.Warn("failed to find asset hosts", "component", "prestage", "asset", asset, "error", err)
 			continue

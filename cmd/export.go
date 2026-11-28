@@ -2,12 +2,14 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/ids"
 	"github.com/spf13/cobra"
 )
 
@@ -215,16 +217,35 @@ func runExportTrainingData(cmd *cobra.Command, args []string) error {
 			}
 		}
 
-		if raw, _, err := loadRawTimeseries(database, run.JobID, run.RunID); err == nil && len(raw) > 0 {
-			rec.Timeseries = db.ParseTimeseriesJSONL(string(raw), 0, "")
+		// Raw samples that exist but cannot be read are reported, not
+		// silently exported as absent; the summary fields remain.
+		if raw, _, err := loadRawTimeseries(database, run.JobID, run.RunID); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "Warning: raw timeseries for %s run %d unavailable: %v\n", ids.FormatJobID(run.JobID), run.RunID, err)
+			}
+		} else {
+			samples, parseErr := db.ParseTimeseriesJSONL(raw.File, 0, "", db.JSONLComplete)
+			closeErr := raw.Close()
+			switch {
+			case parseErr != nil:
+				fmt.Fprintf(os.Stderr, "Warning: raw timeseries for %s run %d is malformed: %v\n", ids.FormatJobID(run.JobID), run.RunID, parseErr)
+			case closeErr != nil:
+				fmt.Fprintf(os.Stderr, "Warning: raw timeseries for %s run %d could not be released: %v\n", ids.FormatJobID(run.JobID), run.RunID, closeErr)
+			default:
+				rec.Timeseries = samples
+			}
 		}
+		expectedRich := 0
 		if rollup, err := db.GetRichTelemetryRollup(database, run.RunID); err == nil && rollup != nil {
 			if rec.TelemetryV2 == nil {
 				rec.TelemetryV2 = &trainingTelemetryV2{}
 			}
 			rec.TelemetryV2.Summary = rollup.Summary
+			expectedRich = rollup.SampleCount
 		}
-		if telemetrySamples, err := loadRawRichTelemetry(database, run.RunID); err == nil && len(telemetrySamples) > 0 {
+		if telemetrySamples, _, err := loadRawRichTelemetry(database, run.JobID, run.RunID, expectedRich); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: raw telemetry for %s run %d unavailable: %v\n", ids.FormatJobID(run.JobID), run.RunID, err)
+		} else if len(telemetrySamples) > 0 {
 			if rec.TelemetryV2 == nil {
 				rec.TelemetryV2 = &trainingTelemetryV2{}
 			}

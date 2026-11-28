@@ -4,16 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
-	"strings"
 	"time"
 
-	"github.com/osteele/weft/internal/artifacts"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/r2keys"
-	"github.com/osteele/weft/internal/timeseriescache"
+	"github.com/osteele/weft/internal/telemetryarchive"
 	"github.com/spf13/cobra"
 )
 
@@ -29,10 +29,10 @@ var jobTimeseriesCmd = &cobra.Command{
 	Long: `Streams the agent's per-sample timeseries (CPU, RSS, GPU, disk free/total,
 GPU temp, etc.) for a job's most recent run.
 
-Raw telemetry is retained as a durable local object and rental telemetry also
-retains its R2 location; SQLite keeps compact summaries for ordinary status and
-estimation queries. Use --raw for the JSONL file as the agent wrote it. Use
---summary for high-water marks only.`,
+Terminal raw telemetry is stored in R2 under the attempt's key; a verified,
+size-bounded OS cache avoids refetching it. SQLite keeps compact summaries for
+ordinary status and estimation queries. Use --raw for the JSONL file as the
+agent wrote it. Use --summary for high-water marks only.`,
 	Args: usageArgs(cobra.ExactArgs(1)),
 	RunE: runJobTimeseries,
 }
@@ -62,15 +62,18 @@ func runJobTimeseries(_ *cobra.Command, args []string) error {
 	}
 
 	if jobTimeseriesRaw {
-		data, _, err := loadRawTimeseries(database, jobID, runID)
+		raw, source, err := loadRawTimeseries(database, jobID, runID)
 		if err != nil {
 			return err
 		}
-		if len(data) == 0 {
-			fmt.Printf("No raw timeseries found for %s run=%d\n", ids.FormatJobID(jobID), runID)
-			return nil
+		_, copyErr := io.Copy(os.Stdout, raw.File)
+		closeErr := raw.Close()
+		if copyErr != nil {
+			return fmt.Errorf("stream raw timeseries for %s run=%d from %s: %w", ids.FormatJobID(jobID), runID, source, copyErr)
 		}
-		fmt.Print(string(data))
+		if closeErr != nil {
+			return fmt.Errorf("close raw timeseries for %s run=%d: %w", ids.FormatJobID(jobID), runID, closeErr)
+		}
 		return nil
 	}
 
@@ -104,14 +107,22 @@ func loadTimeseriesSummary(database *sql.DB, jobID, runID int64) (*db.Timeseries
 	} else if len(samples) > 0 {
 		return db.SummarizeTimeseries(jobID, runID, samples), nil
 	}
-	data, _, err := loadRawTimeseries(database, jobID, runID)
+	raw, _, err := loadRawTimeseries(database, jobID, runID)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	return summarizeTimeseriesJSONL(data, jobID, runID), nil
+	summary, err = summarizeTimeseriesJSONL(raw.File, jobID, runID)
+	closeErr := raw.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close raw timeseries for %s run %d: %w", ids.FormatJobID(jobID), runID, closeErr)
+	}
+	return summary, nil
 }
 
 func printTimeseriesSummary(summary *db.TimeseriesSummary) {
@@ -153,53 +164,30 @@ func printTimeseriesSummary(summary *db.TimeseriesSummary) {
 	}
 }
 
-func loadRawTimeseries(database *sql.DB, jobID, runID int64) ([]byte, string, error) {
-	var fetchErr error
-	if obj, err := db.GetTimeseriesRawObject(database, runID, db.TimeseriesRawKind); err != nil {
+// loadRawTimeseries returns an attempt's known raw timeseries as an owned,
+// seekable reader plus its provenance label; the caller must Close the object
+// exactly once. A registered object is authoritative: it is served from the
+// verified OS cache or fetched from R2 and verified, and a failure is returned
+// rather than replaced by other data. When SQLite holds observations the
+// registered object does not cover, the reader is the verified union of the
+// recorded prefix and those observations, labeled r2+db — never the older
+// snapshot alone. Attempts without a registered object fall back to the
+// pre-retention rental results key and then to relational rows.
+func loadRawTimeseries(database *sql.DB, jobID, runID int64) (*telemetryarchive.RawObject, string, error) {
+	obj, err := db.GetRawTelemetryObject(database, runID, db.TimeseriesRawKind)
+	if err != nil {
 		return nil, "", err
-	} else if obj != nil {
-		if obj.StoredPath != "" && obj.SHA256 != "" {
-			if data, err := artifacts.ReadSystemBlob(obj.StoredPath, obj.SizeBytes, obj.SHA256); err == nil {
-				return data, "artifact", nil
-			} else {
-				fetchErr = err
-			}
+	}
+	if obj != nil {
+		raw, _, err := readRegisteredRaw(database, jobID, runID, db.TimeseriesRawKind)
+		if err != nil {
+			return nil, "", err
 		}
-		if obj.R2Key == "" {
-			// The local object was the only durable copy. Preserve its
-			// verification error unless legacy relational rows still exist.
-		} else if data, ok := timeseriescache.Read(jobID, runID, obj.ETag); ok {
-			if obj.SHA256 == "" {
-				return data, "cache", nil
-			}
-			if err := artifacts.VerifyBlobBytes(data, obj.SizeBytes, obj.SHA256); err == nil {
-				return data, "cache", nil
-			} else {
-				fetchErr = err
-			}
-		} else {
-			data, err := fetchR2TimeseriesObjectFunc(obj.R2Key)
-			if err == nil {
-				if obj.SHA256 != "" {
-					if err := artifacts.VerifyBlobBytes(data, obj.SizeBytes, obj.SHA256); err != nil {
-						fetchErr = err
-					} else {
-						_ = timeseriescache.Write(jobID, runID, obj.ETag, data)
-						return data, "r2", nil
-					}
-				} else {
-					_ = timeseriescache.Write(jobID, runID, obj.ETag, data)
-					return data, "r2", nil
-				}
-			}
-			if err != nil {
-				fetchErr = err
-			}
-		}
+		return raw, raw.Source, nil
 	}
 
-	if data, key, err := loadLegacyRawTimeseriesFromR2(jobID, runID); err == nil && len(data) > 0 {
-		return data, key, nil
+	if raw, key, err := loadLegacyRawTimeseriesFromR2(jobID, runID); err == nil {
+		return raw, key, nil
 	}
 
 	samples, err := db.GetTimeseriesByRun(database, runID)
@@ -207,52 +195,76 @@ func loadRawTimeseries(database *sql.DB, jobID, runID int64) ([]byte, string, er
 		return nil, "", err
 	}
 	if len(samples) == 0 {
-		if fetchErr != nil {
-			return nil, "", fetchErr
-		}
 		return nil, "", os.ErrNotExist
 	}
-	var b strings.Builder
-	enc := json.NewEncoder(&b)
-	for _, sample := range samples {
-		if err := enc.Encode(sample); err != nil {
-			return nil, "", err
+	raw, err := telemetryarchive.SpoolRawFallback("db", func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		for i := range samples {
+			if err := enc.Encode(&samples[i]); err != nil {
+				return err
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
 	}
-	return []byte(b.String()), "db", nil
+	return raw, "db", nil
 }
 
-func fetchR2TimeseriesObject(key string) ([]byte, error) {
+func fetchR2TimeseriesObject(key string) (*telemetryarchive.RawObject, error) {
 	r2Client, err := newR2ClientFromConfig()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	data, err := r2Client.GetObject(ctx, key)
+	body, err := r2Client.GetObjectReader(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("fetch %s: %w", key, err)
 	}
-	return data, nil
+	raw, err := telemetryarchive.SpoolRawFallback(key, func(w io.Writer) error {
+		_, err := io.Copy(w, body)
+		return err
+	})
+	if closeErr := body.Close(); err != nil || closeErr != nil {
+		return nil, errors.Join(err, closeErr, raw.Close())
+	}
+	return raw, nil
 }
 
 var fetchR2TimeseriesObjectFunc = fetchR2TimeseriesObject
 
-func loadLegacyRawTimeseriesFromR2(jobID, runID int64) ([]byte, string, error) {
+func loadLegacyRawTimeseriesFromR2(jobID, runID int64) (*telemetryarchive.RawObject, string, error) {
 	keys := []string{
 		r2keys.JobAttemptRawTimeseries(jobID, runID),
 		r2keys.JobAttemptLegacyResultTimeseries(jobID, runID),
 	}
 	for _, key := range keys {
-		data, err := fetchR2TimeseriesObjectFunc(key)
-		if err == nil && len(data) > 0 {
-			return data, key, nil
+		raw, err := fetchR2TimeseriesObjectFunc(key)
+		if err != nil {
+			continue
+		}
+		info, statErr := raw.File.Stat()
+		if statErr == nil && info.Size() > 0 {
+			return raw, key, nil
+		}
+		if err := raw.Close(); err != nil {
+			return nil, "", errors.Join(statErr, err)
+		}
+		if statErr != nil {
+			return nil, "", statErr
 		}
 	}
 	return nil, "", os.ErrNotExist
 }
 
-func summarizeTimeseriesJSONL(data []byte, jobID, runID int64) *db.TimeseriesSummary {
-	samples := db.ParseTimeseriesJSONL(string(data), 0, "")
-	return db.SummarizeTimeseries(jobID, runID, samples)
+// summarizeTimeseriesJSONL summarizes a complete raw stream. A malformed
+// stream is an error, not a summary of the records that happened to parse.
+func summarizeTimeseriesJSONL(r io.Reader, jobID, runID int64) (*db.TimeseriesSummary, error) {
+	samples, err := db.ParseTimeseriesJSONL(r, 0, "", db.JSONLComplete)
+	if err != nil {
+		return nil, fmt.Errorf("summarize raw timeseries for %s run %d: %w", ids.FormatJobID(jobID), runID, err)
+	}
+	return db.SummarizeTimeseries(jobID, runID, samples), nil
 }

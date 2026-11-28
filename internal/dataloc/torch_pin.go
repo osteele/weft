@@ -2,13 +2,19 @@ package dataloc
 
 import (
 	"bufio"
+	"errors"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	toml "github.com/pelletier/go-toml"
+	"golang.org/x/sys/unix"
 )
 
 // TorchPin describes the torch version pinned in a project, plus the inferred
@@ -122,6 +128,21 @@ func JobUsesTorch(dir, command string) bool {
 	return ProjectUsesTorch(dir) || ScriptUsesTorch(dir, command)
 }
 
+// JobUsesTorchForEnvironment scopes JobUsesTorch to the environments the
+// command can actually import. The project torch pin binds only when
+// projectEnvImportable; a PEP 723 script environment — resolved by uv itself
+// on the worker, whatever setup ran — binds regardless. Callers pass
+// projectEnvImportable=false for a job that declared it owns its environment
+// (setup policy "none") whose command cannot be shown to run project Python:
+// the inspected project's torch pin is then data for that job, not a
+// requirement (wb233).
+func JobUsesTorchForEnvironment(dir, command string, projectEnvImportable bool) bool {
+	if projectEnvImportable {
+		return JobUsesTorch(dir, command)
+	}
+	return ScriptUsesTorch(dir, command)
+}
+
 // CUDAProjectPackages are Python packages with large Linux CUDA wheels. A
 // pyproject.toml that mentions any of these is treated as a CUDA-using project
 // for image-selection and disk-estimation purposes. Both consumers share this
@@ -233,16 +254,14 @@ var (
 )
 
 // extraReusablePackages names non-nvidia packages that a PyTorch base image
-// also provides bundled with its torch, and which must therefore not be
-// reinstalled from the project lockfile when reusing the image's torch.
+// also provides bundled with its torch.
 var extraReusablePackages = map[string]bool{
 	"triton":         true,
 	"pytorch-triton": true,
 }
 
 // torchImageBundledPackages are the torch packages a PyTorch base image
-// provides directly. They are always excluded when reusing the image's torch,
-// independent of the project's uv.lock.
+// provides directly.
 var torchImageBundledPackages = []string{"torch", "torchaudio", "torchvision"}
 
 // CUDAVariantVersion converts a torch CUDA wheel tag such as "cu128" or
@@ -288,44 +307,241 @@ func CUDAFamilyFloor(cudaVariant string) string {
 	return major + ".0"
 }
 
-// CUDARuntimePackages returns the names of CUDA runtime packages pinned in the
-// uv.lock at uvLockPath — the nvidia-*-cu12 family plus triton. These ship
-// native libraries bundled with a PyTorch wheel; when a job reuses an
-// image-provided torch they must come from the image, not the lockfile, or a
-// CUDA-version skew can shadow the image's libraries and break `import torch`.
-// Returns nil if the file is missing or contains no such packages.
-func CUDARuntimePackages(uvLockPath string) []string {
-	data, err := os.ReadFile(uvLockPath)
-	if err != nil {
-		return nil
-	}
-	var pkgs []string
-	seen := map[string]bool{}
-	for _, line := range strings.Split(string(data), "\n") {
-		m := uvLockNameRe.FindStringSubmatch(strings.TrimSpace(line))
-		if m == nil {
-			continue
-		}
-		name := m[1]
-		if seen[name] {
-			continue
-		}
-		if cudaRuntimePackageRe.MatchString(name) || extraReusablePackages[name] {
-			seen[name] = true
-			pkgs = append(pkgs, name)
-		}
-	}
-	return pkgs
+// supportedUVLockVersion is the uv.lock format version ReadImageTorchLock
+// understands. Another format is unknown evidence.
+const supportedUVLockVersion = 1
+
+var (
+	// cudaRuntimeLibraryRe matches the NVIDIA CUDA runtime library package,
+	// whose version is the CUDA toolkit release it ships ("12.8.90").
+	cudaRuntimeLibraryRe = regexp.MustCompile(`^nvidia-cuda-runtime-cu\d+$`)
+	torchLocalCUDARe     = regexp.MustCompile(`^cu\d+$`)
+)
+
+// LockedImagePackage is one uv.lock package that a PyTorch image also
+// provides.
+type LockedImagePackage struct {
+	Version string
+	// TorchBuild marks the torch family (torch, torchvision, torchaudio). A
+	// PyPI version of these omits the CUDA build that an image's local
+	// version label ("+cu128") names.
+	TorchBuild bool
 }
 
-// ImageProvidedTorchPackages returns the full set of packages to exclude from
-// `uv sync` when reusing a PyTorch base image's torch: the torch packages
-// themselves, plus the CUDA runtime packages (nvidia-*-cu12, triton) pinned in
-// the uv.lock at uvLockPath. The torch packages are always included even when
-// the lockfile is absent.
-func ImageProvidedTorchPackages(uvLockPath string) []string {
-	pkgs := append([]string(nil), torchImageBundledPackages...)
-	return append(pkgs, CUDARuntimePackages(uvLockPath)...)
+// ImageTorchLock is strict uv.lock evidence for reusing a PyTorch image's
+// installed packages instead of installing locked ones. Unlike ScanTorchPin,
+// a placement heuristic, it never falls back to pyproject.toml and never
+// picks one of several candidate entries.
+type ImageTorchLock struct {
+	// Packages maps every lock-listed package an image provides with its
+	// torch — torch, torchvision, torchaudio, nvidia-*-cuNN runtime libraries,
+	// and triton — to its single resolved entry. Reusing the image omits
+	// exactly these packages from installation.
+	Packages map[string]LockedImagePackage
+	// CUDAVariant is the one CUDA wheel variant ("cu128") the lock names for
+	// torch through its local version label, its wheel index, or the CUDA
+	// runtime library version; "" when the lock names none.
+	CUDAVariant string
+}
+
+// ReadImageTorchLock reads the uv.lock at uvLockPath as positive evidence of
+// the packages a locked sync installs in place of image-provided ones. It
+// returns an error instead of a guess when that evidence is not unique: a
+// missing, unreadable, or malformed lock; an unsupported lock format; no
+// torch entry; an image-provided package with several entries or with
+// fork-specific resolution markers; an image-provided package that does not
+// come from a supported canonical registry (requireCanonicalRegistry); or
+// conflicting CUDA variants for torch. It does not evaluate markers, so a
+// package that is locked but inactive on the image platform still has to be
+// provided by the image.
+func ReadImageTorchLock(uvLockPath string) (*ImageTorchLock, error) {
+	data, err := os.ReadFile(uvLockPath)
+	if err != nil {
+		return nil, fmt.Errorf("read uv.lock: %w", err)
+	}
+	tree, err := toml.LoadBytes(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse uv.lock: %w", err)
+	}
+	if version, _ := tree.Get("version").(int64); version != supportedUVLockVersion {
+		return nil, fmt.Errorf("uv.lock format version %v is not the supported version %d", tree.Get("version"), supportedUVLockVersion)
+	}
+	entries, _ := tree.Get("package").([]*toml.Tree)
+	lock := &ImageTorchLock{Packages: map[string]LockedImagePackage{}}
+	var torch *toml.Tree
+	for _, entry := range entries {
+		name, _ := entry.Get("name").(string)
+		name = strings.ToLower(strings.TrimSpace(name))
+		if !imageProvidedPackage(name) {
+			continue
+		}
+		if _, duplicate := lock.Packages[name]; duplicate {
+			return nil, fmt.Errorf("uv.lock resolves %s more than once", name)
+		}
+		if markers, _ := entry.Get("resolution-markers").([]interface{}); len(markers) > 0 {
+			return nil, fmt.Errorf("uv.lock resolves %s only for some resolution forks", name)
+		}
+		if err := requireCanonicalRegistry(name, entry); err != nil {
+			return nil, err
+		}
+		version, _ := entry.Get("version").(string)
+		if version = strings.TrimSpace(version); version == "" {
+			return nil, fmt.Errorf("uv.lock entry for %s has no version", name)
+		}
+		lock.Packages[name] = LockedImagePackage{Version: version, TorchBuild: slices.Contains(torchImageBundledPackages, name)}
+		if name == "torch" {
+			torch = entry
+		}
+	}
+	if torch == nil {
+		return nil, errors.New("uv.lock does not resolve torch")
+	}
+	variant, err := lockedTorchCUDAVariant(torch, lock.Packages)
+	if err != nil {
+		return nil, err
+	}
+	lock.CUDAVariant = variant
+	return lock, nil
+}
+
+func imageProvidedPackage(name string) bool {
+	return slices.Contains(torchImageBundledPackages, name) || cudaRuntimePackageRe.MatchString(name) || extraReusablePackages[name]
+}
+
+// lockedTorchCUDAVariant collects every CUDA variant the lock states for
+// torch and requires them to agree.
+func lockedTorchCUDAVariant(torch *toml.Tree, packages map[string]LockedImagePackage) (string, error) {
+	variants := map[string]bool{}
+	if _, local, ok := strings.Cut(strings.ToLower(packages["torch"].Version), "+"); ok && torchLocalCUDARe.MatchString(local) {
+		variants[local] = true
+	}
+	for _, raw := range uvLockEntryURLs(torch) {
+		if m := uvLockWhlCudaRe.FindStringSubmatch(raw); m != nil {
+			variants[m[1]] = true
+		}
+	}
+	for name, pkg := range packages {
+		if !cudaRuntimeLibraryRe.MatchString(name) {
+			continue
+		}
+		if m := cudaRuntimeVersionRe.FindStringSubmatch(pkg.Version); m != nil {
+			variants["cu"+m[1]+m[2]] = true
+		}
+	}
+	found := make([]string, 0, len(variants))
+	for variant := range variants {
+		found = append(found, variant)
+	}
+	slices.Sort(found)
+	switch len(found) {
+	case 0:
+		return "", nil
+	case 1:
+		return found[0], nil
+	}
+	return "", fmt.Errorf("uv.lock names conflicting CUDA variants for torch: %s", strings.Join(found, ", "))
+}
+
+// uvLockEntryURLs returns the index and artifact URLs of one uv.lock package
+// entry.
+func uvLockEntryURLs(entry *toml.Tree) []string {
+	var urls []string
+	if source, ok := entry.Get("source").(*toml.Tree); ok {
+		for _, key := range []string{"registry", "url"} {
+			if s, ok := source.Get(key).(string); ok {
+				urls = append(urls, s)
+			}
+		}
+	}
+	for _, artifact := range uvLockEntryArtifacts(entry) {
+		if s, ok := artifact.Get("url").(string); ok {
+			urls = append(urls, s)
+		}
+	}
+	return urls
+}
+
+// uvLockEntryArtifacts returns the sdist and wheel tables of one uv.lock
+// package entry.
+func uvLockEntryArtifacts(entry *toml.Tree) []*toml.Tree {
+	// go-toml v1 decodes arrays of inline tables as []*toml.Tree, not []interface{}.
+	wheels, _ := entry.Get("wheels").([]*toml.Tree)
+	sdist, ok := entry.Get("sdist").(*toml.Tree)
+	if !ok {
+		return wheels
+	}
+	artifacts := make([]*toml.Tree, 1, len(wheels)+1)
+	artifacts[0] = sdist
+	return append(artifacts, wheels...)
+}
+
+// Supported image-reuse origins. An image distribution carries a name and a
+// version, never the identity of the artifact it was installed from, so the
+// version is evidence of the locked artifact only where one canonical
+// publisher assigns versions: PyPI (https://pypi.org/simple, files on
+// https://files.pythonhosted.org/packages/) and a PyTorch CUDA wheel index
+// (https://download.pytorch.org/whl/cuNNN, files under that same variant
+// directory). Every other origin — a private registry
+// or mirror, a local find-links directory, a nightly index, a direct URL, a
+// local wheel or project, an editable or virtual package, git — can publish a
+// different artifact under the same name and version, so it is not proof that
+// the image provides the locked artifact.
+var pytorchCUDAIndexPathRe = regexp.MustCompile(`^/whl/cu\d+$`)
+
+// requireCanonicalRegistry returns an error unless the uv.lock entry for the
+// image-provided package name resolves from a supported canonical registry
+// and every artifact it lists is served from that registry's file host.
+func requireCanonicalRegistry(name string, entry *toml.Tree) error {
+	source, ok := entry.Get("source").(*toml.Tree)
+	if !ok {
+		return fmt.Errorf("uv.lock entry for %s names no source", name)
+	}
+	if kinds := source.Keys(); len(kinds) != 1 || kinds[0] != "registry" {
+		slices.Sort(kinds)
+		return fmt.Errorf("uv.lock resolves %s from a %s source, not a package registry", name, strings.Join(kinds, "+"))
+	}
+	registry, _ := source.Get("registry").(string)
+	host, pathPrefix, ok := canonicalRegistryFiles(registry)
+	if !ok {
+		return fmt.Errorf("uv.lock resolves %s from registry %q, not PyPI or a PyTorch CUDA index", name, registry)
+	}
+	for _, artifact := range uvLockEntryArtifacts(entry) {
+		raw, _ := artifact.Get("url").(string)
+		u, err := url.Parse(raw)
+		if err != nil || !canonicalHTTPS(u, host) || artifact.Has("path") || artifact.Has("filename") {
+			return fmt.Errorf("uv.lock lists a %s artifact outside %s registry files", name, registry)
+		}
+		if !strings.HasPrefix(u.EscapedPath(), pathPrefix) {
+			return fmt.Errorf("uv.lock lists %s artifact %q outside %s registry files", name, raw, registry)
+		}
+	}
+	return nil
+}
+
+// canonicalRegistryFiles returns the file host and path prefix of a
+// supported canonical registry URL.
+func canonicalRegistryFiles(registry string) (host, pathPrefix string, ok bool) {
+	u, err := url.Parse(registry)
+	if err != nil || (!canonicalHTTPS(u, "pypi.org") && !canonicalHTTPS(u, "download.pytorch.org")) {
+		return "", "", false
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", "", false
+	}
+	path := strings.TrimSuffix(u.EscapedPath(), "/")
+	switch {
+	case u.Host == "pypi.org" && path == "/simple":
+		return "files.pythonhosted.org", "/packages/", true
+	case u.Host == "download.pytorch.org" && pytorchCUDAIndexPathRe.MatchString(path):
+		return "download.pytorch.org", path + "/", true
+	}
+	return "", "", false
+}
+
+// canonicalHTTPS reports whether u is an https URL on exactly host, without
+// credentials or an explicit port.
+func canonicalHTTPS(u *url.URL, host string) bool {
+	return u.Scheme == "https" && u.User == nil && u.Host == host && !u.ForceQuery && u.Opaque == ""
 }
 
 // UVNoInstallPackageFlags renders a ` --no-install-package <name>` flag for
@@ -340,9 +556,76 @@ func UVNoInstallPackageFlags(pkgs []string) string {
 	return b.String()
 }
 
+// uvLockScanCache memoizes scanUVLock by lockfile identity. Placement resolves
+// constraints for every queued job several times per autopilot pass, and each
+// resolution would otherwise re-read and re-scan the project lockfile, which
+// for a large project is close to a megabyte.
+var uvLockScanCache = struct {
+	sync.Mutex
+	entries map[string]uvLockScanEntry
+}{entries: map[string]uvLockScanEntry{}}
+
+type uvLockScanEntry struct {
+	identity lockfileIdentity
+	pin      *TorchPin
+}
+
+// lockfileIdentity changes whenever the file at a path is replaced or
+// rewritten: a replacement has a new inode, and any write or metadata change
+// advances the inode change time, which ordinary tools cannot set back.
+// Size and modification time alone are not enough: a timestamp-preserving
+// copy of equal-length contents keeps both.
+type lockfileIdentity struct {
+	dev, ino   uint64
+	size       int64
+	mtime      unix.Timespec
+	changeTime unix.Timespec
+}
+
+func statLockfileIdentity(path string) (lockfileIdentity, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return lockfileIdentity{}, err
+	}
+	return lockfileIdentity{
+		dev:        uint64(st.Dev),
+		ino:        uint64(st.Ino),
+		size:       st.Size,
+		mtime:      st.Mtim,
+		changeTime: st.Ctim,
+	}, nil
+}
+
 // scanUVLock scans uv.lock for a torch pin. Returns nil if the file is missing
-// or torch is not present.
+// or torch is not present. A result is reused while the file's identity
+// (lockfileIdentity) is unchanged.
 func scanUVLock(path string) *TorchPin {
+	identity, err := statLockfileIdentity(path)
+	if err != nil {
+		return nil
+	}
+	uvLockScanCache.Lock()
+	entry, ok := uvLockScanCache.entries[path]
+	uvLockScanCache.Unlock()
+	if ok && entry.identity == identity {
+		return cloneTorchPin(entry.pin)
+	}
+	pin := scanUVLockFile(path)
+	uvLockScanCache.Lock()
+	uvLockScanCache.entries[path] = uvLockScanEntry{identity: identity, pin: cloneTorchPin(pin)}
+	uvLockScanCache.Unlock()
+	return pin
+}
+
+func cloneTorchPin(pin *TorchPin) *TorchPin {
+	if pin == nil {
+		return nil
+	}
+	copied := *pin
+	return &copied
+}
+
+func scanUVLockFile(path string) *TorchPin {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil

@@ -26,6 +26,17 @@ import (
 //   - List: 123,124,125
 //   - Mixed: 123 wj125:127 130,131 (expands to 123, 125, 126, 127, 130, 131)
 func ParseJobIDs(args []string) ([]int64, error) {
+	parsed, err := parseJobIDsInOrder(args)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(parsed, func(i, j int) bool { return parsed[i] < parsed[j] })
+	return parsed, nil
+}
+
+// parseJobIDsInOrder expands the shared ID syntax, keeping the first occurrence
+// of each ID in caller order for surfaces whose output follows the request.
+func parseJobIDsInOrder(args []string) ([]int64, error) {
 	seen := make(map[int64]bool)
 	var parsed []int64
 	var duplicates []int64
@@ -59,7 +70,6 @@ func ParseJobIDs(args []string) ([]int64, error) {
 		fmt.Fprintf(os.Stderr, "Warning: ignoring duplicate job ID(s): %s\n", strings.Join(uniqueDups, ", "))
 	}
 
-	sort.Slice(parsed, func(i, j int) bool { return parsed[i] < parsed[j] })
 	return parsed, nil
 }
 

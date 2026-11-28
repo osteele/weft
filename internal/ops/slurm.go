@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strconv"
@@ -23,6 +24,9 @@ type slurmInfo struct {
 }
 
 func submitSlurmJob(database *sql.DB, job *db.Job, timeout time.Duration) (string, string, error) {
+	if err := pinnedDispatchCordonGate(context.Background(), database, job, nil, db.IsInventoryExecutionTargetCordoned); err != nil {
+		return "", "", err
+	}
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}

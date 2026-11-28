@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/osteele/weft/internal/jobspend"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,45 +20,56 @@ import (
 // killed/canceled status instead of recording failed.
 const KillReasonUserKill = "user_kill"
 
-// ParseCloudJobResult reads the exit code, start time, end time, failure
-// reason, and kill reason from a downloaded R2 results directory.
-// Returns nil exitCode if no valid result was found.
-func ParseCloudJobResult(tmpDir, jobIDStr string) (exitCode *int, startTimeUnix, endTimeUnix int64, failureReason, killReason string) {
-	// Try completion JSON (agent format: <jobID>.completion.json)
+// CloudJobResult is terminal evidence parsed from a downloaded attempt result.
+type CloudJobResult struct {
+	ExitCode      *int
+	RunID         int64
+	StartTimeUnix int64
+	EndTimeUnix   int64
+	FailureReason string
+	KillReason    string
+	Semantic      *CompletionSemanticOutcome
+}
+
+// ParseCloudJobResult reads the process result and any declared worker outcome
+// from a downloaded R2 results directory.
+func ParseCloudJobResult(tmpDir, jobIDStr string) CloudJobResult {
+	var result CloudJobResult
 	completionPath := filepath.Join(tmpDir, jobIDStr+".completion.json")
 	if data, err := os.ReadFile(completionPath); err == nil {
 		var rec struct {
-			ExitCode      int    `json:"exit_code"`
-			StartTime     int64  `json:"start_time"`
-			EndTime       int64  `json:"end_time"`
-			FailureReason string `json:"failure_reason"`
-			KillReason    string `json:"kill_reason"`
+			ExitCode      *int                       `json:"exit_code"`
+			RunID         int64                      `json:"run_id"`
+			StartTime     int64                      `json:"start_time"`
+			EndTime       int64                      `json:"end_time"`
+			FailureReason string                     `json:"failure_reason"`
+			KillReason    string                     `json:"kill_reason"`
+			Semantic      *CompletionSemanticOutcome `json:"worker_result"`
 		}
-		if json.Unmarshal(data, &rec) == nil {
-			return &rec.ExitCode, rec.StartTime, rec.EndTime, rec.FailureReason, rec.KillReason
+		if json.Unmarshal(data, &rec) == nil && rec.ExitCode != nil {
+			result.ExitCode = rec.ExitCode
+			result.RunID, result.StartTimeUnix, result.EndTimeUnix = rec.RunID, rec.StartTime, rec.EndTime
+			result.FailureReason, result.KillReason, result.Semantic = rec.FailureReason, rec.KillReason, rec.Semantic
+			return result
 		}
 	}
-
-	// Fallback: <jobID>.status (exit code as text)
-	statusPath := filepath.Join(tmpDir, jobIDStr+".status")
-	if data, err := os.ReadFile(statusPath); err == nil {
+	if data, err := os.ReadFile(filepath.Join(tmpDir, jobIDStr+".status")); err == nil {
 		var code int
 		if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &code); err == nil {
-			return &code, 0, 0, "", ""
+			result.ExitCode = &code
+			return result
 		}
 	}
-
-	// Legacy fallback: standalone exit_code file
 	if data, err := os.ReadFile(filepath.Join(tmpDir, "exit_code")); err == nil {
 		code, err := strconv.Atoi(strings.TrimSpace(string(data)))
 		if err == nil {
 			endTimeBytes, _ := os.ReadFile(filepath.Join(tmpDir, "end_time"))
-			et, _ := strconv.ParseInt(strings.TrimSpace(string(endTimeBytes)), 10, 64)
-			return &code, 0, et, "", ""
+			result.ExitCode = &code
+			result.EndTimeUnix, _ = strconv.ParseInt(strings.TrimSpace(string(endTimeBytes)), 10, 64)
+			return result
 		}
 	}
-
-	return nil, 0, 0, "", ""
+	return result
 }
 
 // IngestCloudJobPublicationReport imports a report embedded in the attempt's
@@ -70,6 +82,15 @@ func IngestCloudJobPublicationReport(database *sql.DB, tmpDir, jobIDStr string, 
 		return false, nil
 	}
 	if err != nil {
+		return false, err
+	}
+	var accounting struct {
+		RentalSpend *jobspend.Receipt `json:"rental_spend"`
+	}
+	if err := json.Unmarshal(data, &accounting); err != nil {
+		return false, err
+	}
+	if err := RecordJobRentalReceipt(database, jobID, attemptID, accounting.RentalSpend); err != nil {
 		return false, err
 	}
 	updated, err := IngestAttemptPublicationReport(database, data, jobID, attemptID)

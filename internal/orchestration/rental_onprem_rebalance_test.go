@@ -10,12 +10,16 @@ import (
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/placement"
+	"github.com/osteele/weft/internal/r2"
 )
 
 func TestRebalanceQueuedRentalJobsToOnPremMovesFasterQueuedJob(t *testing.T) {
 	inventory.UseTestHosts(t)
 	withDefaultRebalanceDurations(t)
 	database := db.SetupTestDB(t)
+	if err := db.SetInventoryExecutionTargetCordoned(database, "host-gamma", true, "maintenance"); err != nil {
+		t.Fatal(err)
+	}
 	srcID := createRebalanceLaunch(t, database, "RTX 3080", 10, 16, 1, "")
 
 	running := createQueuedLaunchJob(t, database, srcID, "rtx3090", t.TempDir())
@@ -30,14 +34,26 @@ func TestRebalanceQueuedRentalJobsToOnPremMovesFasterQueuedJob(t *testing.T) {
 		autoPilotLoadRentalOnPremHostNames = origLoad
 		autoPilotCollectRentalOnPremMetrics = origCollect
 	})
+	origR2Builder := autoPilotBuildR2Client
+	r2Builds := 0
+	autoPilotBuildR2Client = func(*config.Config) (*r2.Client, error) { r2Builds++; return &r2.Client{}, nil }
+	t.Cleanup(func() { autoPilotBuildR2Client = origR2Builder })
 	autoPilotLoadRentalOnPremHostNames = func() ([]string, error) {
 		return []string{"host-alpha", "host-beta", "host-gamma"}, nil
 	}
-	autoPilotCollectRentalOnPremMetrics = func(_ *sql.DB, _ []string, _ time.Duration) map[string]*placement.HostMetrics {
+	probedEligibleHost := false
+	autoPilotCollectRentalOnPremMetrics = func(_ *sql.DB, hosts []string, _ time.Duration) map[string]*placement.HostMetrics {
+		for _, host := range hosts {
+			if host == "host-gamma" {
+				t.Fatal("cordoned host reached rental rebalance metrics collector")
+			}
+			if host == "host-alpha" {
+				probedEligibleHost = true
+			}
+		}
 		return map[string]*placement.HostMetrics{
 			"host-alpha": {CPUPercent: 5, GPUPercent: 5},
 			"host-beta":  {CPUPercent: 5, GPUPercent: 5},
-			"host-gamma": {CPUPercent: 5, GPUPercent: 5},
 		}
 	}
 
@@ -47,6 +63,12 @@ func TestRebalanceQueuedRentalJobsToOnPremMovesFasterQueuedJob(t *testing.T) {
 	}
 	if moved != 1 {
 		t.Fatalf("moved = %d, want 1", moved)
+	}
+	if !probedEligibleHost {
+		t.Fatal("non-cordoned host was not probed")
+	}
+	if r2Builds != 1 {
+		t.Fatalf("need-size R2 client builds = %d, want 1", r2Builds)
 	}
 	job, err := db.GetJobByID(database, queued)
 	if err != nil {

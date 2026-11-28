@@ -1,19 +1,19 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"github.com/osteele/weft/internal/campaign"
+	"github.com/osteele/weft/internal/dataloc"
+	"github.com/osteele/weft/internal/db"
+	"github.com/spf13/cobra"
 	"io"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
-
-	"github.com/osteele/weft/internal/campaign"
-	"github.com/osteele/weft/internal/dataloc"
-	"github.com/osteele/weft/internal/db"
-	"github.com/spf13/cobra"
 )
 
 var (
@@ -174,8 +174,8 @@ func runJobDiskCalibration(cmd *cobra.Command, args []string) error {
 		// Pure HF-API byte sum (the number HFCacheMultiplier multiplies). nil DB
 		// keeps the denominator the genuine API prediction, not a host_data
 		// readback that could echo the on-disk size and force the ratio to ~1.
-		unionRawHF, unionUnresolved, _ := dataloc.ResolveInputSizes(unionInputs, nil)
-		estimateGB, _ := campaign.EstimateGroupDisk(group, database, nil)
+		unionRawHF, unionUnresolved, _ := dataloc.ResolveInputSizes(context.Background(), unionInputs, nil)
+		estimateGB, _, _ := campaign.EstimateGroupDisk(context.Background(), group, database, nil)
 
 		row := diskCalibRow{
 			LaunchID:         lr.launchID,

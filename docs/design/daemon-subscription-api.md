@@ -51,6 +51,11 @@ state and does not contact hosts or providers. The first
 `subscription_snapshot` is a complete initial snapshot. Later snapshots carry
 the complete current active-job map plus an optional delta.
 
+Disconnecting cancels producer-dependency reads owned by that subscription.
+Subscribers sharing a project can rebuild after an earlier owner disconnects.
+An abandoned build cannot replace healthy shared inputs or publish a partial
+snapshot to another subscriber.
+
 `subscription_ready` is returned immediately, but the first
 `subscription_snapshot` is not prompt: the daemon starts building it when the
 subscription opens and emits it when that build finishes. The build's cost
@@ -115,6 +120,35 @@ caller logs the observation failure and falls back to remote status sync and
 database polling under the original job-wait deadline. Observation failure
 does not mutate job state.
 
+## Cached daemon observations
+
+`{"type":"health","client_pid":12345}` requests one read-only response:
+`{"type":"health","api_version":1,"health":{...}}`.
+The `health` payload is the version-1 shape exposed by
+`weft daemon health --json`; it is checked by `HealthSnapshot.Validate`.
+This request is independent of subscriptions and closes after its response.
+
+The owner caches loop transitions in memory. Reads take no SQL connection
+and trigger no host, provider, or resource probe. `captured_at` is response
+time, while `loop.observed_at` records the cached transition;
+`loop.age_ns` measures its age without refreshing it. `generation` advances
+on transitions, not reads. A missing observation is null with an explicit
+unknown reason and generation zero.
+
+Source identity names the responding daemon: `kind=local_daemon_cache`, PID,
+nullable version and executable, and nullable `reported_started_at` in Unix
+seconds. The reported timestamp is not a native kernel process-start
+reference and grants no process-control authority.
+
+`loop.state=working` includes the current iteration's pass and wake-state
+observation. `waiting` means the iteration reached its wait boundary.
+`current_iteration` and `last_completed_iteration` carry separate numbers,
+timestamps, and nullable nanosecond durations. Completion is not an operation
+success verdict. Reversed clocks produce null age or duration with
+`clock_reversed`. These observations do not establish provider or job health.
+An older daemon without this operation returns an error; clients must retain
+unknown health rather than replace it with a successful database read.
+
 ## Request
 
 ```json
@@ -144,6 +178,7 @@ Common fields:
 | `subscribe.include_status_line` | Resource-specific flag to include deterministic summary counts. |
 | `subscribe.include_formatted` | Activity-only flag for formatted duplicates; omitted means true for v1 compatibility. |
 | `subscribe.max_event_bytes` | Activity-only requested frame ceiling; the ready event reports the accepted value. |
+| `subscribe.submitter_session`, `subscribe.project_root` | `scoped_jobs` scope; both required. |
 
 ## Events
 
@@ -243,6 +278,45 @@ Request fields:
 
 The subscription emits a snapshot whenever the job payload changes. If
 `follow` is false, it emits `done` when there are no active jobs.
+
+### `scoped_jobs`
+
+A change signal for the jobs one agent session submitted from one project
+root: the rows a session-scoped dashboard (`weft tui --session <id> --project
+<root> --read-only`) shows. It carries no job rows. A client that reads the
+database itself re-reads when the version changes, rather than watching the
+database file and waking on every unrelated write.
+
+Request fields:
+
+| Field | Meaning |
+| --- | --- |
+| `submitter_session` | Exact stored submitter session. Required. |
+| `project_root` | Exact stored project root. Required. |
+
+Each `subscription_snapshot` carries a `scoped_jobs` object:
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Opaque. Changes when any column of any scoped job's `job_status` row changes, or when a job enters or leaves the scope. Clients compare it for equality only. |
+| `job_ids` | Scoped job IDs in ascending order. |
+| `observed_at` | RFC3339 time of the check that produced `version`. |
+
+The first snapshot follows `subscription_ready`. After that the daemon emits
+only when `version` changes. It checks when the database changes, using one
+file watcher shared by every subscription, and also every 30 seconds, so a
+missed file event delays a change by at most that long. An idle subscription
+re-emits its last snapshot unchanged, `observed_at` included, one heartbeat
+interval (45 seconds) after the last emission; as with `activity`, clients
+treat silence beyond a few intervals as a lost daemon.
+
+Fingerprint checks use a single read-only connection separate from the
+placement and writer pool. The query selects attributed job IDs before
+expanding the status view. Database-change wake-ups are coalesced to at most
+one check per second per subscription; each query has a five-second context
+covering connection wait and execution. A failed check emits an error and
+ends the stream. Clients retain their last observation and reconnect rather
+than interpreting that failure as an empty scope.
 
 ### `activity`
 
@@ -402,6 +476,8 @@ object. Snapshot jobs are keyed by numeric ID; each object also contains `id`.
 | `status` | Status stored in SQLite. This is retained for audit and compatibility. |
 | `effective_status` | Status clients should render; applies the documented pending-intent/unplaced refinement from `Job.EffectiveStatus()`. |
 | `project` | Stored project label. |
+| `submitter_session` | Opaque agent-session ID of the process that submitted the job, as recorded by Weft; omitted when none was recorded. Consumers must not treat it as a resolved agent-mail name. |
+| `project_display_name` | The project's short display name, from the user config's `[project_short_names]` or the project's `.weft.toml` `[project] short_name`; omitted when the project has none. Display only: show it in place of `project` and fall back to `project` when absent. Filters, copy payloads, and actions use `project`. Present on snapshot jobs, delta jobs, and `unprocessed_jobs`. |
 | `host` | Current host target, when assigned. |
 | `instance_id` | Numeric rental-instance ID, when assigned. |
 | `description` | Effective description: user text, generated text, then command fallback. |
@@ -415,8 +491,85 @@ object. Snapshot jobs are keyed by numeric ID; each object also contains `id`.
 | `end_time` | Unix seconds at terminal completion when known. |
 | `placement_bucket` | Current semantic display bucket (`running`, `paused`, `placing`, `launching`, `queued`, `unplaced`, `completions`, `failures`, or `killed_canceled`). |
 | `placement_at` | Unix seconds at the start of the current placement condition. Omitted outside a timestamped placement condition. |
+| `placement_reasons` | Prose explaining why the job is currently unplaced, built by the planner and the pass. Display-only: its wording can change at any time and clients must not parse it. Clients that need structure should read `placement_diagnosis` and fall back to this field only when that is absent. |
 | `state_since` | Best authoritative Unix timestamp for the current `placement_bucket`: execution start for `running`, placement/queue epoch for placement buckets, and end time for terminal buckets. Omitted when Weft did not record a matching transition timestamp (notably some paused/legacy rows). |
+| `queue_wait` | What a job that has not started is waiting for: `unplaced` (no target yet; placement owns it), `target_gated` (the assigned target reported a gate for the current attempt in its latest queue observation, carried in `queue_blocked_reason`), `awaiting_dispatch` (assigned to an inventory host or rental that has not been observed holding the current attempt; assignment or a published queue request alone does not count), `awaiting_start` (the target was observed holding the current attempt and has not reported it started; this is no fresher than the host's `last_synced_at`), or `external`. Omitted for jobs not waiting to start, and for an inventory job whose gate is unknown: its latest queue observation did not name the attempt the reported reason belongs to (SSH-transport hosts report pending jobs without one). |
 | `source` | Bounded source provenance: working directory, source identity and pinned-snapshot hashes, source roots, and VCS revision/change ID/dirty flag. Blob manifests and storage keys are intentionally excluded. |
+
+### Activity hosts and autopilot fields (API v1)
+
+`snapshot.hosts` maps each inventory host targeted by an active job to
+`{"last_synced_at": <unix seconds>}`, the last time a sync observed every
+active-job status on that host, or `0` when none is recorded. Host contact that
+observes no job status (repair-mode work, deferred queue operations) does not
+advance it. A job's status on that host is no fresher than this. The map is omitted when the sync record could not be read;
+clients must treat an absent map as unknown, not as fresh.
+
+`snapshot.autopilot.consecutive_failed_passes` counts autopilot passes in a
+row that returned an error, including the latest; it is omitted (0) after a
+pass that returned none. `last_error` and `last_error_kind` describe the latest
+of those passes.
+
+### `placement_diagnosis` (schema 1)
+
+`placement_diagnosis` is a structured, versioned explanation of why an
+unplaced job is blocked, carried on the persisted blocker and surfaced on the
+activity job object. Unlike `placement_reasons` it is a contract: clients may
+read its fields and match its codes. The contract's one universal rule is
+**omitted means unknown**: a field is left out unless a construction site
+recorded it from an authoritative source, and it is never filled in by parsing
+prose. Clients must treat an absent field as unknown, not as zero or false.
+
+```json
+{
+  "schema": 1,
+  "category": "no_offers",
+  "summary": "…",
+  "search": {
+    "gpu_class": "A100", "vram_gb_min": 80, "disk_gb_min": 60,
+    "num_gpus": 1, "reliability_min": 0.95, "driver_min": 570,
+    "cuda_min": "12.8", "provider": "vastai", "offers_found": 14
+  },
+  "filter_stage": "vram",
+  "survival": {"threshold": 0.4, "best_rejected": 0.397},
+  "rejected_instances": [
+    {"instance_id": "wi3022", "label": "RTX 4090 24GB",
+     "reason": "gpu_class_mismatch", "detail": "GPU class mismatch: job=A100 instance=RTX 4090"}
+  ],
+  "incident_fingerprint": "vastai/search-offers/empty-result:no-offers",
+  "structural": false,
+  "structural_basis": "…"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | Always `1` today. Bumped on an incompatible change; additive fields keep the number. |
+| `category` | Stable snake_case code for the authoritative blocker; omitted when no site could classify it. Codes: `no_offers` (the provider search completed and returned nothing, or every offer was filtered out), `offer_fetch_unavailable` (market unknown: the provider search failed or no cached snapshot existed), `instances_incompatible` (reserved for a blocker where reuse was the only avenue considered; not currently emitted), `rental_headroom` (the run-rate/budget gate), `backoff` (a retry cooldown), `precondition` (a database-observable gate: dependency, checkpoint publish pending, inventory awaiting host, paused). |
+| `summary` | The one-sentence prose summary, mirroring `placement_reasons`' lead line. |
+| `search` | The launch search the planner ran for the job's own group: `gpu_class`, `vram_gb_min`, `disk_gb_min`, `num_gpus`, `reliability_min`, `driver_min`, `cuda_min`, `provider` (only when pinned). Zero-valued members are omitted. `offers_found` is the raw provider count and is present only when the search actually completed — a failed or never-run search omits it (unknown is not zero). |
+| `filter_stage` | When offers existed but filtering removed them all, the stage that emptied the set. Codes, in pipeline order: `platform`, `authorized_target` (outside the jobs' authenticated execution-target grants; no memory check ran), `sku_memory`, `vram`, `gpu_count`, `host_ram`, `interconnect`, `cuda`, `provider_driver`, `forward_compat_driver`, `torch_arch`, `hourly_rate_cap`, `survival`. Named only when that stage removed offers and left none; omitted when the search returned zero raw offers or no stage shows that evidence. |
+| `survival` | Present only when `filter_stage` is `survival`: `threshold` is the survival floor applied to the job's launch group, and `best_rejected` the highest predicted survival among the offers it rejected. Launch groups are keyed on each job's survival override, and an explicit per-job override replaces the default even when lower, so setting this job's floor at or below `best_rejected` admits that offer on the next pass. |
+| `rejected_instances` | Running instances that refused the job: `instance_id` (display id, `wi<n>`), `label` (the instance's GPU description, when the capacity record has one), `reason` (stable code, below), `detail` (the prose from the same verdict). |
+| `incident_fingerprint` | The incident coalescing key, mirroring the structured blocker's fingerprint. |
+| `structural` | Tri-state. Omitted when Weft cannot prove either direction. `true` only where Weft can prove that waiting cannot help under the current job spec and config: the job's per-GPU memory floor exceeds every catalogued GPU its class matches (resolved as placement resolves classes, so families and generations count every part they cover). An unrecognized class is not proof: the catalog is incomplete, and an uncatalogued part can still be offered. `false` only where the blocker is by construction transient: `offer_fetch_unavailable` and `backoff`. Market emptiness is never structural — an offer for a catalogued class can appear. |
+| `structural_basis` | The proof for a `structural` value; always present when `structural` is present. |
+
+Rejected-instance `reason` codes, one per mismatch axis of the reuse
+matcher. Returns on the same axis share a code and are told apart by
+`detail`: `machine_affinity_unknown`, `machine_affinity_mismatch`,
+`distinct_group_machine_unknown`, `distinct_group_machine_held`,
+`provider_mismatch`, `spend_ceiling_missing`, `spend_ceiling_exceeded`,
+`time_ceiling_missing`, `time_ceiling_exceeded`, `instance_type_mismatch`,
+`cloud_type_requires_runpod`, `cloud_type_unknown`, `cloud_type_mismatch`,
+`image_incompatible`, `cpu_cores_unknown`, `cpu_cores_insufficient`,
+`host_ram_insufficient`, `interconnect_mismatch`, `gpu_class_mismatch`,
+`gpu_count_insufficient`, `gpu_memory_insufficient`, `compute_cap_unknown`,
+`compute_cap_too_new`, `compute_cap_too_old`, `cuda_compatibility_unknown`,
+`cuda_compatibility_insufficient`, `compatibility_mismatch`,
+`premium_accelerator_mismatch`, `disk_insufficient`,
+`grace_period_too_short`. New codes may be added; existing codes are not
+reused or renamed.
 
 Durations are intentionally absent. Clients calculate elapsed or state age from
 the snapshot's RFC3339 `time` and the applicable Unix timestamp. In particular,

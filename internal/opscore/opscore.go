@@ -92,6 +92,12 @@ type ExecuteOptions struct {
 	// behavior (promote to rental + "manually moved to unplaced queue").
 	UnplaceReason   string
 	StopAttribution StopAttribution
+
+	// UnplaceWithinPoolIntent lets an unplace proceed for a job that carries
+	// immutable pool authority. Only a move whose destination was already checked
+	// against the intent's candidates sets it; every other unplace of such a job
+	// is refused.
+	UnplaceWithinPoolIntent bool
 }
 
 // DefaultOptions returns default execution options

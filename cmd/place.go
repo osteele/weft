@@ -88,10 +88,10 @@ func runPlace(cmd *cobra.Command, args []string) error {
 	// campaign-launch flag set, so no translation is needed here.
 
 	if instanceLaunchDryRun {
-		return runInstanceLaunchFunc(cmd, nil)
+		return launchThenWatch(cmd, nil, func(run func() error) error { return run() })
 	}
-	return runPlaceWithAutopilotLeaseWait(cmd, instanceLaunchNoWait, func() error {
-		return runInstanceLaunchFunc(cmd, nil)
+	return launchThenWatch(cmd, nil, func(run func() error) error {
+		return runPlaceWithAutopilotLeaseWait(cmd, instanceLaunchNoWait, run)
 	})
 }
 
@@ -105,12 +105,29 @@ func runPlaceWithAutopilotLeaseWait(cmd *cobra.Command, noWait bool, run func() 
 
 func runInstanceLaunchWithManualLease(cmd *cobra.Command, args []string) error {
 	if instanceLaunchDryRun {
-		return runInstanceLaunchFunc(cmd, args)
+		return launchThenWatch(cmd, args, func(run func() error) error { return run() })
 	}
-	return runPlacementWithAutopilotLease(cmd, "manual-launch", "manual launch", instanceLaunchNoWait, func() error {
-		return runInstanceLaunchFunc(cmd, args)
+	return launchThenWatch(cmd, args, func(run func() error) error {
+		return runPlacementWithAutopilotLease(cmd, "manual-launch", "manual launch", instanceLaunchNoWait, run)
 	})
 }
+
+// launchThenWatch runs the launch inside lease and its watch after lease
+// returns, so the placement slot is released before any watching starts.
+func launchThenWatch(cmd *cobra.Command, args []string, lease func(run func() error) error) error {
+	var watch launchWatch
+	if err := lease(func() error {
+		var err error
+		watch, err = runInstanceLaunchFunc(cmd, args)
+		return err
+	}); err != nil || watch == nil {
+		return err
+	}
+	return watch()
+}
+
+// acquirePlacementSlot claims the autopilot pass slot. Tests replace it.
+var acquirePlacementSlot = func(runner *orchestration.AutopilotRunner) error { return runner.TryAcquire() }
 
 func runPlacementWithAutopilotLease(cmd *cobra.Command, label string, summary string, noWait bool, run func() error) (err error) {
 	database, err := db.Open()
@@ -124,8 +141,11 @@ func runPlacementWithAutopilotLease(cmd *cobra.Command, label string, summary st
 	})
 	announced := false
 	for {
-		if err := runner.TryAcquire(); err != nil {
-			if errors.Is(err, orchestration.ErrAutopilotBusy) {
+		if err := acquirePlacementSlot(runner); err != nil {
+			// A claim that timed out on database lock contention is the
+			// running pass's writes, not a failure: wait for the slot as
+			// for a busy pass.
+			if errors.Is(err, orchestration.ErrAutopilotBusy) || db.IsDatabaseLocked(err) {
 				if noWait {
 					return fmt.Errorf("%s; try again when the placement slot is idle", formatPlacementBusyError(err))
 				}

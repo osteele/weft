@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/jobspend"
 	"github.com/osteele/weft/internal/opsqueue"
 	"github.com/osteele/weft/internal/session"
 )
@@ -58,25 +61,26 @@ func (ei ExitInfo) SignalName() string {
 // Hang-watchdog exit codes and labels. See specs/job-lifecycle.allium
 // rules GPUIdleKillsJob and StdoutSilenceKillsJob.
 const (
-	ExitCodeSetupTimeout          = db.ExitCodeSetupTimeout // 124; matches timeout(1) convention; see RunSetupCommand
-	ExitCodeGPUIdleKill           = 125
-	ExitCodeStdoutSilenceKill     = 126
-	KillReasonGPUIdle             = "gpu-idle"
-	KillReasonStdoutSilence       = "stdout-silence"
-	FailureReasonGPUIdle          = db.FailureReasonGPUIdle
-	FailureReasonStdoutSilence    = db.FailureReasonStdoutSilence
-	FailureReasonCUDADriverTooOld = db.FailureReasonCUDADriverTooOld
-	FailureReasonDiskFull         = db.FailureReasonDiskFull
-	FailureReasonOOM              = db.FailureReasonOOM
-	FailureReasonGPUOOM           = db.FailureReasonGPUOOM
-	FailureReasonSegfault         = db.FailureReasonSegfault
-	FailureReasonAborted          = db.FailureReasonAborted
-	FailureReasonKilledSIGKILL    = db.FailureReasonKilledSIGKILL
-	FailureReasonKilledSIGTERM    = db.FailureReasonKilledSIGTERM
-	FailureReasonSetupTimeout     = db.FailureReasonSetupTimeout
-	FailureReasonRunTimeout       = db.FailureReasonRunTimeout
-	FailureReasonWallTimeout      = db.FailureReasonWallTimeout
-	FailureReasonError            = db.FailureReasonError
+	ExitCodeSetupTimeout               = db.ExitCodeSetupTimeout // 124; matches timeout(1) convention; see RunSetupCommand
+	ExitCodeGPUIdleKill                = 125
+	ExitCodeStdoutSilenceKill          = 126
+	KillReasonGPUIdle                  = "gpu-idle"
+	KillReasonStdoutSilence            = "stdout-silence"
+	FailureReasonGPUIdle               = db.FailureReasonGPUIdle
+	FailureReasonStdoutSilence         = db.FailureReasonStdoutSilence
+	FailureReasonCUDADriverTooOld      = db.FailureReasonCUDADriverTooOld
+	FailureReasonDiskFull              = db.FailureReasonDiskFull
+	FailureReasonOOM                   = db.FailureReasonOOM
+	FailureReasonGPUOOM                = db.FailureReasonGPUOOM
+	FailureReasonSegfault              = db.FailureReasonSegfault
+	FailureReasonAborted               = db.FailureReasonAborted
+	FailureReasonKilledSIGKILL         = db.FailureReasonKilledSIGKILL
+	FailureReasonKilledSIGTERM         = db.FailureReasonKilledSIGTERM
+	FailureReasonSetupTimeout          = db.FailureReasonSetupTimeout
+	FailureReasonRunTimeout            = db.FailureReasonRunTimeout
+	FailureReasonWallTimeout           = db.FailureReasonWallTimeout
+	FailureReasonRentalLifetimeTimeout = db.FailureReasonRentalLifetimeTimeout
+	FailureReasonError                 = db.FailureReasonError
 )
 
 // DetectFailureReasonFromExitInfo examines exit info and system state to determine why a job failed.
@@ -187,6 +191,7 @@ type JobPaths struct {
 	FailureReason     string
 	Timeseries        string
 	Telemetry         string
+	HostTelemetry     string
 	KillReason        string
 	Heartbeat         string
 	Completion        string
@@ -228,6 +233,7 @@ func NewJobPaths(logDir string, jobID int64) JobPaths {
 		FailureReason:     filepath.Join(logDir, fmt.Sprintf("%d.failure_reason", jobID)),
 		Timeseries:        filepath.Join(logDir, fmt.Sprintf("%d.timeseries.jsonl", jobID)),
 		Telemetry:         filepath.Join(logDir, fmt.Sprintf("%d.telemetry.jsonl", jobID)),
+		HostTelemetry:     filepath.Join(logDir, fmt.Sprintf("%d.host-telemetry.jsonl", jobID)),
 		KillReason:        filepath.Join(logDir, fmt.Sprintf("%d.kill_reason", jobID)),
 		Heartbeat:         filepath.Join(logDir, fmt.Sprintf("%d.heartbeat", jobID)),
 		Completion:        filepath.Join(logDir, fmt.Sprintf("%d.completion.json", jobID)),
@@ -248,7 +254,7 @@ func NewJobPaths(logDir string, jobID int64) JobPaths {
 // the primary status file in place and re-introduces the silent-skip bug the
 // archive is meant to prevent.
 func ArchiveExistingFiles(logDir string, jobID int64) error {
-	extensions := []string{"log", "status", "meta", "pid", "pgid", "samples", "paused", "rusage", "failure_reason", "timeseries.jsonl", "telemetry.jsonl", "kill_reason", "heartbeat", "completion.json", "phases.json", "manifest_error", "preflight_rejected"}
+	extensions := []string{"log", "status", "meta", "pid", "pgid", "samples", "paused", "rusage", "failure_reason", "timeseries.jsonl", "telemetry.jsonl", "host-telemetry.jsonl", "kill_reason", "heartbeat", "completion.json", "phases.json", "manifest_error", "preflight_rejected"}
 	seq := nextArchiveSeq(logDir, jobID)
 	var firstErr error
 	for _, ext := range extensions {
@@ -295,10 +301,16 @@ type SourceExecutionMetadata struct {
 }
 
 // WriteMetaFile writes the job metadata file.
-func WriteMetaFile(paths JobPaths, jobID int64, workingDir, command, description string, startTime int64, sourceSHA string, source *SourceExecutionMetadata) error {
+func WriteMetaFile(paths JobPaths, jobID, runID int64, workingDir, command, description string, startTime int64, sourceSHA string, source *SourceExecutionMetadata) error {
 	hostname, _ := os.Hostname()
 	var lines []string
+	token := make([]byte, 16)
+	if _, err := rand.Read(token); err != nil {
+		return fmt.Errorf("generate completion token: %w", err)
+	}
+	lines = append(lines, fmt.Sprintf("completion_token=%s", hex.EncodeToString(token)))
 	lines = append(lines, fmt.Sprintf("job_id=%d", jobID))
+	lines = append(lines, fmt.Sprintf("run_id=%d", runID))
 	lines = append(lines, fmt.Sprintf("working_dir=%s", workingDir))
 	lines = append(lines, fmt.Sprintf("command=%s", command))
 	lines = append(lines, fmt.Sprintf("start_time=%d", startTime))
@@ -322,6 +334,20 @@ func WriteMetaFile(paths JobPaths, jobID int64, workingDir, command, description
 		)
 	}
 	return os.WriteFile(paths.Meta, []byte(strings.Join(lines, "\n")+"\n"), 0644)
+}
+
+func readMetaValue(path, key string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	prefix := key + "="
+	for _, line := range strings.Split(string(data), "\n") {
+		if value, ok := strings.CutPrefix(line, prefix); ok {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 // WriteLogHeader writes the initial header block to the log file.
@@ -492,6 +518,7 @@ const (
 	// status instead of recording the kill's non-zero exit as failed.
 	KillReasonUserKill        = db.KillReasonUserKill
 	KillReasonRunnerShutdown  = "runner_shutdown"
+	KillReasonCancelAttempt   = "cancel_attempt"
 	KillReasonStoppedDetected = "stopped_detected"
 	KillReasonOrphan          = "orphan"
 )
@@ -545,11 +572,40 @@ type OutputFile struct {
 }
 
 // Upload status constants used by OutputDirUpload, OutputUploadResult, and UploadSummary.
+// UploadStatusAbsent is a per-entry status only: a declaration marked optional
+// whose source was confirmed missing. It is excused, so it is neither attempted
+// nor failed and never appears as an aggregate status.
 const (
 	UploadStatusOK      = "ok"
 	UploadStatusFailed  = "failed"
 	UploadStatusPartial = "partial"
+	UploadStatusAbsent  = "absent"
 )
+
+// UploadStatusForDirs derives the aggregate status from per-entry outcomes.
+// Absent entries are excused: they count toward neither attempts nor
+// failures, so a result whose only non-ok entries are absent stays ok. Every
+// producer and the merge of results use this one derivation.
+func UploadStatusForDirs(dirs []OutputDirUpload) string {
+	attempted, failed := 0, 0
+	for _, d := range dirs {
+		if d.Status == UploadStatusAbsent {
+			continue
+		}
+		attempted++
+		if d.Status == UploadStatusFailed {
+			failed++
+		}
+	}
+	switch {
+	case attempted == 0 || failed == 0:
+		return UploadStatusOK
+	case failed == attempted:
+		return UploadStatusFailed
+	default:
+		return UploadStatusPartial
+	}
+}
 
 // OutputDirUpload describes the upload outcome for a single output directory or artifact file.
 type OutputDirUpload struct {
@@ -588,12 +644,15 @@ type UploadSummary struct {
 
 // Publication states are separate from command execution status. Unknown
 // means the observation failed; it is not evidence that publication is
-// pending, failed, or complete.
+// pending, failed, or complete. Absent is a per-artifact state only: an
+// optional declaration whose source was confirmed missing. It does not make
+// the attempt's publication failed, and it is never ready for a consumer.
 const (
 	PublicationPending = "pending"
 	PublicationReady   = "ready"
 	PublicationFailed  = "failed"
 	PublicationUnknown = "unknown"
+	PublicationAbsent  = "absent"
 
 	ExecutionPending  = "pending"
 	ExecutionComplete = "complete"
@@ -652,30 +711,33 @@ type PublicationReport struct {
 
 // CompletionRecord is the structured post-mortem record written as .completion.json.
 type CompletionRecord struct {
-	RuntimeWorkingDir string   `json:"runtime_working_dir,omitempty"`
-	OutputDirs        []string `json:"output_dirs"`
+	RentalSpend       *jobspend.Receipt `json:"rental_spend,omitempty"`
+	RuntimeWorkingDir string            `json:"runtime_working_dir,omitempty"`
+	OutputDirs        []string          `json:"output_dirs"`
 
-	RunID            int64               `json:"run_id,omitempty"`
-	ExitCode         int                 `json:"exit_code"`
-	Signal           string              `json:"signal,omitempty"`
-	SignalName       string              `json:"signal_name,omitempty"`
-	CoreDump         bool                `json:"core_dump,omitempty"`
-	WallTimeSecs     int64               `json:"wall_time_secs"`
-	PeakRSSKB        int64               `json:"peak_rss_kb,omitempty"`
-	FinalRSSKB       int64               `json:"final_rss_kb,omitempty"`
-	MaxGPUMemMiB     int                 `json:"max_gpu_mem_mib,omitempty"`
-	PeakHostMemRatio float64             `json:"peak_host_mem_ratio,omitempty"`
-	PeakMemPressure  MemPressureLevel    `json:"peak_mem_pressure,omitempty"`
-	KillReason       string              `json:"kill_reason,omitempty"`
-	FailureReason    string              `json:"failure_reason,omitempty"`
-	LastHeartbeat    int64               `json:"last_heartbeat,omitempty"`
-	LastSample       int64               `json:"last_sample,omitempty"`
-	StartTime        int64               `json:"start_time,omitempty"`
-	EndTime          int64               `json:"end_time"`
-	OutputFiles      []OutputFile        `json:"output_files,omitempty"`
-	OutputUpload     *OutputUploadResult `json:"output_upload,omitempty"`
-	ResultsUpload    *UploadSummary      `json:"results_upload,omitempty"`
-	Publication      *PublicationReport  `json:"publication,omitempty"`
+	RunID            int64                         `json:"run_id,omitempty"`
+	CompletionToken  string                        `json:"completion_token,omitempty"`
+	WorkerResult     *db.CompletionSemanticOutcome `json:"worker_result,omitempty"`
+	ExitCode         int                           `json:"exit_code"`
+	Signal           string                        `json:"signal,omitempty"`
+	SignalName       string                        `json:"signal_name,omitempty"`
+	CoreDump         bool                          `json:"core_dump,omitempty"`
+	WallTimeSecs     int64                         `json:"wall_time_secs"`
+	PeakRSSKB        int64                         `json:"peak_rss_kb,omitempty"`
+	FinalRSSKB       int64                         `json:"final_rss_kb,omitempty"`
+	MaxGPUMemMiB     int                           `json:"max_gpu_mem_mib,omitempty"`
+	PeakHostMemRatio float64                       `json:"peak_host_mem_ratio,omitempty"`
+	PeakMemPressure  MemPressureLevel              `json:"peak_mem_pressure,omitempty"`
+	KillReason       string                        `json:"kill_reason,omitempty"`
+	FailureReason    string                        `json:"failure_reason,omitempty"`
+	LastHeartbeat    int64                         `json:"last_heartbeat,omitempty"`
+	LastSample       int64                         `json:"last_sample,omitempty"`
+	StartTime        int64                         `json:"start_time,omitempty"`
+	EndTime          int64                         `json:"end_time"`
+	OutputFiles      []OutputFile                  `json:"output_files,omitempty"`
+	OutputUpload     *OutputUploadResult           `json:"output_upload,omitempty"`
+	ResultsUpload    *UploadSummary                `json:"results_upload,omitempty"`
+	Publication      *PublicationReport            `json:"publication,omitempty"`
 }
 
 // ReadCompletionRecord reads the durable terminal record for one attempt.
@@ -742,7 +804,17 @@ func (m *InstanceCompletionManifest) AllUploadsOK() bool {
 }
 
 // WriteCompletionRecord writes a structured completion.json for post-mortem analysis.
-func WriteCompletionRecord(paths JobPaths, ei ExitInfo, rs RunningJobState, killReason, failureReason string, startTime, endTime int64, outputFiles []OutputFile) error {
+func WriteCompletionRecord(paths JobPaths, ei ExitInfo, rs RunningJobState, killReason, failureReason string, startTime, endTime int64, outputFiles []OutputFile, capturedWorkerResult ...*db.CompletionSemanticOutcome) error {
+	var workerResult *db.CompletionSemanticOutcome
+	if len(capturedWorkerResult) > 0 {
+		workerResult = capturedWorkerResult[0]
+	} else {
+		workerResult = db.CaptureWorkerSemanticOutcome(paths.Meta, rs.DiskPath, startTime, endTime)
+	}
+	if workerResult != nil && workerResult.Failed() {
+		failureReason = db.SanitizeFailureReason(workerResult.FailureReason())
+	}
+	completionToken := readMetaValue(paths.Meta, "completion_token")
 	failureReason = db.SanitizeFailureReason(failureReason)
 	peakRSS := rs.RusagePeakRSS
 	if peakRSS == 0 && rs.PeakRSSFromTS > 0 {
@@ -750,8 +822,9 @@ func WriteCompletionRecord(paths JobPaths, ei ExitInfo, rs RunningJobState, kill
 	}
 	rec := CompletionRecord{
 		RunID:            rs.RunID,
+		CompletionToken:  completionToken,
+		WorkerResult:     workerResult,
 		ExitCode:         ei.ExitCode,
-		CoreDump:         ei.CoreDump,
 		WallTimeSecs:     endTime - startTime,
 		PeakRSSKB:        peakRSS,
 		FinalRSSKB:       rs.FinalRSSKB,
@@ -965,8 +1038,9 @@ func GetJobGPUMem(job *opsqueue.CommandJob, defaultGB int) int {
 
 // HasTag checks if a job has a specific tag.
 func HasTag(job *opsqueue.CommandJob, tag string) bool {
+	tag = db.CanonicalizeTag(tag)
 	for _, t := range job.Tags {
-		if t == tag {
+		if db.CanonicalizeTag(t) == tag {
 			return true
 		}
 	}

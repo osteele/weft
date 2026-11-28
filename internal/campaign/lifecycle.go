@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -23,6 +22,7 @@ import (
 	"github.com/osteele/weft/internal/agentdeploy"
 	"github.com/osteele/weft/internal/bidding"
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
@@ -31,9 +31,8 @@ import (
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/retrypolicy"
-	"github.com/osteele/weft/internal/runpod"
+	"github.com/osteele/weft/internal/secrets"
 	weftsync "github.com/osteele/weft/internal/sync"
-	"github.com/osteele/weft/internal/vastai"
 	"github.com/osteele/weft/internal/workdir"
 )
 
@@ -45,8 +44,12 @@ const (
 
 // LaunchOpts configures an instance launch.
 type LaunchOpts struct {
-	MaxSpendCents       int
-	MaxTimeSeconds      int
+	MaxSpendCents  int
+	MaxTimeSeconds int
+	// BudgetTargetMicros requests an immutable scope for the confirmed jobs.
+	// Zero reuses their persisted scopes without issuing another authorization.
+	BudgetTargetMicros  int64
+	BillingSlopMicros   int64
 	NoDonor             bool                      // skip donor instance strategy
 	GracePeriodSeconds  int                       // grace period after job failure (0 = disabled)
 	Strategy            bidding.SelectionStrategy // "cheap" (default), "fast", or "fastest"
@@ -62,14 +65,12 @@ type LaunchOpts struct {
 	// until the target launch is accepted.
 	MoveTargetClaim bool
 
-	// HedgeProbe marks this launch as a hedge-cohort probe: jobs are
-	// not claimed, and the probe races siblings to agent_ready. See
-	// campaign-lifecycle.allium § HedgeCohortCull.
-	HedgeProbe bool
-	// HedgeCohortID sets launches.hedge_cohort_id at registration.
-	// Probes pass the primary's launch id; the primary sets its own
-	// id via SetLaunchHedgeCohort after registration.
-	HedgeCohortID int64
+	// hedgeBatch durably reserves all sibling launches and job attempts before
+	// any of their provider creates. hedgeSlot identifies this launch's slot.
+	hedgeBatch    *hedgeLaunchBatch
+	hedgeSlot     int
+	hedgeCohort   int64
+	hedgeDeadline time.Time
 
 	// PlacementAlternatives carries ranked cloud-offer alternatives from the
 	// planning pass, keyed by LaunchGroupSignature.
@@ -78,6 +79,9 @@ type LaunchOpts struct {
 	distinctAcceptMu         *sync.Mutex
 	distinctAcceptedByMach   map[string]int64
 	holdRunpodDriverBlockers bool
+	// Populated only by relaunch admission after a time-only waiver. The
+	// launch claim rechecks the exact attempt in its transaction.
+	retryTimeAttemptIDs map[int64]int64
 }
 
 func (opts LaunchOpts) ScoringProfile() bidding.ScoreProfile {
@@ -212,6 +216,10 @@ type AssetStageReporter func(AssetStageStatus)
 type R2AssetStager struct {
 	Client       *r2.Client
 	AgentVersion string
+	// database is the caller-owned store against which source uploads acquire
+	// their publication-use capture holds. It is required: without it the
+	// stager cannot own the live source it reads.
+	database *sql.DB
 
 	cancel         context.CancelFunc
 	agentKey       *stringPromise
@@ -302,13 +310,19 @@ func (s *R2AssetStager) AssetCounts() (ready, total int) {
 // StartR2AssetStaging starts uploading the agent binary and source tarballs to
 // R2 in the background. Group launches can wait only on the directories they
 // need instead of blocking on all assets globally.
-func StartR2AssetStaging(r2Cfg cloud.R2Config, groups []InstanceGroup) (*R2AssetStager, error) {
-	return StartR2AssetStagingWithReporter(r2Cfg, groups, nil)
+//
+// database is the caller-owned store against which every source upload
+// acquires its publication-use capture holds; it is required.
+func StartR2AssetStaging(database *sql.DB, r2Cfg cloud.R2Config, groups []InstanceGroup) (*R2AssetStager, error) {
+	return StartR2AssetStagingWithReporter(database, r2Cfg, groups, nil)
 }
 
 // StartR2AssetStagingWithReporter starts uploading shared assets and reports
 // coarse asset phase changes via reporter.
-func StartR2AssetStagingWithReporter(r2Cfg cloud.R2Config, groups []InstanceGroup, reporter AssetStageReporter) (*R2AssetStager, error) {
+func StartR2AssetStagingWithReporter(database *sql.DB, r2Cfg cloud.R2Config, groups []InstanceGroup, reporter AssetStageReporter) (*R2AssetStager, error) {
+	if database == nil {
+		return nil, fmt.Errorf("start R2 asset staging: source uploads require a caller-owned database for publication-use holds")
+	}
 	agentVersion, err := agentdeploy.LocalAgentVersionForTarget("linux", "amd64")
 	if err != nil {
 		return nil, fmt.Errorf("local agent version: %w", err)
@@ -329,6 +343,7 @@ func StartR2AssetStagingWithReporter(r2Cfg cloud.R2Config, groups []InstanceGrou
 	stager := &R2AssetStager{
 		Client:         r2Client,
 		AgentVersion:   agentVersion,
+		database:       database,
 		cancel:         uploadCancel,
 		agentKey:       newStringPromise(),
 		sourcePromises: make(map[string]*sourceUploadPromise),
@@ -409,7 +424,7 @@ func StartR2AssetStagingWithReporter(r2Cfg cloud.R2Config, groups []InstanceGrou
 		uploadWg.Add(1)
 		go func() {
 			defer uploadWg.Done()
-			result, err := weftsync.UploadSourceRootsToR2WithProgressForInputsAndCommands(uploadCtx, r2Client, localDir, inputs, commands, func(phase string) {
+			result, err := weftsync.UploadSourceRootsToR2WithProgressForInputsAndCommands(uploadCtx, stager.database, spec.jobIDs, r2Client, localDir, inputs, commands, func(phase string) {
 				stager.setStatus(AssetStageStatus{
 					Key:   localDir,
 					Kind:  AssetStageKindSource,
@@ -563,12 +578,13 @@ func (s *R2AssetStager) AwaitAllPerDir() (*R2Assets, map[string]error, error) {
 // PrepareR2Assets uploads the agent binary and source tarballs to R2,
 // returning the pre-staged assets for use by LaunchInstance. This is
 // extracted from LaunchCampaign so that RelaunchOrphanedJobs can reuse it.
-func PrepareR2Assets(r2Cfg cloud.R2Config, groups []InstanceGroup) (*R2Assets, error) {
-	return PrepareR2AssetsWithReporter(r2Cfg, groups, nil)
+// Source uploads acquire publication-use capture holds against database.
+func PrepareR2Assets(database *sql.DB, r2Cfg cloud.R2Config, groups []InstanceGroup) (*R2Assets, error) {
+	return PrepareR2AssetsWithReporter(database, r2Cfg, groups, nil)
 }
 
-func PrepareR2AssetsWithReporter(r2Cfg cloud.R2Config, groups []InstanceGroup, reporter AssetStageReporter) (*R2Assets, error) {
-	stager, err := StartR2AssetStagingWithReporter(r2Cfg, groups, reporter)
+func PrepareR2AssetsWithReporter(database *sql.DB, r2Cfg cloud.R2Config, groups []InstanceGroup, reporter AssetStageReporter) (*R2Assets, error) {
+	stager, err := StartR2AssetStagingWithReporter(database, r2Cfg, groups, reporter)
 	if err != nil {
 		return nil, err
 	}
@@ -580,12 +596,12 @@ func PrepareR2AssetsWithReporter(r2Cfg cloud.R2Config, groups []InstanceGroup, r
 // It returns whatever assets it was able to stage plus a map of per-dir
 // upload errors. The outer error is reserved for failures that prevent any
 // launch (agent upload, stager init). See AwaitAllPerDir.
-func PrepareR2AssetsPerDir(r2Cfg cloud.R2Config, groups []InstanceGroup) (*R2Assets, map[string]error, error) {
-	return PrepareR2AssetsPerDirWithReporter(r2Cfg, groups, nil)
+func PrepareR2AssetsPerDir(database *sql.DB, r2Cfg cloud.R2Config, groups []InstanceGroup) (*R2Assets, map[string]error, error) {
+	return PrepareR2AssetsPerDirWithReporter(database, r2Cfg, groups, nil)
 }
 
-func PrepareR2AssetsPerDirWithReporter(r2Cfg cloud.R2Config, groups []InstanceGroup, reporter AssetStageReporter) (*R2Assets, map[string]error, error) {
-	stager, err := StartR2AssetStagingWithReporter(r2Cfg, groups, reporter)
+func PrepareR2AssetsPerDirWithReporter(database *sql.DB, r2Cfg cloud.R2Config, groups []InstanceGroup, reporter AssetStageReporter) (*R2Assets, map[string]error, error) {
+	stager, err := StartR2AssetStagingWithReporter(database, r2Cfg, groups, reporter)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -621,6 +637,52 @@ const (
 	runpodSSHFinishedPhase  = "RunPod SSH bootstrap finished"
 )
 
+// offerSoldOutBeforeCreate reports a create that failed because the offer was
+// gone, with no provider instance created. The post-create rejections also
+// wrap ErrOfferUnavailable (to steer the replacement loop to another offer),
+// but a rental existed for them, so they must not be treated as pre-create sellouts.
+func offerSoldOutBeforeCreate(err error) bool {
+	if !errors.Is(err, cloud.ErrOfferUnavailable) {
+		return false
+	}
+	var conflict *distinctMachinePostCreateConflictError
+	var driver *postCreateDriverCompatibilityError
+	return !errors.As(err, &conflict) && !errors.As(err, &driver)
+}
+
+// launchStartupPublicationTimeout bounds each small startup object a launch
+// publishes (campaign manifest, agent version, bootstrap script, startup
+// admission). Without it a stalled R2 request holds the placement pass, and
+// with it the singleton slot, indefinitely. Tests shorten it.
+var launchStartupPublicationTimeout = 2 * time.Minute
+
+// publishLaunchStartupObject writes one startup object within
+// launchStartupPublicationTimeout. It runs before provider dispatch, so a
+// failure or expiry leaves no rental behind and fails only this launch.
+func publishLaunchStartupObject(ctx context.Context, client *r2.Client, key string, body io.Reader, contentType string) error {
+	publishCtx, cancel := context.WithTimeout(ctx, launchStartupPublicationTimeout)
+	defer cancel()
+	return client.PutObject(publishCtx, key, body, contentType)
+}
+
+// launchOutcomeUnknownError reports a launch whose provider instance exists
+// and is recorded on its launch row, but whose admission step could not be
+// confirmed within its bound. The launch keeps its jobs and provider
+// identity, and its bootstrap deadline and the reconciler settle it from
+// observed evidence. Callers must neither release its jobs nor launch a
+// replacement for them, and must not report it as a successful launch.
+type launchOutcomeUnknownError struct {
+	LaunchID int64
+	Stage    string
+	Err      error
+}
+
+func (e *launchOutcomeUnknownError) Error() string {
+	return fmt.Sprintf("launch %d %s outcome unknown; the launch retains its jobs: %v", e.LaunchID, e.Stage, e.Err)
+}
+
+func (e *launchOutcomeUnknownError) Unwrap() error { return e.Err }
+
 // isRetryableCreateError returns true if the error warrants trying a different offer.
 func isRetryableCreateError(err error) bool {
 	return errors.Is(err, cloud.ErrOfferUnavailable) ||
@@ -654,7 +716,7 @@ func (e *distinctMachinePostCreateConflictError) Unwrap() error {
 	return cloud.ErrOfferUnavailable
 }
 
-const phaseDriverTooOld = "infra-failure:driver-too-old"
+const phaseDriverTooOld = "placement-defect:driver-too-old"
 
 type postCreateDriverCompatibilityError struct {
 	LaunchID      int64
@@ -758,6 +820,12 @@ func runpodPostCreateDriverCompatibility(
 		return nil
 	}
 
+	// The agent never reaches its bootstrap GPU probe for a rejected pod.
+	// Record the driver we did observe without inventing GPU/CUDA facts.
+	probe := compat.GPUProbe{Status: "ok", DriverVersion: version}
+	if err := db.RecordLaunchGPUProbe(database, instanceID, probe); err != nil {
+		slog.Warn("persist rejected RunPod GPU probe failed", "launch_id", instanceID, "error", err)
+	}
 	report := postCreateDriverFailureReport{
 		TimestampUnix:   time.Now().Unix(),
 		RequiredMajor:   requiredMajor,
@@ -766,6 +834,9 @@ func runpodPostCreateDriverCompatibility(
 		NvidiaSmiOutput: out,
 	}
 	if r2Client != nil && r2Client.IsConfigured() {
+		if data, marshalErr := json.Marshal(probe); marshalErr == nil {
+			_ = r2Client.PutObject(ctx, r2keys.InstanceGPUProbe(instanceID), bytes.NewReader(data), "application/json")
+		}
 		if data, marshalErr := json.MarshalIndent(report, "", "  "); marshalErr == nil {
 			_ = r2Client.PutObject(ctx, r2keys.InstanceDriverFailure(instanceID), bytes.NewReader(data), "application/json")
 		}
@@ -839,8 +910,7 @@ func validateDistinctMachineOffers(offers []cloud.Offer) error {
 				return fmt.Errorf("distinct-machine launches require provider machine_id; offer %s has none", offer.Key())
 			}
 		case cloud.ProviderRunpod:
-			// RunPod exposes machine_id only after pod creation; LaunchInstance
-			// performs a late acceptance check before bootstrapping the job.
+			return fmt.Errorf("distinct-machine launches cannot use RunPod: REST v2 does not expose physical machine identity")
 		default:
 			return fmt.Errorf("distinct-machine launches require provider machine identity support; provider %q is unsupported", offer.Provider)
 		}
@@ -871,12 +941,12 @@ func DistinctMachineClients(clients []cloud.Client) ([]cloud.Client, error) {
 			continue
 		}
 		switch client.Provider() {
-		case cloud.ProviderVastai, cloud.ProviderRunpod:
+		case cloud.ProviderVastai:
 			filtered = append(filtered, client)
 		}
 	}
 	if len(filtered) == 0 {
-		return nil, fmt.Errorf("distinct-machine launches require Vast.ai or RunPod machine identity support; no supported provider is available")
+		return nil, fmt.Errorf("distinct-machine launches require Vast.ai machine identity support; RunPod REST v2 does not expose physical machine identity")
 	}
 	return filtered, nil
 }
@@ -990,9 +1060,8 @@ func runpodDistinctMachineConflict(database *sql.DB, campaignID *int64, currentL
 }
 
 var (
-	retryAttemptPattern   = regexp.MustCompile(`attempt\s+(\d+)/(\d+)`)
-	replanChainPattern    = regexp.MustCompile(`chain\s+(\d+)/(\d+)`)
-	runpodAPIKeyForLaunch = runpod.ReadAPIKey
+	retryAttemptPattern = regexp.MustCompile(`attempt\s+(\d+)/(\d+)`)
+	replanChainPattern  = regexp.MustCompile(`chain\s+(\d+)/(\d+)`)
 )
 
 func classifyLaunchGroupPhaseEvent(group InstanceGroup, phase string) LaunchEvent {
@@ -1034,17 +1103,6 @@ func classifyLaunchGroupPhaseEvent(group InstanceGroup, phase string) LaunchEven
 	return event
 }
 
-func addRunpodAPIKeyEnv(envVars map[string]string, launchID int64) {
-	token, err := runpodAPIKeyForLaunch()
-	if err == nil && strings.TrimSpace(token) != "" {
-		envVars["RUNPOD_API_KEY"] = token
-		return
-	}
-	if err != nil {
-		slog.Warn("runpod api key unavailable for in-pod self-destruct", "launch_id", launchID, "error", err)
-	}
-}
-
 func createInstanceWithReplacement(
 	initialClient cloud.Client,
 	clientForProvider func(cloud.Provider) cloud.Client,
@@ -1053,7 +1111,9 @@ func createInstanceWithReplacement(
 	createOpts cloud.CreateOpts,
 	progress cloud.ProgressFunc,
 	updateOfferMetadata func(cloud.Offer) error,
+	prepareCreate func(cloud.Client, cloud.Offer, *cloud.CreateOpts) error,
 	replacementOffer replacementOfferFunc,
+	tracker *rentalCreateTracker,
 ) (*cloud.Instance, cloud.Offer, cloud.Client, error) {
 	client := initialClient
 	currentOffer := offer
@@ -1065,10 +1125,8 @@ func createInstanceWithReplacement(
 		if err := validateOfferHourlyRateCap(group, currentOffer); err != nil {
 			return nil, currentOffer, client, err
 		}
-		if attempt == 1 {
-			progress("creating instance")
-		} else {
-			progress(fmt.Sprintf("retrying with replacement offer (attempt %d/%d)", attempt, maxAttempts))
+		if err := validateOfferSatisfiesLaunchJobs(group, currentOffer); err != nil {
+			return nil, currentOffer, client, err
 		}
 
 		var (
@@ -1082,10 +1140,36 @@ func createInstanceWithReplacement(
 		if createAttemptOpts.InstanceType == cloud.InstanceTypeInterruptible && createAttemptOpts.MaxBidPrice <= 0 {
 			createAttemptOpts.MaxBidPrice = currentOffer.CostPerHour
 		}
+		if tracker != nil {
+			if err := tracker.reserve(client, currentOffer, &createAttemptOpts); err != nil {
+				return nil, currentOffer, client, err
+			}
+		}
+		if prepareCreate != nil {
+			if err := prepareCreate(client, currentOffer, &createAttemptOpts); err != nil {
+				if tracker != nil {
+					err = errors.Join(err, tracker.releaseBeforeDispatch("startup preparation failed before provider dispatch"))
+				}
+				return nil, currentOffer, client, fmt.Errorf("prepare instance startup: %w", err)
+			}
+		}
+		if attempt == 1 {
+			progress("creating instance")
+		} else {
+			progress(fmt.Sprintf("retrying with replacement offer (attempt %d/%d)", attempt, maxAttempts))
+		}
+		if tracker != nil {
+			if err := tracker.dispatched(); err != nil {
+				return nil, currentOffer, client, err
+			}
+		}
 		if progressClient, ok := client.(cloud.ProgressClient); ok {
 			inst, err = progressClient.CreateInstanceWithProgress(currentOffer.ProviderID, createAttemptOpts, progress)
 		} else {
 			inst, err = client.CreateInstance(currentOffer.ProviderID, createAttemptOpts)
+		}
+		if tracker != nil {
+			err = tracker.finish(client, inst, err)
 		}
 		if err == nil {
 			return inst, currentOffer, client, nil
@@ -1252,6 +1336,17 @@ func launchCampaignWithStager(
 			return nil, err
 		}
 	}
+	for i, group := range groups {
+		// As validateDistinctMachineOffers does for --distinct-machines:
+		// refuse an unidentified offer for --distinct-group jobs before any
+		// provider create rather than rent a machine that cannot be verified.
+		if jobsRequireMachineIdentity(group.Jobs) && offerMachineClaimKey(offers[i]) == "" {
+			return nil, fmt.Errorf("%s: offer %s reports no provider machine identity: %w", group.GPUSpec(), offers[i].Key(), distinctGroupUnsatisfied(group.Jobs))
+		}
+	}
+	if err := bindRequestedRentalBudget(database, groups, &opts); err != nil {
+		return nil, err
+	}
 
 	if onEvent != nil {
 		onEvent(LaunchEvent{
@@ -1264,7 +1359,7 @@ func launchCampaignWithStager(
 	ownedStager := false
 	var err error
 	if stager == nil {
-		stager, err = StartR2AssetStaging(r2Cfg, groups)
+		stager, err = StartR2AssetStaging(database, r2Cfg, groups)
 		if err != nil {
 			return nil, err
 		}
@@ -1337,7 +1432,16 @@ func launchCampaignWithStager(
 
 	// Donor strategy: find a cheap collocated instance for cache seeding
 	var donorCfg *DonorConfig
-	if !opts.NoDonor && !donorControl && len(groups) >= 2 {
+	donorBudgetID, donorBudgetCompatible := commonRentalBudget(groups)
+	donorBudgetAffordable := true
+	var donorBudgetErr error
+	if !opts.NoDonor && !donorControl && donorBudgetCompatible && len(groups) >= 2 {
+		donorBudgetAffordable, donorBudgetErr = donorFitsRentalBudget(database, donorBudgetID, opts)
+		if donorBudgetErr != nil {
+			slog.Warn("donor funding status unknown; using direct worker startup", "component", "donor", "error", donorBudgetErr)
+		}
+	}
+	if !opts.NoDonor && !donorControl && donorBudgetCompatible && donorBudgetAffordable && len(groups) >= 2 {
 		client := clientForProvider(clients, offers[0].Provider)
 		if supportsDonorStrategy(client) {
 			if onEvent != nil {
@@ -1354,7 +1458,15 @@ func launchCampaignWithStager(
 		}
 	}
 	if !opts.NoDonor && !donorControl && donorCfg == nil {
-		_ = db.RecordDonorExperiment(database, campaignID, "donor_not_selected", donorABRate, nil, "no cost-effective donor")
+		detail := "no cost-effective donor"
+		if !donorBudgetCompatible {
+			detail = "separate cumulative budgets cannot share a paid donor"
+		} else if donorBudgetErr != nil {
+			detail = "donor funding status unknown"
+		} else if !donorBudgetAffordable {
+			detail = "donor reservation would leave no separately affordable worker"
+		}
+		_ = db.RecordDonorExperiment(database, campaignID, "donor_not_selected", donorABRate, nil, detail)
 	}
 
 	// Launch donor instance if strategy is available
@@ -1374,6 +1486,7 @@ func launchCampaignWithStager(
 
 			donorInst := &db.Launch{
 				CampaignID:       &campaignID,
+				RentalBudgetID:   donorBudgetID,
 				Status:           db.LaunchStatusPlanned,
 				Provider:         string(donorClient.Provider()),
 				GPUSpec:          "donor",
@@ -1454,6 +1567,7 @@ func launchCampaignWithStager(
 					DonorMode:    true,
 					HFModels:     donorCfg.HFModels,
 					HFDatasets:   donorCfg.HFDatasets,
+					HFFiles:      donorCfg.HFFiles,
 					DonorID:      fmt.Sprintf("%d", donorInstanceID),
 					DBInstanceID: donorInstanceID,
 				})
@@ -1473,20 +1587,15 @@ func launchCampaignWithStager(
 					abortDonor("failed to upload donor bootstrap: " + uploadErr.Error())
 				} else {
 					// Build env vars and create opts for donor
+					var donorEnvVars map[string]string
 					if donorCfg != nil {
-						donorEnvVars := map[string]string{
-							"R2_ACCESS_KEY_ID":     r2Cfg.AccessKeyID,
-							"R2_SECRET_ACCESS_KEY": r2Cfg.SecretAccessKey,
-							"R2_ENDPOINT":          donorAssets.Client.Endpoint(),
-							"R2_BUCKET":            r2Cfg.Bucket,
+						var envErr error
+						if donorEnvVars, envErr = donorInstanceEnv(r2Cfg, donorAssets.Client.Endpoint(), donorCfg); envErr != nil {
+							slog.Warn("donor credentials unavailable", "component", "donor", "error", envErr)
+							abortDonor("donor credentials unavailable: " + envErr.Error())
 						}
-						if apiKey := vastai.ReadAPIKey(); apiKey != "" {
-							donorEnvVars["VASTAI_API_KEY"] = apiKey
-						}
-						if token := os.Getenv("HF_TOKEN"); token != "" {
-							donorEnvVars["HF_TOKEN"] = token
-							donorEnvVars["HUGGING_FACE_HUB_TOKEN"] = token
-						}
+					}
+					if donorCfg != nil {
 						donorCreateOpts.EnvVars = donorEnvVars
 						if donorCreateOpts.Image != "" {
 							if err := db.UpdateLaunchDockerImage(database, donorInstanceID, donorCreateOpts.Image); err != nil {
@@ -1500,6 +1609,11 @@ func launchCampaignWithStager(
 					}
 					if donorCfg != nil {
 						donorCreateOpts.Label = launchProviderLabel(donorInstanceID)
+						// Donor launches skip prepareStartup, so the trace
+						// target is allocated here; the generated OnStart and
+						// bootstrap already carry the checkpoints.
+						donorTrace := allocateStartupTrace(context.Background(), donorAssets.Client, donorInstanceID, donorCfg.Offer.Provider)
+						donorTrace.injectEnv(&donorCreateOpts)
 						if onEvent != nil {
 							onEvent(LaunchEvent{
 								Kind:  LaunchEventCampaignStatus,
@@ -1508,13 +1622,27 @@ func launchCampaignWithStager(
 							})
 						}
 
-						inst, createErr := donorClient.CreateInstance(donorCfg.Offer.ProviderID, donorCreateOpts)
+						donorOpts := opts
+						donorTracker := &rentalCreateTracker{
+							database: database, budgetID: donorBudgetID, launchID: donorInstanceID,
+							requestedSpendCents: opts.MaxSpendCents, opts: &donorOpts,
+						}
+						var inst *cloud.Instance
+						createErr := donorTracker.reserve(donorClient, donorCfg.Offer, &donorCreateOpts)
+						if createErr == nil {
+							createErr = donorTracker.dispatched()
+						}
+						if createErr == nil {
+							inst, createErr = donorClient.CreateInstance(donorCfg.Offer.ProviderID, donorCreateOpts)
+							createErr = donorTracker.finish(donorClient, inst, createErr)
+						}
 						if createErr != nil {
 							slog.Warn("failed to create donor instance", "component", "donor", "error", createErr)
 							abortDonor("donor instance creation failed: " + createErr.Error())
 						} else {
 							donorProviderID = inst.ProviderID
 							_ = db.SetLaunchProviderID(database, donorInstanceID, donorProviderID)
+							publishStartupTracePointer(context.Background(), donorAssets.Client, donorInstanceID, donorTrace)
 							_ = db.UpdateLaunchStatus(database, donorInstanceID, db.LaunchStatusRunning)
 							if donorCfg.Offer.DataCenter != "" {
 								_ = db.SetLaunchDataCenter(database, donorInstanceID, donorCfg.Offer.DataCenter)
@@ -1540,6 +1668,7 @@ func launchCampaignWithStager(
 	var instanceIDs []int64
 	var workerProviderIDs []workerInfo
 	var launchErrors []error
+	var hasUnknownLaunch bool
 	var wg sync.WaitGroup
 	var firstWorkerRegistered bool
 	var firstRegistrationTimedOut bool
@@ -1694,6 +1823,21 @@ func launchCampaignWithStager(
 					}
 				}
 			}
+			if jobsRequireMachineIdentity(group.Jobs) {
+				// Replacement offers for --distinct-group jobs avoid the
+				// machines other group members hold; the claim transaction
+				// and post-readback verification re-check the final target.
+				held, heldErr := distinctGroupExcludedMachines(context.Background(), database, group.Jobs)
+				if heldErr != nil {
+					mu.Lock()
+					launchErrors = append(launchErrors, fmt.Errorf("%s: distinct group exclusion: %w", group.GPUSpec(), heldErr))
+					mu.Unlock()
+					return
+				}
+				for key := range held {
+					coverageExclusions[key] = struct{}{}
+				}
+			}
 			affinityMachines := VastAIMachineKeys(opts.AffinityMachines)
 			replacementOffer := replacementOfferFunc(func(excludeOfferKeys map[string]struct{}) (*cloud.Offer, error) {
 				return searchAuthorizedReplacementOffer(gateCtx, excludeOfferKeys, func(exclude map[string]struct{}) GroupOffer {
@@ -1713,48 +1857,93 @@ func launchCampaignWithStager(
 				})
 			})
 
-			maxReplans := retrypolicy.MaxGroupReplans()
-			if opts.DistinctMachines || (ofr.Provider == cloud.ProviderRunpod && group.MinDriverVersion > 0) {
-				maxReplans += retrypolicy.MaxCreateAttempts() - 1
-			}
+			hedgeOffers, hedgeDeadline := hedgeOffersForGroup(context.Background(), database, appCfg, group, ofr, clients, survivalModel, opts.Strategy, opts.MinSurvival, func(InstanceGroup) bidding.OfferSetupFunc {
+				return bidding.ConstantSetup(setupOverheadHrs)
+			}, opts.retryTimeAttemptIDs)
+			var hedgeResults []hedgeLaunchResult
 			var blockers []runpodHeldBlocker
-			cID, currentOffer, _, err := runGroupLaunchWithReplan(
-				ofr,
-				client,
-				maxReplans,
-				func(c cloud.Client, o cloud.Offer) (int64, error) {
-					launchOpts := opts
-					launchOpts.holdRunpodDriverBlockers = true
-					id, launchErr := LaunchInstance(
-						c, clients, database, &campaignID, group, o, launchOpts, r2Cfg, createOpts,
-						groupAssets, replacementOffer, progress, instanceRegistered,
-					)
-					var conflictErr *distinctMachinePostCreateConflictError
-					if errors.As(launchErr, &conflictErr) && conflictErr.KeepAlive {
-						blockers = append(blockers, runpodHeldBlocker{
-							LaunchID:   conflictErr.LaunchID,
-							Provider:   conflictErr.Provider,
-							ProviderID: conflictErr.ProviderID,
-						})
+			targetClients := make(map[string]cloud.Client, len(hedgeOffers))
+			targetOpts := make(map[string]cloud.CreateOpts, len(hedgeOffers))
+			if len(hedgeOffers) > 1 {
+				targets := make([]cloud.Offer, 0, len(hedgeOffers))
+				for _, candidate := range hedgeOffers {
+					candidateClient := clientForProvider(clients, candidate.Provider)
+					if candidateClient == nil {
+						continue
 					}
-					var driverErr *postCreateDriverCompatibilityError
-					if errors.As(launchErr, &driverErr) && driverErr.KeepAlive {
-						blockers = append(blockers, runpodHeldBlocker{
-							LaunchID:   driverErr.LaunchID,
-							Provider:   driverErr.Provider,
-							ProviderID: driverErr.ProviderID,
-						})
+					candidateCreateOpts, optsErr := createOptsForProvider(candidate.Provider)
+					if optsErr != nil {
+						continue
+					}
+					targets = append(targets, candidate)
+					targetClients[candidate.Key()] = candidateClient
+					targetOpts[candidate.Key()] = candidateCreateOpts
+				}
+				if len(targets) < 2 {
+					hedgeOffers = nil
+				} else {
+					hedgeOffers = targets
+					hedgeDeadline = hedgeStartupDeadline(appCfg.Campaign.Hedge, hedgeOffers, time.Now())
+				}
+			}
+			var cID int64
+			var currentOffer cloud.Offer
+			var err error
+			if len(hedgeOffers) > 1 && hedgeDeadline.After(time.Now()) {
+				batch := newHedgeLaunchBatch(database, groupAssets.Client, append([]*db.Job(nil), group.Jobs...), len(hedgeOffers), hedgeDeadline)
+				hedgeResults = launchHedgeCandidates(hedgeOffers, func(slot int, candidate cloud.Offer) (int64, error) {
+					launchOpts := opts
+					launchOpts.holdRunpodDriverBlockers = false
+					launchOpts.hedgeBatch = batch
+					launchOpts.hedgeSlot = slot
+					id, launchErr := LaunchInstance(context.Background(), targetClients[candidate.Key()], clients, database, &campaignID, cloneHedgeGroup(group), candidate, launchOpts, r2Cfg, targetOpts[candidate.Key()], groupAssets, nil, progress, instanceRegistered)
+					if launchErr != nil {
+						batch.abortUnregistered(slot, launchErr)
 					}
 					return id, launchErr
-				},
-				func() (*cloud.Offer, error) {
-					return replacementOffer(map[string]struct{}{})
-				},
-				func(p cloud.Provider) cloud.Client {
-					return clientForProvider(clients, p)
-				},
-				progress,
-			)
+				})
+				for _, launched := range hedgeResults {
+					if launched.Err == nil {
+						cID, currentOffer = launched.LaunchID, launched.Offer
+						break
+					}
+				}
+				if cID == 0 {
+					err = fmt.Errorf("all hedged launches failed")
+					for _, launched := range hedgeResults {
+						if launched.Err != nil {
+							err = errors.Join(err, launched.Err)
+						}
+					}
+				}
+			} else {
+				maxReplans := retrypolicy.MaxGroupReplans()
+				if opts.DistinctMachines || jobsRequireMachineIdentity(group.Jobs) || (ofr.Provider == cloud.ProviderRunpod && group.MinDriverVersion > 0) {
+					maxReplans += retrypolicy.MaxCreateAttempts() - 1
+				}
+				cID, currentOffer, _, err = runGroupLaunchWithReplan(
+					ofr,
+					client,
+					maxReplans,
+					func(c cloud.Client, o cloud.Offer) (int64, error) {
+						launchOpts := opts
+						launchOpts.holdRunpodDriverBlockers = true
+						id, launchErr := LaunchInstance(context.Background(), c, clients, database, &campaignID, group, o, launchOpts, r2Cfg, createOpts, groupAssets, replacementOffer, progress, instanceRegistered)
+						var conflictErr *distinctMachinePostCreateConflictError
+						if errors.As(launchErr, &conflictErr) && conflictErr.KeepAlive {
+							blockers = append(blockers, runpodHeldBlocker{LaunchID: conflictErr.LaunchID, Provider: conflictErr.Provider, ProviderID: conflictErr.ProviderID})
+						}
+						var driverErr *postCreateDriverCompatibilityError
+						if errors.As(launchErr, &driverErr) && driverErr.KeepAlive {
+							blockers = append(blockers, runpodHeldBlocker{LaunchID: driverErr.LaunchID, Provider: driverErr.Provider, ProviderID: driverErr.ProviderID})
+						}
+						return id, launchErr
+					},
+					func(excluded map[string]struct{}) (*cloud.Offer, error) { return replacementOffer(excluded) },
+					func(p cloud.Provider) cloud.Client { return clientForProvider(clients, p) },
+					progress,
+				)
+			}
 			blockerDetail := "replacement accepted; releasing held RunPod pod"
 			if err != nil {
 				blockerDetail = "launch failed; releasing held RunPod pod"
@@ -1766,38 +1955,42 @@ func launchCampaignWithStager(
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				// Clean up any jobs assigned to the failed launch so they
-				// become eligible for re-launch.
-				if cID != 0 {
+				var unknown *launchOutcomeUnknownError
+				unknownOutcome := errors.As(err, &unknown)
+				hasUnknownLaunch = hasUnknownLaunch || unknownOutcome
+				// Unknown admission is live custody, not a failed rental:
+				// neither this group nor campaign cleanup may release it.
+				if cID != 0 && !errors.Is(err, db.ErrRentalBudgetExceeded) && !unknownOutcome {
 					_, _ = db.ResetLaunchJobs(database, cID, db.AttemptOutcomeOrphaned)
 				}
 				launchErrors = append(launchErrors, fmt.Errorf("%s: %w", group.GPUSpec(), err))
 				if onEvent != nil {
-					onEvent(LaunchEvent{
-						Kind:   LaunchEventGroupFailed,
-						Group:  group,
-						Reason: err.Error(),
-					})
+					onEvent(LaunchEvent{Kind: LaunchEventGroupFailed, Group: group, Reason: err.Error()})
 				}
 			} else {
-				instanceIDs = append(instanceIDs, cID)
-				recordCampaignPlacementTelemetry(database, appCfg, campaignID, cID, group, currentOffer, estimate, opts.ScoringProfile(), opts.PlacementAlternatives)
-				if onEvent != nil {
-					onEvent(LaunchEvent{
-						Kind:       LaunchEventGroupDone,
-						Group:      group,
-						InstanceID: cID,
-					})
+				successes := hedgeResults
+				if len(successes) == 0 {
+					successes = []hedgeLaunchResult{{LaunchID: cID, Offer: currentOffer}}
 				}
-				if donorCfg != nil {
-					_ = db.SetLaunchDonorID(database, cID, donorInstanceID)
-					// Retrieve the provider ID for this instance
-					inst, getErr := db.GetLaunch(database, cID)
-					if getErr == nil && inst != nil {
-						workerProviderIDs = append(workerProviderIDs, workerInfo{
-							ProviderID: inst.EffectiveProviderID(),
-							DBID:       cID,
-						})
+				for _, launched := range successes {
+					if launched.Err != nil {
+						slog.Warn("hedge sibling launch failed", "component", "launch", "launch_id", launched.LaunchID, "slot", launched.Slot, "error", launched.Err)
+						continue
+					}
+					if launched.LaunchID <= 0 {
+						continue
+					}
+					instanceIDs = append(instanceIDs, launched.LaunchID)
+					recordCampaignPlacementTelemetry(database, appCfg, campaignID, launched.LaunchID, group, launched.Offer, estimate, opts.ScoringProfile(), opts.PlacementAlternatives)
+					if onEvent != nil {
+						onEvent(LaunchEvent{Kind: LaunchEventGroupDone, Group: group, InstanceID: launched.LaunchID})
+					}
+					if donorCfg != nil {
+						_ = db.SetLaunchDonorID(database, launched.LaunchID, donorInstanceID)
+						inst, getErr := db.GetLaunch(database, launched.LaunchID)
+						if getErr == nil && inst != nil {
+							workerProviderIDs = append(workerProviderIDs, workerInfo{ProviderID: inst.EffectiveProviderID(), DBID: launched.LaunchID})
+						}
 					}
 				}
 			}
@@ -1886,14 +2079,18 @@ func launchCampaignWithStager(
 				Phase: "destroying donor instance",
 			})
 		}
-		if destroyErr := donorClient.DestroyInstance(donorProviderID); destroyErr != nil {
+		if destroyErr := donorClient.DestroyInstance(donorProviderID); destroyErr != nil && !errors.Is(destroyErr, cloud.ErrInstanceNotFound) {
 			slog.Warn("failed to destroy donor instance", "component", "donor", "error", destroyErr)
+		} else if donorBudgetID != 0 {
+			if err := SettleRentalTeardown(context.Background(), database, donorClient, donorBudgetID, donorInstanceID, donorProviderID, time.Now().UTC()); err != nil {
+				slog.Warn("donor rental teardown exposure retained", "launch_id", donorInstanceID, "error", err)
+			}
 		}
 		_ = db.UpdateLaunchStatus(database, donorInstanceID, db.LaunchStatusCompleted, db.TerminationReasonCompleted)
 	}
 
 	// Update campaign status
-	if len(instanceIDs) == 0 && len(launchErrors) > 0 {
+	if len(instanceIDs) == 0 && !hasUnknownLaunch && len(launchErrors) > 0 {
 		cancelNonTerminalCampaignInstances(database, campaignID,
 			"campaign failed: no instances launched")
 		_ = db.UpdateCampaignStatus(database, campaignID, db.CampaignStatusFailed)
@@ -1991,7 +2188,7 @@ func destroyRunpodHeldBlockers(database *sql.DB, clientForProvider func(cloud.Pr
 				"provider_id", blocker.ProviderID)
 			continue
 		}
-		if err := client.DestroyInstance(blocker.ProviderID); err != nil {
+		if err := client.DestroyInstance(blocker.ProviderID); err != nil && !errors.Is(err, cloud.ErrInstanceNotFound) {
 			slog.Warn("runpod held-blocker cleanup failed",
 				"component", "launch",
 				"launch_id", blocker.LaunchID,
@@ -2004,6 +2201,13 @@ func destroyRunpodHeldBlockers(database *sql.DB, clientForProvider func(cloud.Pr
 					blocker.Provider, blocker.ProviderID, blocker.LaunchID),
 			)
 			continue
+		}
+		destroyedAt := time.Now().UTC()
+		launch, lookupErr := db.GetLaunch(database, blocker.LaunchID)
+		if lookupErr != nil || launch == nil {
+			slog.Warn("held-blocker rental funding status unknown", "launch_id", blocker.LaunchID, "error", lookupErr)
+		} else if err := SettleRentalTeardown(context.Background(), database, client, launch.RentalBudgetID, blocker.LaunchID, blocker.ProviderID, destroyedAt); err != nil {
+			slog.Warn("held-blocker rental teardown exposure retained", "launch_id", blocker.LaunchID, "error", err)
 		}
 		_ = db.UpdateLaunchStatus(database, blocker.LaunchID, db.LaunchStatusCancelled, db.TerminationReasonCancelled, detail)
 	}
@@ -2096,7 +2300,9 @@ type R2Assets struct {
 // retryable failure (and while budget remains), it consults fetchFreshOffer
 // for a brand-new initial offer and clientForProvider to align the active
 // client, then re-runs the launch with a fresh excludedOffers set inside
-// createInstanceWithReplacement. Returns the final cID/offer/client/err.
+// createInstanceWithReplacement. Confirmed pre-create sell-outs are excluded
+// from later replans in this pass; unknown outcomes remain eligible. Returns
+// the final cID/offer/client/err.
 //
 // The replan exists because providers' offer pools turn over within the
 // move window — a freshly searched offer can succeed where the previous
@@ -2108,12 +2314,13 @@ func runGroupLaunchWithReplan(
 	initialClient cloud.Client,
 	maxReplans int,
 	launch func(client cloud.Client, offer cloud.Offer) (int64, error),
-	fetchFreshOffer func() (*cloud.Offer, error),
+	fetchFreshOffer func(map[string]struct{}) (*cloud.Offer, error),
 	clientForProvider func(cloud.Provider) cloud.Client,
 	progress cloud.ProgressFunc,
 ) (int64, cloud.Offer, cloud.Client, error) {
 	currentOffer := initialOffer
 	currentClient := initialClient
+	soldOutOffers := make(map[string]struct{})
 	var cID int64
 	var err error
 	for replanIdx := 0; replanIdx <= maxReplans; replanIdx++ {
@@ -2124,10 +2331,13 @@ func runGroupLaunchWithReplan(
 		if err == nil {
 			return cID, currentOffer, currentClient, nil
 		}
+		if offerSoldOutBeforeCreate(err) {
+			soldOutOffers[currentOffer.Key()] = struct{}{}
+		}
 		if !isRetryableCreateError(err) || replanIdx == maxReplans {
 			return cID, currentOffer, currentClient, err
 		}
-		nextOffer, searchErr := fetchFreshOffer()
+		nextOffer, searchErr := fetchFreshOffer(soldOutOffers)
 		if searchErr != nil || nextOffer == nil {
 			return cID, currentOffer, currentClient, err
 		}
@@ -2231,8 +2441,12 @@ func finishLaunchTerminationRequestedDuringCreate(database *sql.DB, client cloud
 		_ = db.UpdateLaunchTerminationIntent(database, instanceID, intent)
 		return true, fmt.Errorf("destroy provider instance after launch cancellation: %w", err)
 	}
+	destroyedAt := time.Now().UTC()
+	if err := SettleRentalTeardown(context.Background(), database, client, ci.RentalBudgetID, instanceID, providerID, destroyedAt); err != nil {
+		slog.Warn("canceled-create rental teardown exposure retained", "launch_id", instanceID, "error", err)
+	}
 	intent.State = instanceintent.StateSucceeded
-	intent.DestroySucceededAtUnix = time.Now().Unix()
+	intent.DestroySucceededAtUnix = destroyedAt.Unix()
 	intent.ProviderInstanceID = providerID
 	status := intent.TerminalStatus
 	reason := intent.TerminationReason
@@ -2253,7 +2467,15 @@ func finishLaunchTerminationRequestedDuringCreate(database *sql.DB, client cloud
 	return true, nil
 }
 
+// LaunchInstance registers one launch for group on offer, publishes its
+// startup objects, creates the provider instance, and admits it. ctx is the
+// owning placement pass: until provider dispatch its cancellation stops the
+// launch with no rental, leaving the jobs to a later pass. After a provider
+// instance exists ctx no longer interrupts the launch; each remaining
+// external step has its own bound, and an admission that cannot be confirmed
+// returns a launchOutcomeUnknownError with the launch retaining its jobs.
 func LaunchInstance(
+	ctx context.Context,
 	client cloud.Client,
 	clients []cloud.Client,
 	database *sql.DB,
@@ -2268,6 +2490,9 @@ func LaunchInstance(
 	progress cloud.ProgressFunc,
 	onInstanceRegistered func(instanceID int64),
 ) (int64, error) {
+	if opts.hedgeBatch != nil {
+		opts.hedgeDeadline = opts.hedgeBatch.deadline
+	}
 	if progress == nil {
 		progress = func(string) {}
 	}
@@ -2282,13 +2507,50 @@ func LaunchInstance(
 	if !groupMatchesPlatform(group, rentalPlatform(offer.Provider)) {
 		return 0, fmt.Errorf("offer %s does not satisfy the jobs' required execution platform", offer.Key())
 	}
+	if err := validateOfferSatisfiesLaunchJobs(group, offer); err != nil {
+		return 0, err
+	}
 	if r2Assets.Client == nil {
 		return 0, ErrR2ClientRequired
+	}
+	admittedSpendJobs, _, err := preflightJobRentalSpend(database, group.Jobs,
+		int64(priceCentsCeil(max(offer.CostPerHour, createOpts.MaxBidPrice)))*10000,
+		opts.hedgeBatch == nil && !opts.MoveTargetClaim)
+	if err != nil {
+		return 0, err
+	}
+	if len(admittedSpendJobs) != len(group.Jobs) {
+		group = cloneInstanceGroupWithJobs(group, admittedSpendJobs)
+	}
+	if opts.BudgetTargetMicros > 0 {
+		directGroups := []InstanceGroup{group}
+		if err := bindRequestedRentalBudget(database, directGroups, &opts); err != nil {
+			return 0, err
+		}
+		group = directGroups[0]
+	}
+	budgetID, budgetErr := rentalBudgetForGroup(group)
+	if budgetErr != nil {
+		return 0, budgetErr
 	}
 	var policyErr error
 	opts, policyErr = applyJobRentalPolicy(opts, group.Jobs)
 	if policyErr != nil {
 		return 0, policyErr
+	}
+	// Apply the provider's max_runtime as the launch's time budget when no
+	// explicit one was set. max_runtime also caps job time on the agent;
+	// that is the documented "auto-kill" meaning, so it is not worked
+	// around here. The launch funnel is the single place the provider is
+	// known for every launch path (autopilot, relaunch, move, interactive).
+	if opts.MaxTimeSeconds == 0 {
+		if cfg, err := config.Load(); err != nil {
+			slog.Debug("load config for max_runtime", "component", "launch", "error", err)
+		} else if maxRuntime, err := cfg.ProviderMaxRuntime(client.Provider()); err != nil {
+			slog.Error("invalid max_runtime ignored — fix the config value", "component", "launch", "provider", client.Provider(), "error", err)
+		} else if maxRuntime > 0 {
+			opts.MaxTimeSeconds = int(maxRuntime.Seconds())
+		}
 	}
 	if err := validateOfferHourlyRateCap(group, offer); err != nil {
 		return 0, err
@@ -2296,15 +2558,32 @@ func LaunchInstance(
 
 	// Reject before spending: a job declaring a checkpoint:/corpus: input has
 	// no provisioning path onto a rental and would fail inside the job.
-	if err := validateGroupCloudProvisionable(context.Background(), group, database, r2Assets.Client); err != nil {
+	if err := validateGroupCloudProvisionable(ctx, group, database, r2Assets.Client); err != nil {
 		return 0, err
 	}
 
-	ctx := context.Background()
-	if !opts.HedgeProbe {
-		if err := preflightCloudNeeds(ctx, database, r2Assets.Client, group.Jobs, 0); err != nil {
-			return 0, err
+	// A consumer whose producer's exact attempt has not positively published
+	// (including a producer in this same group) is left unplaced while the
+	// rest of the group launches; a later pass admits it once the publication
+	// is verified in R2. A confirmed publication failure fails only that
+	// consumer. Moves and hedge cohorts keep their batch intact and reject
+	// instead. The filtered group is what the offer, disk estimate and
+	// launch record below are sized for.
+	admittedJobs, deferredJobs, err := preflightCloudNeeds(ctx, database, r2Assets.Client, group.Jobs,
+		opts.hedgeBatch == nil && !opts.MoveTargetClaim)
+	if err != nil {
+		return 0, err
+	}
+	if len(admittedJobs) != len(group.Jobs) {
+		if len(deferredJobs) > 0 {
+			deferredIDs := make([]int64, 0, len(deferredJobs))
+			for _, job := range deferredJobs {
+				deferredIDs = append(deferredIDs, job.ID)
+			}
+			slog.Info("launch leaves consumers of unpublished producer artifacts unplaced",
+				"component", "launch", "deferred_job_ids", deferredIDs)
 		}
+		group = cloneInstanceGroupWithJobs(group, admittedJobs)
 	}
 	requiredGPUs := requiredGPUCountForGroup(group)
 	if requiredGPUs > 1 {
@@ -2324,7 +2603,7 @@ func LaunchInstance(
 	if group.DiskGB > 0 && group.DiskGB > requestedDiskGB {
 		requestedDiskGB = group.DiskGB
 	}
-	estimatedDiskGB, diskAnomalies := EstimateGroupDisk(group, database, r2Assets.Client)
+	estimatedDiskGB, diskAnomalies, _ := EstimateGroupDisk(ctx, group, database, r2Assets.Client)
 	if estimatedDiskGB > requestedDiskGB {
 		requestedDiskGB = estimatedDiskGB
 		slog.Info("raised launch disk allocation from estimator",
@@ -2345,7 +2624,12 @@ func LaunchInstance(
 		requestedDiskGB = capGB
 	}
 	if len(diskAnomalies) > 0 {
-		recordDiskTelemetryAnomalies(database, []InstanceGroup{group}, diskAnomalies)
+		recordDiskTelemetryAnomalies(ctx, database, []InstanceGroup{group}, diskAnomalies)
+	}
+	// Nothing is registered yet: a pass that has ended admits no new launch,
+	// and its jobs stay unplaced for the next pass.
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("launch deferred before registration: %w", err)
 	}
 
 	// Create cloud instance record with offer metadata
@@ -2358,6 +2642,7 @@ func LaunchInstance(
 	}
 	instance := &db.Launch{
 		CampaignID:        campaignID,
+		RentalBudgetID:    group.RentalBudgetID,
 		Status:            db.LaunchStatusPlanned,
 		Provider:          string(client.Provider()),
 		GPUSpec:           group.GPUSpec(),
@@ -2366,7 +2651,7 @@ func LaunchInstance(
 		MaxSpendCents:     opts.MaxSpendCents,
 		MaxTimeSeconds:    opts.MaxTimeSeconds,
 		ResolvedGPUName:   offer.GPUName,
-		CostPerHourCents:  int(offer.CostPerHour * 100),
+		CostPerHourCents:  priceCentsCeil(offer.CostPerHour),
 		NumGPUs:           maxInt(offer.NumGPUs, requiredGPUs),
 		DLPerf:            offer.DLPerf,
 		Reliability:       offer.Reliability,
@@ -2431,17 +2716,28 @@ func LaunchInstance(
 	} else if learned, ok := survival.LearnedTerminate(); ok {
 		bootstrapTimeout = learned
 	}
-	if err := db.SetLaunchBootstrapDeadline(database, instanceID, time.Now().Add(bootstrapTimeout)); err != nil {
+	bootstrapDeadline := time.Now().Add(bootstrapTimeout)
+	if opts.hedgeBatch != nil && opts.hedgeDeadline.Before(bootstrapDeadline) {
+		bootstrapDeadline = opts.hedgeDeadline
+		bootstrapTimeout = time.Until(bootstrapDeadline)
+		if bootstrapTimeout < time.Second {
+			err := fmt.Errorf("hedge startup deadline has less than one second remaining")
+			_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusFailed, db.TerminationReasonInfraFailure, err.Error())
+			return instanceID, err
+		}
+	}
+	if err := db.SetLaunchBootstrapDeadline(database, instanceID, bootstrapDeadline); err != nil {
 		slog.Warn("set bootstrap deadline", "component", "launch", "instance_id", instanceID, "error", err)
 	}
-
-	if opts.HedgeProbe {
-		if opts.HedgeCohortID > 0 {
-			if err := db.SetLaunchHedgeCohort(database, instanceID, opts.HedgeCohortID); err != nil {
-				slog.Warn("set hedge cohort id", "component", "launch", "instance", instanceID, "cohort", opts.HedgeCohortID, "error", err)
-			}
+	if opts.hedgeBatch != nil {
+		hedgeJobs, err := opts.hedgeBatch.register(opts.hedgeSlot, instanceID)
+		if err != nil {
+			_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusFailed, db.TerminationReasonInfraFailure, "hedge cohort reservation failed: "+err.Error())
+			return instanceID, err
 		}
-		group.Jobs = nil
+		opts.hedgeCohort = opts.hedgeBatch.cohortID()
+		opts.hedgeDeadline = opts.hedgeBatch.deadline
+		group.Jobs = hedgeJobs
 	}
 
 	// Associate jobs with cloud instance and record campaign position.
@@ -2455,89 +2751,138 @@ func LaunchInstance(
 		jobID     int64
 	}
 	moveClaims := make([]moveClaim, 0, len(group.Jobs))
-	rollbackMoveClaims := func(reason string) {
-		for _, claim := range moveClaims {
-			_ = db.AbandonMoveLoser(database, claim.intentID, claim.attemptID, db.AttemptAbandonedMoveDestinationInfraFailed)
-			_ = db.ResolveMoveIntent(database, claim.intentID, db.MoveIntentStateCanceled, reason)
+	admissionsBegun := 0
+	failLaunchBeforeCreate := func(detail string, cause error) (int64, error) {
+		status, reason, outcome := db.LaunchStatusFailed, db.TerminationReasonInfraFailure, db.AttemptOutcomeOrphaned
+		abandoned := db.AttemptAbandonedMoveDestinationInfraFailed
+		if _, policy := db.JobRentalSpendRefusalReason(cause); policy {
+			status, reason, outcome = db.LaunchStatusCancelled, db.TerminationReasonCancelled, db.AttemptOutcomeCancelled
+			abandoned = db.AttemptAbandonedMoveDestinationRejected
 		}
+		// Only successfully begun admissions have native unoffered evidence.
+		// Ledger finality errors must not prevent claim and launch cleanup.
+		var closeErr error
+		for _, job := range claimedJobs[:admissionsBegun] {
+			if err := db.CloseJobRentalAdmissionNeverOffered(database, job.ID, *job.LatestRunID); err != nil {
+				closeErr = errors.Join(closeErr, fmt.Errorf("close job %s attempt %d admission: %w", ids.FormatJobID(job.ID), *job.LatestRunID, err))
+			}
+		}
+		_, transitionErr := db.ApplyLaunchTerminalTransition(database, instanceID, db.LaunchTerminalTransition{
+			Status: status, TerminationReason: reason, TerminationDetail: detail + ": " + cause.Error(),
+			ResetJobs: true, AttemptOutcome: outcome, RequireNoCreateAttempt: true,
+		})
+		var moveErr error
+		if transitionErr == nil {
+			for _, claim := range moveClaims {
+				moveErr = errors.Join(moveErr,
+					db.AbandonMoveLoser(database, claim.intentID, claim.attemptID, abandoned),
+					db.ResolveMoveIntent(database, claim.intentID, db.MoveIntentStateCanceled, "new instance "+detail+" before destination acceptance"))
+			}
+		}
+		oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
+			"launch_id=%d reason=%s detail=%s: %s", instanceID, reason, detail, cause))
+		return instanceID, errors.Join(cause, closeErr, transitionErr, moveErr)
 	}
-	for i, job := range group.Jobs {
-		var prior PriorAttempt
-		var updatedJob *db.Job
-		if opts.MoveTargetClaim {
-			intent, err := db.GetOpenMoveIntent(database, job.ID)
-			if err != nil {
-				oplog.Log(oplog.OpCloudSetJobInstance,
-					oplog.WithDetailf("job_id: %d, instance_id: %d", job.ID, instanceID),
-					oplog.WithError(err),
-				)
-				rollbackMoveClaims("new instance launch failed before destination acceptance")
-				_, _ = db.ResetLaunchJobs(database, instanceID, db.AttemptOutcomeOrphaned)
-				return instanceID, err
+	if opts.hedgeBatch != nil {
+		claimedJobs = group.Jobs
+		for _, job := range claimedJobs {
+			if job == nil || job.ID <= 0 || job.LatestRunID == nil || *job.LatestRunID <= 0 {
+				return failLaunchBeforeCreate("hedge claim identity missing", fmt.Errorf("rental admission lacks a positive job and physical attempt identity"))
 			}
-			if intent == nil {
-				err := fmt.Errorf("job %s has no open move intent", ids.FormatJobID(job.ID))
-				oplog.Log(oplog.OpCloudSetJobInstance,
-					oplog.WithDetailf("job_id: %d, instance_id: %d", job.ID, instanceID),
-					oplog.WithError(err),
-				)
-				rollbackMoveClaims("new instance launch failed before destination acceptance")
-				_, _ = db.ResetLaunchJobs(database, instanceID, db.AttemptOutcomeOrphaned)
-				return instanceID, err
+			if err := db.BeginJobRentalAdmission(database, job.ID, *job.LatestRunID); err != nil {
+				return failLaunchBeforeCreate("hedge rental admission failed", err)
 			}
-			prior = priorAttemptFromMoveIntent(intent)
-			attemptID, err := db.CreateMoveTargetAttempt(database, intent.ID, job.ID, "", &instanceID, db.StatusQueued)
-			if err != nil {
-				oplog.Log(oplog.OpCloudSetJobInstance,
-					oplog.WithDetailf("job_id: %d, instance_id: %d", job.ID, instanceID),
-					oplog.WithError(err),
-				)
-				rollbackMoveClaims("new instance launch failed before destination acceptance")
-				_, _ = db.ResetLaunchJobs(database, instanceID, db.AttemptOutcomeOrphaned)
-				return instanceID, err
-			}
-			moveClaims = append(moveClaims, moveClaim{intentID: intent.ID, attemptID: attemptID, jobID: job.ID})
-			copyJob := *job
-			copyJob.Host = ""
-			copyJob.LaunchID = &instanceID
-			copyJob.LatestRunID = &attemptID
-			copyJob.Status = db.StatusQueued
-			updatedJob = &copyJob
-		} else {
-			var err error
-			updatedJob, err = claimJobForLaunchWithOpts(database, job.ID, instanceID, false)
-			if err != nil {
-				if errors.Is(err, db.ErrJobAlreadyClaimed) {
-					slog.Info("job claimed by another launch, skipping",
-						"component", "launch", "job_id", job.ID, "launch_id", instanceID)
-					continue
+			admissionsBegun++
+		}
+	} else {
+		for i, job := range group.Jobs {
+			var prior PriorAttempt
+			var updatedJob *db.Job
+			if opts.MoveTargetClaim {
+				intent, err := db.GetOpenMoveIntent(database, job.ID)
+				if err != nil {
+					oplog.Log(oplog.OpCloudSetJobInstance,
+						oplog.WithDetailf("job_id: %d, instance_id: %d", job.ID, instanceID),
+						oplog.WithError(err),
+					)
+					return failLaunchBeforeCreate("move source lookup failed", err)
 				}
-				oplog.Log(oplog.OpCloudSetJobInstance,
-					oplog.WithDetailf("job_id: %d, instance_id: %d", job.ID, instanceID),
-					oplog.WithError(err),
-				)
-				_, _ = db.ResetLaunchJobs(database, instanceID, db.AttemptOutcomeOrphaned)
-				return instanceID, err
+				if intent == nil {
+					err := fmt.Errorf("job %s has no open move intent", ids.FormatJobID(job.ID))
+					oplog.Log(oplog.OpCloudSetJobInstance,
+						oplog.WithDetailf("job_id: %d, instance_id: %d", job.ID, instanceID),
+						oplog.WithError(err),
+					)
+					return failLaunchBeforeCreate("move intent missing", err)
+				}
+				prior = priorAttemptFromMoveIntent(intent)
+				attemptID, err := db.CreateMoveTargetAttempt(database, intent.ID, job.ID, "", &instanceID, db.StatusQueued)
+				if err != nil {
+					oplog.Log(oplog.OpCloudSetJobInstance,
+						oplog.WithDetailf("job_id: %d, instance_id: %d", job.ID, instanceID),
+						oplog.WithError(err),
+					)
+					return failLaunchBeforeCreate("move target claim failed", err)
+				}
+				moveClaims = append(moveClaims, moveClaim{intentID: intent.ID, attemptID: attemptID, jobID: job.ID})
+				copyJob := *job
+				copyJob.Host = ""
+				copyJob.LaunchID = &instanceID
+				copyJob.LatestRunID = &attemptID
+				copyJob.Status = db.StatusQueued
+				updatedJob = &copyJob
+			} else {
+				var err error
+				updatedJob, err = claimJobForLaunchWithOpts(database, job.ID, instanceID, false, opts.retryTimeAttemptIDs[job.ID])
+				if err != nil {
+					if errors.Is(err, db.ErrJobAlreadyClaimed) {
+						slog.Info("job claimed by another launch, skipping",
+							"component", "launch", "job_id", job.ID, "launch_id", instanceID)
+						continue
+					}
+					if errors.Is(err, db.ErrJobCanceled) {
+						slog.Info("job canceled, skipping launch claim",
+							"component", "launch", "job_id", job.ID, "launch_id", instanceID)
+						continue
+					}
+					if errors.Is(err, db.ErrDistinctGroupMachineConflict) || errors.Is(err, db.ErrDistinctGroupMachineUnknown) {
+						// The transactional claim keeps this job queued when a
+						// peer holds the machine or its identity is unknown.
+						slog.Info("job's distinct group refuses this machine, skipping launch claim",
+							"component", "launch", "job_id", job.ID, "launch_id", instanceID, "error", err)
+						continue
+					}
+					oplog.Log(oplog.OpCloudSetJobInstance,
+						oplog.WithDetailf("job_id: %d, instance_id: %d", job.ID, instanceID),
+						oplog.WithError(err),
+					)
+					return failLaunchBeforeCreate("job claim failed", err)
+				}
+			}
+			group.Jobs[i] = updatedJob
+			if updatedJob.LatestRunID == nil || *updatedJob.LatestRunID <= 0 {
+				return failLaunchBeforeCreate("claim identity missing", fmt.Errorf("job %s claim lacks a physical attempt", ids.FormatJobID(job.ID)))
+			}
+			if err := db.BeginJobRentalAdmission(database, updatedJob.ID, *updatedJob.LatestRunID); err != nil {
+				return failLaunchBeforeCreate("rental admission failed", err)
+			}
+			claimedJobs = append(claimedJobs, updatedJob)
+			admissionsBegun++
+			if err := db.SetJobCampaignIndex(database, job.ID, i); err != nil {
+				return failLaunchBeforeCreate("campaign position failed", fmt.Errorf("set campaign_job_index for job %s: %w", ids.FormatJobID(job.ID), err))
+			}
+			if prior.LaunchID > 0 && prior.LaunchID != instanceID && prior.AttemptID > 0 {
+				cancelByLaunch[prior.LaunchID] = append(cancelByLaunch[prior.LaunchID], prior.AttemptID)
 			}
 		}
-		group.Jobs[i] = updatedJob
-		if err := db.SetJobCampaignIndex(database, job.ID, i); err != nil {
-			_, _ = db.ResetLaunchJobs(database, instanceID, db.AttemptOutcomeOrphaned)
-			return instanceID, fmt.Errorf("set campaign_job_index for job %s: %w", ids.FormatJobID(job.ID), err)
-		}
-		claimedJobs = append(claimedJobs, group.Jobs[i])
-		if prior.LaunchID > 0 && prior.LaunchID != instanceID && prior.AttemptID > 0 {
-			cancelByLaunch[prior.LaunchID] = append(cancelByLaunch[prior.LaunchID], prior.AttemptID)
-		}
+		_ = cancelByLaunch
 	}
-	_ = cancelByLaunch
 
-	// If all jobs were claimed by other launches, clean up the empty launch.
-	// Hedge probes are exempt: they intentionally launch with no jobs.
-	if len(claimedJobs) == 0 && !opts.HedgeProbe {
+	// If all jobs were claimed by another launch or canceled, clean up the empty launch.
+	if len(claimedJobs) == 0 {
 		_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusCancelled,
-			db.TerminationReasonCancelled, "all jobs claimed by other launches")
-		return instanceID, fmt.Errorf("launch %d: all %d jobs claimed by other launches", instanceID, len(group.Jobs))
+			db.TerminationReasonCancelled, "all jobs claimed or canceled before launch")
+		return instanceID, fmt.Errorf("launch %d: all %d jobs claimed or canceled before launch", instanceID, len(group.Jobs))
 	}
 	group.Jobs = claimedJobs
 	resetLaunchJobsForFailure := func(outcome string, reason string) {
@@ -2552,58 +2897,82 @@ func LaunchInstance(
 				if transition.Handled {
 					continue
 				}
-				_ = db.AbandonMoveLoser(database, claim.intentID, claim.attemptID, db.AttemptAbandonedMoveDestinationInfraFailed)
+				abandonedOutcome := db.AttemptAbandonedMoveDestinationInfraFailed
+				if outcome == db.AttemptOutcomeCancelled {
+					abandonedOutcome = db.AttemptAbandonedMoveDestinationRejected
+				}
+				_ = db.AbandonMoveLoser(database, claim.intentID, claim.attemptID, abandonedOutcome)
 				_ = db.ResolveMoveIntent(database, claim.intentID, db.MoveIntentStateCanceled, reason)
 			}
 		}
 		_, _ = db.ResetLaunchJobs(database, instanceID, outcome)
-	}
-	failLaunchBeforeCreate := func(detail string, err error) (int64, error) {
-		reason := db.TerminationReasonInfraFailure
-		// Dependency resolution has its own non-infrastructure disposition
-		// below; this closure handles actual launch preparation failures.
-		_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusFailed, reason, detail+": "+err.Error())
-		resetLaunchJobsForFailure(db.AttemptOutcomeOrphaned, "new instance "+detail+" before destination acceptance")
-		oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
-			"launch_id=%d reason=%s detail=%s: %s", instanceID, reason, detail, err))
-		return instanceID, err
 	}
 
 	if onInstanceRegistered != nil {
 		onInstanceRegistered(instanceID)
 	}
 
-	// Build local-to-remote directory mapping and agent job list.
-	localToRemote := make(map[string]string)
-	for _, d := range group.SourceDirs() {
-		localToRemote[d] = baseRemoteDirForLocal(d)
-	}
-
+	// Every claimed job now carries its physical attempt identity. Its
+	// exact-attempt project directory drives the agent job, its source
+	// mounts, and the bootstrap extraction list below, so all three name
+	// the same attempt-owned tree.
+	remoteDirs := make(map[int64]string, len(group.Jobs))
 	var agentJobs []cloud.AgentJob
 	for _, job := range group.Jobs {
-		agentJob, err := newCloudAgentJob(job, remoteDirForLaunchAgentJob(group, job, localToRemote))
+		remoteDir, err := remoteDirForAttempt(job)
+		if err != nil {
+			return failLaunchBeforeCreate("exact-attempt tree identity missing", fmt.Errorf("job %s: %w", ids.FormatJobID(job.ID), err))
+		}
+		remoteDirs[job.ID] = remoteDir
+		agentJob, err := newCloudAgentJob(job, remoteDir)
+		if errors.Is(err, secrets.ErrNotFound) {
+			// The job references a secret the store does not have: the job's
+			// fault, failing identically on every rental (invalid_request,
+			// job/stop). Fail the job like a confirmed missing --needs input
+			// rather than requeueing it, which would retry forever.
+			diagnosis := fmt.Errorf("job %s references a missing secret: %w", ids.FormatJobID(job.ID), err)
+			if closeErr := transitionJobRentalAdmissions(database, group.Jobs, db.CloseJobRentalAdmissionNeverOffered); closeErr != nil {
+				return instanceID, errors.Join(diagnosis, closeErr)
+			}
+			if cancelErr := db.CancelLaunchForCloudDependency(database, instanceID, job, diagnosis.Error()); cancelErr != nil {
+				return instanceID, errors.Join(diagnosis, fmt.Errorf("finalize secret-rejected launch: %w", cancelErr))
+			}
+			return instanceID, diagnosis
+		}
 		if err != nil {
 			return failLaunchBeforeCreate("agent job payload failed", fmt.Errorf("build agent job payload for job %s: %w", ids.FormatJobID(job.ID), err))
+		}
+		if opts.hedgeBatch != nil {
+			if job.LatestRunID == nil || *job.LatestRunID <= 0 {
+				return failLaunchBeforeCreate("hedge attempt identity missing", fmt.Errorf("job %d has no hedge attempt ID", job.ID))
+			}
+			agentJob.AttemptID = *job.LatestRunID
+			agentJob.CohortID = opts.hedgeCohort
+			agentJob.Speculative = true
+			agentJob.SpeculativeDeadlineUnix = opts.hedgeDeadline.Unix()
+			agentJob.SpeculativeOrder = hedgeSpeculativeOrder(job.ID, group.Jobs, opts.hedgeSlot)
 		}
 		if err := attachAgentJobPayloads(database, job.ID, &agentJob); err != nil {
 			return failLaunchBeforeCreate("payload resolution failed", err)
 		}
-		cloudNeeds, cloudAfter, err := resolveCloudNeedsForJob(ctx, database, r2Assets.Client, job, instanceID)
+		// Every --needs input, including one produced on this rental, is an
+		// exact R2-backed CloudNeed; no producer reference stands in for it.
+		cloudNeeds, err := resolveCloudNeedsForJob(ctx, database, r2Assets.Client, job)
 		if err != nil {
 			diagnosis := cloudDependencyDiagnosis(job, err)
 			var failedJob *db.Job
 			if confirmedCloudDependencyFailure(err) {
 				failedJob = job
 			}
+			if closeErr := transitionJobRentalAdmissions(database, group.Jobs, db.CloseJobRentalAdmissionNeverOffered); closeErr != nil {
+				return instanceID, errors.Join(diagnosis, closeErr)
+			}
 			if cancelErr := db.CancelLaunchForCloudDependency(database, instanceID, failedJob, diagnosis.Error()); cancelErr != nil {
 				return instanceID, errors.Join(diagnosis, fmt.Errorf("finalize dependency-rejected launch: %w", cancelErr))
 			}
 			return instanceID, diagnosis
 		}
-		if err := PersistResolvedCloudAfterPins(database, job, cloudAfter); err != nil {
-			return failLaunchBeforeCreate("cloud-after pin persistence failed", err)
-		}
-		agentJob.SourceMounts = sourceMountsForJob(group, job, localToRemote, r2Assets.JobSourceManifests, r2Assets.SourceManifests)
+		agentJob.SourceMounts = sourceMountsForJob(job, remoteDir, r2Assets.JobSourceManifests, r2Assets.SourceManifests)
 		if err := persistCloudSourceDispatch(database, job, r2Assets.AgentVersion); err != nil {
 			return failLaunchBeforeCreate("source provenance persistence failed", err)
 		}
@@ -2618,7 +2987,6 @@ func LaunchInstance(
 			return failLaunchBeforeCreate("resume needs resolution failed", err)
 		}
 		agentJob.CloudNeeds = cloudNeeds
-		agentJob.CloudAfter = cloudAfter
 		agentJob.RestagedOutputs = restagedOutputs
 		agentJobs = append(agentJobs, agentJob)
 	}
@@ -2627,7 +2995,6 @@ func LaunchInstance(
 	sort.Slice(agentJobs, func(i, j int) bool {
 		return agentJobs[i].ID < agentJobs[j].ID
 	})
-	orderAgentJobsForManifest(agentJobs)
 	assignAgentGPUSlots(group, agentJobs)
 
 	createOpts.DiskGB = requestedDiskGB
@@ -2654,12 +3021,19 @@ func LaunchInstance(
 	// Build the bootstrap key using the DB instance ID (known before CreateInstance)
 	bootstrapKey := r2keys.BootstrapScript(instanceID)
 
-	// Build R2 env vars for the instance
-	envVars := map[string]string{
-		"R2_ACCESS_KEY_ID":     r2Cfg.AccessKeyID,
-		"R2_SECRET_ACCESS_KEY": r2Cfg.SecretAccessKey,
-		"R2_ENDPOINT":          r2Assets.Client.Endpoint(),
-		"R2_BUCKET":            r2Cfg.Bucket,
+	// Build the instance's credential env. Rentals get the rental R2 key when
+	// one is configured, and no provider account key or ambient HF token: a job
+	// that needs Hugging Face carries its own HF_TOKEN=secret:hf.
+	envVars, err := rentalR2Env(r2Cfg, r2Assets.Client.Endpoint())
+	if err != nil {
+		return failLaunchBeforeCreate("rental credentials unavailable", err)
+	}
+	if opts.hedgeBatch != nil {
+		envVars[cloud.SpeculativeDeadlineEnvVar] = fmt.Sprint(opts.hedgeDeadline.Unix())
+	}
+	rentalVastKey, err := rentalVastAPIKey()
+	if err != nil {
+		return failLaunchBeforeCreate("rental credentials unavailable", fmt.Errorf("read %s secret: %w", RentalVastKeySecret, err))
 	}
 	// OnStart probe: a presigned PUT URL the container hits before any
 	// rclone/apt setup. If this object appears in R2, we know the
@@ -2673,19 +3047,18 @@ func LaunchInstance(
 	if stageURL, err := r2Assets.Client.PresignPutURL(probeCtx, r2keys.InstanceOnStartStage(instanceID), 6*time.Hour); err == nil {
 		envVars[cloud.OnStartStageURLEnvVar] = stageURL
 	}
+	// Dates the launch for the external reaper before anything exists at the
+	// provider. Best effort: failed writes leave the launch age unknown.
+	if r2Assets.Client.IsConfigured() {
+		if err := r2Assets.Client.PutObject(probeCtx, r2keys.InstanceLaunchRequested(instanceID), strings.NewReader(time.Now().UTC().Format(time.RFC3339)), "text/plain"); err != nil {
+			slog.Warn("failed to write launch-requested marker", "launch_id", instanceID, "error", err)
+		}
+	}
 	cancelProbe()
-	// Pass Vast.ai API key for self-destruct (read from local config)
-	if apiKey := vastai.ReadAPIKey(); apiKey != "" {
-		envVars["VASTAI_API_KEY"] = apiKey
-	}
-	// Forward HF token for gated model downloads
-	if token := os.Getenv("HF_TOKEN"); token != "" {
-		envVars["HF_TOKEN"] = token
-		envVars["HUGGING_FACE_HUB_TOKEN"] = token
-	}
-	if client.Provider() == cloud.ProviderRunpod {
-		addRunpodAPIKeyEnv(envVars, instanceID)
-	}
+	// RunPod injects a pod-scoped RUNPOD_API_KEY that can delete its own pod
+	// through v2 (verified on live pods 2026-10-02), and Vast.ai an
+	// instance-scoped CONTAINER_API_KEY; the in-instance self-destruct uses
+	// those, falling back on Vast only to the stored rental key.
 
 	// Merge env vars into createOpts
 	if createOpts.EnvVars == nil {
@@ -2696,22 +3069,11 @@ func LaunchInstance(
 		}
 	}
 
-	// Configure provider-specific bootstrap wiring.
-	if err := configureBootstrapCreateOpts(client, &createOpts, bootstrapKey); err != nil {
-		_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusFailed, db.TerminationReasonInfraFailure, "bootstrap config failed: "+err.Error())
-		resetLaunchJobsForFailure(db.AttemptOutcomeOrphaned, "new instance bootstrap config failed before destination acceptance")
-		oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
-			"launch_id=%d reason=infra_failure detail=bootstrap config failed: %s", instanceID, err))
-		return instanceID, fmt.Errorf("configure bootstrap: %w", err)
-	}
+	// Publish startup prerequisites inside the create-attempt hook below, so
+	// replacement offers receive the final provider's bootstrap wiring too.
 
-	// Set instance label for provider dashboard visibility and orphan sweep.
-	// Always the per-launch weft/i<id> form, campaign or not: the sweep
-	// resolves it to the exact owning launch, so a mid-create instance is
-	// recognized and an abandoned create-retry duplicate is reaped
-	// precisely. Campaign-scoped weft/c<id> labels are legacy — still
-	// parsed by the sweep for instances created before this change, but
-	// no longer produced.
+	// The base label names the owning launch. The durable create reservation
+	// adds a unique attempt suffix before provider dispatch.
 	createOpts.Label = launchProviderLabel(instanceID)
 
 	campaignLogID := "nil"
@@ -2737,8 +3099,126 @@ func LaunchInstance(
 		group.GPUSpec(),
 		createOpts.Label,
 	))
-	if stopped, err := finishLaunchTerminationBeforeCreate(database, instanceID); stopped {
+	if stopped, err := finishLaunchTerminationBeforeCreate(database, instanceID); stopped || err != nil {
+		if stopped {
+			err = errors.Join(err, transitionJobRentalAdmissions(database, group.Jobs, db.CloseJobRentalAdmissionNeverOffered))
+		}
 		return instanceID, err
+	}
+
+	sources := sourceMappingsForLaunch(group, remoteDirs, r2Assets.JobSourceManifests, r2Assets.SourceManifests, r2Assets.SourceR2Keys)
+	if opts.GracePeriodSeconds > 0 {
+		_ = db.SetLaunchGracePeriod(database, instanceID, opts.GracePeriodSeconds)
+	}
+	// attemptTrace holds the startup trace target of the most recent create
+	// attempt; the attempt that successfully creates the instance is the
+	// last one to run, so after createInstanceWithReplacement returns it
+	// holds the winning attempt's destination.
+	var attemptTrace *startupTraceTarget
+	prepareStartup := func(attemptClient cloud.Client, attemptOffer cloud.Offer, attemptOpts *cloud.CreateOpts) error {
+		if err := validateGPUAdmissionMachine(database, group.Jobs, string(attemptClient.Provider()), attemptOffer.MachineID); err != nil {
+			return err
+		}
+		if err := configureBootstrapCreateOpts(attemptClient, attemptOpts, bootstrapKey); err != nil {
+			return fmt.Errorf("configure bootstrap: %w", err)
+		}
+		// Allocate this attempt's startup trace destination. Each attempt
+		// gets a fresh trace ID and presigned URL so failed/retried create
+		// attempts never overwrite the winning attempt's trace. Presign
+		// failure degrades to "no remote trace", never a launch failure.
+		attemptTrace = allocateStartupTrace(ctx, r2Assets.Client, instanceID, attemptClient.Provider())
+		attemptTrace.injectEnv(attemptOpts)
+		// Provider-injected IDs are available inside the container. Resolve them
+		// at execution time rather than requiring a billed rental before upload.
+		runtimeIDEnv := cloud.ProviderRuntimeIDEnv(attemptClient.Provider())
+		if runtimeIDEnv == "" {
+			return fmt.Errorf("unsupported runtime identity provider %q", attemptClient.Provider())
+		}
+		providerID := "${" + runtimeIDEnv + ":?missing " + runtimeIDEnv + "}"
+		selfDestructCmd := attemptClient.SelfDestructCmd(providerID, rentalVastKey)
+		emitProgress("uploading bootstrap")
+		for i := range agentJobs {
+			grant, err := db.AuthorizeJobRentalSpend(database, agentJobs[i].ID, agentJobs[i].RunID, int64(priceCentsCeil(max(attemptOffer.CostPerHour, attemptOpts.MaxBidPrice)))*10000)
+			if err != nil {
+				if _, policy := db.JobRentalSpendRefusalReason(err); policy {
+					return &jobRentalAdmissionHoldError{jobID: agentJobs[i].ID, cause: err}
+				}
+				return fmt.Errorf("job spend admission: %w", err)
+			}
+			agentJobs[i].SpendGrant = grant
+		}
+		manifest := cloud.CampaignManifest{
+			Jobs:                    agentJobs,
+			SpeculativeDeadlineUnix: unixIfSet(opts.hedgeDeadline),
+			SelfDestructCmd:         selfDestructCmd,
+			SkipWorkdirDeletion:     opts.SkipWorkdirDeletion,
+			GPUWarmup:               opts.GPUWarmup,
+			CostPerHourCents:        int(attemptOffer.CostPerHour * 100),
+			Provider:                string(attemptClient.Provider()),
+			InstanceType:            instance.InstanceType,
+			RequestedDiskGB:         requestedDiskGB,
+			RequiredDriverMajor:     group.MinDriverVersion,
+			Drain:                   drainSettingsFromConfig(),
+			Publication:             publicationSettingsFromConfig(),
+			Supervisor:              supervisorSettingsForLaunch(database, group, opts),
+		}
+		if err := bindInstanceSpendDeadline(&manifest.Supervisor, opts.MaxSpendCents, attemptOffer, attemptOpts, time.Now()); err != nil {
+			return err
+		}
+		manifestJSON, err := json.Marshal(manifest)
+		if err != nil {
+			return fmt.Errorf("generate campaign manifest: %w", err)
+		}
+		if err := transitionJobRentalAdmissions(database, group.Jobs, db.MarkJobRentalAdmissionOffered); err != nil {
+			return fmt.Errorf("record funded startup offer: %w", err)
+		}
+		if err := publishLaunchStartupObject(ctx, r2Assets.Client, r2keys.CampaignManifest(instanceID), bytes.NewReader(manifestJSON), "application/json"); err != nil {
+			return fmt.Errorf("upload campaign manifest: %w", err)
+		}
+		if r2Assets.AgentVersion != "" {
+			_ = publishLaunchStartupObject(ctx, r2Assets.Client, r2keys.InstanceAgentVersion(instanceID), strings.NewReader(r2Assets.AgentVersion), "text/plain")
+		}
+		readyDeadlineUnix := int64(0)
+		if opts.hedgeBatch != nil {
+			readyDeadlineUnix = bootstrapDeadline.Unix()
+		}
+		bootstrapScript := GenerateBootstrapScript(BootstrapManifest{
+			AgentR2Key:           r2Assets.AgentR2Key,
+			Sources:              sources,
+			Image:                attemptOpts.Image,
+			HFModels:             collectHFModels([]InstanceGroup{group}),
+			HFDatasets:           collectHFDatasets([]InstanceGroup{group}),
+			HFFiles:              collectHFFiles([]InstanceGroup{group}),
+			DBInstanceID:         instanceID,
+			MaxTimeSeconds:       opts.MaxTimeSeconds,
+			GracePeriodSeconds:   opts.GracePeriodSeconds,
+			AgentForeground:      attemptClient.Provider() == cloud.ProviderRunpod && attemptOpts.TemplateID != "",
+			AdmissionProvider:    attemptClient.Provider(),
+			SelfDestructCmd:      selfDestructCmd,
+			ReadyDeadlineSeconds: int(bootstrapTimeout.Seconds()),
+			ReadyDeadlineUnix:    readyDeadlineUnix,
+		})
+		if err := publishLaunchStartupObject(ctx, r2Assets.Client, bootstrapKey, strings.NewReader(bootstrapScript), "text/x-shellscript"); err != nil {
+			return fmt.Errorf("upload bootstrap script: %w", err)
+		}
+		stopped, err := finishLaunchTerminationBeforeCreate(database, instanceID)
+		if stopped {
+			return &launchStoppedBeforeCreateError{cause: err}
+		}
+		if err != nil {
+			return err
+		}
+		// Last point before provider dispatch: an ended pass dispatches
+		// nothing, and the reservation is released before any create.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("launch deferred before provider create: %w", err)
+		}
+		return nil
+	}
+
+	tracker := &rentalCreateTracker{
+		database: database, budgetID: budgetID, launchID: instanceID,
+		requestedSpendCents: opts.MaxSpendCents, opts: &opts,
 	}
 
 	// Create cloud instance. createInstanceWithReplacement may swap client
@@ -2755,31 +3235,72 @@ func LaunchInstance(
 		func(replacement cloud.Offer) error {
 			return db.UpdateLaunchOfferMetadata(database, instanceID, replacement)
 		},
+		prepareStartup,
 		replacementOffer,
+		tracker,
 	)
 	if finalClient != nil {
 		client = finalClient
 	}
 	if err != nil {
-		// A price-authorization failure is categorically different from an
-		// infra failure. The system correctly refused to spend more than the
-		// user authorized for this GPU bucket; no instance was actually
-		// created at the provider, and the autopilot's runaway-failure
-		// circuit breaker must not count this against the failure tally.
-		// Mark the placeholder launch as canceled (not failed), write a
-		// structured placement_blocked block for every job in the group so
-		// the TUI surfaces an actionable message, and return the typed
-		// error so the autopilot caller can route it correctly.
+		var jobHold *jobRentalAdmissionHoldError
+		jobSpendHold := errors.As(err, &jobHold)
+		if jobSpendHold {
+			if closeErr := transitionJobRentalAdmissions(database, group.Jobs, db.CloseJobRentalAdmissionNoAllocation); closeErr != nil {
+				return instanceID, errors.Join(err, closeErr)
+			}
+		}
+		var stoppedErr *launchStoppedBeforeCreateError
+		if errors.As(err, &stoppedErr) {
+			return instanceID, errors.Join(stoppedErr.cause,
+				transitionJobRentalAdmissions(database, group.Jobs, db.CloseJobRentalAdmissionNoAllocation))
+		}
+		// Authorization holds leave work queued and do not count as
+		// infrastructure failures. Earlier uncertain creates retain their
+		// reservations until positive teardown evidence is recorded.
 		var authErr *PriceAuthorizationRequiredError
-		if errors.As(err, &authErr) {
-			_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusCancelled, db.TerminationReasonCancelled, authErr.Error())
-			// Use AttemptOutcomeCancelled (not Orphaned) so the runaway
-			// breaker and orphan-streak alarm don't count price-
-			// authorization holds — they're user-actionable, not
-			// infrastructural, and the autopilot tally must not pause for
-			// them. See specs/campaign-lifecycle.allium §
-			// PriceAuthorizationDoesNotTripCircuitBreaker.
-			resetLaunchJobsForFailure(db.AttemptOutcomeCancelled, "new instance price authorization failed before destination acceptance")
+		priceHold := errors.As(err, &authErr)
+		if priceHold || jobSpendHold || errors.Is(err, db.ErrRentalBudgetExceeded) {
+			// An earlier replacement create may already have offered a funded
+			// manifest. A later price/budget hold is not proof about that
+			// create: only the complete native journal can release its grants.
+			if !jobSpendHold {
+				attempts, listErr := db.ListRentalCreateAttempts(database, db.RentalCreateAttemptFilter{LaunchID: instanceID})
+				if listErr != nil {
+					return instanceID, errors.Join(err, listErr)
+				}
+				if len(attempts) > 0 {
+					allNoAllocation := true
+					for _, attempt := range attempts {
+						if attempt.State != db.RentalAttemptNoAllocation {
+							allNoAllocation = false
+							break
+						}
+					}
+					if !allNoAllocation {
+						// An unknown create must keep both its jobs and reservation.
+						return instanceID, err
+					}
+					if closeErr := settleFailedCreateNoAllocationAdmissions(database, instanceID); closeErr != nil {
+						return instanceID, errors.Join(err, closeErr)
+					}
+				}
+			}
+
+			holdReason := err.Error()
+			resetReason := "cumulative rental authorization blocked before destination acceptance"
+			if priceHold {
+				holdReason = authErr.Error()
+				resetReason = "new instance price authorization failed before destination acceptance"
+			}
+			if jobSpendHold {
+				holdReason = jobHold.Error()
+				resetReason = "job spending authorization held before destination acceptance"
+			}
+			_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusCancelled, db.TerminationReasonCancelled, holdReason)
+			// Authorization holds close only unstarted attempts and do not
+			// contribute infrastructure or orphan failures to the breaker.
+			resetLaunchJobsForFailure(db.AttemptOutcomeCancelled, resetReason)
 			// Build the structured blockreason JSON inline rather than
 			// importing internal/blockreason (it depends on this package,
 			// so the import would cycle). The shape matches
@@ -2788,32 +3309,97 @@ func LaunchInstance(
 				Summary string `json:"summary"`
 				Launch  string `json:"launch,omitempty"`
 			}{
-				Summary: authErr.Error(),
-				Launch:  authErr.Error(),
+				Summary: holdReason,
+				Launch:  holdReason,
 			})
 			for _, job := range group.Jobs {
 				if job == nil {
 					continue
 				}
+				if jobSpendHold && job.ID != jobHold.jobID {
+					continue
+				}
 				_ = db.SetJobPlacementBlocked(database, job.ID, string(structuredJSON))
-				_ = db.SetJobPlacementReasons(database, job.ID, []string{authErr.Error()})
+				_ = db.SetJobPlacementReasons(database, job.ID, []string{holdReason})
 			}
-			oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
-				"launch_id=%d provider=%s requires_price_authorization gpu_class=%s gpu_mem_gb=%d",
-				instanceID, client.Provider(), authErr.GPUClass, authErr.GPUMemGB,
-			))
+			if priceHold {
+				oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
+					"launch_id=%d provider=%s requires_price_authorization gpu_class=%s gpu_mem_gb=%d",
+					instanceID, client.Provider(), authErr.GPUClass, authErr.GPUMemGB,
+				))
+			} else if jobSpendHold {
+				oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
+					"launch_id=%d provider=%s job_id=%d job_spend_admission_held detail=%s",
+					instanceID, client.Provider(), jobHold.jobID, holdReason))
+			} else {
+				oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
+					"launch_id=%d provider=%s rental_budget_exhausted budget_id=%d detail=%s",
+					instanceID, client.Provider(), budgetID, holdReason,
+				))
+			}
 			return instanceID, err
 		}
 		// Distinguish provider CLI/API timeouts from genuine create failures so
 		// the clustered-failures banner can ignore them — see
 		// db.IsTransientInstanceTermination and internal/ui/terminal/list_grouped_status.go.
 		reason := db.TerminationReasonInfraFailure
+		outcome := db.AttemptOutcomeOrphaned
 		if errors.Is(err, cloud.ErrProviderCommandTimeout) {
 			reason = db.TerminationReasonProviderTimeout
+		} else if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			// The caller's pass ended before provider dispatch; no rental
+			// exists and the jobs return to placement.
+			reason = db.TerminationReasonCancelled
+			outcome = db.AttemptOutcomeCancelled
+		} else if offerSoldOutBeforeCreate(err) {
+			// Every offer tried was gone; no rental ever existed. See
+			// spec OfferRaceDoesNotTripCircuitBreaker.
+			reason = db.TerminationReasonOfferUnavailable
+			outcome = db.AttemptOutcomeCancelled
 		}
 		detail := "instance creation failed: " + err.Error()
-		_ = db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusFailed, reason, detail)
-		resetLaunchJobsForFailure(db.AttemptOutcomeOrphaned, "new instance creation failed before destination acceptance")
+		if statusErr := db.UpdateLaunchStatus(database, instanceID, db.LaunchStatusFailed, reason, detail); statusErr != nil {
+			return instanceID, errors.Join(err, fmt.Errorf("record failed launch status: %w", statusErr))
+		}
+		// The tracker retains exact provider allocation and teardown evidence. Run
+		// bounded reconciliation only for this failed launch, after it is terminal;
+		// its native no-allocation branch also settles exact funded job claims.
+		// Preserve the original create failure even if custody remains unknown;
+		// an offer-race classification or timeout alone is not settlement proof.
+		// The final create client is authoritative for its provider. Include it
+		// even when this single-provider launch had no replacement-client slice.
+		custodyClients := []cloud.Client{client}
+		for _, candidate := range clients {
+			if candidate != nil && candidate.Provider() != client.Provider() {
+				custodyClients = append(custodyClients, candidate)
+			}
+		}
+		custody, custodyErr := ReconcileFailedCreateCustody(context.WithoutCancel(ctx), database, custodyClients, instanceID, true)
+		if custodyErr != nil {
+			err = errors.Join(err, fmt.Errorf("reconcile failed-create custody: %w", custodyErr))
+		} else if custody.Resource == "unknown" && custody.Detail != "" {
+			slog.Warn("failed-create custody remains unknown", "launch_id", instanceID, "detail", custody.Detail)
+		}
+		if custodyErr == nil && len(custody.CreateAttempts) == 0 &&
+			(tracker.attempt == nil || tracker.attempt.ID == 0) {
+			// The synchronous tracker could not reserve a create attempt and
+			// therefore could not dispatch. This is a never-offered claim, not
+			// an inference from a missing provider response.
+			launch, loadErr := db.GetLaunch(database, instanceID)
+			if loadErr != nil || launch == nil || launch.EffectiveProviderID() != "" {
+				return instanceID, errors.Join(err, loadErr)
+			}
+			if closeErr := transitionJobRentalAdmissions(database, group.Jobs, db.CloseJobRentalAdmissionNeverOffered); closeErr != nil {
+				return instanceID, errors.Join(err, closeErr)
+			}
+			custody.Resource = "gone"
+		}
+		if custodyErr != nil || custody.Resource != "gone" {
+			// The provider may still own this create. Neither an error nor
+			// absence of an instance ID permits replaying its job claims.
+			return instanceID, err
+		}
+		resetLaunchJobsForFailure(outcome, "new instance creation failed before destination acceptance")
 		oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
 			"launch_id=%d provider=%s offer_id=%s error=%s",
 			instanceID, client.Provider(), finalOffer.ProviderID, err,
@@ -2822,22 +3408,29 @@ func LaunchInstance(
 	}
 
 	providerInstID := inst.ProviderID
-	// failLaunchInfra performs the shared post-create failure transition. The
-	// write-ahead intent closes the process-crash window between provider
+	// A provider instance now exists. Ending the caller's pass must not
+	// interrupt its registration or admission, or turn an unconfirmed step
+	// into cleanup: every remaining external step has its own bound.
+	ctx = context.WithoutCancel(ctx)
+	// The write-ahead intent closes the process-crash window between provider
 	// destruction and the atomic launch/job transition.
-	failLaunchInfra := func(detail string, cause error) error {
-		intent, err := db.RecordLaunchDestroyIntent(database, instanceID, db.LaunchStatusFailed, db.TerminationReasonInfraFailure)
+	failLaunchWithReason := func(detail string, cause error, reason string) error {
+		intent, err := db.RecordLaunchDestroyIntent(database, instanceID, db.LaunchStatusFailed, reason)
 		if err != nil {
 			return fmt.Errorf("record post-create destroy intent: %w", err)
 		}
-		if err := client.DestroyInstance(providerInstID); err != nil && !errors.Is(err, cloud.ErrInstanceNotFound) {
+		if intent.Provider != string(client.Provider()) || intent.ProviderInstanceID != providerInstID {
+			return fmt.Errorf("record post-create destroy intent returned conflicting provider identity")
+		}
+		if err := client.DestroyInstance(intent.ProviderInstanceID); err != nil && !errors.Is(err, cloud.ErrInstanceNotFound) {
 			return fmt.Errorf("destroy post-create provider instance: %w", err)
 		}
+		destroyedAt := time.Now().UTC()
 		intent.State = instanceintent.StateSucceeded
-		intent.DestroySucceededAtUnix = time.Now().Unix()
+		intent.DestroySucceededAtUnix = destroyedAt.Unix()
 		if _, err := db.ApplyLaunchTerminalTransition(database, instanceID, db.LaunchTerminalTransition{
 			Status:            db.LaunchStatusFailed,
-			TerminationReason: db.TerminationReasonInfraFailure,
+			TerminationReason: reason,
 			TerminationDetail: detail + ": " + cause.Error(),
 			ResetJobs:         true,
 			AttemptOutcome:    db.AttemptOutcomeOrphaned,
@@ -2845,9 +3438,15 @@ func LaunchInstance(
 		}); err != nil {
 			return fmt.Errorf("commit post-create terminal transition: %w", err)
 		}
+		if err := SettleRentalTeardown(context.Background(), database, client, budgetID, instanceID, intent.ProviderInstanceID, destroyedAt); err != nil {
+			slog.Warn("post-create rental teardown exposure retained", "launch_id", instanceID, "error", err)
+		}
 		oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
-			"launch_id=%d reason=infra_failure detail=%s: %s", instanceID, detail, cause))
+			"launch_id=%d reason=%s detail=%s: %s", instanceID, reason, detail, cause))
 		return nil
+	}
+	failLaunchInfra := func(detail string, cause error) error {
+		return failLaunchWithReason(detail, cause, db.TerminationReasonInfraFailure)
 	}
 	oplog.Log(oplog.OpLaunchLaunchCreated, oplog.WithDetailf(
 		"launch_id=%d provider=%s provider_instance_id=%s requested_disk_gb=%d offer_id=%s status=%s",
@@ -2872,10 +3471,14 @@ func LaunchInstance(
 		if intentErr != nil {
 			return instanceID, errors.Join(fmt.Errorf("record provider instance ID: %w", err), fmt.Errorf("record provider recovery intent: %w", intentErr))
 		}
-		destroyErr := client.DestroyInstance(providerInstID)
+		if intent.Provider != string(client.Provider()) || intent.ProviderInstanceID != providerInstID {
+			return instanceID, fmt.Errorf("record provider recovery intent returned conflicting identity")
+		}
+		destroyErr := client.DestroyInstance(intent.ProviderInstanceID)
 		if destroyErr == nil || errors.Is(destroyErr, cloud.ErrInstanceNotFound) {
+			destroyedAt := time.Now().UTC()
 			intent.State = instanceintent.StateSucceeded
-			intent.DestroySucceededAtUnix = time.Now().Unix()
+			intent.DestroySucceededAtUnix = destroyedAt.Unix()
 			_, transitionErr := db.ApplyLaunchTerminalTransition(database, instanceID, db.LaunchTerminalTransition{
 				Status:            db.LaunchStatusFailed,
 				TerminationReason: db.TerminationReasonInfraFailure,
@@ -2887,11 +3490,19 @@ func LaunchInstance(
 			if transitionErr != nil {
 				return instanceID, errors.Join(fmt.Errorf("record provider instance ID: %w", err), transitionErr)
 			}
+			if settleErr := SettleRentalTeardown(context.Background(), database, client, budgetID, instanceID, intent.ProviderInstanceID, destroyedAt); settleErr != nil {
+				slog.Warn("unrecorded-provider rental teardown exposure retained", "launch_id", instanceID, "error", settleErr)
+			}
 		} else {
 			return instanceID, errors.Join(fmt.Errorf("record provider instance ID: %w", err), fmt.Errorf("destroy unrecorded provider instance: %w", destroyErr))
 		}
 		return instanceID, fmt.Errorf("record provider instance ID: %w", err)
 	}
+	// Attribute the winning create attempt's startup trace to this launch.
+	// Written only after a create succeeds, so failed/retried attempts never
+	// overwrite it. Best-effort: never a launch failure.
+	publishStartupTracePointer(ctx, r2Assets.Client, instanceID, attemptTrace)
+
 	if stopped, err := finishLaunchTerminationRequestedDuringCreate(database, client, instanceID, providerInstID); stopped {
 		return instanceID, err
 	}
@@ -2939,6 +3550,34 @@ func LaunchInstance(
 				readback.DiskGB,
 				finalOffer.DiskSpaceGB,
 			))
+		}
+	}
+	if err := validateGPUAdmissionMachine(database, group.Jobs, string(client.Provider()), observedMachineID); err != nil {
+		if cleanupErr := failLaunchInfra("GPU admission machine rejected", err); cleanupErr != nil {
+			return instanceID, errors.Join(err, cleanupErr)
+		}
+		return instanceID, err
+	}
+
+	if jobsRequireMachineIdentity(group.Jobs) {
+		if err := verifyDistinctGroupAfterReadback(ctx, database, instanceID, client.Provider(), providerInstID, observedMachineID, opts.holdRunpodDriverBlockers); err != nil {
+			var conflictErr *distinctMachinePostCreateConflictError
+			if errors.As(err, &conflictErr) && conflictErr.KeepAlive {
+				// Exactly the --distinct-machines RunPod path: hold the pod
+				// so a replacement cannot resample the same machine, and
+				// release it once the group's launch settles.
+				_ = db.SetLaunchCordoned(database, instanceID, true, conflictErr.Reason)
+				resetLaunchJobsForFailure(db.AttemptOutcomeOrphaned, "new instance sampled a machine held by the job's distinct group before destination acceptance")
+				emitProgress(conflictErr.Reason + "; holding pod and searching again")
+				oplog.Log(oplog.OpLaunchLaunchFailed, oplog.WithDetailf(
+					"launch_id=%d provider=%s provider_instance_id=%s reason=distinct_group_conflict detail=%s",
+					instanceID, client.Provider(), providerInstID, conflictErr.Reason))
+				return instanceID, err
+			}
+			if cleanupErr := failLaunchInfra("distinct group machine rejected before destination acceptance", err); cleanupErr != nil {
+				return instanceID, errors.Join(err, cleanupErr)
+			}
+			return instanceID, err
 		}
 	}
 
@@ -3015,7 +3654,7 @@ func LaunchInstance(
 			return instanceID, err
 		}
 		_, _ = db.SetLaunchLiveInstancePhase(database, instanceID, phaseDriverTooOld)
-		if cleanupErr := failLaunchInfra("driver compatibility rejected", err); cleanupErr != nil {
+		if cleanupErr := failLaunchWithReason("driver compatibility rejected", err, db.TerminationReasonWeftBug); cleanupErr != nil {
 			return instanceID, errors.Join(err, cleanupErr)
 		}
 		return instanceID, err
@@ -3026,74 +3665,29 @@ func LaunchInstance(
 		_ = db.SetLaunchDataCenter(database, instanceID, finalOffer.DataCenter)
 	}
 
-	// Generate and upload bootstrap script (must happen after CreateInstance
-	// so we have providerInstID for self-destruct, but before instance finishes
-	// booting and runs onstart-cmd — boot typically takes several minutes).
-	emitProgress("uploading bootstrap")
-
-	// Build source mappings for the bootstrap script
-	var sources []SourceMapping
-	sources = sourceMappingsForLaunch(group, localToRemote, r2Assets.JobSourceManifests, r2Assets.SourceManifests, r2Assets.SourceR2Keys)
-
-	// Store grace period in DB if configured
-	if opts.GracePeriodSeconds > 0 {
-		_ = db.SetLaunchGracePeriod(database, instanceID, opts.GracePeriodSeconds)
+	// Early publication permits bootstrap to start, but user work remains
+	// gated on this exact provider identity until all post-create checks pass.
+	if stopped, err := finishLaunchTerminationRequestedDuringCreate(database, client, instanceID, providerInstID); stopped {
+		return instanceID, err
 	}
-
-	// Generate and upload campaign manifest (needs providerInstID for self-destruct)
-	selfDestructCmd := client.SelfDestructCmd(providerInstID)
-	manifest := cloud.CampaignManifest{
-		Jobs:                agentJobs,
-		SelfDestructCmd:     selfDestructCmd,
-		SkipWorkdirDeletion: opts.SkipWorkdirDeletion,
-		GPUWarmup:           opts.GPUWarmup,
-		CostPerHourCents:    int(offer.CostPerHour * 100),
-		Provider:            string(client.Provider()),
-		InstanceType:        instance.InstanceType,
-		RequestedDiskGB:     requestedDiskGB,
-		RequiredDriverMajor: group.MinDriverVersion,
-		Drain:               drainSettingsFromConfig(),
-		Publication:         publicationSettingsFromConfig(),
-	}
-	manifestJSON, err := json.Marshal(manifest)
+	acceptance := string(client.Provider()) + ":" + providerInstID
+	acceptCtx, cancelAccept := context.WithTimeout(ctx, launchStartupPublicationTimeout)
+	err = r2Assets.Client.PutObject(acceptCtx, r2keys.InstanceStartupAccepted(instanceID), strings.NewReader(acceptance), "text/plain")
+	cancelAccept()
 	if err != nil {
-		if cleanupErr := failLaunchInfra("manifest generation failed", err); cleanupErr != nil {
-			return instanceID, errors.Join(fmt.Errorf("generate campaign manifest: %w", err), cleanupErr)
-		}
-		return instanceID, fmt.Errorf("generate campaign manifest: %w", err)
-	}
-
-	manifestKey := r2keys.CampaignManifest(instanceID)
-	if err := r2Assets.Client.PutObject(ctx, manifestKey, bytes.NewReader(manifestJSON), "application/json"); err != nil {
-		if cleanupErr := failLaunchInfra("manifest upload failed", err); cleanupErr != nil {
-			return instanceID, errors.Join(fmt.Errorf("upload campaign manifest: %w", err), cleanupErr)
-		}
-		return instanceID, fmt.Errorf("upload campaign manifest: %w", err)
-	}
-
-	// Store agent version for diagnostics
-	if r2Assets.AgentVersion != "" {
-		versionKey := r2keys.InstanceAgentVersion(instanceID)
-		_ = r2Assets.Client.PutObject(ctx, versionKey, strings.NewReader(r2Assets.AgentVersion), "text/plain")
-	}
-
-	bootstrapScript := GenerateBootstrapScript(BootstrapManifest{
-		AgentR2Key:         r2Assets.AgentR2Key,
-		Sources:            sources,
-		Image:              createOpts.Image,
-		HFModels:           collectHFModels([]InstanceGroup{group}),
-		HFDatasets:         collectHFDatasets([]InstanceGroup{group}),
-		DBInstanceID:       instanceID,
-		MaxTimeSeconds:     opts.MaxTimeSeconds,
-		GracePeriodSeconds: opts.GracePeriodSeconds,
-		AgentForeground:    client.Provider() == cloud.ProviderRunpod && createOpts.TemplateID != "",
-	})
-
-	if err := r2Assets.Client.PutObject(ctx, bootstrapKey, strings.NewReader(bootstrapScript), "text/x-shellscript"); err != nil {
-		if cleanupErr := failLaunchInfra("bootstrap upload failed", err); cleanupErr != nil {
-			return instanceID, errors.Join(fmt.Errorf("upload bootstrap script: %w", err), cleanupErr)
-		}
-		return instanceID, fmt.Errorf("upload bootstrap script: %w", err)
+		// The write may or may not have landed. The rental is recorded with
+		// its provider identity and keeps its jobs; its bootstrap deadline
+		// and the reconciler settle it from observed evidence. Destroying it
+		// or releasing its jobs here could kill admitted work or admit a
+		// duplicate launch.
+		unknown := &launchOutcomeUnknownError{LaunchID: instanceID, Stage: "startup admission publication", Err: err}
+		slog.Warn("launch admission outcome unknown; launch retains its jobs",
+			"component", "launch", "launch_id", instanceID, "provider", client.Provider(),
+			"provider_instance_id", providerInstID, "error", err)
+		oplog.Log(oplog.OpLaunchLaunchPhase, oplog.WithDetailf(
+			"launch_id=%d provider=%s provider_instance_id=%s phase=startup admission outcome unknown",
+			instanceID, client.Provider(), providerInstID))
+		return instanceID, unknown
 	}
 
 	if client.Provider() == cloud.ProviderRunpod && createOpts.TemplateID == "" {
@@ -3102,6 +3696,13 @@ func LaunchInstance(
 		}
 		type runpodProgressBootstrapper interface {
 			BootstrapFromR2WithProgress(context.Context, string, string, string, cloud.ProgressFunc) error
+		}
+		// The SSH bootstrap path runs no provider OnStart script, so the
+		// OnStart-stage checkpoints do not exist here; the trace env is
+		// supplied directly to the remote bootstrap command instead.
+		describeStartupTraceAbsence(instanceID, client.Provider(), "runpod ssh bootstrap runs no provider OnStart script; OnStart-stage checkpoints absent, bootstrap-stage checkpoints supplied via ssh env")
+		type runpodEnvBootstrapper interface {
+			BootstrapFromR2WithEnv(context.Context, string, string, string, map[string]string, cloud.ProgressFunc) error
 		}
 		bootstrapper, ok := client.(runpodBootstrapper)
 		if !ok {
@@ -3115,10 +3716,18 @@ func LaunchInstance(
 		sshCtx, cancel := context.WithTimeout(ctx, runpodSSHBootstrapTimeout)
 		defer cancel()
 		var err error
-		if progressBootstrapper, ok := client.(runpodProgressBootstrapper); ok {
-			err = progressBootstrapper.BootstrapFromR2WithProgress(sshCtx, providerInstID, r2Cfg.Bucket, bootstrapKey, emitProgress)
+		if envBootstrapper, ok := client.(runpodEnvBootstrapper); ok {
+			err = envBootstrapper.BootstrapFromR2WithEnv(sshCtx, providerInstID, r2Cfg.Bucket, bootstrapKey, attemptTrace.sshEnv(), emitProgress)
 		} else {
-			err = bootstrapper.BootstrapFromR2(sshCtx, providerInstID, r2Cfg.Bucket, bootstrapKey)
+			if attemptTrace != nil {
+				slog.Warn("startup trace unavailable on this runpod bootstrap path: client cannot pass trace env over SSH",
+					"launch_id", instanceID)
+			}
+			if progressBootstrapper, ok := client.(runpodProgressBootstrapper); ok {
+				err = progressBootstrapper.BootstrapFromR2WithProgress(sshCtx, providerInstID, r2Cfg.Bucket, bootstrapKey, emitProgress)
+			} else {
+				err = bootstrapper.BootstrapFromR2(sshCtx, providerInstID, r2Cfg.Bucket, bootstrapKey)
+			}
 		}
 		if err != nil {
 			if cleanupErr := failLaunchInfra("runpod ssh bootstrap failed", err); cleanupErr != nil {
@@ -3159,19 +3768,13 @@ func assignAgentGPUSlots(group InstanceGroup, jobs []cloud.AgentJob) {
 	}
 }
 
-func baseRemoteDirForLocal(localDir string) string {
-	return path.Join(cloud.ProjectRootDir, path.Base(localDir))
-}
-
-func remoteDirForLaunchAgentJob(group InstanceGroup, job *db.Job, localToRemote map[string]string) string {
-	base := remoteDirForAgentJob(job, localToRemote)
-	if !group.SlotGPUs || job == nil || base == "" {
-		return base
-	}
-	return path.Join(path.Dir(base), fmt.Sprintf("%s-job-%d", path.Base(base), job.ID))
-}
-
-func sourceMappingsForLaunch(group InstanceGroup, localToRemote map[string]string, jobManifests map[int64]weftsync.SourceManifest, manifests map[string]weftsync.SourceManifest, sourceR2Keys map[string]string) []SourceMapping {
+// sourceMappingsForLaunch lists the bootstrap extractions for a launch: every
+// source root of every job, extracted into that job's exact-attempt tree.
+// remoteDirs maps job ID to its exact-attempt project directory
+// (remoteDirForAttempt). Equal source keys extracted for different attempts
+// are separate mappings: the key is an immutable content identity, never a
+// shared executing tree.
+func sourceMappingsForLaunch(group InstanceGroup, remoteDirs map[int64]string, jobManifests map[int64]weftsync.SourceManifest, manifests map[string]weftsync.SourceManifest, sourceR2Keys map[string]string) []SourceMapping {
 	var sources []SourceMapping
 	seen := map[string]bool{}
 	jobs := append([]*db.Job(nil), group.Jobs...)
@@ -3188,8 +3791,11 @@ func sourceMappingsForLaunch(group InstanceGroup, localToRemote map[string]strin
 		if job == nil {
 			continue
 		}
-		localDir := workdir.ResolveLocal(job.EffectiveWorkingDir())
-		remoteDir := remoteDirForLaunchAgentJob(group, job, localToRemote)
+		localDir := workdir.ResolveLocal(sourceWorkingDirForJob(job))
+		remoteDir := remoteDirs[job.ID]
+		if remoteDir == "" {
+			continue
+		}
 		jobSources := sourceMappingsForProjectDir(localDir, remoteDir, manifests, sourceR2Keys)
 		if manifest, ok := jobManifests[job.ID]; ok {
 			jobSources = sourceMappingsFromManifest(manifest, remoteDir)
@@ -3247,11 +3853,13 @@ func sourceMappingsFromManifest(manifest weftsync.SourceManifest, projectRemoteD
 	return sources
 }
 
-func sourceMountsForJob(group InstanceGroup, job *db.Job, localToRemote map[string]string, jobManifests map[int64]weftsync.SourceManifest, manifests map[string]weftsync.SourceManifest) []cloud.SourceMount {
+// sourceMountsForJob lists the job's exact source mounts rooted at
+// projectRemoteDir, the job's exact-attempt project directory.
+func sourceMountsForJob(job *db.Job, projectRemoteDir string, jobManifests map[int64]weftsync.SourceManifest, manifests map[string]weftsync.SourceManifest) []cloud.SourceMount {
 	if job == nil {
 		return nil
 	}
-	projectLocalDir := workdir.ResolveLocal(job.EffectiveWorkingDir())
+	projectLocalDir := workdir.ResolveLocal(sourceWorkingDirForJob(job))
 	manifest, ok := jobManifests[job.ID]
 	if !ok {
 		manifest, ok = manifests[projectLocalDir]
@@ -3259,7 +3867,6 @@ func sourceMountsForJob(group InstanceGroup, job *db.Job, localToRemote map[stri
 	if !ok || len(manifest.Roots) == 0 {
 		return nil
 	}
-	projectRemoteDir := remoteDirForLaunchAgentJob(group, job, localToRemote)
 	return sourceMountsFromManifest(manifest, projectRemoteDir)
 }
 
@@ -3286,20 +3893,6 @@ func sourceMountsFromManifest(manifest weftsync.SourceManifest, projectRemoteDir
 	return mounts
 }
 
-// destroyLeakedInstance attempts to destroy a provider instance that was created
-// but couldn't be fully registered. Logs a warning if destruction fails, since a
-// silent failure here causes the instance to leak (incurring ongoing charges).
-func destroyLeakedInstance(client cloud.Client, providerInstID string, launchID int64) {
-	if err := client.DestroyInstance(providerInstID); err != nil {
-		slog.Warn("failed to destroy leaked instance, manual cleanup required", "component", "launch", "provider", client.Provider(), "provider_id", providerInstID, "instance", launchID, "error", err)
-		oplog.Log(oplog.OpLaunchDestroyFailed,
-			oplog.WithError(err),
-			oplog.WithDetailf("provider=%s provider_instance_id=%s launch_id=%d context=cleanup_after_launch_failure",
-				client.Provider(), providerInstID, launchID),
-		)
-	}
-}
-
 // drainSettingsFromConfig returns the upload-drain tunables that travel in
 // the campaign manifest, sourced from the user's ~/.config/weft/config.toml
 // [cloud.drain] section. Empty fields are left zero so the agent falls
@@ -3321,6 +3914,31 @@ func drainSettingsFromConfig() cloud.DrainSettings {
 		PaceCheckAfterSeconds:      d.PaceCheckAfterSeconds,
 		MinThroughputFraction:      d.MinThroughputFraction,
 	}
+}
+
+// supervisorSettingsForLaunch builds the on-instance supervisor thresholds
+// (ADR 0029) that travel in the campaign manifest. SetupStallSeconds carries
+// only a LEARNED setup-survival terminate threshold: the unlearned default
+// must not be sent, or the agent's deliberately loosened fallback would be
+// displaced by a default that fires on sight (see setupStallThresholds in
+// instance_check.go). MaxLifetimeSeconds bounds the whole rental when the
+// launch has a time budget: budget plus grace plus the drain allowance. It
+// is the fallback for the agent's published authorized end, which moves
+// when the agent extends the rental.
+func supervisorSettingsForLaunch(database *sql.DB, group InstanceGroup, opts LaunchOpts) cloud.SupervisorSettings {
+	var s cloud.SupervisorSettings
+	if len(group.Jobs) > 0 && group.Jobs[0] != nil {
+		job := group.Jobs[0]
+		if survival, err := db.ComputeSetupSurvival(database, job.Command, job.WorkingDir); err != nil {
+			slog.Debug("compute setup survival for supervisor settings", "component", "launch", "job_id", job.ID, "error", err)
+		} else if learned, ok := survival.LearnedTerminate(); ok {
+			s.SetupStallSeconds = int(learned.Seconds())
+		}
+	}
+	if opts.MaxTimeSeconds > 0 {
+		s.MaxLifetimeSeconds = opts.MaxTimeSeconds + opts.GracePeriodSeconds + cloud.SupervisorDrainAllowanceSeconds
+	}
+	return s
 }
 
 func publicationSettingsFromConfig() cloud.PublicationSettings {

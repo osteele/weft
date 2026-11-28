@@ -1,6 +1,8 @@
 package r2keys
 
 import (
+	"fmt"
+
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/dataplane"
 )
@@ -89,11 +91,36 @@ func JobAttemptLegacyResultTimeseries(jobID, runID int64) string {
 func JobAttemptLiveTelemetry(jobID, runID int64) string {
 	return dataplane.JobAttemptLiveTelemetry(jobID, runID)
 }
+func JobAttemptLiveHostTelemetry(jobID, runID int64) string {
+	return fmt.Sprintf("jobs/%d/runs/%d/host-telemetry.jsonl", jobID, runID)
+}
+func JobAttemptRawHostTelemetry(jobID, runID int64) string {
+	return dataplane.JobAttemptRawHostTelemetry(jobID, runID)
+}
 func JobAttemptMaintenance(jobID, runID int64) string {
 	return dataplane.JobAttemptMaintenance(jobID, runID)
 }
 func JobAttemptPublicationReport(jobID, runID int64) string {
 	return dataplane.JobAttemptPublicationReport(jobID, runID)
+}
+
+// HedgeExecutionStarted is durable proof that the user command process for
+// one hedged database attempt was successfully started. It is distinct from
+// JobAttemptStarted, which precedes setup.
+func HedgeExecutionStarted(jobID, attemptID int64) string {
+	return fmt.Sprintf("hedge/attempts/%d/jobs/%d/execution-started.json", attemptID, jobID)
+}
+
+// HedgeExecutionGrant authorizes a cohort attempt to execute until its
+// recorded deadline. It does not authorize publication as the logical winner.
+func HedgeExecutionGrant(attemptID int64) string {
+	return fmt.Sprintf("hedge/attempts/%d/execution-grant.json", attemptID)
+}
+
+// HedgePublicationGrant identifies the authority-epoch grant for promoting an
+// attempt's forensic outputs to logical job outputs.
+func HedgePublicationGrant(attemptID int64) string {
+	return fmt.Sprintf("hedge/attempts/%d/publication-grant.json", attemptID)
 }
 
 func GracePrefix(instanceID int64) string  { return controlplane.GracePrefix(instanceID) }
@@ -129,6 +156,10 @@ func InstanceDriverFailure(instanceID int64) string {
 	return controlplane.InstanceDriverFailure(instanceID)
 }
 
+func InstanceGPUProbe(instanceID int64) string {
+	return controlplane.InstanceGPUProbe(instanceID)
+}
+
 func InstanceGPUCountFailure(instanceID int64) string {
 	return controlplane.InstanceGPUCountFailure(instanceID)
 }
@@ -139,6 +170,22 @@ func InstanceOnStartProbe(instanceID int64) string {
 
 func InstanceOnStartStage(instanceID int64) string {
 	return controlplane.InstanceOnStartStage(instanceID)
+}
+
+func InstanceLaunchRequested(instanceID int64) string {
+	return controlplane.InstanceLaunchRequested(instanceID)
+}
+
+func InstanceStartupAccepted(instanceID int64) string {
+	return controlplane.InstanceStartupAccepted(instanceID)
+}
+
+func InstanceStartupTracePointer(instanceID int64) string {
+	return controlplane.InstanceStartupTracePointer(instanceID)
+}
+
+func InstanceStartupTrace(instanceID int64, traceID string) string {
+	return controlplane.InstanceStartupTrace(instanceID, traceID)
 }
 
 func InstanceTerminationIntent(instanceID int64) string {
@@ -166,9 +213,11 @@ func UVManifest(lockHash, platform string) string {
 func AgentBinary(version, goos, goarch string) string {
 	return dataplane.AgentBinary(version, goos, goarch)
 }
-func SourceTarball(hash string) string   { return dataplane.SourceTarball(hash) }
-func SourceTarballV2(hash string) string { return dataplane.SourceTarballV2(hash) }
-func NamedAsset(sha256Hex string) string { return dataplane.NamedAsset(sha256Hex) }
+func SourceTarball(hash string) string          { return dataplane.SourceTarball(hash) }
+func SourceTarballV2(hash string) string        { return dataplane.SourceTarballV2(hash) }
+func NamedAsset(sha256Hex string) string        { return dataplane.NamedAsset(sha256Hex) }
+func SourceClosureReceipt(hash string) string   { return dataplane.SourceClosureReceipt(hash) }
+func SourceClosureReceiptV2(hash string) string { return dataplane.SourceClosureReceiptV2(hash) }
 
 func BlackboardPrefix() string                   { return controlplane.BlackboardPrefix() }
 func BlackboardAutopilotState() string           { return controlplane.BlackboardAutopilotState() }

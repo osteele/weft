@@ -1,6 +1,8 @@
 package ops
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/osteele/weft/internal/db"
@@ -70,10 +72,22 @@ func TestJobSubmitterSessionUnknownJobIsEmptyNotError(t *testing.T) {
 // transaction would leave the event with empty routing metadata.
 func TestRecordQueuedJob_QueuedEventCarriesRoutingMetadata(t *testing.T) {
 	database := db.SetupTestDB(t)
+	repoRoot := filepath.Join(t.TempDir(), "routed-project")
+	nested := filepath.Join(repoRoot, "experiments")
+	if err := os.MkdirAll(filepath.Join(repoRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	canonicalRoot, err := filepath.EvalSymlinks(repoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	jobID, err := RecordQueuedJob(database, QueueJobParams{
 		Host:             "test-host",
-		WorkingDir:       "/tmp/project",
+		WorkingDir:       nested,
 		Command:          "echo hello",
 		Project:          "routed-project",
 		SubmitterSession: "agent-review-daemon/v1/call-7",
@@ -94,6 +108,9 @@ func TestRecordQueuedJob_QueuedEventCarriesRoutingMetadata(t *testing.T) {
 	}
 	if project != "routed-project" {
 		t.Errorf("event project = %q, want %q", project, "routed-project")
+	}
+	if root != canonicalRoot {
+		t.Errorf("event project_root = %q, want %q", root, canonicalRoot)
 	}
 	if session != "agent-review-daemon/v1/call-7" {
 		t.Errorf("event submitter_session = %q", session)

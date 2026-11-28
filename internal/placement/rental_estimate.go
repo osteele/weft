@@ -1,13 +1,13 @@
 package placement
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
-	"log/slog"
-	"time"
-
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/estimate"
+	"log/slog"
+	"time"
 )
 
 // RentalEstimate holds the estimated completion time and cost for a rental instance.
@@ -89,7 +89,7 @@ func EstimateRentalCompletion(db *sql.DB, constraints Constraints, predict JobPr
 			}
 			// For rental, all inputs are "missing" (fresh instance).
 			// Use the largest known size from any host that has the asset.
-			entries, err := dataloc.FindAssetHosts(db, asset)
+			entries, err := dataloc.FindAssetHosts(context.Background(), db, asset)
 			if err == nil {
 				var maxSize int64
 				for _, e := range entries {

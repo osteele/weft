@@ -3,19 +3,118 @@ package main
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/dataplane"
 	"github.com/osteele/weft/internal/opsqueue"
 )
+
+func TestSourceUpdatePreparationAllowsAdmissionThenRefusesDestructiveReplacement(t *testing.T) {
+	objectDir := t.TempDir()
+	assetBytes := []byte("declared asset bytes\n")
+	if err := os.WriteFile(filepath.Join(objectDir, "asset-object"), assetBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeSourceTarball(t, objectDir, "other.tar.gz", map[string]string{"revision.txt": "other\n"})
+	installFakeRcloneForSourceTarballs(t, objectDir)
+	resetSourceUpdateState(t)
+
+	workDir := filepath.Join(t.TempDir(), "project")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "source.go"), []byte("source"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mount := cloud.SourceMount{RemoteDir: workDir, R2Key: "sources/current.tar.gz"}
+	registerSourceMounts([]cloud.SourceMount{mount})
+	need := cloud.CloudNeed{Spec: "asset:shared-corpus", Path: "output/input.jsonl", R2Key: "assets/asset-object", ContentType: "file"}
+	started, releaseDownload := filepath.Join(t.TempDir(), "started"), filepath.Join(t.TempDir(), "release")
+	t.Setenv("RCLONE_BLOCK_KEY", "sources/other.tar.gz")
+	t.Setenv("RCLONE_STARTED_FILE", started)
+	t.Setenv("RCLONE_RELEASE_FILE", releaseDownload)
+	updateDone := make(chan error, 1)
+	go func() {
+		defer close(updateDone)
+		updateDone <- applySourceUpdate("test-bucket", controlplane.SourceUpdate{RemoteDir: workDir, R2Key: "sources/other.tar.gz"})
+	}()
+	t.Cleanup(func() {
+		if err := os.WriteFile(releaseDownload, nil, 0o600); err != nil {
+			t.Error(err)
+		}
+		select {
+		case <-updateDone:
+		case <-time.After(10 * time.Second):
+			t.Error("source update did not finish after releasing its transport")
+		}
+	})
+	waitForFile(t, started)
+
+	unrelatedMount := cloud.SourceMount{RemoteDir: filepath.Join(t.TempDir(), "unrelated")}
+	admitted := make(chan func(), 1)
+	go func() {
+		release := activeSourceWorkdirs.beginMounts(15589, []cloud.SourceMount{unrelatedMount})
+		release()
+		admitted <- activeSourceWorkdirs.beginMounts(15587, []cloud.SourceMount{mount})
+	}()
+	var releaseJob func()
+	select {
+	case releaseJob = <-admitted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("job admission blocked on the source update's external transport")
+	}
+	defer releaseJob()
+	if err := stageArtifactNeeds(context.Background(), "test-bucket", 15587, workDir, []cloud.CloudNeed{need}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(releaseDownload, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-updateDone:
+		if err == nil {
+			t.Fatal("replacement succeeded after admission")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("source update did not finish after releasing its transport")
+	}
+
+	// The admitted consumer must retain its bytes after the competing update,
+	// without re-staging them or restarting the job.
+	consumer := exec.Command("sh", "-c", "cat output/input.jsonl")
+	consumer.Dir = workDir
+	got, err := consumer.Output()
+	if err != nil || string(got) != string(assetBytes) {
+		t.Fatalf("admitted consumer read %q, err=%v", got, err)
+	}
+}
+
+func waitForFile(t *testing.T, filename string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(filename); err == nil {
+			return
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("transport did not signal %s", filename)
+}
 
 func TestSourceRegistry_RecordAndLookup(t *testing.T) {
 	r := &sourceRegistry{latest: map[string]registeredSource{}}
@@ -112,7 +211,7 @@ func TestFetchSourceManifestMaterializesPinnedRootsAndBlobs(t *testing.T) {
 	}
 	manifest := opsqueue.SourceManifest{SHA256: queueSourceManifestSHA256(t, roots), Roots: roots}
 	perJobRoot := filepath.Join(t.TempDir(), "source")
-	projectDir, err := fetchSourceManifestToDir("test-bucket", manifest, perJobRoot)
+	projectDir, err := fetchSourceManifestToDir(context.Background(), "test-bucket", manifest, perJobRoot)
 	if err != nil {
 		t.Fatalf("fetchSourceManifestToDir: %v", err)
 	}
@@ -147,7 +246,7 @@ func TestFetchSourceManifestRejectsTamperedRoot(t *testing.T) {
 		R2Key:         "sources/project.tar.gz",
 	}}
 	manifest := opsqueue.SourceManifest{SHA256: queueSourceManifestSHA256(t, roots), Roots: roots}
-	_, err := fetchSourceManifestToDir("test-bucket", manifest, filepath.Join(t.TempDir(), "source"))
+	_, err := fetchSourceManifestToDir(context.Background(), "test-bucket", manifest, filepath.Join(t.TempDir(), "source"))
 	if err == nil || !strings.Contains(err.Error(), "canonical tar SHA-256") {
 		t.Fatalf("error = %v, want canonical tar SHA mismatch", err)
 	}
@@ -164,7 +263,7 @@ func TestPinnedSourceDownloadPublishesCacheAtomically(t *testing.T) {
 		R2Key: "sources/project.tar.gz",
 	}
 	t.Setenv("RCLONE_PARTIAL_FAIL_KEY", root.R2Key)
-	err := ensurePinnedSourceTarballCached("test-bucket", root)
+	err := ensurePinnedSourceTarballCached(context.Background(), "test-bucket", root)
 	if err == nil {
 		t.Fatal("ensurePinnedSourceTarballCached returned nil after partial download")
 	}
@@ -479,4 +578,47 @@ func TestSourceCacheDir_LazyHonorsEnvMutation(t *testing.T) {
 	if got2 != filepath.Join(second, "weft-sources") {
 		t.Errorf("after env mutation: got %q, want %q", got2, filepath.Join(second, "weft-sources"))
 	}
+}
+
+// Test fixtures can model existing root users or exercise repair alone.
+// Production callers use pin-verified admission instead.
+func (t *activeSourceWorkdirTracker) begin(jobID int64, workdir string) func() {
+	if strings.TrimSpace(workdir) == "" || jobID <= 0 {
+		return func() {}
+	}
+	dir := filepath.Clean(workdir)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.trackLocked(jobID, dir)
+}
+
+// beginMounts holds every source root a job reads. Returns one release that
+// frees all of them; a job with uv path deps reads sibling roots as well as
+// its working directory, and a source update to any of them mid-run is the
+// same hazard.
+func (t *activeSourceWorkdirTracker) beginMounts(jobID int64, mounts []cloud.SourceMount) func() {
+	releases := make([]func(), 0, len(mounts))
+	for _, mount := range mounts {
+		releases = append(releases, t.begin(jobID, mount.RemoteDir))
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			for _, release := range releases {
+				release()
+			}
+		})
+	}
+}
+
+func ensureSourceFreshMounts(bucket string, mounts []cloud.SourceMount) error {
+	if len(mounts) == 0 {
+		return nil
+	}
+	for _, mount := range mounts {
+		if err := ensureOneSourceFresh(bucket, mount); err != nil {
+			return fmt.Errorf("restore source mount %s: %w", mount.RemoteDir, err)
+		}
+	}
+	return nil
 }

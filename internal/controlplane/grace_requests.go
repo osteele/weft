@@ -170,12 +170,8 @@ func GraceCommandAckKey(instanceID int64, requestID string) string {
 
 func SendGraceJobPayload(ctx context.Context, store GraceStore, instanceID int64, payload GraceJobsRequest) (*GraceCommandAck, error) {
 	requestID := NewGraceRequestID(instanceID)
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("encode jobs request: %w", err)
-	}
-	if err := store.PutObject(ctx, GraceJobRequest(instanceID, requestID), bytes.NewReader(data), "application/json"); err != nil {
-		return nil, fmt.Errorf("write jobs request: %w", err)
+	if err := PutGraceJobPayload(ctx, store, instanceID, requestID, payload); err != nil {
+		return nil, err
 	}
 	return waitForAcceptedGraceAck(ctx, store, instanceID, requestID)
 }
@@ -186,14 +182,28 @@ func SendGraceJobPayload(ctx context.Context, store GraceStore, instanceID int64
 // reconciled later via CheckGraceCommandAck.
 func SendGraceJobPayloadNoAck(ctx context.Context, store GraceStore, instanceID int64, payload GraceJobsRequest) (string, error) {
 	requestID := NewGraceRequestID(instanceID)
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("encode jobs request: %w", err)
-	}
-	if err := store.PutObject(ctx, GraceJobRequest(instanceID, requestID), bytes.NewReader(data), "application/json"); err != nil {
-		return "", fmt.Errorf("write jobs request: %w", err)
+	if err := PutGraceJobPayload(ctx, store, instanceID, requestID, payload); err != nil {
+		return "", err
 	}
 	return requestID, nil
+}
+
+// PutGraceJobPayload writes a jobs request under a caller-chosen request id.
+// Callers that must durably bind the request to claimed attempts before the
+// receiver can observe it generate the id with NewGraceRequestID, persist the
+// binding, and only then publish the request with this function.
+func PutGraceJobPayload(ctx context.Context, store GraceStore, instanceID int64, requestID string, payload GraceJobsRequest) error {
+	if instanceID <= 0 || requestID == "" {
+		return fmt.Errorf("instance and request ID are required")
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode jobs request: %w", err)
+	}
+	if err := store.PutObject(ctx, GraceJobRequest(instanceID, requestID), bytes.NewReader(data), "application/json"); err != nil {
+		return fmt.Errorf("write jobs request: %w", err)
+	}
+	return nil
 }
 
 // SendGraceCancelAttempts writes a cancel-attempts request to R2 (no-ack:
@@ -269,20 +279,13 @@ func WaitForGraceCommandAck(ctx context.Context, store GraceStore, instanceID in
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
-	key := GraceCommandAckKey(instanceID, requestID)
 	for {
-		data, err := store.GetObject(ctx, key)
-		switch {
-		case err == nil:
-			var ack GraceCommandAck
-			if err := json.Unmarshal(data, &ack); err != nil {
-				return nil, fmt.Errorf("decode grace ack: %w", err)
-			}
-			_ = store.DeleteObject(context.Background(), key)
-			return &ack, nil
-		case isMissingControlObject(err):
-		default:
+		ack, found, err := CheckGraceCommandAck(ctx, store, instanceID, requestID)
+		if err != nil {
 			return nil, err
+		}
+		if found {
+			return ack, nil
 		}
 
 		select {
@@ -293,6 +296,9 @@ func WaitForGraceCommandAck(ctx context.Context, store GraceStore, instanceID in
 	}
 }
 
+// CheckGraceCommandAck observes a receiver decision without consuming it.
+// ACKs remain in R2 because a receiver can re-read a retained request after
+// re-exec, even after the controller has settled its own pending binding.
 func CheckGraceCommandAck(ctx context.Context, store GraceStore, instanceID int64, requestID string) (*GraceCommandAck, bool, error) {
 	if requestID == "" {
 		return nil, false, fmt.Errorf("request ID is required")
@@ -309,8 +315,28 @@ func CheckGraceCommandAck(ctx context.Context, store GraceStore, instanceID int6
 	if err := json.Unmarshal(data, &ack); err != nil {
 		return nil, true, fmt.Errorf("decode grace ack: %w", err)
 	}
-	_ = store.DeleteObject(context.Background(), key)
 	return &ack, true, nil
+}
+
+// GraceAckWaitBounds returns the poll interval and total timeout a bounded
+// acknowledgment wait should use for ctx (see WithGraceAckTimeout and
+// WithGraceAckPollInterval).
+func GraceAckWaitBounds(ctx context.Context) (time.Duration, time.Duration) {
+	pollInterval := defaultGraceAckPollInterval
+	if interval, ok := ctx.Value(graceAckPollIntervalKey{}).(time.Duration); ok && interval > 0 {
+		pollInterval = interval
+	}
+	timeout := defaultGraceAckTimeout
+	if t, ok := ctx.Value(graceAckTimeoutKey{}).(time.Duration); ok && t > 0 {
+		timeout = t
+	}
+	return pollInterval, timeout
+}
+
+// ValidJobsAck reports whether ack is the receiver's decision for exactly
+// requestID's jobs request. Anything else is not evidence about the request.
+func ValidJobsAck(ack *GraceCommandAck, requestID string) bool {
+	return ack != nil && requestID != "" && ack.RequestID == requestID && ack.Kind == GraceCommandJobs
 }
 
 func waitForAcceptedGraceAck(ctx context.Context, store GraceStore, instanceID int64, requestID string) (*GraceCommandAck, error) {

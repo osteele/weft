@@ -36,6 +36,14 @@ type RuntimeImageSpec struct {
 
 type EffectiveRuntimeOptions struct {
 	FloorMode RuntimeFloorMode
+	// JobSetupPolicy is the job's environment-ownership declaration
+	// (db.Job.SetupPolicy). "none" declares the job owns its runtime: weft
+	// prepares no project environment, so the project torch pin contributes a
+	// CUDA/driver floor when the command or effective job environment may
+	// import the project environment. Empty or "auto" keeps the conservative
+	// project fallback.
+	JobSetupPolicy string
+	EnvVars        []string
 }
 
 type EffectiveRuntime struct {
@@ -127,7 +135,7 @@ func ResolveEffectiveRuntime(localDir, command string, opts EffectiveRuntimeOpti
 	}
 	img = NormalizeRuntimeImageAlias(img)
 
-	rf := resolveRuntimeFloor(localDir, command, opts.FloorMode, meta)
+	rf := resolveRuntimeFloor(localDir, command, opts.FloorMode, meta, opts.JobSetupPolicy, opts.EnvVars)
 	for _, spec := range runtimeImageSpecs {
 		if img != spec.CanonicalImage {
 			continue
@@ -150,11 +158,17 @@ func ResolveEffectiveRuntime(localDir, command string, opts EffectiveRuntimeOpti
 	return EffectiveRuntime{Image: img, ImagePullSecret: imagePullSecret, Floor: rf}, parseErr
 }
 
-func resolveRuntimeFloor(dir, command string, mode RuntimeFloorMode, meta *dataloc.ScriptMeta) RuntimeFloor {
+func resolveRuntimeFloor(dir, command string, mode RuntimeFloorMode, meta *dataloc.ScriptMeta, setupPolicy string, envVars []string) RuntimeFloor {
 	var rf RuntimeFloor
-	torchEnvs := dataloc.ScanCommandTorchEnvs(dir, command)
+	torchEnvs := dataloc.ScanCommandTorchEnvs(dir, command, envVars)
 	scriptDeps := dataloc.ParseDepSpecs(dataloc.ScanScriptDependencies(dir, command))
 	scriptOwnsCUDA := scriptOwnsCUDAEnv(meta, len(torchEnvs.Scripts) > 0, scriptDeps)
+	// The project torch pin only binds the job when the project env is one the
+	// command can import. A job that declared it owns its environment (setup
+	// policy "none") settles the steps the classifier leaves unattributed,
+	// but a provable `uv run` or interpreter step still imports the project
+	// env.
+	projectEnvImportable := dataloc.ProjectEnvImportable(dir, command, setupPolicy, envVars, meta)
 
 	// Each script resolves its own environment, so every script's torch floor
 	// is max-merged, whether the command references it by token or runs it in
@@ -172,14 +186,16 @@ func resolveRuntimeFloor(dir, command string, mode RuntimeFloorMode, meta *datal
 		// project env is the one that will import torch. A PEP 723 script
 		// with its own torch/CUDA deps runs in an isolated environment and
 		// ignores the project lockfile.
-		if pin := dataloc.ScanTorchPin(dir); pin != nil {
-			// Recorded in both floor modes: whether a hard wheel-bound pin
-			// exists is a property of the project, not of how the floor is
-			// being resolved.
-			rf.ProjectTorchPinCUDA = dataloc.CUDAVariantVersion(pin.CudaVariant)
-			mergeProjectTorchFloor(&rf, mode, pin)
+		if projectEnvImportable {
+			if pin := dataloc.ScanTorchPin(dir); pin != nil {
+				// Recorded in both floor modes: whether a hard wheel-bound pin
+				// exists is a property of the project, not of how the floor is
+				// being resolved.
+				rf.ProjectTorchPinCUDA = dataloc.CUDAVariantVersion(pin.CudaVariant)
+				mergeProjectTorchFloor(&rf, mode, pin)
+			}
 		}
-	} else if torchEnvs.ProjectPython {
+	} else if projectEnvImportable && torchEnvs.ProjectPython {
 		// A script environment owns CUDA, but another step also runs Python
 		// in the project environment and imports the project lock's torch, so
 		// that wheel's floor joins the max-merge. It is not recorded as the
@@ -204,7 +220,7 @@ func resolveRuntimeFloor(dir, command string, mode RuntimeFloorMode, meta *datal
 	// ProjectEnvOwnsTorch is true when the project uv environment (not a PEP
 	// 723 script-isolated environment) imports torch/CUDA packages. This is
 	// what governs whether a preinstalled pytorch/pytorch image is useful.
-	rf.ProjectEnvOwnsTorch = !scriptOwnsCUDA && dataloc.ProjectHasCUDAPackages(dir)
+	rf.ProjectEnvOwnsTorch = projectEnvImportable && !scriptOwnsCUDA && dataloc.ProjectHasCUDAPackages(dir)
 	return rf
 }
 

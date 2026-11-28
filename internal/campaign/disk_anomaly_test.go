@@ -1,10 +1,10 @@
 package campaign
 
 import (
+	"context"
+	"github.com/osteele/weft/internal/db"
 	"strings"
 	"testing"
-
-	"github.com/osteele/weft/internal/db"
 )
 
 func TestEstimateGroupDisk_RejectsAnomalousHistoryAndSurfacesIt(t *testing.T) {
@@ -15,7 +15,7 @@ func TestEstimateGroupDisk_RejectsAnomalousHistoryAndSurfacesIt(t *testing.T) {
 	addHistoricalDiskRecord(t, database, "llm-performance-models",
 		"uv run python scripts/calibrate_power.py --duration 10 --sweep", bogusBytes)
 
-	disk, anomalies := EstimateGroupDisk(llmPerfModelsTestGroup(), database, nil)
+	disk, anomalies, _ := EstimateGroupDisk(context.Background(), llmPerfModelsTestGroup(), database, nil)
 	if disk != DefaultMinDiskGB {
 		t.Fatalf("disk = %d, want %d (estimator should reject bogus history "+
 			"and fall back to input-based / floor)", disk, DefaultMinDiskGB)
@@ -56,7 +56,7 @@ func TestEstimateGroupDisk_AcceptsPlausibleHistory(t *testing.T) {
 	addHistoricalDiskRecord(t, database, "llm-performance-models",
 		"uv run python scripts/calibrate_power.py --duration 10 --sweep", plausible)
 
-	_, anomalies := EstimateGroupDisk(llmPerfModelsTestGroup(), database, nil)
+	_, anomalies, _ := EstimateGroupDisk(context.Background(), llmPerfModelsTestGroup(), database, nil)
 	if len(anomalies) != 0 {
 		t.Fatalf("expected no anomalies for plausible history, got %d", len(anomalies))
 	}

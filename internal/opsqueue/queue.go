@@ -65,6 +65,7 @@ type QueueEntry struct {
 	GPU              string
 	GPUClass         string
 	GPUCount         int
+	GPUCapacityGB    int
 	GPUMemGB         *int
 	Interconnect     string
 	Platform         string

@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -93,7 +94,7 @@ func TestDispatchNotProgressingWiredBeforeBackoff(t *testing.T) {
 	}
 	mockSSHFunc(t, func(string, string) (string, string, int) { return "", "", 0 })
 	for range 2 {
-		_, _, _ = ensureQueuedJobsOnRemote(database, "test-host", time.Second, time.Second, slog.Default())
+		_, _, _ = ensureQueuedJobsOnRemote(context.Background(), database, "test-host", time.Second, time.Second, slog.Default())
 	}
 	var n int
 	if err := database.QueryRow(`SELECT COUNT(*) FROM lifecycle_events WHERE job_id = ? AND event_kind = ?`, id, db.EventQueueDispatchNotProgressing).Scan(&n); err != nil {

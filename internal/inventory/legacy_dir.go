@@ -27,6 +27,9 @@ func loadHostsFromDir(dir string) ([]HostSpec, error) {
 		if err := yaml.Unmarshal(data, &spec); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", entry.Name(), err)
 		}
+		if err := spec.CordonSchedule.Validate(); err != nil {
+			return nil, fmt.Errorf("validate %s: %w", entry.Name(), err)
+		}
 		hosts = append(hosts, spec)
 	}
 	return hosts, nil

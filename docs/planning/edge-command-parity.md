@@ -1,6 +1,20 @@
 # Edge Command Parity
 
-Status: **Proposal** — describes intended design, not current implementation.
+Status: **Partially implemented; deployment and command coverage remain incomplete.**
+
+The repository now contains the role gate, hub-view publisher/reader, mirrored
+command handlers, signed inbox submissions, hub admission, and acknowledgement
+waits. This document remains the behavior specification; its original phase
+sequence below is historical and must not be read as a statement that the phases
+are still pending. Command coverage is intentionally checked against the live
+classification/handler tables and the unsupported cases still fail closed.
+
+The edge inbound R2 bucket has not been provisioned or exercised against the
+studio deployment in this intake. The documented filesystem transport tests
+exercise the protocol locally, but do not establish R2 credentials, bucket
+policy, or end-to-end studio-to-hub operation. Provisioning and running
+`weft edge doctor` with the real deployment credentials remain operational
+prerequisites, not code changes this repository can safely perform.
 
 One `weft` binary, one ledger. A host configured as an edge runs the same
 commands an agent runs on the hub, and every one of them resolves to exactly one

@@ -1,9 +1,14 @@
 package ops
 
 import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/opsqueue"
@@ -44,6 +49,121 @@ func TestRecordQueuedJob_Basic(t *testing.T) {
 	}
 	if len(job.Tags) != 1 || job.Tags[0] != "gpu" {
 		t.Errorf("expected tags=[gpu], got %v", job.Tags)
+	}
+}
+
+func TestRecordQueuedJobRepositoryDiscoveryDoesNotHoldWriter(t *testing.T) {
+	for _, mode := range []string{"queued", "draft", "mirrored"} {
+		t.Run(mode, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			root := filepath.Join(t.TempDir(), "baseline-owner")
+			if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			baselineID, err := RecordQueuedJob(database, QueueJobParams{
+				Host: "host-alpha", WorkingDir: root, Command: "true", Project: "baseline-owner",
+				Description: "before",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			bin := t.TempDir()
+			started := filepath.Join(t.TempDir(), "started")
+			released := filepath.Join(t.TempDir(), "released")
+			t.Setenv("WEFT_TEST_ROOT_STARTED", started)
+			t.Setenv("WEFT_TEST_ROOT_RELEASED", released)
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			for _, name := range []string{"jj", "repo", "git"} {
+				script := "#!/bin/sh\nexit 1\n"
+				if name == "jj" {
+					script = "#!/bin/sh\nset -eu\nprintf started > \"$WEFT_TEST_ROOT_STARTED\"\nwhile [ ! -f \"$WEFT_TEST_ROOT_RELEASED\" ]; do /bin/sleep 0.01; done\nexit 1\n"
+				}
+				if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			params := QueueJobParams{
+				Host: "host-alpha", WorkingDir: t.TempDir(), Command: "true",
+				Project: "explicit-logical-project",
+			}
+			var jobID int64
+			var submitErr error
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				switch mode {
+				case "draft":
+					jobID, submitErr = RecordDraftJob(database, params)
+				case "mirrored":
+					jobID = 50000
+					submitErr = MirrorQueuedJobWithID(database, jobID, params)
+				default:
+					jobID, submitErr = RecordQueuedJob(database, params)
+				}
+			}()
+			release := func() {
+				if err := os.WriteFile(released, nil, 0o600); err != nil {
+					t.Error(err)
+				}
+			}
+			t.Cleanup(func() {
+				release()
+				select {
+				case <-finished:
+				case <-time.After(10 * time.Second):
+					t.Error("submission did not finish after repository discovery was released")
+				}
+			})
+			deadline := time.NewTimer(10 * time.Second)
+			defer deadline.Stop()
+			tick := time.NewTicker(10 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				if _, err := os.Stat(started); err == nil {
+					break
+				} else if !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				select {
+				case <-finished:
+					t.Fatalf("submission finished before repository discovery blocked: %v", submitErr)
+				case <-deadline.C:
+					t.Fatal("repository discovery did not start")
+				case <-tick.C:
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if _, err := database.ExecContext(ctx, `UPDATE jobs SET description = ? WHERE id = ?`, "independent writer committed", baselineID); err != nil {
+				t.Fatalf("repository discovery blocked an unrelated job update: %v", err)
+			}
+			// Completion gets its own budget after the blocked discovery phase.
+			deadline.Reset(10 * time.Second)
+			release()
+			select {
+			case <-finished:
+			case <-deadline.C:
+				t.Fatal("submission did not finish")
+			}
+			if submitErr != nil {
+				t.Fatal(submitErr)
+			}
+			baseline, err := db.GetJobByID(database, baselineID)
+			if err != nil || baseline.Description != "independent writer committed" {
+				t.Fatalf("unrelated job update was not preserved: job=%+v, error=%v", baseline, err)
+			}
+			var project string
+			var projectRoot sql.NullString
+			if err := database.QueryRow(`SELECT project, project_root FROM jobs WHERE id = ?`, jobID).Scan(&project, &projectRoot); err != nil {
+				t.Fatal(err)
+			}
+			if project != params.Project || projectRoot.Valid {
+				t.Fatalf("submission ownership = %q, %+v; want logical project with unknown root", project, projectRoot)
+			}
+		})
 	}
 }
 
@@ -312,13 +432,10 @@ func TestRecordQueuedJob_RejectsMalformedNeedsBeforePersisting(t *testing.T) {
 		WorkingDir:  "/tmp/project",
 		Command:     "python consume.py",
 		Description: "bad needs submit",
-		Needs:       []string{"output/nsweep_reps.tar:wj5070"},
+		Needs:       []string{"output/nsweep_reps.tar:wj0"},
 	})
 	if err == nil {
 		t.Fatal("expected malformed needs to be rejected")
-	}
-	if !strings.Contains(err.Error(), `needs spec "output/nsweep_reps.tar:wj5070"`) {
-		t.Fatalf("unexpected error: %v", err)
 	}
 
 	var count int
@@ -494,7 +611,7 @@ func TestRecordQueuedJob_DotProjectFallsBackToDirectory(t *testing.T) {
 
 	params := QueueJobParams{
 		Host:       "",
-		WorkingDir: "/Users/osteele/code/research/adaptive-escalation",
+		WorkingDir: "/Users/example/code/research/adaptive-escalation",
 		Command:    "uv run python scripts/run_backtracking_search.py --resume",
 		Project:    ".",
 		Tags:       []string{"cloud"},

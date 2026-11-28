@@ -367,6 +367,61 @@ func RunStreaming(host string, command string, stdout, stderr io.Writer) error {
 	return cmd.Run()
 }
 
+// StreamWithContext runs command on host and streams its stdout to stdout
+// without buffering it. The ssh process is killed when ctx ends, so the call
+// is bounded by the caller's context. A runner installed with SetRunner is
+// honored (its stdout is written to stdout), so tests spawn no process.
+func StreamWithContext(ctx context.Context, host, command string, stdout io.Writer) error {
+	timeout := time.Duration(defaultConnTimeout) * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = time.Until(deadline)
+		if timeout <= 0 {
+			return context.DeadlineExceeded
+		}
+	}
+	sshaudit.Log(sshaudit.KindStreaming, hostTarget(host), timeout)
+	if runnerWithTimeout != nil {
+		out, stderr, err := runnerWithTimeout(host, command, timeout)
+		if err != nil {
+			return fmt.Errorf("%w: %s", err, FriendlyError(host, stderr, err))
+		}
+		if _, err := io.WriteString(stdout, out); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+	cmd := sshCommand(host, command, BatchModeArgs(time.Duration(defaultConnTimeout)*time.Second)...)
+	var stderr cappedBuffer
+	cmd.Stdout = stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("%w: %s", err, FriendlyError(host, stderr.String(), err))
+		}
+		return nil
+	case <-ctx.Done():
+		_ = cmd.Process.Kill()
+		<-done
+		return ctx.Err()
+	}
+}
+
+// cappedBuffer keeps the first few KiB of diagnostic output.
+type cappedBuffer struct{ bytes.Buffer }
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := 4096 - c.Len(); room > 0 {
+		c.Buffer.Write(p[:min(room, len(p))])
+	}
+	return len(p), nil
+}
+
 // CopyTo copies a local file to a remote host using scp (single attempt, no retries).
 func CopyTo(localPath, host, remotePath string) error {
 	sshaudit.Log(sshaudit.KindSCP, hostTarget(host), time.Duration(defaultConnTimeout)*time.Second)

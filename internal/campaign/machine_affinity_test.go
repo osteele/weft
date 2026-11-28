@@ -128,7 +128,7 @@ func TestPinnedJobLandsOnMatchingMachine(t *testing.T) {
 func TestReuseRejectsInstanceOnUnpinnedMachine(t *testing.T) {
 	job := jobPinnedTo(1, "49863")
 	inst := &db.Launch{ID: 6268, Provider: "vastai", MachineID: "140870", ResolvedGPUName: "RTX 2060"}
-	ok, reason := matchMachineAffinityIntent(job, inst)
+	ok, reason, _ := matchMachineAffinityIntent(job, inst)
 	if ok {
 		t.Fatal("reuse admitted an instance on a machine the job is not pinned to")
 	}
@@ -140,7 +140,7 @@ func TestReuseRejectsInstanceOnUnpinnedMachine(t *testing.T) {
 func TestReuseAdmitsInstanceOnPinnedMachine(t *testing.T) {
 	job := jobPinnedTo(1, "49863")
 	inst := &db.Launch{ID: 7000, Provider: "vastai", MachineID: "49863"}
-	if ok, reason := matchMachineAffinityIntent(job, inst); !ok {
+	if ok, reason, _ := matchMachineAffinityIntent(job, inst); !ok {
 		t.Fatalf("reuse rejected the pinned machine: %s", reason)
 	}
 }
@@ -150,7 +150,7 @@ func TestReuseAdmitsInstanceOnPinnedMachine(t *testing.T) {
 func TestReuseRejectsInstanceWithUnknownMachine(t *testing.T) {
 	job := jobPinnedTo(1, "49863")
 	inst := &db.Launch{ID: 7001, Provider: "runpod", MachineID: ""}
-	if ok, _ := matchMachineAffinityIntent(job, inst); ok {
+	if ok, _, _ := matchMachineAffinityIntent(job, inst); ok {
 		t.Fatal("reuse admitted an instance with no reported machine for a pinned job")
 	}
 }
@@ -158,7 +158,7 @@ func TestReuseRejectsInstanceWithUnknownMachine(t *testing.T) {
 // An unpinned job must be unaffected.
 func TestReuseUnaffectedWithoutPin(t *testing.T) {
 	inst := &db.Launch{ID: 7002, Provider: "vastai", MachineID: "140870"}
-	if ok, reason := matchMachineAffinityIntent(&db.Job{ID: 1}, inst); !ok {
+	if ok, reason, _ := matchMachineAffinityIntent(&db.Job{ID: 1}, inst); !ok {
 		t.Fatalf("rejected an unpinned job: %s", reason)
 	}
 }

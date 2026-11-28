@@ -1,7 +1,10 @@
 package cloudproviders
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -27,44 +30,93 @@ type Discovery struct {
 	Unavailable []UnavailableProvider
 }
 
+// ConfiguredProviders lists every provider the configuration attempted in
+// this discovery, whether or not it was reachable. A provider absent from this
+// list is not configured; an unavailable provider is configured but unknown.
+func (d Discovery) ConfiguredProviders() []cloud.Provider {
+	providers := make([]cloud.Provider, 0, len(d.Clients)+len(d.Unavailable))
+	for _, client := range d.Clients {
+		if client != nil {
+			providers = append(providers, client.Provider())
+		}
+	}
+	for _, unavailable := range d.Unavailable {
+		providers = append(providers, unavailable.Provider)
+	}
+	return providers
+}
+
 type providerCheck struct {
 	Provider cloud.Provider
 	Attempt  bool
 	Load     func() (cloud.Client, error)
 }
 
+// ErrProvidersUnavailable marks the error returned when no cloud provider is
+// usable (errors.Is). It lets an autopilot pass that ended this way be
+// classified without matching its message.
+var ErrProvidersUnavailable = errors.New("no cloud providers available")
+
+type providersUnavailableError struct{ msg string }
+
+func (e *providersUnavailableError) Error() string        { return e.msg }
+func (e *providersUnavailableError) Is(target error) bool { return target == ErrProvidersUnavailable }
+
+func providersUnavailable(format string, args ...any) error {
+	return &providersUnavailableError{msg: fmt.Sprintf(format, args...)}
+}
+
 // UnavailableError formats provider availability failures when no providers are usable.
+//
+// A provider check that timed out is reported as status unknown, never as an
+// outage: the check is a local CLI or HTTP call, and on a heavily loaded host
+// it times out while the provider is healthy.
 func (d Discovery) UnavailableError() error {
 	if len(d.Clients) > 0 || len(d.Unavailable) == 0 {
 		return nil
 	}
 
-	allUnreachable := true
+	kinds := make(map[providerFailureKind]bool, 2)
 	providerNames := make([]string, 0, len(d.Unavailable))
 	for _, unavailable := range d.Unavailable {
-		if !isProviderReachabilityError(unavailable.Err) {
-			allUnreachable = false
-			break
-		}
+		kinds[classifyProviderFailure(unavailable.Err)] = true
 		providerNames = append(providerNames, providerDisplayName(unavailable.Provider))
 	}
-	if allUnreachable {
-		if len(providerNames) == 1 {
-			return fmt.Errorf("%s unreachable (network or provider outage); Weft will retry", providerNames[0])
+	if len(kinds) == 1 && (kinds[providerUnreachable] || kinds[providerTimedOut]) {
+		names := strings.Join(providerNames, ", ")
+		switch {
+		case kinds[providerTimedOut] && len(providerNames) == 1:
+			return providersUnavailable("%s check timed out (status unknown: local load or network); Weft will retry", names)
+		case kinds[providerTimedOut]:
+			return providersUnavailable("cloud provider checks timed out (%s; status unknown: local load or network); Weft will retry", names)
+		case len(providerNames) == 1:
+			return providersUnavailable("%s unreachable (network or provider outage); Weft will retry", names)
+		default:
+			return providersUnavailable("cloud providers unreachable (%s; network or provider outage); Weft will retry", names)
 		}
-		return fmt.Errorf("cloud providers unreachable (%s; network or provider outage); Weft will retry", strings.Join(providerNames, ", "))
 	}
 
 	parts := make([]string, 0, len(d.Unavailable))
 	for _, unavailable := range d.Unavailable {
-		if isProviderReachabilityError(unavailable.Err) {
+		switch classifyProviderFailure(unavailable.Err) {
+		case providerUnreachable:
 			parts = append(parts, fmt.Sprintf("%s unreachable (network or provider outage)", providerDisplayName(unavailable.Provider)))
-			continue
+		case providerTimedOut:
+			parts = append(parts, fmt.Sprintf("%s check timed out (status unknown)", providerDisplayName(unavailable.Provider)))
+		default:
+			parts = append(parts, fmt.Sprintf("%s: %v", unavailable.Provider, unavailable.Err))
 		}
-		parts = append(parts, fmt.Sprintf("%s: %v", unavailable.Provider, unavailable.Err))
 	}
-	return fmt.Errorf("no cloud providers available: %s", strings.Join(parts, "; "))
+	return providersUnavailable("no cloud providers available: %s", strings.Join(parts, "; "))
 }
+
+type providerFailureKind int
+
+const (
+	providerFailureOther providerFailureKind = iota
+	providerUnreachable
+	providerTimedOut
+)
 
 func providerDisplayName(provider cloud.Provider) string {
 	if name := provider.DisplayName(); name != "" {
@@ -73,11 +125,33 @@ func providerDisplayName(provider cloud.Provider) string {
 	return string(provider)
 }
 
-func isProviderReachabilityError(err error) bool {
+// classifyProviderFailure separates evidence that the provider could not be
+// reached (DNS, refused, reset, no route) from a check that merely ran out of
+// time, which says nothing about the provider.
+func classifyProviderFailure(err error) providerFailureKind {
 	if err == nil {
-		return false
+		return providerFailureOther
 	}
 	message := strings.ToLower(err.Error())
+	// Timeouts first: a Python client's read timeout also names its
+	// ConnectionPool, which alone would read as unreachable.
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(message, "timed out") || strings.Contains(message, "timeout") || strings.Contains(message, "deadline exceeded") {
+		return providerTimedOut
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		if dnsErr.Timeout() {
+			return providerTimedOut
+		}
+		return providerUnreachable
+	}
+	if isProviderReachabilityError(message) {
+		return providerUnreachable
+	}
+	return providerFailureOther
+}
+
+func isProviderReachabilityError(message string) bool {
 	for _, marker := range []string{
 		"requests.exceptions.connectionerror",
 		"connectionpool(",
@@ -89,8 +163,6 @@ func isProviderReachabilityError(err error) bool {
 		"no route to host",
 		"connection refused",
 		"connection reset",
-		"timed out",
-		"deadline exceeded",
 	} {
 		if strings.Contains(message, marker) {
 			return true

@@ -206,8 +206,14 @@ func newJobListLayoutSurfaceWithCordon(width int, jobs []*db.Job, columnKeys []s
 		if !ok {
 			continue
 		}
-		if key == "project" && cd.width == 0 {
-			cd.width = projectWidth
+		if key == "project" {
+			if cd.width == 0 {
+				cd.width = projectWidth
+			}
+			// The shared column def also feeds JSON/TSV output; the table
+			// shows the short display name while machine output keeps the
+			// real project name.
+			cd.value = func(job *db.Job) string { return displayProjectName(job) }
 		}
 		if key == "project_root" {
 			cd.width = columnContentWidth(cd, jobs)
@@ -278,7 +284,7 @@ func decorateHostColumnForCordon(cd columnDef, cordoned cordonedTargets) columnD
 func computeProjectWidth(jobs []*db.Job) int {
 	w := len("PROJECT")
 	for _, job := range jobs {
-		if pw := len(campaign.JobProjectLabel(job)); pw > w {
+		if pw := len(displayProjectName(job)); pw > w {
 			w = pw
 		}
 	}
@@ -359,12 +365,29 @@ func formatJobListTime(job *db.Job) string {
 	return time.Unix(t, 0).Format("01/02 15:04")
 }
 
+// jobListDisplayTime is the human TIME column value: terminal jobs show when
+// they reached their terminal state, other jobs show their recorded start.
+// Machine output must not use this helper for `started`; see
+// jobListStartedTime.
 func jobListDisplayTime(job *db.Job) int64 {
 	if job == nil {
 		return 0
 	}
 	if db.IsTerminalStatus(job.EffectiveStatus()) && job.EndTime != nil && *job.EndTime > 0 {
 		return *job.EndTime
+	}
+	if job.StartTime <= 0 {
+		return 0
+	}
+	return job.StartTime
+}
+
+// jobListStartedTime is the recorded actual start of the job's execution, or
+// zero when no genuine start was recorded. It never substitutes end, update,
+// queue, or creation time.
+func jobListStartedTime(job *db.Job) int64 {
+	if job == nil || job.StartTime <= 0 {
+		return 0
 	}
 	return job.StartTime
 }

@@ -2,6 +2,7 @@ package campaign
 
 import (
 	"context"
+	"database/sql"
 	"path"
 	"testing"
 
@@ -54,9 +55,9 @@ func TestFreshLaunchSourcePlanUsesPinnedManifestAndLegacyFallback(t *testing.T) 
 		t.Fatalf("pinned manifest = %#v", manifest)
 	}
 
-	localToRemote := map[string]string{
-		pinned.WorkingDir: "/workspace/shared",
-		legacy.WorkingDir: "/workspace/legacy",
+	remoteDirs := map[int64]string{
+		pinned.ID: "/workspace/.weft/attempts/job-1-run-11/shared",
+		legacy.ID: "/workspace/.weft/attempts/job-2-run-22/legacy",
 	}
 	legacyManifest := weftsync.SourceManifest{Roots: []weftsync.SourceRoot{{
 		LocalPath: legacy.WorkingDir,
@@ -64,7 +65,7 @@ func TestFreshLaunchSourcePlanUsesPinnedManifestAndLegacyFallback(t *testing.T) 
 	}}}
 	sources := sourceMappingsForLaunch(
 		InstanceGroup{Jobs: []*db.Job{pinned, legacy}},
-		localToRemote,
+		remoteDirs,
 		pinnedByJob,
 		map[string]weftsync.SourceManifest{legacy.WorkingDir: legacyManifest},
 		nil,
@@ -85,13 +86,13 @@ func TestReuseSourceUploadUsesPinnedManifestAndLegacyFallback(t *testing.T) {
 	t.Cleanup(func() { uploadSourceRootsToR2 = originalUpload })
 
 	var uploads []string
-	uploadSourceRootsToR2 = func(_ context.Context, _ *r2.Client, localDir string, _ []string, _ []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceRootsToR2 = func(_ context.Context, _ *sql.DB, _ *r2.Client, localDir string, _ []string, _ []string, _ int64) (weftsync.SourceUploadResult, error) {
 		uploads = append(uploads, localDir)
 		return testSourceUploadResult(localDir, "sources/current-tree.tar.gz"), nil
 	}
 
 	pinned := pinnedSourceTestJob(1, "/old/project-a", "sources/submitted.tar.gz")
-	result, wasPinned, err := sourceUploadForReuse(context.Background(), &r2.Client{}, pinned, "/new/project-b")
+	result, wasPinned, err := sourceUploadForReuse(context.Background(), nil, &r2.Client{}, pinned, "/new/project-b")
 	if err != nil {
 		t.Fatalf("pinned sourceUploadForReuse: %v", err)
 	}
@@ -107,7 +108,7 @@ func TestReuseSourceUploadUsesPinnedManifestAndLegacyFallback(t *testing.T) {
 	}
 
 	legacy := &db.Job{ID: 2, WorkingDir: "/new/project-b", Command: "python train.py"}
-	result, wasPinned, err = sourceUploadForReuse(context.Background(), &r2.Client{}, legacy, legacy.WorkingDir)
+	result, wasPinned, err = sourceUploadForReuse(context.Background(), nil, &r2.Client{}, legacy, legacy.WorkingDir)
 	if err != nil {
 		t.Fatalf("legacy sourceUploadForReuse: %v", err)
 	}

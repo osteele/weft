@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -147,7 +148,7 @@ func TestInsertAndListLifecycleEvents(t *testing.T) {
 	}
 
 	// List all
-	all, err := ListLifecycleEvents(database, LifecycleEventFilter{})
+	all, err := ListLifecycleEvents(context.Background(), database, LifecycleEventFilter{})
 	if err != nil {
 		t.Fatalf("list all: %v", err)
 	}
@@ -156,7 +157,7 @@ func TestInsertAndListLifecycleEvents(t *testing.T) {
 	}
 
 	// Filter by kind prefix
-	relaunchEvents, err := ListLifecycleEvents(database, LifecycleEventFilter{KindPrefix: "relaunch."})
+	relaunchEvents, err := ListLifecycleEvents(context.Background(), database, LifecycleEventFilter{KindPrefix: "relaunch."})
 	if err != nil {
 		t.Fatalf("list relaunch: %v", err)
 	}
@@ -165,7 +166,7 @@ func TestInsertAndListLifecycleEvents(t *testing.T) {
 	}
 
 	// Filter by exact kind
-	noOfferEvents, err := ListLifecycleEvents(database, LifecycleEventFilter{Kind: EventRelaunchSkippedNoOffers})
+	noOfferEvents, err := ListLifecycleEvents(context.Background(), database, LifecycleEventFilter{Kind: EventRelaunchSkippedNoOffers})
 	if err != nil {
 		t.Fatalf("list no_offers: %v", err)
 	}
@@ -174,7 +175,7 @@ func TestInsertAndListLifecycleEvents(t *testing.T) {
 	}
 
 	// Filter by launch ID
-	launchEvents, err := ListLifecycleEvents(database, LifecycleEventFilter{LaunchID: 42})
+	launchEvents, err := ListLifecycleEvents(context.Background(), database, LifecycleEventFilter{LaunchID: 42})
 	if err != nil {
 		t.Fatalf("list launch 42: %v", err)
 	}
@@ -305,7 +306,7 @@ func TestLatestDispatchAttemptRunChangedDetailRestartsRun(t *testing.T) {
 	}
 
 	now := base.Add(4 * time.Minute)
-	run, ok := LatestDispatchAttemptRun(database, jobID, 0, now)
+	run, ok := LatestDispatchAttemptRun(t.Context(), database, jobID, 0, now)
 	if !ok {
 		t.Fatal("LatestDispatchAttemptRun ok = false, want true")
 	}
@@ -344,7 +345,7 @@ func TestLatestDispatchAttemptRunOKEndsRun(t *testing.T) {
 		t.Fatalf("insert ok: %v", err)
 	}
 
-	if _, ok := LatestDispatchAttemptRun(database, jobID, 0, okAt.Add(time.Minute)); ok {
+	if _, ok := LatestDispatchAttemptRun(t.Context(), database, jobID, 0, okAt.Add(time.Minute)); ok {
 		t.Fatal("LatestDispatchAttemptRun ok = true, want false after a dispatch OK")
 	}
 
@@ -359,7 +360,7 @@ func TestLatestDispatchAttemptRunOKEndsRun(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert post-ok failure: %v", err)
 	}
-	run, ok := LatestDispatchAttemptRun(database, jobID, 0, freshAt.Add(time.Minute))
+	run, ok := LatestDispatchAttemptRun(t.Context(), database, jobID, 0, freshAt.Add(time.Minute))
 	if !ok {
 		t.Fatal("LatestDispatchAttemptRun ok = false, want true after fresh post-OK failure")
 	}
@@ -403,7 +404,7 @@ func TestLatestDispatchAttemptRunIgnoresDeferred(t *testing.T) {
 	}
 
 	now := deferredAt.Add(time.Minute)
-	run, ok := LatestDispatchAttemptRun(database, jobID, 0, now)
+	run, ok := LatestDispatchAttemptRun(t.Context(), database, jobID, 0, now)
 	if !ok {
 		t.Fatal("LatestDispatchAttemptRun ok = false, want true")
 	}

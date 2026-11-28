@@ -15,7 +15,20 @@ type cloudInstanceObservability struct {
 	Cost     *float64
 	Rate     *float64
 	Terminal bool
+	// RateBasis and CostBasis record which evidence produced Rate and Cost
+	// (empty when the value is unknown) so machine surfaces can report the
+	// same provenance the calculation used.
+	RateBasis string
+	CostBasis string
 }
+
+// Evidence vocabularies for cloudInstanceObservability.RateBasis/CostBasis.
+const (
+	LaunchRateBasisProviderLive  = "provider_live"
+	LaunchRateBasisRecorded      = "recorded_rate"
+	LaunchCostBasisRateUptime    = "rate_x_uptime"
+	LaunchCostBasisRecordedSpend = "recorded_spend"
+)
 
 type cloudInstanceView struct {
 	Launch   *db.Launch
@@ -43,9 +56,11 @@ func observeLaunch(ci *db.Launch, inst *cloud.Instance, now time.Time) cloudInst
 	case inst != nil && inst.CostPerHour > 0:
 		rate := inst.CostPerHour
 		obs.Rate = &rate
+		obs.RateBasis = LaunchRateBasisProviderLive
 	case ci.CostPerHourCents > 0:
 		rate := float64(ci.CostPerHourCents) / 100.0
 		obs.Rate = &rate
+		obs.RateBasis = LaunchRateBasisRecorded
 	}
 
 	if ci.LaunchedAt != nil {
@@ -64,9 +79,11 @@ func observeLaunch(ci *db.Launch, inst *cloud.Instance, now time.Time) cloudInst
 	if obs.Rate != nil && obs.Uptime != nil {
 		cost := obs.Uptime.Hours() * *obs.Rate
 		obs.Cost = &cost
+		obs.CostBasis = LaunchCostBasisRateUptime
 	} else if ci.ActualSpendCents > 0 {
 		cost := float64(ci.ActualSpendCents) / 100.0
 		obs.Cost = &cost
+		obs.CostBasis = LaunchCostBasisRecordedSpend
 	}
 
 	return obs

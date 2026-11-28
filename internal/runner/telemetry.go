@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/hosttelemetry"
 	"github.com/osteele/weft/internal/opsqueue"
 )
 
@@ -21,6 +22,7 @@ type TelemetryConfig struct {
 type JobTelemetryPolicy struct {
 	Interval           time.Duration
 	CollectAdvancedGPU bool
+	CollectHost        bool
 }
 
 // DefaultTelemetryConfig enables 1 Hz telemetry by default.
@@ -42,14 +44,24 @@ func BenchmarkTelemetryPolicy() JobTelemetryPolicy {
 	return JobTelemetryPolicy{
 		Interval:           5 * time.Second,
 		CollectAdvancedGPU: true,
+		CollectHost:        true,
 	}
 }
 
 func TelemetryPolicyForJob(job *opsqueue.CommandJob) JobTelemetryPolicy {
-	if job != nil && HasTag(job, db.TagBenchmark) {
-		return BenchmarkTelemetryPolicy()
+	policy := DefaultJobTelemetryPolicy()
+	if job != nil {
+		if HasTag(job, db.TagBenchmark) {
+			policy = BenchmarkTelemetryPolicy()
+		}
+		if HasTag(job, "host-telemetry") {
+			policy.CollectHost = true
+		}
+		if HasTag(job, "no-host-telemetry") {
+			policy.CollectHost = false
+		}
 	}
-	return DefaultJobTelemetryPolicy()
+	return policy
 }
 
 // TelemetrySample holds a richer per-sample telemetry record for export.
@@ -69,16 +81,24 @@ type TelemetrySample struct {
 
 // TelemetryGPUSample holds one GPU's telemetry for a timestamp.
 type TelemetryGPUSample struct {
-	GPUIndex       string   `json:"gpu_index"`
-	GPUName        string   `json:"gpu_name,omitempty"`
-	GPUMemUsedMiB  int      `json:"gpu_mem_used_mib,omitempty"`
-	GPUUtilPct     *float64 `json:"gpu_util_pct,omitempty"`
-	GPUMemUtilPct  *float64 `json:"gpu_mem_util_pct,omitempty"`
-	GPUPowerW      *float64 `json:"gpu_power_w,omitempty"`
-	GPUPCIeTxMiBS  *float64 `json:"gpu_pcie_tx_mib_s,omitempty"`
-	GPUPCIeRxMiBS  *float64 `json:"gpu_pcie_rx_mib_s,omitempty"`
-	GPUSMClockMHz  *uint32  `json:"gpu_sm_clock_mhz,omitempty"`
-	GPUMemClockMHz *uint32  `json:"gpu_mem_clock_mhz,omitempty"`
+	GPUIndex                 string                      `json:"gpu_index"`
+	GPUName                  string                      `json:"gpu_name,omitempty"`
+	GPUMemUsedMiB            int                         `json:"gpu_mem_used_mib,omitempty"`
+	GPUUtilPct               *float64                    `json:"gpu_util_pct,omitempty"`
+	GPUMemUtilPct            *float64                    `json:"gpu_mem_util_pct,omitempty"`
+	GPUPowerW                *float64                    `json:"gpu_power_w,omitempty"`
+	GPUPCIeTxMiBS            *float64                    `json:"gpu_pcie_tx_mib_s,omitempty"`
+	GPUPCIeRxMiBS            *float64                    `json:"gpu_pcie_rx_mib_s,omitempty"`
+	GPUSMClockMHz            *uint32                     `json:"gpu_sm_clock_mhz,omitempty"`
+	GPUMemClockMHz           *uint32                     `json:"gpu_mem_clock_mhz,omitempty"`
+	GPUThrottleReasonsActive *uint64                     `json:"gpu_throttle_reasons_active,omitempty"`
+	GPUECCCorrected          *uint64                     `json:"gpu_ecc_corrected_volatile,omitempty"`
+	GPUECCUncorrected        *uint64                     `json:"gpu_ecc_uncorrected_volatile,omitempty"`
+	GPUPCIeReplayCounter     *uint64                     `json:"gpu_pcie_replay_counter,omitempty"`
+	GPUXidErrorsObserved     *uint64                     `json:"gpu_xid_errors_observed,omitempty"`
+	GPULastXid               *uint64                     `json:"gpu_last_xid,omitempty"`
+	GPUXidObservedSinceNano  *int64                      `json:"gpu_xid_observed_since_unix_nano,omitempty"`
+	GPUObservations          []hosttelemetry.Observation `json:"gpu_observations,omitempty"`
 }
 
 type gpuTelemetryCollector interface {
@@ -140,6 +160,12 @@ func (c *nvidiaSmiGPUCollector) Collect(assignedGPUDevices []string, includeAdva
 			sample.GPUPowerW = parseNvidiaSmiFloatPtr(parts[5])
 			sample.GPUSMClockMHz = parseNvidiaSmiUint32Ptr(parts[6])
 			sample.GPUMemClockMHz = parseNvidiaSmiUint32Ptr(parts[7])
+			for _, source := range []string{"gpu_throttle_reasons_active", "gpu_ecc_corrected_volatile", "gpu_ecc_uncorrected_volatile", "gpu_pcie_replay_counter", "gpu_xid_events"} {
+				sample.GPUObservations = append(sample.GPUObservations, hosttelemetry.Observation{
+					Source: source, Scope: "gpu_device", Path: "nvidia-smi://gpu/" + index,
+					Status: "unavailable", Error: "NVML unavailable or failed; nvidia-smi fallback does not collect hardware counters",
+				})
+			}
 		}
 		samples = append(samples, sample)
 	}

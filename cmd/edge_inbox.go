@@ -11,18 +11,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/aws/smithy-go"
 	"github.com/osteele/weft/internal/appdirs"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/dataplane"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/edge"
 	"github.com/osteele/weft/internal/ids"
+	logutil "github.com/osteele/weft/internal/logging"
 	"github.com/osteele/weft/internal/ops"
 	"github.com/osteele/weft/internal/secrets"
 	"github.com/spf13/cobra"
@@ -32,7 +35,11 @@ type edgeInboxState struct {
 	LastAttempt        time.Time `json:"last_attempt"`
 	LastSuccessfulPoll time.Time `json:"last_successful_poll,omitempty"`
 	PendingPointers    int       `json:"pending_pointers"`
+	PendingStale       bool      `json:"pending_stale,omitempty"`
 	PollError          string    `json:"poll_error,omitempty"`
+	DeferredReason     string    `json:"deferred_reason,omitempty"`
+	DeferredUntil      time.Time `json:"deferred_until,omitempty"`
+	DeferredConfigKey  string    `json:"deferred_config_key,omitempty"`
 }
 
 type edgeSourceWriter interface {
@@ -83,6 +90,70 @@ func loadEdgeInboxState() (edgeInboxState, error) {
 		return edgeInboxState{}, fmt.Errorf("decode edge inbox poller state: %w", err)
 	}
 	return state, nil
+}
+
+const edgeInboxCredentialRetry = 5 * time.Minute
+
+var errEdgeInboxListing = errors.New("list edge inbox")
+var edgeInboxNow = time.Now
+
+var newEdgeInboxDeps = func(cfg *config.Config) (edgeInboxDeps, error) {
+	runtime, _, err := edgeRuntimeWithConfig(cfg, "", false)
+	if err != nil {
+		return edgeInboxDeps{}, err
+	}
+	store, err := buildR2Client(cfg)
+	if err != nil {
+		return edgeInboxDeps{}, err
+	}
+	if store == nil {
+		return edgeInboxDeps{}, fmt.Errorf("edge inbox source store is not configured")
+	}
+	hostname, err := os.Hostname()
+	if err != nil {
+		return edgeInboxDeps{}, fmt.Errorf("determine edge inbox hub host: %w", err)
+	}
+	return edgeInboxDeps{Transport: runtime.Transport, Runtime: runtime, SourceStore: store, HubHost: hostname}, nil
+}
+
+// edgeInboxDeferredCredentialError is intentionally narrow: a signed object
+// refusal is an admission result, not a failure of the store credentials.
+func edgeInboxDeferredCredentialError(err error) bool {
+	var apiErr smithy.APIError
+	return errors.Is(err, errEdgeInboxListing) && errors.As(err, &apiErr) && apiErr.ErrorCode() == "SignatureDoesNotMatch"
+}
+
+func edgeInboxConfigurationKey(cfg *config.Config) (string, error) {
+	if cfg == nil {
+		return "", fmt.Errorf("configuration unavailable")
+	}
+	resolved, err := cfg.Edge.Inbound.Resolved()
+	if err != nil {
+		return "", err
+	}
+	source := cfg.R2Settings()
+	if source.Bucket != "" && source.AccessKeyID != "" {
+		source, err = source.Resolved()
+		if err != nil {
+			return "", err
+		}
+	}
+	// Hash the owner's configuration and resolved credentials, never their
+	// plaintext values in persisted state. Expiry also reloads keyring contents.
+	material, err := json.Marshal(struct {
+		Edge                *config.EdgeConfig
+		Inbound, Source     config.R2Config
+		KeyringDir, SeenDir string
+	}{&cfg.Edge, resolved, source, edgeKeyringDir(cfg), edgeSeenDir(cfg)})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(material)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func edgeInboxShouldResume(state edgeInboxState, configKey string, now time.Time) bool {
+	return state.DeferredReason == "" || configKey != state.DeferredConfigKey || !now.Before(state.DeferredUntil)
 }
 
 func saveEdgeInboxState(state edgeInboxState) error {
@@ -260,6 +331,25 @@ func handleEdgeJobSubmission(ctx context.Context, database *sql.DB, deps edgeInb
 	if request.Host != "" && !edgeRequestTargetAllowed(request.Host, admission.Authorization.Targets) {
 		return edge.Ack{}, &edge.Refusal{Code: edge.ReasonTargetNotAllowed, Detail: fmt.Sprintf("authenticated job request target %q is outside the authorized targets %v", request.Host, admission.Authorization.Targets)}, nil
 	}
+	if request.CLIOverrides != nil && request.CLIOverrides.DistinctGroup != "" {
+		// A blank key is a malformed request, not an ungrouped job: refuse it
+		// before any source install or runnable admission rather than drop
+		// the constraint.
+		group := db.NormalizeDistinctGroup(request.CLIOverrides.DistinctGroup)
+		if group == "" {
+			return edge.Ack{}, &edge.Refusal{Code: edge.ReasonMalformed, Detail: "distinct_group must be non-empty"}, nil
+		}
+		request.CLIOverrides.DistinctGroup = group
+	}
+	if request.Metadata != nil && request.Metadata.DuplicateRunRisk != "" {
+		// Refuse an unrecognized per-job policy as malformed before any source
+		// install, the way `weft run` refuses it at submit time.
+		policy, policyErr := db.ParseJobDuplicateRunRisk(string(request.Metadata.DuplicateRunRisk))
+		if policyErr != nil {
+			return edge.Ack{}, &edge.Refusal{Code: edge.ReasonMalformed, Detail: policyErr.Error()}, nil
+		}
+		request.Metadata.DuplicateRunRisk = policy
+	}
 	sourceKey, err := prepareEdgeSource(&request, admission.SourceClosure)
 	if err != nil {
 		return edge.Ack{}, &edge.Refusal{Code: edge.ReasonPayloadMismatch, Detail: err.Error()}, nil
@@ -272,25 +362,81 @@ func handleEdgeJobSubmission(ctx context.Context, database *sql.DB, deps edgeInb
 	}
 	ceilingCents := int(math.Round(admission.Authorization.EffectiveSpendCeilingUSD * 100))
 	request.CLIOverrides.MaxSpendCents = &ceilingCents
+
+	// Admission already authenticated the signing host and authorized the
+	// request. Capture provenance cannot grant targets or spending authority.
+	sourceProjectRoot, publicationErr := prepareEdgePublication(ctx, database, deps.HubHost, admission, &request)
+	if publicationErr != nil {
+		if errors.Is(publicationErr, db.ErrForeignPublicationScopeInvalid) {
+			return edge.Ack{}, &edge.Refusal{Code: edge.ReasonPayloadMismatch, Detail: publicationErr.Error()}, nil
+		}
+		return edge.Ack{}, nil, fmt.Errorf("record authenticated source origins: %w", publicationErr)
+	}
+
 	provenance := &db.EdgeSubmissionProvenance{
 		SubmitterHost: admission.SigningHost, SigningKeyID: admission.KeyID,
 		DeploymentSourceDigest: admission.Envelope.DeploymentSourceDigest, Nonce: admission.Envelope.Nonce,
 		AuthorizedTargets: append([]string(nil), admission.Authorization.Targets...),
+		SourceProjectRoot: sourceProjectRoot,
 	}
 	jobID, err := recordAndPlaceRunRequest(ctx, database, request, provenance,
 		func(ctx context.Context, database *sql.DB, request ops.QueueJobParams) (int64, error) {
 			return ops.RecordQueuedJobContext(ctx, database, request)
 		})
 	if err != nil {
+		if db.IsPublicationFenceRefusal(err) {
+			return edge.Ack{}, &edge.Refusal{Code: edge.ReasonPublicationFenced, Detail: err.Error()}, nil
+		}
+		if errors.Is(err, db.ErrSubmitTokenFenced) {
+			return edge.Ack{}, &edge.Refusal{Code: edge.ReasonIdempotencyKeyFenced, Detail: err.Error()}, nil
+		}
 		return edge.Ack{}, nil, fmt.Errorf("record admitted job: %w", err)
 	}
 	ack := acceptedEdgeAck(admission, deps.HubHost, ids.FormatJobID(jobID))
 	ack.JobID = jobID
+	// The hub that recorded the job names its own ledger, under the same
+	// host name it writes as hub_host. An unknown scope leaves the field out.
+	ack.Issuer = observeLedgerIssuer(ctx, database, deps.HubHost, os.Stderr)
 	ack.Phase = "placement_pending"
 	if request.Host != "" {
 		ack.Phase = "placed"
 	}
 	return ack, nil, nil
+}
+
+func prepareEdgePublication(ctx context.Context, database *sql.DB, hubHost string, admission *edge.Admission, request *ops.QueueJobParams) (string, error) {
+	prior := request.Publication
+	capture := admission.Job.SourceOrigins
+	if capture == nil || hubHost == "" || admission.SigningHost == hubHost {
+		// Legacy packets have no proven complete original closure. Preserve
+		// any earlier hub tokens, but never infer completeness from a cwd.
+		request.Publication = &db.PublicationAdmissionMetadata{}
+		if prior != nil {
+			request.Publication.Captures = append(request.Publication.Captures, prior.Captures...)
+		}
+		return "", nil
+	}
+	if capture.SourceDigest != admission.Job.SourceDigest || len(capture.Origins) == 0 {
+		return "", fmt.Errorf("%w: signed source origins do not identify this source closure", db.ErrForeignPublicationScopeInvalid)
+	}
+	if request.Metadata == nil || request.Metadata.Source == nil || request.Metadata.Source.Pin == nil ||
+		len(request.Metadata.Source.Pin.Roots) != 1 || capture.Origins[0].Root != request.Metadata.Source.Pin.Roots[0].LocalPath {
+		return "", fmt.Errorf("%w: signed original base root differs from the pinned source", db.ErrForeignPublicationScopeInvalid)
+	}
+	origins := make([]db.ForeignPublicationOrigin, 0, len(capture.Origins))
+	for _, origin := range capture.Origins {
+		origins = append(origins, db.ForeignPublicationOrigin{Root: origin.Root, Paths: origin.Paths})
+	}
+	verified, err := db.RegisterVerifiedForeignPublicationCapture(ctx, database, admission.SigningHost, capture.SourceDigest, origins)
+	if err != nil {
+		return "", err
+	}
+	if prior != nil {
+		verified.Publication.OriginsKnown = prior.OriginsKnown
+		verified.Publication.Captures = append(verified.Publication.Captures, prior.Captures...)
+	}
+	request.Publication = verified.Publication
+	return verified.ProjectRoot, nil
 }
 
 func controlCommand(payload *edge.WeftJobControlPayload) (*cobra.Command, error) {
@@ -340,7 +486,9 @@ func handleEdgeJobControl(database *sql.DB, deps edgeInboxDeps, admission *edge.
 	if job == nil {
 		return edge.Ack{}, &edge.Refusal{Code: edge.ReasonActionFailed, Detail: fmt.Sprintf("job %s not found", jobRef)}, nil
 	}
-	if refusal := edgeJobControlStateRefusal(payload, job); refusal != nil {
+	if refusal, err := edgeJobControlStateRefusal(database, payload, job); err != nil {
+		return edge.Ack{}, nil, err
+	} else if refusal != nil {
 		return edge.Ack{}, refusal, nil
 	}
 	// A control that names no spend ceiling may narrow the stored ceiling to the
@@ -398,8 +546,18 @@ func edgeControlSpendCeilingOverride(payload *edge.WeftJobControlPayload, job *d
 	return &admittedCents
 }
 
-func edgeJobControlStateRefusal(payload *edge.WeftJobControlPayload, job *db.Job) *edge.Refusal {
+func edgeJobControlStateRefusal(database *sql.DB, payload *edge.WeftJobControlPayload, job *db.Job) (*edge.Refusal, error) {
 	status := job.EffectiveStatus()
+	startsWork := payload.Action == edge.ControlRestart ||
+		payload.Action == edge.ControlEdit && (payload.Flags["retry"] == "true" || payload.Flags["status"] == db.StatusQueued)
+	var retryAllowed bool
+	if startsWork && status != db.StatusQueued && job.Backend != db.BackendSkyPilot {
+		var err error
+		retryAllowed, err = canRetryJob(database, job)
+		if err != nil {
+			return nil, fmt.Errorf("check edge retry eligibility: %w", err)
+		}
+	}
 	detail := ""
 	switch payload.Action {
 	case edge.ControlPause:
@@ -419,14 +577,14 @@ func edgeJobControlStateRefusal(payload *edge.WeftJobControlPayload, job *db.Job
 	case edge.ControlRestart:
 		if job.Backend == db.BackendSkyPilot {
 			detail = fmt.Sprintf("SkyPilot job %s cannot be restarted by Weft; submit a new external job instead", ids.FormatJobID(job.ID))
-		} else if status != db.StatusQueued && !requeueableStatuses[status] {
-			detail = fmt.Sprintf("cannot retry job with status '%s'; must be queued, killed, dead, failed, canceled, skipped, completed, or unresolved", status)
+		} else if status != db.StatusQueued && !retryAllowed {
+			detail = fmt.Sprintf("cannot retry job with status '%s'; only queued, unresolved, terminal, or held-outcome draft jobs can be retried", status)
 		}
 	case edge.ControlEdit:
 		if job.Backend == db.BackendSkyPilot {
 			detail = fmt.Sprintf("SkyPilot job %s cannot be edited through Weft; change executor-owned fields in SkyPilot", ids.FormatJobID(job.ID))
-		} else if startsWork := payload.Flags["retry"] == "true" || payload.Flags["status"] == db.StatusQueued; startsWork && status != db.StatusQueued && !requeueableStatuses[status] {
-			detail = fmt.Sprintf("cannot change job %s from '%s' to 'queued'; only killed/dead/failed/canceled jobs can be requeued", ids.FormatJobID(job.ID), status)
+		} else if startsWork && status != db.StatusQueued && !retryAllowed {
+			detail = fmt.Sprintf("cannot change job %s from '%s' to 'queued'; only unresolved, terminal, or held-outcome draft jobs can be requeued", ids.FormatJobID(job.ID), status)
 		}
 	case edge.ControlCancel, edge.ControlKill:
 		if db.IsTerminalStatus(status) {
@@ -434,9 +592,9 @@ func edgeJobControlStateRefusal(payload *edge.WeftJobControlPayload, job *db.Job
 		}
 	}
 	if detail == "" {
-		return nil
+		return nil, nil
 	}
-	return &edge.Refusal{Code: edge.ReasonActionFailed, Detail: detail}
+	return &edge.Refusal{Code: edge.ReasonActionFailed, Detail: detail}, nil
 }
 
 func handleEdgeBugReport(deps edgeInboxDeps, admission *edge.Admission) (edge.Ack, *edge.Refusal, error) {
@@ -444,14 +602,13 @@ func handleEdgeBugReport(deps edgeInboxDeps, admission *edge.Admission) (edge.Ac
 	if payload == nil {
 		return edge.Ack{}, nil, fmt.Errorf("bug record admitted without a bug-report payload")
 	}
-	database, err := db.OpenBugDB()
+	tracker, err := currentBugTracker()
 	if err != nil {
 		return edge.Ack{}, nil, err
 	}
-	defer database.Close()
 	switch payload.Action {
 	case edge.BugReportCreate:
-		bug, created, err := db.ReportBug(database, db.BugReport{
+		id, err := tracker.Report(db.BugReport{
 			Title: payload.Title, Kind: payload.Kind, Scope: payload.Scope,
 			Likelihood: payload.Likelihood, Severity: payload.Severity,
 			Fingerprint: payload.Fingerprint, JobID: payload.JobID, Host: payload.Host,
@@ -463,23 +620,22 @@ func handleEdgeBugReport(deps edgeInboxDeps, admission *edge.Admission) (edge.Ac
 			}
 			return edge.Ack{}, nil, err
 		}
-		verb := "Reported"
-		if !created {
-			verb = "Updated"
+		// An empty id means the tracker filed the report without exposing a
+		// number, not that it failed; say what is known rather than inventing
+		// an identifier the submitter could not look up.
+		detail := fmt.Sprintf("Reported: %s", payload.Title)
+		if id != "" {
+			detail = fmt.Sprintf("Reported %s: %s", id, payload.Title)
 		}
-		return acceptedEdgeAck(admission, deps.HubHost, fmt.Sprintf("%s %s: %s", verb, db.FormatBugID(bug.ID), bug.Title)), nil, nil
+		return acceptedEdgeAck(admission, deps.HubHost, detail), nil, nil
 	case edge.BugReportNote:
-		bugID, err := db.ParseBugID(payload.BugID)
-		if err != nil {
-			return edge.Ack{}, &edge.Refusal{Code: edge.ReasonMalformed, Detail: err.Error()}, nil
-		}
-		if err := db.AddBugNote(database, bugID, payload.Note); err != nil {
+		if err := tracker.Note(payload.BugID, payload.Note); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return edge.Ack{}, &edge.Refusal{Code: edge.ReasonActionFailed, Detail: fmt.Sprintf("bug %s not found", db.FormatBugID(bugID))}, nil
+				return edge.Ack{}, &edge.Refusal{Code: edge.ReasonActionFailed, Detail: fmt.Sprintf("bug %s not found", payload.BugID)}, nil
 			}
 			return edge.Ack{}, nil, err
 		}
-		return acceptedEdgeAck(admission, deps.HubHost, fmt.Sprintf("Added note to %s", db.FormatBugID(bugID))), nil, nil
+		return acceptedEdgeAck(admission, deps.HubHost, fmt.Sprintf("Added note to %s", payload.BugID)), nil, nil
 	default:
 		return edge.Ack{}, &edge.Refusal{Code: edge.ReasonMalformed, Detail: fmt.Sprintf("unknown bug-report action %q", payload.Action)}, nil
 	}
@@ -537,6 +693,8 @@ func recoverSeenEdgePointer(ctx context.Context, database *sql.DB, deps edgeInbo
 		now := time.Now().UTC()
 		ack := edge.Ack{Version: 1, Nonce: nonce, Accepted: true, JobID: jobID,
 			Phase: phase, HubHost: deps.HubHost, AckedAt: now, PhaseSince: now}
+		// A recovered acceptance names the same ledger scope as the original one.
+		ack.Issuer = observeLedgerIssuer(ctx, database, deps.HubHost, os.Stderr)
 		if err := writeEdgeAck(ctx, deps.Transport, ack); err != nil {
 			return false, err
 		}
@@ -625,7 +783,7 @@ func processEdgeInboxPointer(ctx context.Context, database *sql.DB, deps edgeInb
 func pollEdgeInboxOnce(ctx context.Context, database *sql.DB, deps edgeInboxDeps) (int, error) {
 	keys, err := deps.Transport.List(ctx, edge.PrefixInbox)
 	if err != nil {
-		return 0, fmt.Errorf("list edge inbox: %w", err)
+		return 0, fmt.Errorf("%w: %w", errEdgeInboxListing, err)
 	}
 	pending := len(keys)
 	var keyErrors []error
@@ -642,46 +800,86 @@ func pollEdgeInboxOnce(ctx context.Context, database *sql.DB, deps edgeInboxDeps
 	return pending, errors.Join(keyErrors...)
 }
 
-func runEdgeInboxPoller(ctx context.Context, database *sql.DB, cfg *config.Config) {
-	runtime, _, err := edgeRuntime("")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: edge inbox poller unavailable: %s\n", secrets.RedactText(err.Error()))
-		return
+type edgeInboxPoller struct {
+	state     edgeInboxState
+	deps      edgeInboxDeps
+	activeKey string
+}
+
+func (p *edgeInboxPoller) poll(ctx context.Context, database *sql.DB, cfg *config.Config, loadErr error) bool {
+	now := edgeInboxNow().UTC()
+	key, initErr := edgeInboxConfigurationKey(cfg)
+	if loadErr != nil {
+		initErr = loadErr
 	}
-	sourceStore, err := newR2ClientFromConfig()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: edge inbox poller source store unavailable: %s\n", secrets.RedactText(err.Error()))
-		return
+	if initErr != nil {
+		key = ""
 	}
-	hostname, err := os.Hostname()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: edge inbox poller cannot determine hub host: %s\n", err)
-		return
+	if !edgeInboxShouldResume(p.state, key, now) {
+		return false
 	}
-	deps := edgeInboxDeps{Transport: runtime.Transport, Runtime: runtime, SourceStore: sourceStore, HubHost: hostname}
-	poll := func() {
-		attempt := time.Now().UTC()
-		pending, pollErr := pollEdgeInboxOnce(ctx, database, deps)
-		state, stateErr := loadEdgeInboxState()
-		if stateErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: load edge inbox poller state: %s\n", stateErr)
+	retrying := p.state.DeferredReason != ""
+	p.state.DeferredReason, p.state.DeferredConfigKey = "", ""
+	p.state.DeferredUntil = time.Time{}
+	p.state.LastAttempt = now
+	if initErr == nil && !shouldPollEdgeInbox(cfg) {
+		initErr = fmt.Errorf("edge inbox disabled by role or configuration")
+	}
+	if initErr == nil && (retrying || p.activeKey != key || p.deps.Runtime == nil || p.deps.SourceStore == nil) {
+		var deps edgeInboxDeps
+		deps, initErr = newEdgeInboxDeps(cfg)
+		if initErr == nil {
+			p.deps, p.activeKey = deps, key
 		}
-		state.LastAttempt = attempt
-		if pollErr != nil {
-			state.PollError = secrets.RedactText(pollErr.Error())
-			fmt.Fprintf(os.Stderr, "warning: poll edge inbox: %s\n", state.PollError)
+	}
+	pending := 0
+	pollErr := initErr
+	if pollErr == nil {
+		pending, pollErr = pollEdgeInboxOnce(ctx, database, p.deps)
+	}
+	observedAt := edgeInboxNow().UTC()
+	if pollErr != nil {
+		p.state.PollError = secrets.RedactText(pollErr.Error())
+		p.state.PendingStale = true
+		if initErr != nil || edgeInboxDeferredCredentialError(pollErr) {
+			p.state.DeferredReason = "edge inbox credentials/configuration unavailable"
+			p.state.DeferredConfigKey = key
+			p.state.DeferredUntil = observedAt.Add(edgeInboxCredentialRetry)
+		}
+		if strings.Contains(p.state.PollError, "SignatureDoesNotMatch") {
+			logutil.WarnDaemonCoalesced(slog.Default(), logutil.SiteEdgeInboxSignature, p.deps.HubHost, "poll edge inbox", "host", p.deps.HubHost, "error", pollErr)
 		} else {
-			state.LastSuccessfulPoll = time.Now().UTC()
-			state.PendingPointers = pending
-			state.PollError = ""
+			fmt.Fprintf(os.Stderr, "warning: poll edge inbox: %s\n", p.state.PollError)
 		}
-		if err := saveEdgeInboxState(state); err != nil {
+	} else {
+		p.state.LastSuccessfulPoll = observedAt
+		p.state.PendingPointers = pending
+		p.state.PendingStale = false
+		p.state.PollError = ""
+	}
+	return true
+}
+
+func runEdgeInboxPoller(ctx context.Context, database *sql.DB, cfg *config.Config) {
+	interval := cfg.Edge.PollInterval()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	poller := edgeInboxPoller{}
+	var err error
+	poller.state, err = loadEdgeInboxState()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: load edge inbox poller state: %s\n", secrets.RedactText(err.Error()))
+	}
+	poll := func() {
+		loaded, loadErr := config.Load()
+		if !poller.poll(ctx, database, loaded, loadErr) {
+			return
+		}
+		if err := saveEdgeInboxState(poller.state); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: save edge inbox poller state: %s\n", err)
 		}
 	}
 	poll()
-	ticker := time.NewTicker(cfg.Edge.PollInterval())
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():

@@ -3,6 +3,7 @@ package remote
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -293,7 +294,7 @@ func (h *SSHHost) KillTmuxSession(sessionName string) error {
 // This is used to optimize restart detection by only checking jobs that might have restarted.
 func (h *SSHHost) GetRecentlyModifiedJobIDs(since time.Time) ([]int64, error) {
 	if since.IsZero() {
-		return nil, nil // Return empty if no previous check
+		return []int64{}, nil // No previous check means no confirmed recent modifications.
 	}
 
 	logsDir := session.LogDir
@@ -306,7 +307,7 @@ func (h *SSHHost) GetRecentlyModifiedJobIDs(since time.Time) ([]int64, error) {
 
 	// Use -mmin which is relative to remote's current time (avoids timezone issues)
 	cmd := fmt.Sprintf(
-		`find %s -mmin -%d \( -name "*.pid" -o -name "*.status" \) 2>/dev/null | sed 's|.*/||; s/-.*//; s/\..*$//' | sort -un`,
+		`find %s -mmin -%d \( -name "*.pid" -o -name "*.status" \) -print`,
 		logsDir, minutesAgo,
 	)
 
@@ -315,11 +316,19 @@ func (h *SSHHost) GetRecentlyModifiedJobIDs(since time.Time) ([]int64, error) {
 		return nil, err
 	}
 
-	var jobIDs []int64
+	jobIDs := []int64{}
 	for _, line := range strings.Split(stdout, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
+		}
+		if slash := strings.LastIndexByte(line, '/'); slash >= 0 {
+			line = line[slash+1:]
+		}
+		line = strings.TrimSuffix(line, ".pid")
+		line = strings.TrimSuffix(line, ".status")
+		if dash := strings.IndexByte(line, '-'); dash >= 0 {
+			line = line[:dash]
 		}
 		id, err := strconv.ParseInt(line, 10, 64)
 		if err != nil {
@@ -328,6 +337,16 @@ func (h *SSHHost) GetRecentlyModifiedJobIDs(since time.Time) ([]int64, error) {
 		jobIDs = append(jobIDs, id)
 	}
 
+	sort.Slice(jobIDs, func(i, j int) bool { return jobIDs[i] < jobIDs[j] })
+	if len(jobIDs) > 1 {
+		unique := jobIDs[:1]
+		for _, id := range jobIDs[1:] {
+			if id != unique[len(unique)-1] {
+				unique = append(unique, id)
+			}
+		}
+		jobIDs = unique
+	}
 	return jobIDs, nil
 }
 

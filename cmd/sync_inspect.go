@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/osteele/weft/internal/config"
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/r2keys"
 	srcsync "github.com/osteele/weft/internal/sync"
 	"github.com/osteele/weft/internal/ui/terminal"
@@ -51,14 +52,20 @@ func runSyncInspect(cmd *cobra.Command, args []string) error {
 		localDir = args[0]
 	}
 
-	var (
-		inspection *srcsync.SnapshotInspection
-		err        error
-	)
+	// Inspection reads live source, so it must run under publication-use
+	// ownership granted against the caller-opened store. No hidden global
+	// handle: this command owns the database it authorizes with.
+	database, err := db.Open()
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer database.Close()
+
+	var inspection *srcsync.SnapshotInspection
 	if len(syncInspectInputs) > 0 {
-		inspection, err = srcsync.InspectSnapshotWithInputs(localDir, syncInspectInputs, syncInspectTopFiles, syncInspectTopDirs)
+		inspection, err = srcsync.InspectSnapshotWithInputs(context.Background(), database, localDir, syncInspectInputs, syncInspectTopFiles, syncInspectTopDirs)
 	} else {
-		inspection, err = srcsync.InspectSnapshot(localDir, syncInspectTopFiles, syncInspectTopDirs)
+		inspection, err = srcsync.InspectSnapshot(context.Background(), database, localDir, syncInspectTopFiles, syncInspectTopDirs)
 	}
 	if err != nil {
 		return err

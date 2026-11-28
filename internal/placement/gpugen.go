@@ -230,7 +230,9 @@ type GPUConstraint struct {
 	mode gpuConstraintMode
 	// skuMemGB is the capacity named inside the class ("a100-sxm4-80gb" -> 80),
 	// 0 when none was given. It is an identity axis, not a floor: a floor is
-	// spelled ">=NGB" and lands in Constraints.GPUMemGB instead.
+	// spelled ">=NGB" and becomes a physical capacity constraint when
+	// paired with an independent workload reservation. Alone it keeps its
+	// historical memory reservation behavior.
 	skuMemGB   int
 	normalized string        // normalizeGPUClass of the base (without '+')
 	generation GPUGeneration // resolved generation (for gen/min-gen modes)
@@ -313,7 +315,32 @@ func (c GPUConstraint) MatchesGPU(inventoryClass string) bool {
 	case constraintExactModel:
 		return c.matchesExactNormalized(invNorm)
 	case constraintExactGen, constraintMinGen, constraintFamily:
-		return c.matchesGeneration(generationOf(invNorm))
+		gen := generationOf(invNorm)
+		if gen != GenUnknown {
+			return c.matchesGeneration(gen)
+		}
+		// No catalog entry identifies the part. Only a family constraint can
+		// still be answered, and only by the shared positive-brand
+		// convention: an uncatalogued "Quadro RTX 8000" is NVIDIA, while an
+		// unbranded name establishes nothing. Branding carries no generation,
+		// so exact-generation and minimum-generation constraints stay
+		// fail-closed above.
+		return c.mode == constraintFamily && gpucatalog.FamilyForBrandedName(invNorm) == c.normalized
+	}
+	return false
+}
+
+// RequestsAppleOnly reports whether every GPU satisfying the constraint is
+// an Apple GPU: the "apple" family, an Apple generation ("m2", "m2+"), or an
+// Apple model.
+func (c GPUConstraint) RequestsAppleOnly() bool {
+	switch c.mode {
+	case constraintFamily:
+		return c.normalized == "apple"
+	case constraintExactGen, constraintMinGen:
+		return c.generation.isApple()
+	case constraintExactModel:
+		return generationOf(c.normalized).isApple()
 	}
 	return false
 }
@@ -415,11 +442,20 @@ func (c GPUConstraint) MatchesGPUFullName(fullName string) bool {
 	case constraintExactGen, constraintMinGen, constraintFamily:
 		bestClass := bestKnownGPUClassInFullName(normFull)
 		if bestClass == "" {
-			// No known model found. For family constraints, check if the name
-			// starts with the family prefix (e.g., "nvidia" matches "nvidiageforce..."
-			// even when the model name is truncated by nvidia-smi).
+			// No known model found. For family constraints, answer through
+			// the shared positive-brand convention: an uncatalogued
+			// "Quadro RTX 8000" is NVIDIA even though no catalog model
+			// appears in the name, while a name without vendor evidence
+			// ("Some Unknown GPU") stays unmatched. Branding carries no
+			// generation, so generation modes stay fail-closed here. The
+			// apple-prefix check predates the shared convention: Apple parts
+			// are fully catalogued, so it only fires for uncatalogued future
+			// Apple-branded names.
 			if c.mode == constraintFamily {
-				return strings.HasPrefix(normFull, c.normalized)
+				if c.normalized == "apple" {
+					return strings.HasPrefix(normFull, "apple")
+				}
+				return gpucatalog.FamilyForBrandedName(normFull) == c.normalized
 			}
 			return false
 		}
@@ -432,6 +468,37 @@ func (c GPUConstraint) matchesExactFullName(normFull string) bool {
 	if c.normalized == "" || normFull == "" {
 		return false
 	}
+	catalogued := bestKnownGPUClassInFullName(normFull)
+	if base, variant, ok := gpucatalog.SplitVariant(c.normalized); ok {
+		baseConstraint := GPUConstraint{mode: constraintExactModel, normalized: base}
+		if !baseConstraint.matchesExactFullNameSpelling(normFull) {
+			return false
+		}
+		// Exact variant constraints fail closed when a delivered name carries no
+		// evidence. Offers remain matched by their catalogued gpu_name; this path
+		// guards the actual device names seen by placement and runner preflight.
+		return gpucatalog.VariantEvidence(variant, normFull, catalogued) == gpucatalog.VariantConfirmed
+	}
+	if c.matchesExactFullNameSpelling(normFull) {
+		return true
+	}
+	if catalogued == "" {
+		return false
+	}
+	for _, key := range []string{c.normalized, "rtx" + c.normalized} {
+		for _, name := range gpucatalog.MatchNormalizedNames(key) {
+			if normalizeGPUClass(name) == catalogued {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// matchesExactFullNameSpelling is the direct match: the catalogued part found
+// in the name is the constraint's part, or the name contains one of its
+// spellings.
+func (c GPUConstraint) matchesExactFullNameSpelling(normFull string) bool {
 	bestClass := bestKnownGPUClassInFullName(normFull)
 	if bestClass == "" {
 		for _, norm := range gpucatalog.NormalizedEquivalents(c.normalized) {

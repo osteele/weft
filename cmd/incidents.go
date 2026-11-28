@@ -1,18 +1,18 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
-	"sort"
-	"strings"
-	"text/tabwriter"
-
 	"github.com/osteele/weft/internal/blockreason"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/edgeview"
 	"github.com/spf13/cobra"
+	"io"
+	"sort"
+	"strings"
+	"text/tabwriter"
 )
 
 var (
@@ -92,7 +92,7 @@ type IncidentSummary struct {
 // SQLite per CLAUDE.md storage-latency notes); per-job JSON parse is cheap
 // because Structured is a tiny object.
 func collectIncidents(database *sql.DB) ([]IncidentSummary, error) {
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		return nil, fmt.Errorf("list unplaced jobs: %w", err)
 	}

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/cloudneeds"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/dataplane"
@@ -24,11 +26,14 @@ import (
 )
 
 // testProjectDir returns a real working directory for jobs in submit tests:
-// the pre-claim source validation walks the tree, so fixtures need one.
+// the pre-claim source validation walks the tree, so fixtures need one, and
+// dispatch-time source reads take publication-use holds bound to the job, so
+// it is a genuine repo root whose canonical path can be verified as the
+// job's project identity.
 func testProjectDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "project")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "main.py"), []byte("print('ok')\n"), 0o644); err != nil {
@@ -37,10 +42,40 @@ func testProjectDir(t *testing.T) string {
 	return dir
 }
 
+// recordQueuedFixtureJob records real admission and the project identity a
+// production submission stores, including directories with no VCS root.
+func recordQueuedFixtureJob(t *testing.T, database *sql.DB, dir, command, description, gpu string) int64 {
+	t.Helper()
+	jobID, err := db.RecordQueuedWithGPU(database, "", dir, command, description, gpu)
+	if err != nil {
+		t.Fatalf("record queued job: %v", err)
+	}
+	if err := db.SetJobProject(database, jobID, filepath.Base(dir)); err != nil {
+		t.Fatalf("record project identity: %v", err)
+	}
+	return jobID
+}
+
 func testSourceUploadResult(sourceDir, key string) weftsync.SourceUploadResult {
 	return weftsync.SourceUploadResult{Manifest: weftsync.SourceManifest{Roots: []weftsync.SourceRoot{{
 		LocalPath: sourceDir, MountBasename: filepath.Base(sourceDir), R2Key: key,
 	}}}}
+}
+
+func createReusableTestLaunch(t *testing.T, database *sql.DB, launch *db.Launch) (int64, error) {
+	t.Helper()
+	id, err := db.CreateLaunch(database, launch)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := db.UpsertLaunchLiveState(database, db.LaunchLiveState{
+		LaunchID:      id,
+		HeartbeatTS:   time.Now().Unix(),
+		AgentProtocol: controlplane.AgentProtocolVersion,
+	}); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 func writeSparseTestFile(t *testing.T, path string, size int64) {
@@ -75,6 +110,30 @@ func testSGLangProjectDir(t *testing.T) string {
 	return dir
 }
 
+func TestMatchPlacementCompatibility_UsesObservedDriverForReuse(t *testing.T) {
+	floor := placement.Constraints{MinDriverVersion: 570}
+	inst := &db.Launch{
+		Provider:      string(cloud.ProviderVastai),
+		DriverVersion: "580.12",
+		GPUClass:      "RTX_4090",
+		NumGPUs:       1,
+		GPUProbe:      &compat.GPUProbe{Status: "ok", DriverVersion: "550.127.05"},
+	}
+	if ok, reason, code := matchPlacementCompatibility(floor, inst); ok || code != MismatchCompatibility {
+		t.Fatalf("observed driver below floor accepted: ok=%v reason=%q code=%q", ok, reason, code)
+	}
+	inst.GPUProbe = &compat.GPUProbe{Status: "ok", DriverVersion: "570.133.07"}
+	if ok, reason, _ := matchPlacementCompatibility(floor, inst); !ok {
+		t.Fatalf("observed driver at floor rejected: %s", reason)
+	}
+	for _, probe := range []*compat.GPUProbe{nil, {Status: "failed", Error: "nvidia-smi unavailable"}, {Status: "ok", DriverVersion: "garbled"}} {
+		inst.GPUProbe = probe
+		if ok, reason, _ := matchPlacementCompatibility(floor, inst); !ok {
+			t.Fatalf("missing/unusable probe should use advertised driver: %s", reason)
+		}
+	}
+}
+
 func TestMatchPlacementCompatibility_EnforcesArchFloorWithoutGPURequest(t *testing.T) {
 	// A torch job that did not request a GPU still carries a MinComputeCap floor
 	// resolved from its torch wheel. Routing must enforce that floor rather than
@@ -85,16 +144,18 @@ func TestMatchPlacementCompatibility_EnforcesArchFloorWithoutGPURequest(t *testi
 		t.Fatal("precondition: floored constraints should not request a GPU")
 	}
 
-	if ok, reason := matchPlacementCompatibility(floor, &db.Launch{ResolvedGPUName: "GTX 1080 Ti"}); ok {
+	if ok, reason, code := matchPlacementCompatibility(floor, &db.Launch{ResolvedGPUName: "GTX 1080 Ti"}); ok {
 		t.Fatalf("sm_61 GPU accepted for sm_75-floor job; want rejection (reason=%q)", reason)
+	} else if code != MismatchComputeCapTooOld {
+		t.Fatalf("code = %q, want %q", code, MismatchComputeCapTooOld)
 	}
-	if ok, reason := matchPlacementCompatibility(floor, &db.Launch{ResolvedGPUName: "A100 PCIE"}); !ok {
+	if ok, reason, _ := matchPlacementCompatibility(floor, &db.Launch{ResolvedGPUName: "A100 PCIE"}); !ok {
 		t.Fatalf("sm_80 GPU rejected for sm_75-floor job; want acceptance (reason=%q)", reason)
 	}
 
 	// A genuinely unconstrained job (no GPU request, no floor) still matches any
 	// worker — the early-return path must be preserved.
-	if ok, reason := matchPlacementCompatibility(placement.Constraints{}, &db.Launch{ResolvedGPUName: "GTX 1080 Ti"}); !ok {
+	if ok, reason, _ := matchPlacementCompatibility(placement.Constraints{}, &db.Launch{ResolvedGPUName: "GTX 1080 Ti"}); !ok {
 		t.Fatalf("unconstrained job rejected from a GPU worker; want acceptance (reason=%q)", reason)
 	}
 }
@@ -111,26 +172,32 @@ func TestMatchPlacementCompatibility_MaxCapFailsClosedOnUnknownInstance(t *testi
 		t.Fatal("precondition: a MaxComputeCap must count as a GPU runtime bound")
 	}
 
-	ok, reason := matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "Mystery Accelerator Z9"})
+	ok, reason, code := matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "Mystery Accelerator Z9"})
 	if ok {
 		t.Fatalf("uncatalogued instance reused under sm_9.0 cap; want rejection (reason=%q)", reason)
 	}
 	if !strings.Contains(reason, "compute capability unknown") {
 		t.Errorf("reason %q should flag the unknown compute capability", reason)
 	}
+	if code != MismatchComputeCapUnknown {
+		t.Errorf("code = %q, want %q", code, MismatchComputeCapUnknown)
+	}
 
 	// A catalogued sm_9.0 instance is reusable.
-	if ok, reason := matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "H100 NVL"}); !ok {
+	if ok, reason, _ := matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "H100 NVL"}); !ok {
 		t.Fatalf("sm_9.0 instance rejected under sm_9.0 cap; want reuse (reason=%q)", reason)
 	}
 
 	// A catalogued Blackwell sm_12.0 instance is genuinely too new.
-	ok, reason = matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "RTX 5090"})
+	ok, reason, code = matchPlacementCompatibility(cap, &db.Launch{ResolvedGPUName: "RTX 5090"})
 	if ok {
 		t.Fatalf("sm_12.0 instance reused under sm_9.0 cap; want rejection (reason=%q)", reason)
 	}
 	if strings.Contains(reason, "unknown") {
 		t.Errorf("reason %q wrongly flags unknown cap for a catalogued too-new GPU", reason)
+	}
+	if code != MismatchComputeCapTooNew {
+		t.Errorf("code = %q, want %q", code, MismatchComputeCapTooNew)
 	}
 }
 
@@ -411,6 +478,13 @@ func TestFindReusableInstances_SkipsLaunchAfterDiskFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("insert launch: %v", err)
 	}
+	if _, err := db.UpsertLaunchLiveState(database, db.LaunchLiveState{
+		LaunchID:      1,
+		HeartbeatTS:   now,
+		AgentProtocol: controlplane.AgentProtocolVersion,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	_, err = database.Exec(
 		`INSERT INTO jobs (id, working_dir, command, created_at, tombstoned)
 		 VALUES (10, '/workspace/project', 'uv run python train.py', ?, 0)`,
@@ -428,7 +502,7 @@ func TestFindReusableInstances_SkipsLaunchAfterDiskFailure(t *testing.T) {
 		t.Fatalf("insert attempt: %v", err)
 	}
 
-	instances, err := FindReusableInstances(database)
+	instances, err := FindReusableInstances(context.Background(), database)
 	if err != nil {
 		t.Fatalf("FindReusableInstances: %v", err)
 	}
@@ -437,17 +511,53 @@ func TestFindReusableInstances_SkipsLaunchAfterDiskFailure(t *testing.T) {
 	}
 }
 
-func TestFindReusableInstancesAccountsForPriorProjectDisk(t *testing.T) {
-	database := db.SetupTestDB(t)
+// addPriorLaunchAttempt records a CUDA-project job that ran on the launch.
+// A completed attempt's tree has been released; a running one still holds
+// its tree, private uv cache, and copied environment.
+func addPriorLaunchAttempt(t *testing.T, database *sql.DB, instanceID int64, completed bool) *db.Job {
+	t.Helper()
+	now := time.Now().Unix()
+	jobID, err := db.RecordQueuedWithGPU(database, "", testCUDAProjectDir(t), "uv run python train.py", "prior", "nvidia")
+	if err != nil {
+		t.Fatalf("RecordQueuedWithGPU prior: %v", err)
+	}
+	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
+		t.Fatalf("SetJobLaunchID prior: %v", err)
+	}
+	if completed {
+		_, err = database.Exec(
+			`UPDATE job_attempts
+			    SET status = ?, start_time = ?, end_time = ?, exit_code = 0, cloud_outcome = ?
+			  WHERE job_id = ? AND launch_id = ?`,
+			db.StatusCompleted, now-120, now-60, db.AttemptOutcomeCompleted, jobID, instanceID,
+		)
+	} else {
+		_, err = database.Exec(
+			`UPDATE job_attempts SET status = ?, start_time = ? WHERE job_id = ? AND launch_id = ?`,
+			db.StatusRunning, now-120, jobID, instanceID,
+		)
+	}
+	if err != nil {
+		t.Fatalf("mark prior attempt: %v", err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("GetJobByID prior: %v", err)
+	}
+	return job
+}
+
+func createDiskAccountingLaunch(t *testing.T, database *sql.DB, diskGB int) *db.Launch {
+	t.Helper()
 	now := time.Now().Unix()
 	graceDeadline := now + 3600
 	graceStarted := now - 60
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:             db.LaunchStatusGrace,
 		Provider:           "vastai",
 		GPUClass:           "nvidia",
 		GPUMemGB:           24,
-		DiskGB:             55,
+		DiskGB:             diskGB,
 		GraceStartedAt:     &graceStarted,
 		GraceDeadline:      &graceDeadline,
 		GracePeriodSeconds: 3600,
@@ -455,73 +565,64 @@ func TestFindReusableInstancesAccountsForPriorProjectDisk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
-
-	for _, dir := range []string{testCUDAProjectDir(t), testCUDAProjectDir(t)} {
-		jobID, err := db.RecordQueuedWithGPU(database, "", dir, "uv run python train.py", "prior", "nvidia")
-		if err != nil {
-			t.Fatalf("RecordQueuedWithGPU prior: %v", err)
-		}
-		if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
-			t.Fatalf("SetJobLaunchID prior: %v", err)
-		}
-		if _, err := database.Exec(
-			`UPDATE job_attempts
-			    SET status = ?, start_time = ?, end_time = ?, exit_code = 0, cloud_outcome = ?
-			  WHERE job_id = ? AND launch_id = ?`,
-			db.StatusCompleted, now-120, now-60, db.AttemptOutcomeCompleted, jobID, instanceID,
-		); err != nil {
-			t.Fatalf("mark prior completed: %v", err)
-		}
+	inst, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatalf("GetLaunch: %v", err)
 	}
+	return inst
+}
 
-	instances, err := FindReusableInstances(database)
+func reusableDiskFreeGB(t *testing.T, database *sql.DB) int {
+	t.Helper()
+	instances, err := FindReusableInstances(context.Background(), database)
 	if err != nil {
 		t.Fatalf("FindReusableInstances: %v", err)
 	}
 	if len(instances) != 1 {
 		t.Fatalf("FindReusableInstances returned %d instances, want 1", len(instances))
 	}
-	if instances[0].DiskFreeGB != 13 {
-		t.Fatalf("DiskFreeGB = %d, want 13 after cumulative setup accounting", instances[0].DiskFreeGB)
+	return instances[0].DiskFreeGB
+}
+
+// Every live attempt on a reused rental holds its own private uv cache and
+// copied environment, so a second live attempt costs one more attempt's
+// footprint. A completed attempt whose tree was released leaves no uv cache
+// behind: no attempt writes the rental's shared uv cache.
+func TestFindReusableInstancesChargesEveryLiveAttemptsPrivateEnvironment(t *testing.T) {
+	database := db.SetupTestDB(t)
+	inst := createDiskAccountingLaunch(t, database, 100)
+	baseFree := estimateDiskFree(inst)
+
+	addPriorLaunchAttempt(t, database, inst.ID, true)
+	if got := reusableDiskFreeGB(t, database); got != baseFree {
+		t.Fatalf("DiskFreeGB = %d after a released attempt, want %d: its private cache went with its tree", got, baseFree)
+	}
+
+	live := addPriorLaunchAttempt(t, database, inst.ID, false)
+	perAttemptGB, _ := estimateAttemptEnvironmentGB(live, InstanceCapacity{Instance: inst}, nil)
+	if perAttemptGB <= 0 {
+		t.Fatalf("live attempt environment footprint = %d, want a positive budget", perAttemptGB)
+	}
+	oneLive := reusableDiskFreeGB(t, database)
+	if oneLive != baseFree-perAttemptGB {
+		t.Fatalf("DiskFreeGB = %d with one live attempt, want %d - %d", oneLive, baseFree, perAttemptGB)
+	}
+
+	addPriorLaunchAttempt(t, database, inst.ID, false)
+	if twoLive := reusableDiskFreeGB(t, database); oneLive-twoLive != perAttemptGB {
+		t.Fatalf("DiskFreeGB one live = %d, two live = %d; the second attempt's own cache and environment (%dGB) were not charged once", oneLive, twoLive, perAttemptGB)
 	}
 }
 
 func TestSubmitJobsToInstanceRejectsCumulativeDiskOvercommit(t *testing.T) {
 	database := db.SetupTestDB(t)
-	now := time.Now().Unix()
-	graceDeadline := now + 3600
-	graceStarted := now - 60
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
-		Status:             db.LaunchStatusGrace,
-		Provider:           "vastai",
-		GPUClass:           "nvidia",
-		GPUMemGB:           24,
-		DiskGB:             55,
-		GraceStartedAt:     &graceStarted,
-		GraceDeadline:      &graceDeadline,
-		GracePeriodSeconds: 3600,
-	})
-	if err != nil {
-		t.Fatalf("CreateLaunch: %v", err)
-	}
+	inst := createDiskAccountingLaunch(t, database, 55)
+	instanceID := inst.ID
 
-	for _, dir := range []string{testCUDAProjectDir(t), testCUDAProjectDir(t)} {
-		jobID, err := db.RecordQueuedWithGPU(database, "", dir, "uv run python train.py", "prior", "nvidia")
-		if err != nil {
-			t.Fatalf("RecordQueuedWithGPU prior: %v", err)
-		}
-		if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
-			t.Fatalf("SetJobLaunchID prior: %v", err)
-		}
-		if _, err := database.Exec(
-			`UPDATE job_attempts
-			    SET status = ?, start_time = ?, end_time = ?, exit_code = 0, cloud_outcome = ?
-			  WHERE job_id = ? AND launch_id = ?`,
-			db.StatusCompleted, now-120, now-60, db.AttemptOutcomeCompleted, jobID, instanceID,
-		); err != nil {
-			t.Fatalf("mark prior completed: %v", err)
-		}
-	}
+	// Two attempts still running on the rental each hold their own
+	// environment and private uv cache.
+	addPriorLaunchAttempt(t, database, instanceID, false)
+	addPriorLaunchAttempt(t, database, instanceID, false)
 
 	jobID, err := db.RecordQueuedWithGPU(database, "", testCUDAProjectDir(t), "uv run python train.py", "new", "nvidia")
 	if err != nil {
@@ -532,7 +633,7 @@ func TestSubmitJobsToInstanceRejectsCumulativeDiskOvercommit(t *testing.T) {
 		t.Fatalf("GetJobByID: %v", err)
 	}
 
-	err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{job})
+	_, err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{job})
 	if err == nil {
 		t.Fatal("expected cumulative disk rejection")
 	}
@@ -785,7 +886,7 @@ func TestReuseSource_PreservesComputeIntensiveTags(t *testing.T) {
 	t.Setenv("WEFT_COMPUTE_CPU_CORES", "16")
 	database := db.SetupTestDB(t)
 
-	_, err := db.CreateLaunch(database, &db.Launch{
+	_, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:          db.LaunchStatusRunning,
 		Provider:        "vastai",
 		GPUClass:        "A100",
@@ -798,7 +899,7 @@ func TestReuseSource_PreservesComputeIntensiveTags(t *testing.T) {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
 	src := &ReuseSource{}
-	candidates, err := src.Collect(database, placement.Constraints{
+	candidates, err := src.Collect(t.Context(), database, placement.Constraints{
 		GPUClass: "A100",
 		Tags:     []string{db.TagComputeIntensive},
 	}, nil)
@@ -874,7 +975,7 @@ func TestSubtractInputs(t *testing.T) {
 func TestFindReusableInstancesExcludesActiveTerminationIntent(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	runningID, err := db.CreateLaunch(database, &db.Launch{
+	runningID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "A40",
@@ -882,7 +983,7 @@ func TestFindReusableInstancesExcludesActiveTerminationIntent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch(running): %v", err)
 	}
-	terminatingID, err := db.CreateLaunch(database, &db.Launch{
+	terminatingID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_3090",
@@ -899,7 +1000,7 @@ func TestFindReusableInstancesExcludesActiveTerminationIntent(t *testing.T) {
 		t.Fatalf("UpdateLaunchTerminationIntent: %v", err)
 	}
 
-	instances, err := FindReusableInstances(database)
+	instances, err := FindReusableInstances(context.Background(), database)
 	if err != nil {
 		t.Fatalf("FindReusableInstances: %v", err)
 	}
@@ -915,7 +1016,7 @@ func TestFindReusableInstancesExcludesActiveTerminationIntent(t *testing.T) {
 func TestFindReusableInstancesExcludesCordoned(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	runningID, err := db.CreateLaunch(database, &db.Launch{
+	runningID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "A40",
@@ -923,7 +1024,7 @@ func TestFindReusableInstancesExcludesCordoned(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch(running): %v", err)
 	}
-	cordonedID, err := db.CreateLaunch(database, &db.Launch{
+	cordonedID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_3090",
@@ -935,7 +1036,7 @@ func TestFindReusableInstancesExcludesCordoned(t *testing.T) {
 		t.Fatalf("SetLaunchCordoned: %v", err)
 	}
 
-	instances, err := FindReusableInstances(database)
+	instances, err := FindReusableInstances(context.Background(), database)
 	if err != nil {
 		t.Fatalf("FindReusableInstances: %v", err)
 	}
@@ -949,7 +1050,7 @@ func TestFindReusableInstancesExcludesCordoned(t *testing.T) {
 	if err := db.SetLaunchCordoned(database, cordonedID, false, ""); err != nil {
 		t.Fatalf("SetLaunchCordoned(false): %v", err)
 	}
-	instances, err = FindReusableInstances(database)
+	instances, err = FindReusableInstances(context.Background(), database)
 	if err != nil {
 		t.Fatalf("FindReusableInstances after uncordon: %v", err)
 	}
@@ -973,7 +1074,7 @@ func TestFindReusableInstancesExcludesCordoned(t *testing.T) {
 func TestFindReusableInstancesIncludesNormalGraceAndRunningInstances(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	runningID, err := db.CreateLaunch(database, &db.Launch{
+	runningID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "A40",
@@ -981,7 +1082,7 @@ func TestFindReusableInstancesIncludesNormalGraceAndRunningInstances(t *testing.
 	if err != nil {
 		t.Fatalf("CreateLaunch(running): %v", err)
 	}
-	graceID, err := db.CreateLaunch(database, &db.Launch{
+	graceID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusGrace,
 		Provider: "vastai",
 		GPUSpec:  "RTX_3090",
@@ -993,7 +1094,7 @@ func TestFindReusableInstancesIncludesNormalGraceAndRunningInstances(t *testing.
 		t.Fatalf("SetLaunchGraceStarted: %v", err)
 	}
 
-	instances, err := FindReusableInstances(database)
+	instances, err := FindReusableInstances(context.Background(), database)
 	if err != nil {
 		t.Fatalf("FindReusableInstances: %v", err)
 	}
@@ -1015,7 +1116,7 @@ func TestFindReusableInstancesExcludesStaleAgentHeartbeat(t *testing.T) {
 	now := time.Now()
 	readyAt := now.Add(-30 * time.Minute).Unix()
 
-	freshID, err := db.CreateLaunch(database, &db.Launch{
+	freshID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "A40",
@@ -1023,7 +1124,7 @@ func TestFindReusableInstancesExcludesStaleAgentHeartbeat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch(fresh): %v", err)
 	}
-	staleID, err := db.CreateLaunch(database, &db.Launch{
+	staleID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_A6000",
@@ -1052,7 +1153,7 @@ func TestFindReusableInstancesExcludesStaleAgentHeartbeat(t *testing.T) {
 		t.Fatalf("UpsertLaunchLiveState(stale): %v", err)
 	}
 
-	instances, err := FindReusableInstances(database)
+	instances, err := FindReusableInstances(context.Background(), database)
 	if err != nil {
 		t.Fatalf("FindReusableInstances: %v", err)
 	}
@@ -1061,72 +1162,6 @@ func TestFindReusableInstancesExcludesStaleAgentHeartbeat(t *testing.T) {
 	}
 	if instances[0].Instance.ID != freshID {
 		t.Fatalf("reusable instance id = %d, want %d", instances[0].Instance.ID, freshID)
-	}
-}
-
-func TestInstanceAcceptsReuseWithAgentProtocol(t *testing.T) {
-	now := time.Now()
-	readyAt := now.Add(-time.Hour).Unix()
-	freshHeartbeat := now.Add(-time.Minute).Unix()
-
-	tests := []struct {
-		name             string
-		inst             *db.Launch
-		live             *db.LaunchLiveState
-		requiredProtocol int
-		wantOK           bool
-		wantReason       []string
-	}{
-		{
-			name:             "current protocol accepted",
-			inst:             &db.Launch{ID: 41, Status: db.LaunchStatusRunning, AgentReadyAtUnix: &readyAt},
-			live:             &db.LaunchLiveState{HeartbeatTS: freshHeartbeat, AgentProtocol: controlplane.AgentProtocolVersion},
-			requiredProtocol: controlplane.AgentProtocolVersion,
-			wantOK:           true,
-		},
-		{
-			name:             "older protocol refused",
-			inst:             &db.Launch{ID: 42, Status: db.LaunchStatusRunning, AgentReadyAtUnix: &readyAt},
-			live:             &db.LaunchLiveState{HeartbeatTS: freshHeartbeat, AgentProtocol: controlplane.AgentProtocolVersion},
-			requiredProtocol: controlplane.AgentProtocolVersion + 1,
-			wantReason: []string{
-				fmt.Sprintf("version %d", controlplane.AgentProtocolVersion),
-				fmt.Sprintf("required version %d", controlplane.AgentProtocolVersion+1),
-			},
-		},
-		{
-			name:             "unknown protocol refused",
-			inst:             &db.Launch{ID: 43, Status: db.LaunchStatusRunning, AgentReadyAtUnix: &readyAt},
-			live:             &db.LaunchLiveState{HeartbeatTS: freshHeartbeat},
-			requiredProtocol: controlplane.AgentProtocolVersion,
-			wantReason:       []string{"unknown", fmt.Sprintf("required=%d", controlplane.AgentProtocolVersion)},
-		},
-		{
-			name:             "grace instance accepted before agent starts",
-			inst:             &db.Launch{ID: 44, Status: db.LaunchStatusGrace, AgentReadyAtUnix: &readyAt},
-			requiredProtocol: controlplane.AgentProtocolVersion,
-			wantOK:           true,
-		},
-		{
-			name:             "running instance accepted before agent ready",
-			inst:             &db.Launch{ID: 45, Status: db.LaunchStatusRunning},
-			requiredProtocol: controlplane.AgentProtocolVersion,
-			wantOK:           true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ok, reason := instanceAcceptsReuseWithLiveStateForProtocol(tt.inst, tt.live, now, tt.requiredProtocol)
-			if ok != tt.wantOK {
-				t.Fatalf("accepted = %v, want %v (reason=%q)", ok, tt.wantOK, reason)
-			}
-			for _, want := range tt.wantReason {
-				if !strings.Contains(reason, want) {
-					t.Errorf("reason = %q, want it to contain %q", reason, want)
-				}
-			}
-		})
 	}
 }
 
@@ -1166,7 +1201,7 @@ func TestPlanReuse_JobIDOrder(t *testing.T) {
 func TestSubmitJobsToInstanceRejectsActiveTerminationIntent(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_3090",
@@ -1192,17 +1227,98 @@ func TestSubmitJobsToInstanceRejectsActiveTerminationIntent(t *testing.T) {
 		t.Fatalf("GetJobByID: %v", err)
 	}
 
-	err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{job})
+	_, err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{job})
 	if err == nil {
 		t.Fatal("expected SubmitJobsToInstance to reject self-destructing instance")
 	}
 }
 
-func TestSubmitJobsToInstanceDoesNotAssociateJobsWithoutAck(t *testing.T) {
-	database := db.SetupTestDB(t)
+func TestSubmitJobsToInstanceReportsOnlyClaimedJobs(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		name := "all canceled"
+		if mixed {
+			name = "mixed canceled and submitted"
+		}
+		t.Run(name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			instanceID, err := createReusableTestLaunch(t, database, &db.Launch{
+				Status: db.LaunchStatusRunning, Provider: "vastai", GPUSpec: "RTX_3090",
+			})
+			if err != nil {
+				t.Fatalf("CreateLaunch: %v", err)
+			}
+			canceledID := recordQueuedFixtureJob(t, database, testProjectDir(t), "python train.py", "canceled", "")
+			if err := db.SetRequestedStatus(database, canceledID, db.StatusCanceled); err != nil {
+				t.Fatalf("SetRequestedStatus: %v", err)
+			}
+			canceled, err := db.GetJobByID(database, canceledID)
+			if err != nil {
+				t.Fatalf("GetJobByID canceled: %v", err)
+			}
+			jobs := []*db.Job{canceled}
+			var activeID int64
+			if mixed {
+				activeID = recordQueuedFixtureJob(t, database, testProjectDir(t), "python train.py", "active", "")
+				active, err := db.GetJobByID(database, activeID)
+				if err != nil {
+					t.Fatalf("GetJobByID active: %v", err)
+				}
+				jobs = append(jobs, active)
+			}
 
-	graceDeadline := time.Now().Add(5 * time.Minute).Unix()
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+			previousUpload := uploadSourceToR2
+			previousPut := putGraceJobPayload
+			t.Cleanup(func() {
+				uploadSourceToR2 = previousUpload
+				putGraceJobPayload = previousPut
+			})
+			uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
+				return testSourceUploadResult(sourceDir, "sources/test.tar.gz"), nil
+			}
+			var payload controlplane.GraceJobsRequest
+			putGraceJobPayload = func(_ context.Context, _ controlplane.GraceStore, _ int64, _ string, got controlplane.GraceJobsRequest) error {
+				payload = got
+				return nil
+			}
+
+			result, err := SubmitJobsToInstance(context.Background(), database, nil, instanceID, jobs)
+			if !mixed {
+				if !errors.Is(err, db.ErrJobCanceled) {
+					t.Fatalf("all-canceled error = %v, want ErrJobCanceled", err)
+				}
+				if len(result.SubmittedJobIDs) != 0 || len(payload.Jobs) != 0 {
+					t.Fatalf("all-canceled result = %+v, payload jobs = %d", result, len(payload.Jobs))
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("mixed submission: %v", err)
+				}
+				if len(result.SubmittedJobIDs) != 1 || result.SubmittedJobIDs[0] != activeID {
+					t.Fatalf("submitted IDs = %v, want only active job %d", result.SubmittedJobIDs, activeID)
+				}
+				if len(payload.Jobs) != 1 || payload.Jobs[0].ID != activeID {
+					t.Fatalf("payload jobs = %+v, want only active job %d", payload.Jobs, activeID)
+				}
+			}
+			reloaded, err := db.GetJobByID(database, canceledID)
+			if err != nil {
+				t.Fatalf("reload canceled job: %v", err)
+			}
+			if reloaded.Status != db.StatusCanceled {
+				t.Fatalf("canceled job status = %q, want canceled", reloaded.Status)
+			}
+		})
+	}
+}
+
+// graceReuseSubmitFixture submits one job to a grace instance through the
+// real submit path. Only the R2 boundary is replaced: the request write is
+// captured and ack reads are answered by ackFor (nil = no ack yet).
+func graceReuseSubmitFixture(t *testing.T, ackFor func(requestID string) *controlplane.GraceCommandAck) (database *sql.DB, instanceID, jobID int64, result SubmitResult, publishedRequestID *string, err error) {
+	t.Helper()
+	database = db.SetupTestDB(t)
+	graceDeadline := time.Now().Add(MinGraceRemaining + time.Minute).Unix()
+	instanceID, err = createReusableTestLaunch(t, database, &db.Launch{
 		Status:        db.LaunchStatusGrace,
 		Provider:      "vastai",
 		GPUSpec:       "RTX_3090",
@@ -1211,48 +1327,138 @@ func TestSubmitJobsToInstanceDoesNotAssociateJobsWithoutAck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
-
-	jobID, err := db.RecordQueuedWithGPU(database, "", testProjectDir(t), "python train.py", "queued", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
+	jobID = recordQueuedFixtureJob(t, database, testProjectDir(t), "python train.py", "queued", "")
 	job, err := db.GetJobByID(database, jobID)
 	if err != nil {
 		t.Fatalf("GetJobByID: %v", err)
 	}
 
-	prevUpload := uploadSourceToR2
-	prevSend := sendGraceJobPayload
+	prevUpload, prevPut, prevPeek := uploadSourceToR2, putGraceJobPayload, checkGraceCommandAck
 	t.Cleanup(func() {
-		uploadSourceToR2 = prevUpload
-		sendGraceJobPayload = prevSend
+		uploadSourceToR2, putGraceJobPayload, checkGraceCommandAck = prevUpload, prevPut, prevPeek
 	})
-
-	uploadSourceToR2 = func(_ context.Context, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
 		return testSourceUploadResult(sourceDir, "sources/test.tar.gz"), nil
 	}
-	sendGraceJobPayload = func(context.Context, controlplane.GraceStore, int64, controlplane.GraceJobsRequest) (*controlplane.GraceCommandAck, error) {
-		return nil, errors.New("ack timeout")
+	published := ""
+	publishedRequestID = &published
+	putGraceJobPayload = func(_ context.Context, _ controlplane.GraceStore, gotInstance int64, requestID string, _ controlplane.GraceJobsRequest) error {
+		// The binding must exist before the receiver can see the request.
+		pending, listErr := db.ListPendingReuseJobsRequests(database)
+		if listErr != nil || len(pending) != 1 || pending[0].RequestID != requestID || pending[0].LaunchID != gotInstance {
+			t.Fatalf("request %s published before its durable binding: %+v (%v)", requestID, pending, listErr)
+		}
+		published = requestID
+		return nil
+	}
+	checkGraceCommandAck = func(_ context.Context, _ controlplane.GraceStore, _ int64, requestID string) (*controlplane.GraceCommandAck, bool, error) {
+		ack := ackFor(requestID)
+		return ack, ack != nil, nil
 	}
 
-	err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{job})
-	if err == nil {
-		t.Fatal("expected SubmitJobsToInstance to fail when the control plane does not ack")
-	}
+	// A one-nanosecond ack bound makes the unknown case deterministic: the
+	// first poll finds nothing and the wait ends without sleeping.
+	ctx := controlplane.WithGraceAckTimeout(context.Background(), time.Nanosecond)
+	result, err = SubmitJobsToInstance(ctx, database, &r2.Client{}, instanceID, []*db.Job{job})
+	return database, instanceID, jobID, result, publishedRequestID, err
+}
 
+// A grace instance that does not answer within the bound leaves the receipt
+// unknown: the claim and its durable binding stay, and no error invites the
+// caller to launch the job somewhere else.
+func TestSubmitJobsToInstanceKeepsClaimWhenGraceAckIsUnknown(t *testing.T) {
+	database, instanceID, jobID, result, published, err := graceReuseSubmitFixture(t, func(string) *controlplane.GraceCommandAck { return nil })
+	if err != nil {
+		t.Fatalf("SubmitJobsToInstance: %v (an unknown receipt is not a failure)", err)
+	}
+	if result.ReceiptConfirmed || result.PendingRequestID == "" || result.PendingRequestID != *published {
+		t.Fatalf("result = %+v, want unconfirmed receipt for published request %q", result, *published)
+	}
 	reloaded, err := db.GetJobByID(database, jobID)
 	if err != nil {
-		t.Fatalf("GetJobByID reload: %v", err)
+		t.Fatal(err)
 	}
-	if reloaded.LaunchID != nil {
-		t.Fatalf("LaunchID = %v, want nil after failed submission", *reloaded.LaunchID)
+	if reloaded.LaunchID == nil || *reloaded.LaunchID != instanceID {
+		t.Fatalf("LaunchID = %v, want claim retained on %d", reloaded.LaunchID, instanceID)
+	}
+	pending, err := db.ListPendingReuseJobsRequests(database)
+	if err != nil || len(pending) != 1 || pending[0].Claims[0].JobID != jobID || pending[0].Claims[0].AttemptID != *reloaded.LatestRunID {
+		t.Fatalf("pending bindings = %+v (%v), want the claimed attempt bound", pending, err)
+	}
+}
+
+// An exact negative acknowledgment returns the never-started claim to the
+// queue, records the neutral rejection on the attempt, and clears the
+// binding.
+func TestSubmitJobsToInstanceRollsBackOnGraceNack(t *testing.T) {
+	var claimedAttempt int64
+	database, instanceID, jobID, _, published, err := graceReuseSubmitFixture(t, func(requestID string) *controlplane.GraceCommandAck {
+		return &controlplane.GraceCommandAck{RequestID: requestID, Kind: controlplane.GraceCommandJobs, Accepted: false, Message: "source dir busy"}
+	})
+	if err == nil {
+		t.Fatal("receiver rejection must return an error")
+	}
+	if *published == "" {
+		t.Fatal("request was never published")
+	}
+	reloaded, getErr := db.GetJobByID(database, jobID)
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if reloaded.LaunchID != nil || reloaded.Status != db.StatusQueued {
+		t.Fatalf("job after NACK = launch %v status %q, want unplaced queued", reloaded.LaunchID, reloaded.Status)
+	}
+	if err := database.QueryRow(`SELECT id FROM job_attempts WHERE job_id = ? AND launch_id = ?`, jobID, instanceID).Scan(&claimedAttempt); err != nil {
+		t.Fatalf("rejected attempt row: %v", err)
+	}
+	var reason string
+	var start sql.NullInt64
+	if err := database.QueryRow(`SELECT COALESCE(abandoned_reason, ''), start_time FROM job_attempts WHERE id = ?`, claimedAttempt).Scan(&reason, &start); err != nil {
+		t.Fatal(err)
+	}
+	if reason != db.AttemptAbandonedReuseDestinationRejected || start.Valid {
+		t.Fatalf("rejected attempt reason=%q start=%v, want neutral never-started rejection", reason, start)
+	}
+	if pending, _ := db.ListPendingReuseJobsRequests(database); len(pending) != 0 {
+		t.Fatalf("binding survived the NACK: %+v", pending)
+	}
+}
+
+// An acknowledgment for a different request or command kind is not evidence
+// about this request.
+func TestSubmitJobsToInstanceIgnoresUnrelatedGraceAck(t *testing.T) {
+	database, instanceID, jobID, result, _, err := graceReuseSubmitFixture(t, func(string) *controlplane.GraceCommandAck {
+		return &controlplane.GraceCommandAck{RequestID: "someone-else", Kind: controlplane.GraceCommandJobs, Accepted: false}
+	})
+	if err != nil || result.ReceiptConfirmed {
+		t.Fatalf("err=%v result=%+v, want pending unknown receipt", err, result)
+	}
+	reloaded, _ := db.GetJobByID(database, jobID)
+	if reloaded.LaunchID == nil || *reloaded.LaunchID != instanceID {
+		t.Fatalf("unrelated NACK released the claim: launch %v", reloaded.LaunchID)
+	}
+}
+
+func TestSubmitJobsToInstanceConfirmsGraceAck(t *testing.T) {
+	database, instanceID, jobID, result, _, err := graceReuseSubmitFixture(t, func(requestID string) *controlplane.GraceCommandAck {
+		return &controlplane.GraceCommandAck{RequestID: requestID, Kind: controlplane.GraceCommandJobs, Accepted: true}
+	})
+	if err != nil || !result.ReceiptConfirmed {
+		t.Fatalf("err=%v result=%+v, want confirmed receipt", err, result)
+	}
+	reloaded, _ := db.GetJobByID(database, jobID)
+	if reloaded.LaunchID == nil || *reloaded.LaunchID != instanceID {
+		t.Fatalf("accepted claim lost: launch %v", reloaded.LaunchID)
+	}
+	if pending, _ := db.ListPendingReuseJobsRequests(database); len(pending) != 0 {
+		t.Fatalf("binding survived positive ack: %+v", pending)
 	}
 }
 
 func TestSubmitJobsToInstanceIncludesArtifactMetadata(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_3090",
@@ -1261,9 +1467,8 @@ func TestSubmitJobsToInstanceIncludesArtifactMetadata(t *testing.T) {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
 
-	// Seed a rental producer (different instance, already terminated) so the
-	// classifier treats the consumer's --needs spec as a cross-instance
-	// staging request rather than same-instance co-location.
+	// A completed producer supplies an R2-backed need without participating
+	// in the live receiver compatibility check for the consumer's rental.
 	producerInstanceID, err := db.CreateLaunch(database, &db.Launch{
 		Status:   db.LaunchStatusCompleted,
 		Provider: "vastai",
@@ -1291,10 +1496,7 @@ func TestSubmitJobsToInstanceIncludesArtifactMetadata(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(consumerDir, "data", "conllu", "en.conllu"), []byte("# sent\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	jobID, err := db.RecordQueuedWithGPU(database, "", consumerDir, "python train.py", "queued", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
+	jobID := recordQueuedFixtureJob(t, database, consumerDir, "python train.py", "queued", "")
 	needsSpec := fmt.Sprintf("inputs/data.csv:%d", producerID)
 	if err := db.SetJobOutputDirs(database, jobID, []string{"results/"}); err != nil {
 		t.Fatalf("SetJobOutputDirs: %v", err)
@@ -1314,18 +1516,18 @@ func TestSubmitJobsToInstanceIncludesArtifactMetadata(t *testing.T) {
 	}
 
 	prevUpload := uploadSourceToR2
-	prevSendNoAck := sendGraceJobPayloadNoAck
+	prevPut := putGraceJobPayload
 	prevResolveCloudNeeds := resolveCloudNeedsFunc
 	t.Cleanup(func() {
 		uploadSourceToR2 = prevUpload
-		sendGraceJobPayloadNoAck = prevSendNoAck
+		putGraceJobPayload = prevPut
 		resolveCloudNeedsFunc = prevResolveCloudNeeds
 	})
 
 	var uploadedInputs []string
 	projectBlobs := []dataplane.SourceBlob{{R2Key: "assets/project-blob", RelPath: "data/large.bin", SHA256: strings.Repeat("a", 64)}}
 	siblingBlobs := []dataplane.SourceBlob{{R2Key: "assets/sibling-blob", RelPath: "models/large.bin", SHA256: strings.Repeat("b", 64)}}
-	uploadSourceToR2 = func(_ context.Context, _ *r2.Client, sourceDir string, inputs []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, inputs []string) (weftsync.SourceUploadResult, error) {
 		uploadedInputs = append([]string(nil), inputs...)
 		return weftsync.SourceUploadResult{Manifest: weftsync.SourceManifest{Roots: []weftsync.SourceRoot{
 			{LocalPath: sourceDir, MountBasename: filepath.Base(sourceDir), R2Key: "sources/test.tar.gz", Blobs: projectBlobs},
@@ -1334,9 +1536,9 @@ func TestSubmitJobsToInstanceIncludesArtifactMetadata(t *testing.T) {
 	}
 
 	var got controlplane.GraceJobsRequest
-	sendGraceJobPayloadNoAck = func(_ context.Context, _ controlplane.GraceStore, _ int64, payload controlplane.GraceJobsRequest) (string, error) {
+	putGraceJobPayload = func(_ context.Context, _ controlplane.GraceStore, _ int64, _ string, payload controlplane.GraceJobsRequest) error {
 		got = payload
-		return "req-test", nil
+		return nil
 	}
 	resolveCloudNeedsFunc = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ []string) ([]cloud.CloudNeed, error) {
 		return []cloud.CloudNeed{{
@@ -1346,8 +1548,12 @@ func TestSubmitJobsToInstanceIncludesArtifactMetadata(t *testing.T) {
 		}}, nil
 	}
 
-	if err := SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{job}); err != nil {
+	result, err := SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{job})
+	if err != nil {
 		t.Fatalf("SubmitJobsToInstance: %v", err)
+	}
+	if len(result.SubmittedJobIDs) != 1 || result.SubmittedJobIDs[0] != job.ID {
+		t.Fatalf("submitted IDs = %v, want [%d]", result.SubmittedJobIDs, job.ID)
 	}
 	if len(got.Jobs) != 1 {
 		t.Fatalf("jobs len = %d, want 1", len(got.Jobs))
@@ -1377,14 +1583,21 @@ func TestSubmitJobsToInstanceIncludesArtifactMetadata(t *testing.T) {
 	if got.Sources[0].R2Key != "sources/test.tar.gz" {
 		t.Fatalf("source r2 key = %q", got.Sources[0].R2Key)
 	}
-	if got.Sources[0].RemoteDir != "/workspace/project" {
-		t.Fatalf("source remote dir = %q", got.Sources[0].RemoteDir)
+	// Reuse extracts into the claimed physical attempt's own tree, with the
+	// sibling adjacent to the project inside that tree.
+	wantProject, err := cloud.AttemptSourceDir(job.ID, got.Jobs[0].RunID, filepath.Base(consumerDir))
+	if err != nil {
+		t.Fatalf("AttemptSourceDir: %v", err)
+	}
+	wantLib, _ := cloud.AttemptSourceDir(job.ID, got.Jobs[0].RunID, "lib")
+	if got.Sources[0].RemoteDir != wantProject || got.Jobs[0].Dir != wantProject {
+		t.Fatalf("source remote dir = %q, job dir = %q; want exact-attempt project dir %q", got.Sources[0].RemoteDir, got.Jobs[0].Dir, wantProject)
 	}
 	if !reflect.DeepEqual(got.Sources[0].Blobs, projectBlobs) {
 		t.Fatalf("project source blobs = %+v, want %+v", got.Sources[0].Blobs, projectBlobs)
 	}
-	if got.Sources[1].RemoteDir != "/workspace/lib" || !reflect.DeepEqual(got.Sources[1].Blobs, siblingBlobs) {
-		t.Fatalf("sibling source = %+v, want /workspace/lib with %+v", got.Sources[1], siblingBlobs)
+	if got.Sources[1].RemoteDir != wantLib || !reflect.DeepEqual(got.Sources[1].Blobs, siblingBlobs) {
+		t.Fatalf("sibling source = %+v, want %s with %+v", got.Sources[1], wantLib, siblingBlobs)
 	}
 	if !reflect.DeepEqual(got.Jobs[0].SourceMounts[0].Blobs, projectBlobs) || !reflect.DeepEqual(got.Jobs[0].SourceMounts[1].Blobs, siblingBlobs) {
 		t.Fatalf("source mount blobs = %+v, want project %+v and sibling %+v", got.Jobs[0].SourceMounts, projectBlobs, siblingBlobs)
@@ -1396,11 +1609,11 @@ func TestSubmitJobsToInstanceIncludesArtifactMetadata(t *testing.T) {
 
 func TestSubmitJobsToInstanceForMoveRejectsIncompleteNeedsBeforeTargetAttempt(t *testing.T) {
 	database := db.SetupTestDB(t)
-	srcID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
+	srcID, err := createReusableTestLaunch(t, database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
 	if err != nil {
 		t.Fatalf("CreateLaunch src: %v", err)
 	}
-	dstID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
+	dstID, err := createReusableTestLaunch(t, database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
 	if err != nil {
 		t.Fatalf("CreateLaunch dst: %v", err)
 	}
@@ -1454,11 +1667,11 @@ func TestSubmitJobsToInstanceForMoveRejectsIncompleteNeedsBeforeTargetAttempt(t 
 
 func TestValidateJobNeedsReadyForCloud(t *testing.T) {
 	database := db.SetupTestDB(t)
-	instanceID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
+	instanceID, err := createReusableTestLaunch(t, database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
 	if err != nil {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
-	otherInstanceID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
+	otherInstanceID, err := createReusableTestLaunch(t, database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
 	if err != nil {
 		t.Fatalf("CreateLaunch other: %v", err)
 	}
@@ -1487,14 +1700,17 @@ func TestValidateJobNeedsReadyForCloud(t *testing.T) {
 		return job
 	}
 
-	t.Run("same-instance incomplete producer accepted (CloudAfter)", func(t *testing.T) {
+	t.Run("same-instance incomplete producer rejected", func(t *testing.T) {
 		producerID := newProducer(t, "")
 		if err := db.SetJobLaunchID(database, producerID, instanceID); err != nil {
 			t.Fatalf("SetJobLaunchID: %v", err)
 		}
+		if err := db.UpdateQueuedToRunning(database, producerID); err != nil {
+			t.Fatalf("UpdateQueuedToRunning: %v", err)
+		}
 		consumer := newConsumer(t, fmt.Sprintf("output/model.pt:%d", producerID))
-		if err := ValidateJobNeedsReadyForCloud(database, consumer, instanceID); err != nil {
-			t.Fatalf("same-instance producer rejected: %v", err)
+		if err := ValidateJobNeedsReadyForCloud(context.Background(), database, consumer); err == nil {
+			t.Fatal("producer on the consumer's rental accepted before publication")
 		}
 	})
 
@@ -1504,9 +1720,9 @@ func TestValidateJobNeedsReadyForCloud(t *testing.T) {
 			t.Fatalf("SetJobLaunchID: %v", err)
 		}
 		consumer := newConsumer(t, fmt.Sprintf("output/model.pt:%d", producerID))
-		err := ValidateJobNeedsReadyForCloud(database, consumer, instanceID)
-		if err == nil || !strings.Contains(err.Error(), "has not completed") {
-			t.Fatalf("error = %v, want incomplete-producer rejection", err)
+		err := ValidateJobNeedsReadyForCloud(context.Background(), database, consumer)
+		if err == nil {
+			t.Fatal("cross-instance incomplete producer accepted")
 		}
 	})
 
@@ -1520,29 +1736,36 @@ func TestValidateJobNeedsReadyForCloud(t *testing.T) {
 			t.Fatalf("CloseAttempt: %v", err)
 		}
 		consumer := newConsumer(t, fmt.Sprintf("output/model.pt:%d", producerID))
-		if err := ValidateJobNeedsReadyForCloud(database, consumer, instanceID); err != nil {
+		if err := ValidateJobNeedsReadyForCloud(context.Background(), database, consumer); err != nil {
 			t.Fatalf("completed producer rejected: %v", err)
 		}
 	})
 
-	t.Run("on-prem producer accepted (host-pinned)", func(t *testing.T) {
+	t.Run("inventory producer must complete before rental delivery", func(t *testing.T) {
 		producerID := newProducer(t, "host-alpha")
 		consumer := newConsumer(t, fmt.Sprintf("output/model.pt:%d", producerID))
-		if err := ValidateJobNeedsReadyForCloud(database, consumer, instanceID); err != nil {
-			t.Fatalf("on-prem producer rejected: %v", err)
+		if err := ValidateJobNeedsReadyForCloud(context.Background(), database, consumer); err == nil {
+			t.Fatal("incomplete inventory producer accepted for rental delivery")
+		}
+		exitCode := 0
+		if err := db.CloseAttempt(database, producerID, db.StatusCompleted, &exitCode, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateJobNeedsReadyForCloud(context.Background(), database, consumer); err != nil {
+			t.Fatalf("completed inventory producer rejected: %v", err)
 		}
 	})
 
 	t.Run("named asset accepted without producer lookup", func(t *testing.T) {
 		consumer := newConsumer(t, "asset:vocab-v2")
-		if err := ValidateJobNeedsReadyForCloud(database, consumer, instanceID); err != nil {
+		if err := ValidateJobNeedsReadyForCloud(context.Background(), database, consumer); err != nil {
 			t.Fatalf("asset need rejected: %v", err)
 		}
 	})
 
 	t.Run("malformed spec returns ErrMalformedNeedsSpec", func(t *testing.T) {
 		consumer := newConsumer(t, "output/model.pt")
-		err := ValidateJobNeedsReadyForCloud(database, consumer, instanceID)
+		err := ValidateJobNeedsReadyForCloud(context.Background(), database, consumer)
 		if !errors.Is(err, ErrMalformedNeedsSpec) {
 			t.Fatalf("error = %v, want ErrMalformedNeedsSpec", err)
 		}
@@ -1551,7 +1774,7 @@ func TestValidateJobNeedsReadyForCloud(t *testing.T) {
 
 func TestSubmitJobsToInstanceRejectsUnsatisfiedJobDependencyBeforeClaim(t *testing.T) {
 	database := db.SetupTestDB(t)
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_4090",
@@ -1575,7 +1798,7 @@ func TestSubmitJobsToInstanceRejectsUnsatisfiedJobDependencyBeforeClaim(t *testi
 		t.Fatalf("GetJobByID consumer: %v", err)
 	}
 
-	err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{consumer})
+	_, err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{consumer})
 	if err == nil {
 		t.Fatal("expected unsatisfied dependency rejection")
 	}
@@ -1591,10 +1814,10 @@ func TestSubmitJobsToInstanceRejectsUnsatisfiedJobDependencyBeforeClaim(t *testi
 	}
 }
 
-func TestSubmitJobsToInstanceRollsBackAllClaimsOnNoAckFailure(t *testing.T) {
+func TestSubmitJobsToInstanceKeepsAllClaimsOnUncertainPublication(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_3090",
@@ -1603,14 +1826,8 @@ func TestSubmitJobsToInstanceRollsBackAllClaimsOnNoAckFailure(t *testing.T) {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
 
-	jobAID, err := db.RecordQueuedWithGPU(database, "", "/tmp/project-a", "python a.py", "queued", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU A: %v", err)
-	}
-	jobBID, err := db.RecordQueuedWithGPU(database, "", "/tmp/project-b", "python b.py", "queued", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU B: %v", err)
-	}
+	jobAID := recordQueuedFixtureJob(t, database, testProjectDir(t), "python a.py", "queued", "")
+	jobBID := recordQueuedFixtureJob(t, database, testProjectDir(t), "python b.py", "queued", "")
 	jobA, err := db.GetJobByID(database, jobAID)
 	if err != nil {
 		t.Fatalf("GetJobByID A: %v", err)
@@ -1621,22 +1838,25 @@ func TestSubmitJobsToInstanceRollsBackAllClaimsOnNoAckFailure(t *testing.T) {
 	}
 
 	prevUpload := uploadSourceToR2
-	prevSendNoAck := sendGraceJobPayloadNoAck
+	prevPut := putGraceJobPayload
 	t.Cleanup(func() {
 		uploadSourceToR2 = prevUpload
-		sendGraceJobPayloadNoAck = prevSendNoAck
+		putGraceJobPayload = prevPut
 	})
 
-	uploadSourceToR2 = func(_ context.Context, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
 		return testSourceUploadResult(sourceDir, sourceDir+".tar.gz"), nil
 	}
-	sendGraceJobPayloadNoAck = func(context.Context, controlplane.GraceStore, int64, controlplane.GraceJobsRequest) (string, error) {
-		return "", errors.New("write failed")
+	putGraceJobPayload = func(context.Context, controlplane.GraceStore, int64, string, controlplane.GraceJobsRequest) error {
+		return errors.New("write failed")
 	}
 
-	err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{jobA, jobB})
+	result, err := SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{jobA, jobB})
 	if err == nil {
-		t.Fatal("expected submit error")
+		t.Fatal("unknown publication must surface its error")
+	}
+	if result.ReceiptConfirmed || result.PendingRequestID == "" || len(result.SubmittedJobIDs) != 0 {
+		t.Fatalf("expected an unconfirmed binding without a successful publication claim: %+v", result)
 	}
 
 	reloadedA, err := db.GetJobByID(database, jobAID)
@@ -1647,17 +1867,21 @@ func TestSubmitJobsToInstanceRollsBackAllClaimsOnNoAckFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJobByID reload B: %v", err)
 	}
-	if reloadedA.LaunchID != nil {
-		t.Fatalf("job A LaunchID = %v, want nil", *reloadedA.LaunchID)
+	if reloadedA.LaunchID == nil || *reloadedA.LaunchID != instanceID {
+		t.Fatalf("job A lost its uncertain admission claim: %v", reloadedA.LaunchID)
 	}
-	if reloadedB.LaunchID != nil {
-		t.Fatalf("job B LaunchID = %v, want nil", *reloadedB.LaunchID)
+	if reloadedB.LaunchID == nil || *reloadedB.LaunchID != instanceID {
+		t.Fatalf("job B lost its uncertain admission claim: %v", reloadedB.LaunchID)
+	}
+	pending, err := db.ListPendingReuseJobsRequests(database)
+	if err != nil || len(pending) != 1 || pending[0].RequestID != result.PendingRequestID || len(pending[0].Claims) != 2 {
+		t.Fatalf("uncertain bundled request lost its claims: %+v (%v)", pending, err)
 	}
 }
 
 func TestSubmitJobsToInstanceRejectsEmptySourceDirBeforeUpload(t *testing.T) {
 	database := db.SetupTestDB(t)
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_4090",
@@ -1677,12 +1901,12 @@ func TestSubmitJobsToInstanceRejectsEmptySourceDirBeforeUpload(t *testing.T) {
 	prevUpload := uploadSourceToR2
 	t.Cleanup(func() { uploadSourceToR2 = prevUpload })
 	uploadCalled := false
-	uploadSourceToR2 = func(context.Context, *r2.Client, string, []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(context.Context, *sql.DB, []int64, *r2.Client, string, []string) (weftsync.SourceUploadResult, error) {
 		uploadCalled = true
 		return weftsync.SourceUploadResult{}, nil
 	}
 
-	err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{job})
+	_, err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{job})
 	if err == nil {
 		t.Fatal("expected empty source directory error")
 	}
@@ -1703,7 +1927,7 @@ func TestSubmitJobsToInstanceRejectsEmptySourceDirBeforeUpload(t *testing.T) {
 
 func TestSubmitJobsToInstanceHonorsCanceledContextAfterClaim(t *testing.T) {
 	database := db.SetupTestDB(t)
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_4090",
@@ -1722,22 +1946,22 @@ func TestSubmitJobsToInstanceHonorsCanceledContextAfterClaim(t *testing.T) {
 	}
 
 	prevUpload := uploadSourceToR2
-	prevSendNoAck := sendGraceJobPayloadNoAck
+	prevPut := putGraceJobPayload
 	t.Cleanup(func() {
 		uploadSourceToR2 = prevUpload
-		sendGraceJobPayloadNoAck = prevSendNoAck
+		putGraceJobPayload = prevPut
 	})
-	uploadSourceToR2 = func(ctx context.Context, _ *r2.Client, _ string, _ []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(ctx context.Context, _ *sql.DB, _ []int64, _ *r2.Client, _ string, _ []string) (weftsync.SourceUploadResult, error) {
 		return weftsync.SourceUploadResult{}, ctx.Err()
 	}
-	sendGraceJobPayloadNoAck = func(ctx context.Context, _ controlplane.GraceStore, _ int64, _ controlplane.GraceJobsRequest) (string, error) {
+	putGraceJobPayload = func(context.Context, controlplane.GraceStore, int64, string, controlplane.GraceJobsRequest) error {
 		t.Fatal("grace payload should not be sent after canceled upload")
-		return "", nil
+		return nil
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err = SubmitJobsToInstance(ctx, database, nil, instanceID, []*db.Job{job})
+	_, err = SubmitJobsToInstance(ctx, database, nil, instanceID, []*db.Job{job})
 	if err == nil {
 		t.Fatal("expected canceled context error")
 	}
@@ -1755,7 +1979,7 @@ func TestSubmitJobsToInstanceForMove_SupersedesActiveSourceClaim(t *testing.T) {
 	// flow.
 	database := db.SetupTestDB(t)
 
-	src, err := db.CreateLaunch(database, &db.Launch{
+	src, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_3090",
@@ -1763,7 +1987,7 @@ func TestSubmitJobsToInstanceForMove_SupersedesActiveSourceClaim(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch source: %v", err)
 	}
-	dst, err := db.CreateLaunch(database, &db.Launch{
+	dst, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_4090",
@@ -1772,10 +1996,7 @@ func TestSubmitJobsToInstanceForMove_SupersedesActiveSourceClaim(t *testing.T) {
 		t.Fatalf("CreateLaunch dst: %v", err)
 	}
 
-	jobID, err := db.RecordQueuedWithGPU(database, "", testProjectDir(t), "python train.py", "queued", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
+	jobID := recordQueuedFixtureJob(t, database, testProjectDir(t), "python train.py", "queued", "")
 	if err := db.SetJobLaunchID(database, jobID, src); err != nil {
 		t.Fatalf("SetJobLaunchID source: %v", err)
 	}
@@ -1806,14 +2027,14 @@ func TestSubmitJobsToInstanceForMove_SupersedesActiveSourceClaim(t *testing.T) {
 		uploadSourceToR2 = prevUpload
 		sendGraceJobPayloadNoAck = prevSendNoAck
 	})
-	uploadSourceToR2 = func(_ context.Context, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
 		return testSourceUploadResult(sourceDir, "sources/x.tar.gz"), nil
 	}
 	sendGraceJobPayloadNoAck = func(context.Context, controlplane.GraceStore, int64, controlplane.GraceJobsRequest) (string, error) {
 		return "req-test", nil
 	}
 
-	if err := SubmitJobsToInstance(context.Background(), database, nil, dst, []*db.Job{job}); err == nil {
+	if _, err := SubmitJobsToInstance(context.Background(), database, nil, dst, []*db.Job{job}); err == nil {
 		t.Fatal("plain SubmitJobsToInstance should reject claim of job already on active source")
 	}
 
@@ -1851,23 +2072,20 @@ func TestSubmitJobsToInstanceForMove_RunningTargetWaitsForAckBeforeSourceCancel(
 	// source must remain authoritative until sync observes the target ack.
 	database := db.SetupTestDB(t)
 
-	src, err := db.CreateLaunch(database, &db.Launch{
+	src, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status: db.LaunchStatusRunning, Provider: "vastai", GPUSpec: "RTX_3090",
 	})
 	if err != nil {
 		t.Fatalf("CreateLaunch source: %v", err)
 	}
-	dst, err := db.CreateLaunch(database, &db.Launch{
+	dst, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status: db.LaunchStatusRunning, Provider: "vastai", GPUSpec: "RTX_4090",
 	})
 	if err != nil {
 		t.Fatalf("CreateLaunch dst: %v", err)
 	}
 
-	jobID, err := db.RecordQueuedWithGPU(database, "", testProjectDir(t), "python train.py", "queued", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
+	jobID := recordQueuedFixtureJob(t, database, testProjectDir(t), "python train.py", "queued", "")
 	if err := db.SetJobLaunchID(database, jobID, src); err != nil {
 		t.Fatalf("SetJobLaunchID source: %v", err)
 	}
@@ -1901,7 +2119,7 @@ func TestSubmitJobsToInstanceForMove_RunningTargetWaitsForAckBeforeSourceCancel(
 		sendGraceJobPayloadNoAck = prevSendNoAck
 		sendGraceCancelAttempts = prevSendCancel
 	})
-	uploadSourceToR2 = func(_ context.Context, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
 		return testSourceUploadResult(sourceDir, "sources/x.tar.gz"), nil
 	}
 	sendGraceJobPayloadNoAck = func(context.Context, controlplane.GraceStore, int64, controlplane.GraceJobsRequest) (string, error) {
@@ -1934,23 +2152,20 @@ func TestSubmitJobsToInstanceForMove_RunningTargetWaitsForAckBeforeSourceCancel(
 func TestSubmitJobsToInstanceForMove_NoAckStatusFlipStillWaitsForAck(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	src, err := db.CreateLaunch(database, &db.Launch{
+	src, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status: db.LaunchStatusRunning, Provider: "vastai", GPUSpec: "RTX_3090",
 	})
 	if err != nil {
 		t.Fatalf("CreateLaunch source: %v", err)
 	}
-	dst, err := db.CreateLaunch(database, &db.Launch{
+	dst, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status: db.LaunchStatusRunning, Provider: "vastai", GPUSpec: "RTX_4090",
 	})
 	if err != nil {
 		t.Fatalf("CreateLaunch dst: %v", err)
 	}
 
-	jobID, err := db.RecordQueuedWithGPU(database, "", testProjectDir(t), "python train.py", "queued", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
+	jobID := recordQueuedFixtureJob(t, database, testProjectDir(t), "python train.py", "queued", "")
 	if err := db.SetJobLaunchID(database, jobID, src); err != nil {
 		t.Fatalf("SetJobLaunchID source: %v", err)
 	}
@@ -1982,7 +2197,7 @@ func TestSubmitJobsToInstanceForMove_NoAckStatusFlipStillWaitsForAck(t *testing.
 		sendGraceJobPayloadNoAck = prevSendNoAck
 		sendGraceCancelAttempts = prevSendCancel
 	})
-	uploadSourceToR2 = func(_ context.Context, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
 		return testSourceUploadResult(sourceDir, "sources/x.tar.gz"), nil
 	}
 	sendGraceJobPayloadNoAck = func(context.Context, controlplane.GraceStore, int64, controlplane.GraceJobsRequest) (string, error) {
@@ -2018,23 +2233,20 @@ func TestSubmitJobsToInstanceForMove_NoAckStatusFlipStillWaitsForAck(t *testing.
 func TestSubmitJobsToInstanceForMove_PersistsRequestBeforeFinalCheckFailure(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	src, err := db.CreateLaunch(database, &db.Launch{
+	src, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status: db.LaunchStatusRunning, Provider: "vastai", GPUSpec: "RTX_3090",
 	})
 	if err != nil {
 		t.Fatalf("CreateLaunch source: %v", err)
 	}
-	dst, err := db.CreateLaunch(database, &db.Launch{
+	dst, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status: db.LaunchStatusRunning, Provider: "vastai", GPUSpec: "RTX_4090",
 	})
 	if err != nil {
 		t.Fatalf("CreateLaunch dst: %v", err)
 	}
 
-	jobID, err := db.RecordQueuedWithGPU(database, "", testProjectDir(t), "python train.py", "queued", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
+	jobID := recordQueuedFixtureJob(t, database, testProjectDir(t), "python train.py", "queued", "")
 	if err := db.SetJobLaunchID(database, jobID, src); err != nil {
 		t.Fatalf("SetJobLaunchID source: %v", err)
 	}
@@ -2064,12 +2276,12 @@ func TestSubmitJobsToInstanceForMove_PersistsRequestBeforeFinalCheckFailure(t *t
 		uploadSourceToR2 = prevUpload
 		sendGraceJobPayloadNoAck = prevSendNoAck
 	})
-	uploadSourceToR2 = func(_ context.Context, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
 		return testSourceUploadResult(sourceDir, "sources/x.tar.gz"), nil
 	}
 	sendGraceJobPayloadNoAck = func(context.Context, controlplane.GraceStore, int64, controlplane.GraceJobsRequest) (string, error) {
-		if err := db.SetLaunchAgentReadyAtIfUnset(database, dst, time.Now()); err != nil {
-			t.Fatalf("SetLaunchAgentReadyAtIfUnset: %v", err)
+		if err := db.SetLaunchCordoned(database, dst, true, "operator drain during transfer"); err != nil {
+			t.Fatalf("SetLaunchCordoned: %v", err)
 		}
 		return "req-before-fail", nil
 	}
@@ -2104,7 +2316,7 @@ func TestSubmitJobsToInstanceValidatesSourceBeforeClaiming(t *testing.T) {
 		writeSparseTestFile(t, filepath.Join(dir, fmt.Sprintf("part%d.bin", i)), fileSize)
 	}
 
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_3090",
@@ -2125,7 +2337,7 @@ func TestSubmitJobsToInstanceValidatesSourceBeforeClaiming(t *testing.T) {
 		t.Fatalf("GetLaunchAttempts: %v", err)
 	}
 
-	err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{job})
+	_, err = SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{job})
 	if err == nil {
 		t.Fatal("expected submit to reject oversized source")
 	}
@@ -2152,8 +2364,13 @@ func TestSubmitJobsToInstanceValidatesSourceBeforeClaiming(t *testing.T) {
 func TestValidateJobSourceForCloudAppliesCapToResidualTarball(t *testing.T) {
 	dir := t.TempDir()
 	writeSparseTestFile(t, filepath.Join(dir, "diverted.bin"), weftsync.MaxSourceTarballBytes+1)
-	job := &db.Job{ID: 1, WorkingDir: dir}
-	if err := ValidateJobSourceForCloud(job); err != nil {
+	database := db.SetupTestDB(t)
+	jobID := recordQueuedFixtureJob(t, database, dir, "echo validation", "", "")
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateJobSourceForCloud(context.Background(), database, job); err != nil {
 		t.Fatalf("ValidateJobSourceForCloud rejected source whose residual tarball is empty: %v", err)
 	}
 }
@@ -2169,8 +2386,13 @@ func TestValidateJobSourceForCloudRejectsExternalSymlinkOverCap(t *testing.T) {
 	if err := os.Symlink(external, filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)
 	}
-	job := &db.Job{ID: 1, WorkingDir: dir}
-	err := ValidateJobSourceForCloud(job)
+	database := db.SetupTestDB(t)
+	jobID := recordQueuedFixtureJob(t, database, dir, "echo validation", "", "")
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = ValidateJobSourceForCloud(context.Background(), database, job)
 	if !errors.Is(err, weftsync.ErrSourceTooLarge) {
 		t.Fatalf("ValidateJobSourceForCloud accepted out-of-root symlink content over the cap: %v", err)
 	}
@@ -2390,14 +2612,14 @@ func derivedDriverFloorJob(t *testing.T) *db.Job {
 	return &db.Job{GPUClass: "nvidia", WorkingDir: dir, Command: "python train.py"}
 }
 
-// TestSubmitJobsToInstancePersistsResolvedCloudAfterPin pins the wiring
-// between manifest assembly and the pin the reconciler reads. Without the
-// persist call the reconciler has nothing to compare against and a producer
-// re-attempt strands the consumer silently.
-func TestSubmitJobsToInstancePersistsResolvedCloudAfterPin(t *testing.T) {
+// TestSubmitJobsToInstanceRefusesConsumerOfUnpublishedSameInstanceProducer:
+// a producer queued on the target instance is not a backing. The consumer is
+// refused before any claim and receives no producer reference; it remains
+// unplaced for a later pass.
+func TestSubmitJobsToInstanceRefusesConsumerOfUnpublishedSameInstanceProducer(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_3090",
@@ -2407,11 +2629,6 @@ func TestSubmitJobsToInstancePersistsResolvedCloudAfterPin(t *testing.T) {
 	}
 
 	producerID := recordCloudQueuedJob(t, database, instanceID, "python producer.py")
-	producer := mustJob(t, database, producerID)
-	if producer.LatestRunID == nil || *producer.LatestRunID <= 0 {
-		t.Fatalf("producer latest run = %v, want a live attempt", producer.LatestRunID)
-	}
-	wantRunID := *producer.LatestRunID
 
 	consumerID, err := db.RecordQueuedWithGPU(database, "", testProjectDir(t), "python consumer.py", "consumer", "")
 	if err != nil {
@@ -2423,39 +2640,41 @@ func TestSubmitJobsToInstancePersistsResolvedCloudAfterPin(t *testing.T) {
 	consumer := mustJob(t, database, consumerID)
 
 	prevUpload := uploadSourceToR2
-	prevSendNoAck := sendGraceJobPayloadNoAck
+	prevPut := putGraceJobPayload
 	t.Cleanup(func() {
 		uploadSourceToR2 = prevUpload
-		sendGraceJobPayloadNoAck = prevSendNoAck
+		putGraceJobPayload = prevPut
 	})
-	uploadSourceToR2 = func(_ context.Context, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
 		return testSourceUploadResult(sourceDir, sourceDir+".tar.gz"), nil
 	}
-	sendGraceJobPayloadNoAck = func(context.Context, controlplane.GraceStore, int64, controlplane.GraceJobsRequest) (string, error) {
-		return "req-test", nil
+	published := false
+	putGraceJobPayload = func(context.Context, controlplane.GraceStore, int64, string, controlplane.GraceJobsRequest) error {
+		published = true
+		return nil
 	}
 
-	if err := SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{consumer}); err != nil {
-		t.Fatalf("SubmitJobsToInstance: %v", err)
+	result, err := SubmitJobsToInstance(context.Background(), database, nil, instanceID, []*db.Job{consumer})
+	if !errors.Is(err, cloudneeds.ErrArtifactPublicationPending) {
+		t.Fatalf("SubmitJobsToInstance error = %v, want pending publication refusal", err)
+	}
+	if len(result.SubmittedJobIDs) != 0 || published {
+		t.Fatalf("submitted IDs = %v published=%t, want no admission", result.SubmittedJobIDs, published)
 	}
 
 	reloaded := mustJob(t, database, consumerID)
-	if reloaded.Metadata == nil || reloaded.Metadata.Dependencies == nil {
-		t.Fatalf("consumer metadata = %+v, want persisted dependency metadata", reloaded.Metadata)
+	if reloaded.LaunchID != nil || reloaded.Status != db.StatusQueued || reloaded.FailureReason != "" {
+		t.Fatalf("consumer = launch %v status %q failure %q; want unplaced and waitable", reloaded.LaunchID, reloaded.Status, reloaded.FailureReason)
 	}
-	pins := reloaded.Metadata.Dependencies.ResolvedCloudAfter
-	if len(pins) != 1 {
-		t.Fatalf("resolved cloud-after pins = %v, want exactly one", pins)
-	}
-	if pins[0].JobID != producerID || pins[0].RunID != wantRunID {
-		t.Fatalf("pin = %+v, want {JobID:%d RunID:%d}", pins[0], producerID, wantRunID)
+	if producer := mustJob(t, database, producerID); producer.LaunchID == nil || *producer.LaunchID != instanceID || producer.Status != db.StatusQueued {
+		t.Fatalf("producer = launch %v status %q; want untouched on instance %d", producer.LaunchID, producer.Status, instanceID)
 	}
 }
 
-func TestSubmitJobsToInstanceForMoveOrdersSamePayloadCloudAfter(t *testing.T) {
+func TestSubmitJobsToInstanceForMoveRefusesUnpublishedSamePayloadProducer(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_3090",
@@ -2509,29 +2728,48 @@ func TestSubmitJobsToInstanceForMoveOrdersSamePayloadCloudAfter(t *testing.T) {
 		uploadSourceToR2 = prevUpload
 		sendGraceJobPayloadNoAck = prevSendNoAck
 	})
-	uploadSourceToR2 = func(_ context.Context, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
 		return testSourceUploadResult(sourceDir, sourceDir+".tar.gz"), nil
 	}
-	var got controlplane.GraceJobsRequest
-	sendGraceJobPayloadNoAck = func(_ context.Context, _ controlplane.GraceStore, _ int64, payload controlplane.GraceJobsRequest) (string, error) {
-		got = payload
+	sent := false
+	sendGraceJobPayloadNoAck = func(_ context.Context, _ controlplane.GraceStore, _ int64, _ controlplane.GraceJobsRequest) (string, error) {
+		sent = true
 		return "req-test", nil
 	}
 
-	if err := SubmitJobsToInstanceForMove(context.Background(), database, nil, instanceID, []*db.Job{producer, consumer}); err != nil {
-		t.Fatalf("SubmitJobsToInstanceForMove: %v", err)
+	countAttempts := func() int {
+		t.Helper()
+		var n int
+		if err := database.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id IN (?, ?)`, producerID, consumerID).Scan(&n); err != nil {
+			t.Fatalf("count attempts: %v", err)
+		}
+		return n
 	}
+	attemptsBefore := countAttempts()
 
-	if gotIDs := agentJobIDs(got.Jobs); !reflect.DeepEqual(gotIDs, []int64{producerID, consumerID}) {
-		t.Fatalf("payload order = %v, want producer before high-priority consumer [%d %d]", gotIDs, producerID, consumerID)
+	// A move keeps its batch intact: the unpublished same-payload producer
+	// cannot back its consumer, so the move is refused before any target
+	// attempt is opened and both jobs keep their source placement.
+	err = SubmitJobsToInstanceForMove(context.Background(), database, nil, instanceID, []*db.Job{producer, consumer})
+	if !errors.Is(err, cloudneeds.ErrArtifactPublicationPending) {
+		t.Fatalf("SubmitJobsToInstanceForMove error = %v, want pending publication refusal", err)
 	}
-	if len(got.Jobs[1].CloudAfter) != 1 || got.Jobs[1].CloudAfter[0].JobID != producerID {
-		t.Fatalf("consumer cloud_after = %#v, want producer %d", got.Jobs[1].CloudAfter, producerID)
+	if sent {
+		t.Fatal("move payload sent although the consumer's producer has not published")
+	}
+	if got := countAttempts(); got != attemptsBefore {
+		t.Fatalf("attempts = %d, want %d: no target attempt may be opened", got, attemptsBefore)
+	}
+	for _, jobID := range []int64{producerID, consumerID} {
+		if job := mustJob(t, database, jobID); job.LaunchID == nil || *job.LaunchID != instanceID || job.FailureReason != "" {
+			t.Fatalf("job %d = launch %v failure %q; want source placement retained", jobID, job.LaunchID, job.FailureReason)
+		}
 	}
 }
 
 func TestMatchRentalPolicy(t *testing.T) {
 	ptr := func(v int) *int { return &v }
+	launchedAt := time.Now().Add(-30 * time.Minute).Unix()
 	tests := []struct {
 		name     string
 		job      *db.CLIResourceOverrides
@@ -2541,16 +2779,16 @@ func TestMatchRentalPolicy(t *testing.T) {
 		{"job declares nothing", nil, &db.Launch{}, true},
 		{"instance ceiling equals the job's", &db.CLIResourceOverrides{MaxSpendCents: ptr(250)}, &db.Launch{MaxSpendCents: 250}, true},
 		{"instance ceiling is stricter", &db.CLIResourceOverrides{MaxSpendCents: ptr(250)}, &db.Launch{MaxSpendCents: 100}, true},
-		{"instance ceiling is looser", &db.CLIResourceOverrides{MaxSpendCents: ptr(250)}, &db.Launch{MaxSpendCents: 1000}, false},
-		{"instance has no spend ceiling", &db.CLIResourceOverrides{MaxSpendCents: ptr(250)}, &db.Launch{}, false},
+		{"instance ceiling is looser", &db.CLIResourceOverrides{MaxSpendCents: ptr(250)}, &db.Launch{MaxSpendCents: 1000}, true},
+		{"instance has no spend ceiling", &db.CLIResourceOverrides{MaxSpendCents: ptr(250)}, &db.Launch{}, true},
 		{"instance time ceiling is looser", &db.CLIResourceOverrides{MaxTimeSeconds: ptr(18000)}, &db.Launch{MaxTimeSeconds: 36000}, false},
 		{"instance has no time ceiling", &db.CLIResourceOverrides{MaxTimeSeconds: ptr(18000)}, &db.Launch{}, false},
-		{"instance time ceiling is stricter", &db.CLIResourceOverrides{MaxTimeSeconds: ptr(18000)}, &db.Launch{MaxTimeSeconds: 3600}, true},
+		{"instance time ceiling is stricter", &db.CLIResourceOverrides{MaxTimeSeconds: ptr(18000)}, &db.Launch{MaxTimeSeconds: 3600, LaunchedAt: &launchedAt}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			job := &db.Job{CLIResourceOverrides: tt.job}
-			got, reason := matchRentalPolicy(job, tt.instance)
+			job := &db.Job{CLIResourceOverrides: tt.job, Metadata: &db.JobMetadata{WallTimeSeconds: 600}}
+			got, reason, _ := matchRentalPolicy(job, tt.instance)
 			if got != tt.want {
 				t.Errorf("matchRentalPolicy = (%v, %q), want %v", got, reason, tt.want)
 			}
@@ -2558,5 +2796,21 @@ func TestMatchRentalPolicy(t *testing.T) {
 				t.Error("rejection carried no reason")
 			}
 		})
+	}
+}
+
+func TestReuseKeepsPhysicalGPUFloorIndependentOfWorkloadReservation(t *testing.T) {
+	reservation := 10
+	capacity := 24
+	job := &db.Job{GPUClass: "nvidia", GPUMemGB: &reservation, CLIResourceOverrides: &db.CLIResourceOverrides{GPUCapacityGB: &capacity}}
+	for _, tc := range []struct {
+		total int
+		want  bool
+	}{{24, true}, {16, false}, {0, false}} {
+		instance := InstanceCapacity{Instance: &db.Launch{Status: db.LaunchStatusRunning, GPUClass: "NVIDIA", ResolvedGPUName: "RTX 3090", GPUMemGB: tc.total, NumGPUs: 1}}
+		ok, _ := MatchJobToInstance(job, instance)
+		if ok != tc.want {
+			t.Fatalf("reuse on %d GiB device accepted=%v, want %v", tc.total, ok, tc.want)
+		}
 	}
 }

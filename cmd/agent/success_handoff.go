@@ -23,6 +23,21 @@ type successHandoffWaitConfig struct {
 // returns jobs submitted by the normal reuse path; an empty result means the
 // lease expired, was released, or never existed and the caller may terminate.
 func successHandoffWait(cfg successHandoffWaitConfig) []cloud.AgentJob {
+	if cfg.MaxTime > 0 && !cfg.StartTime.Add(cfg.MaxTime).After(time.Now()) {
+		return nil
+	}
+	// runJobSequence's final admission boundary already drained after its
+	// upload barrier; this single drain covers requests that arrived while
+	// that sequence was cleaning up. It is safe after cleanup: cleanup
+	// forgot the registered payloads of the removed workdirs, so a request
+	// for the same source re-materializes the tree instead of trusting a
+	// stale registry entry, and nothing deletes a tree extracted here before
+	// the next sequence's own end-of-sequence cleanup. Anything that arrives
+	// after this point is either taken during an active lease or rejected by
+	// the teardown sweep in selfDestruct.
+	if jobs := checkForNewJobs(cfg.R2Bucket, cfg.InstanceID, cfg.OnPhase); len(jobs) > 0 {
+		return jobs
+	}
 	deadline, err := activeSuccessHandoffDeadline(cfg.R2Bucket, cfg.InstanceID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "read success handoff lease: %v\n", err)
@@ -46,6 +61,9 @@ func successHandoffWait(cfg successHandoffWaitConfig) []cloud.AgentJob {
 	ticker := time.NewTicker(successHandoffPollInterval)
 	defer ticker.Stop()
 	for {
+		if !deadline.After(time.Now()) {
+			return nil
+		}
 		if jobs := checkForNewJobs(cfg.R2Bucket, cfg.InstanceID, cfg.OnPhase); len(jobs) > 0 {
 			return jobs
 		}

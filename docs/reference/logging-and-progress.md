@@ -91,6 +91,17 @@ The TUI scans the tail of each job’s log and surfaces the most recent progress
 line both in the list view (status column) and the details pane (progress bar
 plus step counts).
 
+Only the job’s own display lines count as progress. A physical log line that
+carries a literal backslash-escaped line break (`\n` or `\r`) is quoted
+transcript content — an echoed JSON receipt or a captured stdout string whose
+embedded newlines are escape sequences — and every progress marker inside that
+escaped region belongs to the historical job that produced the document. Such
+markers never overwrite the current job’s progress: a job that only prints old
+evidence receipts reports no progress, and a job with a real `Progress:` event
+keeps that event authoritative even when a later line echoes older receipts.
+Markers before any escape on the line (including timestamp-prefixed and
+carriage-return-overwritten segments) remain live progress events.
+
 Structured progress is also the semantic signal for the rental task-stall
 watchdog. Once a running job has reported progress, Weft records when its
 `(job, phase, percent)` tuple last changed. Reprinting the same value, growing a

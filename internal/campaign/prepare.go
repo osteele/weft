@@ -1,14 +1,15 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
-	"log/slog"
-	"sort"
-
+	"fmt"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/r2"
+	"log/slog"
+	"sort"
 )
 
 // bidLossEscalationThreshold is the number of consecutive interruptible
@@ -58,18 +59,26 @@ func ApplyBidLossEscalation(database *sql.DB, groups []InstanceGroup) {
 
 // PrepareGroups builds launch-ready instance groups from a list of jobs:
 // groups by GPU affinity, filters by GPU class, splits by Docker image,
-// and estimates disk needs.
-func PrepareGroups(jobs []*db.Job, database *sql.DB, gpuFilter string, r2Client *r2.Client) []InstanceGroup {
-	return PrepareGroupsWithConfig(jobs, database, nil, gpuFilter, r2Client)
+// and estimates disk needs. ctx is the owning request context: the disk
+// estimation inside observes its cancellation, and a canceled or failed
+// estimate is reported as an error instead of an empty group set.
+func PrepareGroups(ctx context.Context, jobs []*db.Job, database *sql.DB, gpuFilter string, r2Client *r2.Client) ([]InstanceGroup, error) {
+	return PrepareGroupsWithConfig(ctx, jobs, database, nil, gpuFilter, r2Client)
 }
 
-func PrepareGroupsWithConfig(jobs []*db.Job, database *sql.DB, cfg *config.Config, gpuFilter string, r2Client *r2.Client) []InstanceGroup {
+func PrepareGroupsWithConfig(ctx context.Context, jobs []*db.Job, database *sql.DB, cfg *config.Config, gpuFilter string, r2Client *r2.Client) ([]InstanceGroup, error) {
 	groups := GroupByAffinity(jobs, dataloc.LookupCachedModelSize)
 	groups = FilterByGPUClass(groups, gpuFilter)
 	groups = SplitGroupsByImage(database, groups)
 	groups = ApplyImageMetadataRequirements(cfg, groups)
 	ApplyBidLossEscalation(database, groups)
-	return EstimateGroupDisks(groups, database, r2Client)
+	// A failed or canceled estimate is an error, not "no groups": callers
+	// must refuse the launch instead of silently proceeding with nothing.
+	groups, err := EstimateGroupDisks(ctx, groups, database, r2Client)
+	if err != nil {
+		return nil, fmt.Errorf("estimate placement disk requirements: %w", err)
+	}
+	return groups, nil
 }
 
 // FlattenGroupJobs collects all jobs from the given groups, sorted by ID.

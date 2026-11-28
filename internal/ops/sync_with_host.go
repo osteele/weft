@@ -1,9 +1,14 @@
 package ops
 
 import (
+	"context"
 	"database/sql"
+	"log/slog"
+	"strconv"
+	"time"
 
 	"github.com/osteele/weft/internal/db"
+	logutil "github.com/osteele/weft/internal/logging"
 	"github.com/osteele/weft/internal/remote"
 )
 
@@ -39,29 +44,34 @@ func SyncQueueRunnerJobWithProber(
 		if completionInfo.RunID != 0 && job.LatestRunID != nil && completionInfo.RunID != *job.LatestRunID {
 			completedResult = remote.ProbeFalse
 		} else {
+			capture, ready, captureErr := readSSHCompletion(job, completionInfo.ExitCode, timeout)
+			if captureErr != nil || !ready {
+				return SyncResult{HostContacted: true}, captureErr
+			}
 			recordQueueDispatchOK(database, job.ID)
 			metaEndTime, _, metaErr := UpdateTimesFromMetadata(database, job, timeout)
 			if metaErr != nil {
 				return SyncResult{HostContacted: true}, metaErr
 			}
-			// Second evidence source: a failed/empty metadata read here is
-			// silent, and this may be the only tick that ever records this
-			// completion — without a start_time the attempt would keep
-			// end_time but NULL start_time forever (seen live: wj3871–73).
-			BackfillStartTimeFromCompletionRecord(database, job, timeout)
-			// Prefer end_time from metadata (system clock) over status file mtime (NFS clock)
 			endTime := completionInfo.EndTime
 			if metaEndTime > 0 {
 				endTime = metaEndTime
 			}
-			if err := RecordJobCompletion(database, job.ID, completionInfo.ExitCode, endTime); err != nil {
+			if err := recordSSHCompletion(database, job, completionInfo.ExitCode, endTime, completionInfo.RunID, capture); err != nil {
 				return SyncResult{HostContacted: true}, err
 			}
 			CacheCompletedJobLog(job, timeout)
 			// Fetch resource usage data (best-effort)
 			_, _ = updateJobResourceUsage(database, job, timeout)
-			_ = syncJobTimeseries(database, job, timeout)
-			_ = syncJobTelemetry(database, job, timeout)
+			if err := syncJobTimeseries(database, job, timeout); err != nil {
+				slog.Warn("failed to sync timeseries", "component", "sync", "job_id", job.ID, "error", err)
+			}
+			if err := syncJobTelemetry(database, job, timeout); err != nil {
+				slog.Warn("failed to sync telemetry", "component", "sync", "job_id", job.ID, "error", err)
+			}
+			if err := syncJobHostTelemetry(database, job, timeout); err != nil {
+				logutil.WarnDaemonCoalescedID(slog.Default(), logutil.SiteHostTelemetry, job.ID, "failed to sync host telemetry", "component", "sync", "job_id", job.ID, "error", err)
+			}
 			// Clear the current job marker on remote if it matches this job.
 			clearCurrentJobIfMatches(job.Host, job.ID, timeout)
 			return SyncResult{Updated: true, HostContacted: true}, nil
@@ -76,7 +86,7 @@ func SyncQueueRunnerJobWithProber(
 	currentResult := prober.ProbeCurrent(job.ID)
 	if completedResult == remote.ProbeFalse && processResult == remote.ProbeFalse && currentResult == remote.ProbeTrue &&
 		(job.Status == db.StatusRunning || job.Status == db.StatusStarting || job.Status == db.StatusPaused || job.Status == db.StatusUnresolved) {
-		becameUnresolved, err := observeQueueOutcomeUnresolved(database, job, syncNow(opts.Now), unknownAfter)
+		becameUnresolved, err := observeQueueOutcomeUnresolved(database, job, syncNow(opts.Now), unknownAfter, queueOutcomeCurrentMarkerUnknownReason)
 		if err != nil {
 			return SyncResult{HostContacted: true}, err
 		}
@@ -93,7 +103,12 @@ func SyncQueueRunnerJobWithProber(
 		if err != nil {
 			return SyncResult{HostContacted: true}, err
 		}
-		applyGPUDevicesFromMetadata(database, job, metadata)
+		syncPhysicalGPUDevicesFromMetadata(database, job, metadata, timeout)
+		if processResult == remote.ProbeTrue {
+			if err := syncJobHostTelemetry(database, job, timeout); err != nil {
+				logutil.WarnDaemonCoalescedID(slog.Default(), logutil.SiteHostTelemetry, job.ID, "failed to sync host telemetry", "component", "sync", "job_id", job.ID, "error", err)
+			}
+		}
 		switch job.Status {
 		case db.StatusQueued:
 			if err := db.MarkQueuedJobRunning(database, job.ID); err != nil {
@@ -159,9 +174,11 @@ func SyncQueueRunnerJobWithProber(
 		if err := clearQueueOutcomeUnknown(database, job); err != nil {
 			return SyncResult{HostContacted: true}, err
 		}
-		if _, err := UpdateStartTimeFromMetadata(database, job, timeout); err != nil {
+		metadata, err := UpdateStartTimeFromMetadata(database, job, timeout)
+		if err != nil {
 			return SyncResult{HostContacted: true}, err
 		}
+		syncPhysicalGPUDevicesFromMetadata(database, job, metadata, timeout)
 		switch job.Status {
 		case db.StatusQueued, db.StatusStarting, db.StatusRunning:
 			if err := db.MarkPausedByID(database, job.ID); err != nil {
@@ -193,7 +210,10 @@ func SyncQueueRunnerJobWithProber(
 		if err != nil {
 			return SyncResult{HostContacted: true}, err
 		}
-		applyGPUDevicesFromMetadata(database, job, metadata)
+		syncPhysicalGPUDevicesFromMetadata(database, job, metadata, timeout)
+		if err := syncJobHostTelemetry(database, job, timeout); err != nil {
+			logutil.WarnDaemonCoalescedID(slog.Default(), logutil.SiteHostTelemetry, job.ID, "failed to sync host telemetry", "component", "sync", "job_id", job.ID, "error", err)
+		}
 		switch job.Status {
 		case db.StatusQueued, db.StatusStarting:
 			// Job is running but not marked as "current" - this happens when
@@ -281,7 +301,7 @@ func SyncQueueRunnerJobWithProber(
 		pausedResult != remote.ProbeTrue && inQueueResult != remote.ProbeTrue &&
 		(job.Status == db.StatusRunning || job.Status == db.StatusStarting || job.Status == db.StatusPaused || job.Status == db.StatusUnresolved)
 	if unresolvedCandidate {
-		becameUnresolved, err := observeQueueOutcomeUnresolved(database, job, syncNow(opts.Now), unknownAfter)
+		becameUnresolved, err := observeQueueOutcomeUnresolved(database, job, syncNow(opts.Now), unknownAfter, queueOutcomeUnresolvedReason)
 		if err != nil {
 			return SyncResult{HostContacted: hostReachable}, err
 		}
@@ -311,13 +331,17 @@ func isQueuedAndActive(job *db.Job) bool {
 	return job.Status == db.StatusQueued && job.PendingStatus == nil
 }
 
-// applyGPUDevicesFromMetadata extracts GPU device info from a pre-fetched metadata
-// map and persists it to the job's metadata. Best-effort; nil map is a no-op.
-func applyGPUDevicesFromMetadata(database *sql.DB, job *db.Job, metadata map[string]string) {
-	if metadata == nil {
+func syncPhysicalGPUDevicesFromMetadata(database *sql.DB, job *db.Job, metadata map[string]string, timeout time.Duration) {
+	rawRunID := metadata["run_id"]
+	if rawRunID == "" || metadata["gpu_devices"] == "" {
 		return
 	}
-	if gpuDevices, ok := metadata["gpu_devices"]; ok && gpuDevices != "" {
-		syncGPUDevicesToMetadata(database, job, gpuDevices)
+	runID, err := strconv.ParseInt(rawRunID, 10, 64)
+	if err != nil || runID <= 0 {
+		slog.Warn("invalid metadata run ID", "job_id", job.ID, "run_id", rawRunID)
+		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	syncGPUDevicesToMetadata(ctx, database, job, runID, metadata["gpu_devices"])
 }

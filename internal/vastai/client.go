@@ -9,7 +9,9 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/secrets"
+	"github.com/osteele/weft/internal/sysload"
 	"github.com/osteele/weft/internal/util"
 )
 
@@ -95,19 +98,21 @@ func (c *Client) Available() error {
 	if _, err := exec.LookPath(c.CLIPath); err != nil {
 		return fmt.Errorf("vastai CLI not found in PATH (install: pip install vastai)")
 	}
-	// Quick account check. This can fail for auth, network, or transient CLI errors.
-	out, err := c.run("show", "user", "--raw")
+	// Use the launcher account query, including its native HTTP path, rather
+	// than making provider admission depend on Python CLI startup.
+	_, err := c.ShowUser()
 	if err != nil {
 		if isVastAuthError(err) {
-			return fmt.Errorf("vastai CLI authentication failed: %v", err)
+			// A confirmed rejection invalidates the success used for grace.
+			availabilityState.mu.Lock()
+			availabilityState.lastSuccess = time.Time{}
+			availabilityState.mu.Unlock()
+			return fmt.Errorf("vastai authentication failed: %w", err)
 		}
 		if isVastTransientAvailabilityError(err) && recentlyAvailable(availabilityGracePeriod) {
 			return nil
 		}
-		return fmt.Errorf("vastai CLI availability check failed: %v", err)
-	}
-	if msg := extractProviderErrorMessage(out); msg != "" {
-		return fmt.Errorf("vastai CLI availability check failed: %s", msg)
+		return fmt.Errorf("vastai account availability check failed: %w", err)
 	}
 	markAvailabilitySuccess(time.Now())
 	return nil
@@ -132,6 +137,10 @@ func isVastAuthError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if providerErr, ok := cloud.AsProviderError(err); ok &&
+		(providerErr.StatusCode == http.StatusUnauthorized || providerErr.StatusCode == http.StatusForbidden) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "unauthorized") ||
 		strings.Contains(msg, "forbidden") ||
@@ -146,6 +155,10 @@ func isVastTransientAvailabilityError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "timed out") ||
 		strings.Contains(msg, "deadline exceeded") ||
@@ -159,10 +172,21 @@ func isVastTransientAvailabilityError(err error) bool {
 		strings.Contains(msg, "eof")
 }
 
+// vastCredentialEnv is the vastai CLI's public environment-variable credential
+// option. It is how a resolved launcher key reaches the CLI: a supported
+// interface (the CLI reads it ahead of its own config file) that keeps the key
+// out of argv, where operation-prefix and exit-error diagnostics would echo an
+// arbitrary-format value that RedactText cannot recognize.
+const vastCredentialEnv = "VAST_API_KEY"
+
 // ShowUser returns the authenticated user's account information.
 func (c *Client) ShowUser() (*User, error) {
 	if c.CLIPath == "" || c.CLIPath == "vastai" {
-		if apiKey := ReadAPIKey(); apiKey != "" {
+		apiKey, err := ReadAPIKey()
+		if err != nil {
+			return nil, fmt.Errorf("show user: %w", err)
+		}
+		if apiKey != "" {
 			return showUserFromAPI(apiKey, vastaiUserEndpoint)
 		}
 	}
@@ -190,17 +214,60 @@ func showUserFromAPI(apiKey, endpoint string) (*User, error) {
 		return nil, fmt.Errorf("show user: request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	out, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("show user: read response: %w", err)
-	}
+	out, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if msg := extractProviderErrorMessage(out); msg != "" {
-			return nil, fmt.Errorf("show user: HTTP %d: %s", resp.StatusCode, msg)
+		message := extractProviderErrorMessage(out)
+		if message == "" {
+			if readErr != nil {
+				message = "read response: " + readErr.Error()
+			} else {
+				message = truncate(strings.TrimSpace(string(out)), 200)
+			}
 		}
-		return nil, fmt.Errorf("show user: HTTP %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(out)), 200))
+		return nil, classify("show-user", cloud.ErrProviderRejected, resp.StatusCode, message)
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("show user: read response: %w", readErr)
 	}
 	return parseShowUserOutput(out)
+}
+
+// ProbeAPIKey validates a Vast.ai API key against the read-only current-user
+// endpoint (`weft secret doctor` uses it). It returns the HTTP status and a
+// non-nil error for transport failures; a 2xx status means the key
+// authenticated. The error text carries provider diagnostics, never the key.
+func ProbeAPIKey(apiKey string) (status int, err error) {
+	return probeUserEndpoint(vastaiUserEndpoint, apiKey)
+}
+
+func probeUserEndpoint(endpoint, apiKey string) (status int, err error) {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return 0, fmt.Errorf("probe: missing Vast.ai API key")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), userAPITimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, fmt.Errorf("probe: build request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("probe: request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return resp.StatusCode, fmt.Errorf("probe: read response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if msg := extractProviderErrorMessage(body); msg != "" {
+			return resp.StatusCode, fmt.Errorf("probe: HTTP %d: %s", resp.StatusCode, msg)
+		}
+		return resp.StatusCode, fmt.Errorf("probe: HTTP %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(body)), 200))
+	}
+	return resp.StatusCode, nil
 }
 
 func parseShowUserOutput(out []byte) (*User, error) {
@@ -305,11 +372,36 @@ func filterOffersByMinCUDA(offers []Offer, minCUDA string) []Offer {
 }
 
 // CreateInstance creates a new instance from an offer.
-func (c *Client) CreateInstance(offerID int, opts CreateOpts) (*Instance, error) {
+func (c *Client) CreateInstance(offerID int, opts CreateOpts) (instance *Instance, err error) {
+	disposition := cloud.CreateAllocationUnknown
+	defer func() {
+		if err != nil {
+			err = &cloud.CreateError{Disposition: disposition, Err: err}
+		}
+	}()
 	args := buildCreateArgs(offerID, opts)
 
+	// A valid contract ID remains custody evidence even when the CLI exits
+	// unsuccessfully. Only an explicit rejection proves no allocation.
+	var resp struct {
+		NewContract int             `json:"new_contract"`
+		Success     *bool           `json:"success"`
+		Error       json.RawMessage `json:"error"`
+		Msg         string          `json:"msg"`
+	}
 	out, err := c.runWithTimeout(createInstanceTimeout, args...)
+	var parseErr error
+	if len(out) > 0 {
+		parseErr = json.Unmarshal(out, &resp)
+	}
 	if err != nil {
+		if resp.NewContract > 0 {
+			disposition = cloud.CreateAllocationKnown
+			return &Instance{ID: resp.NewContract}, fmt.Errorf("create instance contract %d: %w", resp.NewContract, err)
+		}
+		if parseErr == nil && resp.Success != nil && !*resp.Success && !errors.Is(err, cloud.ErrProviderCommandTimeout) {
+			disposition = cloud.CreateAllocationNone
+		}
 		switch {
 		case isAccountCreditError(err.Error()):
 			return nil, upgradeSentinel("create-instance", cloud.ErrAccountCreditExhausted, err)
@@ -321,13 +413,6 @@ func (c *Client) CreateInstance(offerID int, opts CreateOpts) (*Instance, error)
 		return nil, fmt.Errorf("create instance: %w", err)
 	}
 
-	// Parse response — vastai create returns {"new_contract": <id>, "success": true}
-	var resp struct {
-		NewContract int             `json:"new_contract"`
-		Success     bool            `json:"success"`
-		Error       json.RawMessage `json:"error"`
-		Msg         string          `json:"msg"`
-	}
 	if strings.TrimSpace(string(out)) == "" {
 		// Vast.ai's create endpoint returns an empty body when the account is
 		// out of credit instead of a structured error. Probe ShowUser before
@@ -338,7 +423,11 @@ func (c *Client) CreateInstance(offerID int, opts CreateOpts) (*Instance, error)
 		}
 		return nil, classify("create-instance", cloud.ErrProviderRejected, 0, "provider returned empty response")
 	}
-	if err := json.Unmarshal(out, &resp); err != nil {
+	if parseErr != nil {
+		if resp.NewContract > 0 {
+			disposition = cloud.CreateAllocationKnown
+			return &Instance{ID: resp.NewContract}, fmt.Errorf("parse create response for contract %d: %w", resp.NewContract, parseErr)
+		}
 		if msg := extractProviderErrorMessage(out); msg != "" {
 			sentinel := cloud.ErrProviderRejected
 			if isAccountCreditError(msg) {
@@ -352,25 +441,27 @@ func (c *Client) CreateInstance(offerID int, opts CreateOpts) (*Instance, error)
 			}
 			return nil, fmt.Errorf("create instance: %s", msg)
 		}
-		return nil, fmt.Errorf("parse create response: %w (output: %s)", err, truncate(string(out), 200))
+		return nil, fmt.Errorf("parse create response: %w (output: %s)", parseErr, truncate(string(out), 200))
 	}
-	if !resp.Success {
+	if resp.Success == nil || !*resp.Success {
 		reason := createResponseErrorReason(resp.Error, resp.Msg)
 		if reason == "" {
-			reason = "provider returned success=false"
+			if resp.Success == nil {
+				reason = "provider response missing boolean success"
+			} else {
+				reason = "provider returned success=false"
+			}
 		}
 		sentinel := cloud.ErrProviderRejected
 		if isAccountCreditError(reason) {
 			sentinel = cloud.ErrAccountCreditExhausted
 		}
-		if resp.NewContract != 0 {
-			// Vast.ai sometimes allocates an instance even when reporting failure.
-			// Destroy it to avoid an orphaned billing instance.
-			slog.Warn("create returned success=false with contract, destroying orphan", "component", "vastai", "contract", resp.NewContract)
-			if destroyErr := c.DestroyInstance(resp.NewContract); destroyErr != nil {
-				slog.Warn("failed to destroy orphaned instance", "component", "vastai", "instance", resp.NewContract, "error", destroyErr)
-			}
-			return nil, fmt.Errorf("%w (contract %d)", classify("create-instance", sentinel, 0, reason), resp.NewContract)
+		if resp.NewContract > 0 {
+			disposition = cloud.CreateAllocationKnown
+			return &Instance{ID: resp.NewContract}, fmt.Errorf("%w (contract %d)", classify("create-instance", sentinel, 0, reason), resp.NewContract)
+		}
+		if resp.Success != nil {
+			disposition = cloud.CreateAllocationNone
 		}
 		return nil, classify("create-instance", sentinel, 0, reason)
 	}
@@ -378,13 +469,11 @@ func (c *Client) CreateInstance(offerID int, opts CreateOpts) (*Instance, error)
 		return nil, classify("create-instance", cloud.ErrProviderRejected, 0, "provider returned success=true without a valid contract id")
 	}
 
+	disposition = cloud.CreateAllocationKnown
+	allocated := &Instance{ID: resp.NewContract}
 	if opts.PublicKeyFile != "" {
 		if err := c.AttachSSH(resp.NewContract, opts.PublicKeyFile); err != nil {
-			slog.Warn("failed to attach SSH key, destroying instance", "component", "vastai", "instance", resp.NewContract, "key", opts.PublicKeyFile, "error", err)
-			if destroyErr := c.DestroyInstance(resp.NewContract); destroyErr != nil {
-				slog.Warn("failed to destroy instance after SSH key attach failure", "component", "vastai", "instance", resp.NewContract, "error", destroyErr)
-			}
-			return nil, fmt.Errorf("attach SSH key to instance %d: %w", resp.NewContract, err)
+			return allocated, fmt.Errorf("attach SSH key to instance %d: %w", resp.NewContract, err)
 		}
 	}
 
@@ -519,35 +608,27 @@ func (c *Client) probeCreditBalance() (float64, error) {
 	return probeCreditBalance(c)
 }
 
-// ShowInstance fetches the current state of an instance.
+// ShowInstance reads the authoritative per-ID API response. The CLI's row
+// formatting must not turn confirmed absence into an unclassifiable failure.
 func (c *Client) ShowInstance(instanceID int) (*Instance, error) {
-	out, err := c.runWithTimeout(instancePollTimeout, "show", "instances", "--raw")
+	apiKey, err := ReadAPIKey()
 	if err != nil {
-		return nil, fmt.Errorf("show instances: %w", err)
+		return nil, fmt.Errorf("show instance: %w", err)
 	}
-	if trimmed := strings.TrimSpace(string(out)); trimmed == "" || trimmed == "null" {
-		return nil, fmt.Errorf("parse instances: provider returned empty response")
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(os.Getenv("VAST_API_KEY"))
 	}
-
-	var instances []Instance
-	if err := json.Unmarshal(out, &instances); err != nil {
-		if msg := extractCLIError(out); msg != "" {
-			return nil, fmt.Errorf("show instances: %s", msg)
-		}
-		return nil, fmt.Errorf("parse instances: %w", err)
+	timeout := instancePollTimeout
+	if c.CLITimeout > 0 {
+		timeout = c.CLITimeout
 	}
-	for _, inst := range instances {
-		if inst.ID <= 0 {
-			return nil, fmt.Errorf("parse instances: provider returned instance without a valid id")
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	inst, err := showInstanceFromAPI(ctx, apiKey, vastaiInstanceEndpoint, instanceID)
+	if err != nil && ctx.Err() != nil {
+		return nil, fmt.Errorf("show instance: %w: %w", cloud.ErrProviderCommandTimeout, err)
 	}
-
-	for _, inst := range instances {
-		if inst.ID == instanceID {
-			return &inst, nil
-		}
-	}
-	return nil, fmt.Errorf("instance %d: %w", instanceID, cloud.ErrInstanceNotFound)
+	return inst, err
 }
 
 // ListAllInstances returns all instances from the user's Vast.ai account.
@@ -688,27 +769,41 @@ func (c *Client) run(args ...string) ([]byte, error) {
 	return c.runWithTimeout(0, args...)
 }
 
+func redactLauncherCredential(output []byte, apiKey string) []byte {
+	if apiKey == "" || !bytes.Contains(output, []byte(apiKey)) {
+		return output
+	}
+	return bytes.ReplaceAll(output, []byte(apiKey), []byte("[REDACTED]"))
+}
+
 // runWithTimeout executes a vastai CLI command with a per-call timeout
 // override. A commandTimeout of 0 means "use the default cliTimeout". The
 // Client.CLITimeout field (set by tests or manual configuration) always wins
 // when non-zero, so tests can squeeze any command to a tight bound.
 func (c *Client) runWithTimeout(commandTimeout time.Duration, args ...string) ([]byte, error) {
+	// Every CLI operation acts as the same launcher credential the balance
+	// probe uses. Resolution happens per invocation (never cached), and an
+	// unreadable store fails the operation here instead of letting the CLI
+	// act as whichever key its own config file still holds.
+	apiKey, err := ReadAPIKey()
+	if err != nil {
+		return nil, err
+	}
 	cliSemaphore <- struct{}{}
 	defer func() { <-cliSemaphore }()
-	timeout := commandTimeout
-	if timeout <= 0 {
-		timeout = cliTimeout
-	}
-	if c != nil && c.CLITimeout > 0 {
-		timeout = c.CLITimeout
-	}
+	timeout := c.commandBudget(commandTimeout, cliLoadPerCPU())
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, c.CLIPath, args...)
+	if apiKey != "" {
+		cmd.Env = append(os.Environ(), vastCredentialEnv+"="+apiKey)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err = cmd.Run()
+	stdoutBytes := redactLauncherCredential(stdout.Bytes(), apiKey)
+	stderrBytes := redactLauncherCredential(stderr.Bytes(), apiKey)
 	// Build the human-facing operation prefix from positional argv only —
 	// flags like "--raw" or "-y" are implementation detail noise. "search
 	// offers --raw" → "search offers"; "destroy instance 123 -y --raw" →
@@ -717,23 +812,23 @@ func (c *Client) runWithTimeout(commandTimeout time.Duration, args ...string) ([
 	prefix := operationPrefix(args, 3)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("%w: vastai %s timed out after %s", cloud.ErrProviderCommandTimeout, strings.Join(prefix, " "), timeout)
+			return stdoutBytes, fmt.Errorf("%w: vastai %s timed out after %s", cloud.ErrProviderCommandTimeout, strings.Join(prefix, " "), timeout)
 		}
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			detail := secrets.RedactText(strings.TrimSpace(stderr.String()))
+			detail := secrets.RedactText(strings.TrimSpace(string(stderrBytes)))
 			if detail == "" {
 				detail = fmt.Sprintf("exit %d (no stderr)", exitErr.ExitCode())
 			}
-			return nil, fmt.Errorf("%s: %s", strings.Join(prefix, " "), detail)
+			return stdoutBytes, fmt.Errorf("%s: %s", strings.Join(prefix, " "), detail)
 		}
-		return nil, err
+		return stdoutBytes, err
 	}
 	// vastai CLI can exit 0 with empty stdout and an error payload on stderr
 	// — notably for API 400s like "bogus_field is not a valid search key".
 	// Surface those as ErrProviderRejected so callers see the underlying
 	// reason instead of "provider returned empty response".
-	if stdout.Len() == 0 && stderr.Len() > 0 {
-		if cliErr, statusCode := extractStderrErrorDetailed(stderr.Bytes()); cliErr != "" {
+	if len(stdoutBytes) == 0 && len(stderrBytes) > 0 {
+		if cliErr, statusCode := extractStderrErrorDetailed(stderrBytes); cliErr != "" {
 			// Wrap with the structured ProviderError so display surfaces can
 			// coalesce by fingerprint (e.g. every job hitting the same vastai
 			// 400 lands in one incident, not N look-alike buckets). The
@@ -743,7 +838,7 @@ func (c *Client) runWithTimeout(commandTimeout time.Duration, args ...string) ([
 			return nil, fmt.Errorf("%s: %w", strings.Join(prefix, " "), pe)
 		}
 	}
-	return stdout.Bytes(), nil
+	return stdoutBytes, nil
 }
 
 // operationPrefix returns the positional argv tokens (up to maxPositional)
@@ -839,8 +934,8 @@ func buildSearchFilter(c OfferConstraints) (string, func([]Offer) []Offer) {
 		parts = append(parts, fmt.Sprintf("cpu_cores_effective>=%d", c.MinCPUCoresEffective))
 	}
 	if c.MinHostRAMGB > 0 {
-		// cpu_ram is reported in MB.
-		parts = append(parts, fmt.Sprintf("cpu_ram>=%d", c.MinHostRAMGB*1024))
+		// Weft's floor uses GiB; the CLI scales GB query values by 1000.
+		parts = append(parts, fmt.Sprintf("cpu_ram>=%g", float64(c.MinHostRAMGB)*1024/1000))
 	}
 	if c.MinReliability > 0 {
 		parts = append(parts, fmt.Sprintf("reliability>=%g", c.MinReliability))
@@ -935,4 +1030,23 @@ func createResponseErrorReason(errorValue json.RawMessage, msg string) string {
 
 func truncate(s string, max int) string {
 	return util.Truncate(s, max)
+}
+
+// cliLoadPerCPU reads the load per CPU when a CLI command starts; tests
+// inject it.
+var cliLoadPerCPU = sysload.LoadPerCPU
+
+// commandBudget returns a CLI command's time budget. The per-command defaults
+// are idle-machine budgets for a Python CLI whose startup is local CPU work,
+// so they stretch with load per the load-aware-time-budgets rule
+// (sysload.ScaleBudgetFor). An explicit CLITimeout is the caller's choice and
+// is used as given.
+func (c *Client) commandBudget(commandTimeout time.Duration, perCPU float64) time.Duration {
+	if c != nil && c.CLITimeout > 0 {
+		return c.CLITimeout
+	}
+	if commandTimeout <= 0 {
+		commandTimeout = cliTimeout
+	}
+	return sysload.ScaleBudgetFor(commandTimeout, perCPU)
 }

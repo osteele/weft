@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"database/sql"
 	"time"
 
@@ -78,12 +79,13 @@ func activePassPhase(hint autoPilotPhaseHint, passStartedAt time.Time) string {
 // loadLatestAutoPilotPhase fetches the most recent relaunch.* event within
 // the query window and maps it to a phase hint. Returns a zero hint when
 // no mappable event is present (including when the latest event is
-// pass_summary, which means the pass completed).
-func loadLatestAutoPilotPhase(database *sql.DB) autoPilotPhaseHint {
+// pass_summary, which means the pass completed). ctx is the owning session's
+// context: the read stops when the session goes away.
+func loadLatestAutoPilotPhase(ctx context.Context, database *sql.DB) autoPilotPhaseHint {
 	if database == nil {
 		return autoPilotPhaseHint{}
 	}
-	ev, err := db.LatestLifecycleEvent(database, db.LifecycleEventFilter{
+	ev, err := db.LatestLifecycleEvent(ctx, database, db.LifecycleEventFilter{
 		KindPrefix: "relaunch.",
 		Since:      time.Now().Add(-autoPilotPhaseQueryWindow),
 	})

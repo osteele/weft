@@ -18,9 +18,10 @@ const (
 	ReasonBadSignature   ReasonCode = "bad_signature"
 
 	// Schema failures, evaluated only after the signature verified.
-	ReasonMalformed       ReasonCode = "malformed"
-	ReasonUnknownProtocol ReasonCode = "unknown_protocol_version"
-	ReasonUnknownKind     ReasonCode = "unknown_payload_kind"
+	ReasonMalformed            ReasonCode = "malformed"
+	ReasonIdempotencyKeyFenced ReasonCode = "idempotency_key_fenced"
+	ReasonUnknownProtocol      ReasonCode = "unknown_protocol_version"
+	ReasonUnknownKind          ReasonCode = "unknown_payload_kind"
 	// ReasonHostMismatch marks an envelope whose self-reported submitter host
 	// disagrees with the host bound to the verifying key.
 	ReasonHostMismatch ReasonCode = "submitter_host_mismatch"
@@ -51,6 +52,11 @@ const (
 	// ReasonActionFailed reports a valid, authorized request whose operation
 	// could not be performed in the job or bug's current state.
 	ReasonActionFailed ReasonCode = "action_failed"
+	// ReasonPublicationFenced reports a valid, authorized submission refused
+	// because a user-authorized publication fence is held for its project
+	// scope: new matching admission is refused while the fence is held, and
+	// the fence's explicit release — not this hub — lifts it.
+	ReasonPublicationFenced ReasonCode = "publication_fenced"
 )
 
 // Refusal is a terminal decision not to admit a submission.
@@ -92,7 +98,8 @@ func (r *Refusal) IsAuthenticationFailure() bool {
 func (r *Refusal) IsAuthorizationFailure() bool {
 	switch r.Code {
 	case ReasonTargetNotAllowed, ReasonOverSpendCeiling, ReasonPayloadMismatch,
-		ReasonPlanScopeMismatch, ReasonKeyNotBoundToPlan, ReasonJobControlAuthority:
+		ReasonPlanScopeMismatch, ReasonKeyNotBoundToPlan, ReasonJobControlAuthority,
+		ReasonPublicationFenced:
 		return true
 	}
 	return false

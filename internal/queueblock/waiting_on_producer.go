@@ -1,6 +1,7 @@
 package queueblock
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -22,11 +23,11 @@ func (w ProducerWait) Reason() string {
 }
 
 // WaitingOnProducerReason inspects job.Needs and returns a human-readable
-// reason if any declared producer is not yet ready. Returns ("", false) when
-// the job has no needs or all producers have terminally completed with an R2
-// upload path. DB-only (no R2 HEADs), so safe to call from display paths.
-func WaitingOnProducerReason(database *sql.DB, job *db.Job) (string, bool) {
-	chain := TraceWaitingOnProducer(database, job)
+// reason when a producer has not successfully completed. This DB-only hint
+// does not establish publication readiness: rental admission separately
+// verifies the producer's exact-attempt publication and R2 payload.
+func WaitingOnProducerReason(ctx context.Context, database *sql.DB, job *db.Job) (string, bool) {
+	chain := TraceWaitingOnProducer(ctx, database, job)
 	if len(chain) == 0 {
 		return "", false
 	}
@@ -37,14 +38,14 @@ func WaitingOnProducerReason(database *sql.DB, job *db.Job) (string, bool) {
 // then follows that producer's own unsatisfied dependency, if any. This lets
 // diagnose surfaces explain both "this job waits on wjB" and "wjB is queued
 // because it waits on root producer wjA".
-func TraceWaitingOnProducer(database *sql.DB, job *db.Job) []ProducerWait {
+func TraceWaitingOnProducer(ctx context.Context, database *sql.DB, job *db.Job) []ProducerWait {
 	if database == nil || job == nil {
 		return nil
 	}
-	return traceWaitingOnProducer(database, job, make(map[int64]struct{}))
+	return traceWaitingOnProducer(ctx, database, job, make(map[int64]struct{}))
 }
 
-func traceWaitingOnProducer(database *sql.DB, job *db.Job, seen map[int64]struct{}) []ProducerWait {
+func traceWaitingOnProducer(ctx context.Context, database *sql.DB, job *db.Job, seen map[int64]struct{}) []ProducerWait {
 	if job == nil || len(job.Needs) == 0 {
 		return nil
 	}
@@ -63,8 +64,15 @@ func traceWaitingOnProducer(database *sql.DB, job *db.Job, seen map[int64]struct
 		if parsed.IsAsset() {
 			continue
 		}
-		producer, err := db.GetJobByID(database, parsed.Version)
-		if err != nil || producer == nil {
+		producer, err := db.ResolveArtifactProducer(ctx, database, parsed.Path, parsed.Version)
+		if err != nil {
+			return []ProducerWait{{
+				Path:           parsed.Path,
+				ProducerID:     parsed.Version,
+				ProducerStatus: "producer status unknown: " + err.Error(),
+			}}
+		}
+		if producer == nil {
 			return []ProducerWait{{
 				Path:           parsed.Path,
 				ProducerID:     parsed.Version,
@@ -74,20 +82,12 @@ func traceWaitingOnProducer(database *sql.DB, job *db.Job, seen map[int64]struct
 		status := producer.EffectiveStatus()
 		if !db.IsTerminalStatus(status) {
 			head := ProducerWait{Path: parsed.Path, ProducerID: producer.ID, ProducerStatus: status}
-			return append([]ProducerWait{head}, traceWaitingOnProducer(database, producer, seen)...)
+			return append([]ProducerWait{head}, traceWaitingOnProducer(ctx, database, producer, seen)...)
 		}
 		if status != db.StatusCompleted {
 			// Failed / canceled / etc. — the artifact will never appear in R2;
 			// surface the producer state so the user can intervene.
 			return []ProducerWait{{Path: parsed.Path, ProducerID: producer.ID, ProducerStatus: status}}
-		}
-		if producer.HasInventoryHost() {
-			// Completed on-prem only; no R2 copy was uploaded.
-			return []ProducerWait{{
-				Path:           parsed.Path,
-				ProducerID:     producer.ID,
-				ProducerStatus: "on-prem, not in R2",
-			}}
 		}
 	}
 	return nil
@@ -101,18 +101,29 @@ func formatProducerWait(path string, producerID int64, suffix string) string {
 // that are still missing a reason, by inspecting their --needs producers'
 // current state. Acts as the offline fallback when no recent autopilot pass
 // has recorded a relaunch.skipped.waiting_on_producer event.
-func HydrateWaitingOnProducerReasons(database *sql.DB, jobs []*db.Job) {
+//
+// ctx is the owning pass/request context. A canceled pass stops hydrating:
+// a canceled producer observation reads as "status unknown", which is an
+// honest display state but not evidence a job is blocked, so it is never
+// recorded on the way out of a canceled pass.
+func HydrateWaitingOnProducerReasons(ctx context.Context, database *sql.DB, jobs []*db.Job) {
 	if database == nil || len(jobs) == 0 {
 		return
 	}
 	for _, job := range jobs {
+		if ctx.Err() != nil {
+			return
+		}
 		if job == nil || strings.TrimSpace(job.QueueBlockedReason) != "" {
 			continue
 		}
 		if !job.IsUnplacedAwaitingPlacement() {
 			continue
 		}
-		if reason, blocked := WaitingOnProducerReason(database, job); blocked {
+		if reason, blocked := WaitingOnProducerReason(ctx, database, job); blocked {
+			if ctx.Err() != nil {
+				return
+			}
 			job.QueueBlockedReason = reason
 		}
 	}

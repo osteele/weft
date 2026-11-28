@@ -24,11 +24,33 @@ import (
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
+	"github.com/osteele/weft/internal/sysload"
 )
 
-// commandTimeout bounds the notify command so a hung notifier cannot stall
-// sync. Local delivery (agent-mail) completes in well under a second.
-const commandTimeout = 10 * time.Second
+// A hook command is killed after baseCommandTimeout on an unloaded machine.
+// Under load the limit stretches with the 1-minute load average per CPU, so a
+// hook that is slow only because the machine is saturated can still
+// acknowledge; maxCommandTimeout keeps a hung hook from stalling sync or a
+// daemon pass for long. Local delivery (agent-mail) completes in well under a
+// second on an idle machine.
+const (
+	baseCommandTimeout = 10 * time.Second
+	maxCommandTimeout  = 60 * time.Second
+)
+
+// loadPerCPU returns the 1-minute load average per CPU, or 0 when the load
+// cannot be read, which leaves the base timeout in force.
+var loadPerCPU = sysload.LoadPerCPU
+
+func commandTimeout() time.Duration {
+	return scaledCommandTimeout(loadPerCPU())
+}
+
+// scaledCommandTimeout multiplies the base timeout by the load per CPU once
+// the machine is oversubscribed, up to maxCommandTimeout.
+func scaledCommandTimeout(perCPU float64) time.Duration {
+	return min(time.Duration(float64(baseCommandTimeout)*sysload.BudgetFactor(perCPU)), maxCommandTimeout)
+}
 
 // DispatchNotProgressing drains the structured hook outbox after the dispatch
 // detector commits its once-per-run event. Legacy hooks remain terminal-only.
@@ -38,7 +60,7 @@ func DispatchNotProgressing(database *sql.DB, jobID int64) {
 		slog.Warn("notify: load config", "component", "notify", "job_id", jobID, "error", err)
 		return
 	}
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 }
 
 // JobTerminal drains the durable lifecycle-event outbox after a caller has
@@ -57,7 +79,7 @@ func JobTerminal(database *sql.DB, jobID int64, finalStatus string, exitCode *in
 		return
 	}
 	_ = exitCode
-	dispatchLifecycleEvents(database, cfg, jobID)
+	dispatchLifecycleEvents(database, cfg, jobID, 0)
 }
 
 // Run executes the legacy notify command synchronously with WEFT_JOB_* env
@@ -75,7 +97,7 @@ func run(command string, job *db.Job, finalStatus string, exitCode *int, submitt
 	}
 	summary := buildSummary(job, finalStatus, exitCode)
 
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Env = append(os.Environ(),

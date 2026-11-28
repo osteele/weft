@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/osteele/weft/internal/opsqueue"
@@ -42,6 +43,9 @@ func checkJobDependencies(job *opsqueue.CommandJob, logDir string) DepCheckResul
 	if job == nil {
 		return DepCheckResult{Result: DepOK}
 	}
+	if job.QueuedUpdateHeld {
+		return DepCheckResult{Result: DepWaiting}
+	}
 	return checkDependencies(job.Deps, job.Needs, job.ArtifactNeeds, logDir)
 }
 
@@ -66,6 +70,22 @@ func checkDependencies(depsSpec string, needs []string, stageable []opsqueue.Art
 				matches, _ := filepath.Glob(pattern)
 				if len(matches) > 0 {
 					exitCode, found = ReadStatusFile(matches[0])
+				}
+			}
+			// New attempts carry a token in .meta; status alone is not enough
+			// until the matching completion capture is present.
+			token := readMetaValue(filepath.Join(logDir, depID+".meta"), "completion_token")
+			if token != "" {
+				id, err := strconv.ParseInt(depID, 10, 64)
+				if err != nil {
+					return DepCheckResult{Result: DepWaiting}
+				}
+				rec, err := ReadCompletionRecord(NewJobPaths(logDir, id))
+				if err != nil || rec.CompletionToken != token || !found || rec.ExitCode != exitCode {
+					return DepCheckResult{Result: DepWaiting}
+				}
+				if mode != "any" && rec.WorkerResult.Failed() {
+					return DepCheckResult{Result: DepFailed, FailedDep: fmt.Sprintf("%s:%s", depID, rec.WorkerResult.Status)}
 				}
 			}
 

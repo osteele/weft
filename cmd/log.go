@@ -67,6 +67,7 @@ Lifecycle Events (structured relaunch/reconcile/retry decisions):
   weft log --events                              # Recent lifecycle events
   weft log --events --kind relaunch              # All relaunch decisions
   weft log --events --kind reconcile             # Reconciliation actions
+  weft log --events --job wj42 --lines 20         # Recent events for one job
   weft log --events --launch wi239               # Events for instance wi239
   weft log --events --since 6h                    # Events in last 6 hours
   weft log --events --since "24h ago"             # Events since relative cutoff
@@ -126,7 +127,7 @@ func addLogFlags(cmd *cobra.Command) {
 
 	// Operations log flags
 	cmd.Flags().BoolVar(&logOps, "ops", false, "Show operations log instead of job log")
-	cmd.Flags().StringVar(&logOpsJobRaw, "job", "", "Filter operations by job ID (requires --ops)")
+	cmd.Flags().StringVar(&logOpsJobRaw, "job", "", "Filter operations/events by job ID (requires --ops or --events)")
 	cmd.Flags().StringVar(&logOpsHost, "host", "", "Filter operations by host (requires --ops)")
 	cmd.Flags().StringVar(&logOpsOp, "op", "", "Filter by operation type (requires --ops)")
 	cmd.Flags().StringVar(&logOpsSince, "since", "", "Show operations/events since cutoff (YYYY-MM-DD, RFC3339, or duration like \"1h\"/\"24h ago\")")
@@ -241,7 +242,7 @@ func runLog(cmd *cobra.Command, args []string) error {
 		} else {
 			job, _ := db.GetJobByID(database, jobID)
 			if job != nil {
-				printPostLogDiagnostics(job, logAttempt)
+				printPostLogDiagnostics(database, job, logAttempt)
 			}
 		}
 	}
@@ -277,15 +278,27 @@ func runLogForJob(cmd *cobra.Command, database *sql.DB, jobID int64) error {
 		if provenanceErr != nil {
 			return fmt.Errorf("list attempts: %w", provenanceErr)
 		}
-		if provenance.currentUnstarted && provenance.latestStarted != nil {
-			selected := provenance.latestStarted
-			fmt.Printf("Current retry has not started; showing attempt #%d (%s on %s).\n",
-				selected.AttemptNumber, attemptStatus(*selected), attemptTarget(*selected))
-			handled, attemptErr := runLogForAttempt(cmd, database, job, selected.AttemptNumber)
-			if handled {
-				return attemptErr
+		if provenance.currentUnstarted {
+			hedged, err := db.IsHedgedJob(database, job.ID)
+			if err != nil {
+				return fmt.Errorf("check hedge history: %w", err)
 			}
-			job = jobForAttempt(job, selected)
+			if hedged {
+				if _, err := io.WriteString(os.Stdout, queuedJobLogNotice(cmd.Context(), database, job)); err != nil {
+					return err
+				}
+				return nil
+			}
+			if provenance.latestStarted != nil {
+				selected := provenance.latestStarted
+				fmt.Printf("Current retry has not started; showing attempt #%d (%s on %s).\n",
+					selected.AttemptNumber, attemptStatus(*selected), attemptTarget(*selected))
+				handled, attemptErr := runLogForAttempt(cmd, database, job, selected.AttemptNumber)
+				if handled {
+					return attemptErr
+				}
+				job = jobForAttempt(job, selected)
+			}
 		}
 	}
 
@@ -304,7 +317,7 @@ func runLogForJob(cmd *cobra.Command, database *sql.DB, jobID int64) error {
 	// before routing to cloud or on-prem log lookups, even if placement or
 	// prior launch attempts left R2 metadata behind.
 	if job.EffectiveStatus() == db.StatusQueued && job.StartTime == 0 {
-		if _, err := io.WriteString(os.Stdout, queuedJobLogNotice(database, job)); err != nil {
+		if _, err := io.WriteString(os.Stdout, queuedJobLogNotice(cmd.Context(), database, job)); err != nil {
 			return err
 		}
 		return nil
@@ -327,9 +340,9 @@ func runLogForJob(cmd *cobra.Command, database *sql.DB, jobID int64) error {
 
 	// For terminal jobs, prefer local cache first (unless following).
 	// Complete caches can serve any request; partial caches only serve default tail views.
-	if !follow && shouldPreferCachedLog(job.Status) && shouldUseCachedLogForJob(job) {
-		if cached, err := logcache.Read(jobID); err == nil {
-			isComplete := logcache.IsComplete(jobID)
+	if !follow && shouldPreferCachedLog(job.Status) {
+		if cached, err := readLogicalJobLog(database, job); err == nil {
+			isComplete := cachedLogCompleteForJob(job)
 			isDefaultTailView := !logFull && logFrom == 0 && logTo == 0 && !cmd.Flags().Changed("lines") && !cmd.Flags().Changed("tail")
 			if isComplete || isDefaultTailView {
 				if defaultTailHint && !tailHintPrinted {
@@ -341,7 +354,7 @@ func runLogForJob(cmd *cobra.Command, database *sql.DB, jobID int64) error {
 				return nil
 			}
 		}
-		// Fall through to remote fetch if not cached or partial cache can't serve this request
+		// Fall through to remote fetch if not cached or partial cache can't serve this request.
 	}
 
 	// Raise SSH connect timeout to match --timeout so slow connections succeed
@@ -391,7 +404,7 @@ func runLogForJob(cmd *cobra.Command, database *sql.DB, jobID int64) error {
 
 	// For terminal jobs not yet cached, try to fetch the full file for caching.
 	// If the file is small enough, we fetch it entirely and apply filters locally.
-	if shouldPreferCachedLog(job.Status) && !logcache.Exists(jobID) {
+	if shouldPreferCachedLog(job.Status) && !cachedLogExistsForJob(job) {
 		runID := currentJobRunID(job)
 		if fullContent, cached := fetchAndCacheFullLog(job.Host, logFile, jobID, runID); cached {
 			if defaultTailHint && !tailHintPrinted {
@@ -402,7 +415,7 @@ func runLogForJob(cmd *cobra.Command, database *sql.DB, jobID int64) error {
 			fmt.Print(processCarriageReturns(output))
 			return nil
 		}
-		// File too large or fetch failed — fall through to filtered remote command
+		// File too large or fetch failed — fall through to filtered remote command.
 	}
 
 	// Regular mode: run filtered command on remote
@@ -414,7 +427,7 @@ func runLogForJob(cmd *cobra.Command, database *sql.DB, jobID int64) error {
 	}
 	if err != nil {
 		if ssh.IsConnectionError(stderr) || ssh.IsConnectionError(err.Error()) {
-			if cached, cacheErr := logcache.Read(jobID); cacheErr == nil {
+			if cached, cacheErr := readLogicalJobLog(database, job); cacheErr == nil {
 				fmt.Fprintf(os.Stderr, "Warning: host unreachable; using cached log for job %s.\n", ids.FormatJobID(jobID))
 				output := filterLogContent(cached, logFrom, logTo, logLines, logGrep)
 				fmt.Print(processCarriageReturns(output))
@@ -439,7 +452,7 @@ func runLogForJob(cmd *cobra.Command, database *sql.DB, jobID int64) error {
 	}
 
 	// Cache partial output for terminal jobs (not marked complete since it's filtered)
-	if shouldPreferCachedLog(job.Status) && !logcache.Exists(jobID) {
+	if shouldPreferCachedLog(job.Status) && !cachedLogExistsForJob(job) {
 		runID := currentJobRunID(job)
 		if runID != nil {
 			_ = logcache.WriteWithMetaForRun(jobID, runID, stdout, false)
@@ -525,9 +538,9 @@ func runLogForCloudJob(cmd *cobra.Command, database *sql.DB, job *db.Job) error 
 	}
 
 	// Prefer local cache for terminal jobs.
-	if shouldPreferCachedLog(job.Status) && shouldUseCachedLogForJob(job) {
-		if cached, err := logcache.Read(job.ID); err == nil {
-			isComplete := logcache.IsComplete(job.ID)
+	if shouldPreferCachedLog(job.Status) {
+		if cached, err := readLogicalJobLog(database, job); err == nil {
+			isComplete := cachedLogCompleteForJob(job)
 			isDefaultTailView := !logFull && logFrom == 0 && logTo == 0 && !cmd.Flags().Changed("lines") && !cmd.Flags().Changed("tail")
 			if isComplete || isDefaultTailView {
 				if shouldShowDefaultTailHint(cmd, false) {
@@ -666,7 +679,7 @@ func runLogForAttempt(cmd *cobra.Command, database *sql.DB, job *db.Job, attempt
 	applyDefaultLogRangeForStatus(cmd, target.Status)
 
 	if target.LaunchID != nil {
-		if err := fetchAndDisplayLogFromR2Func(cmd, database, job, target.ID); err != nil {
+		if err := fetchAndDisplayExactAttemptFromR2(cmd, database, job, target.ID); err != nil {
 			return true, fmt.Errorf("fetch log for attempt #%d: %w", attemptNum, err)
 		}
 		return true, nil
@@ -770,12 +783,20 @@ func cloudLogRunID(job *db.Job) int64 {
 	return 0
 }
 
-// fetchAndDisplayLogFromR2 fetches a log from R2 with the given runID, displays it, and caches if terminal.
-func fetchAndDisplayLogFromR2(cmd *cobra.Command, job *db.Job, runID int64) error {
-	return fetchAndDisplayLogFromR2WithDatabase(cmd, nil, job, runID)
+func fetchAndDisplayExactAttemptFromR2(cmd *cobra.Command, database *sql.DB, job *db.Job, runID int64) error {
+	return fetchAndDisplayLogFromR2WithPolicy(cmd, database, job, runID, false)
 }
 
 func fetchAndDisplayLogFromR2WithDatabase(cmd *cobra.Command, database *sql.DB, job *db.Job, runID int64) error {
+	hedged, err := db.IsHedgedJob(database, job.ID)
+	if err != nil {
+		return fmt.Errorf("check hedge log authority: %w", err)
+	}
+	return fetchAndDisplayLogFromR2WithPolicy(cmd, database, job, runID, !hedged)
+}
+
+func fetchAndDisplayLogFromR2WithPolicy(cmd *cobra.Command, database *sql.DB, job *db.Job, runID int64, allowLegacy bool) error {
+
 	cfg, err := config.Load()
 	if err != nil {
 		return contextualizeCloudLogFetchError(database, job, fmt.Errorf("load log snapshot configuration: %w", err))
@@ -792,7 +813,7 @@ func fetchAndDisplayLogFromR2WithDatabase(cmd *cobra.Command, database *sql.DB, 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	fetched, err := fetchCloudLogFromR2(ctx, r2Client, job.ID, runID, logFrom, logTo, logLines)
+	fetched, err := fetchCloudLogFromR2(ctx, r2Client, job.ID, runID, allowLegacy, logFrom, logTo, logLines)
 	if err != nil {
 		return contextualizeCloudLogFetchError(database, job, err)
 	}
@@ -1012,6 +1033,7 @@ func launchEndedBeforeLogArchive(launch *db.Launch, jobStatus string) bool {
 		db.TerminationReasonPhaseStall,
 		db.TerminationReasonPreempted,
 		db.TerminationReasonProviderTimeout,
+		db.TerminationReasonOfferUnavailable,
 		db.TerminationReasonCancelled,
 		db.TerminationReasonUnknown:
 		return true
@@ -1072,9 +1094,16 @@ type cloudLogObjectStore interface {
 	GetObject(context.Context, string) ([]byte, error)
 }
 
-func fetchCloudLogFromR2(ctx context.Context, r2Client cloudLogObjectStore, jobID, runID int64, from, to, lines int) (*fetchedCloudLog, error) {
+func fetchCloudLogFromR2(ctx context.Context, r2Client cloudLogObjectStore, jobID, runID int64, allowLegacy bool, from, to, lines int) (*fetchedCloudLog, error) {
+	if r2Client == nil {
+		return nil, fmt.Errorf("log snapshot storage not configured")
+	}
+
+	if runID <= 0 && !allowLegacy {
+		return nil, fmt.Errorf("selected log authority is unknown")
+	}
 	candidateRunIDs := []int64{runID}
-	if runID != 0 {
+	if runID != 0 && allowLegacy {
 		candidateRunIDs = append(candidateRunIDs, 0)
 	}
 	type candidate struct {
@@ -1290,15 +1319,38 @@ func currentJobRunID(job *db.Job) *int64 {
 	return job.LatestRunID
 }
 
-func shouldUseCachedLogForJob(job *db.Job) bool {
-	if job == nil || job.LatestRunID == nil || *job.LatestRunID <= 0 {
-		return true
+func readLogicalJobLog(database *sql.DB, job *db.Job) (string, error) {
+	if database == nil {
+		return "", fmt.Errorf("job log authority unavailable")
 	}
-	cachedRunID, ok := logcache.RunID(job.ID)
-	if !ok {
-		return false
+	if job == nil {
+		return "", fmt.Errorf("job log authority unavailable")
 	}
-	return cachedRunID == *job.LatestRunID
+	hedged, err := db.IsHedgedJob(database, job.ID)
+	if err != nil {
+		return "", fmt.Errorf("check hedge log authority: %w", err)
+	}
+	if job.LatestRunID != nil && *job.LatestRunID > 0 {
+		return logcache.ReadForRun(job.ID, *job.LatestRunID)
+	}
+	if hedged {
+		return "", fmt.Errorf("selected log authority is unknown")
+	}
+	return logcache.Read(job.ID)
+}
+
+func cachedLogExistsForJob(job *db.Job) bool {
+	if runID := currentJobRunID(job); runID != nil {
+		return logcache.ExistsForRun(job.ID, *runID)
+	}
+	return job != nil && logcache.Exists(job.ID)
+}
+
+func cachedLogCompleteForJob(job *db.Job) bool {
+	if runID := currentJobRunID(job); runID != nil {
+		return logcache.IsCompleteForRun(job.ID, *runID)
+	}
+	return job != nil && logcache.IsComplete(job.ID)
 }
 
 // buildLogCommand constructs the remote command for reading log files
@@ -1466,11 +1518,11 @@ func processCarriageReturns(content string) string {
 // printPostLogDiagnostics shows current-attempt diagnosis info after log
 // output. Explicit historical-attempt reads already carry their own log
 // evidence and must not append metadata from the job's latest attempt.
-func printPostLogDiagnostics(job *db.Job, requestedAttempt int) {
+func printPostLogDiagnostics(database *sql.DB, job *db.Job, requestedAttempt int) {
 	if requestedAttempt > 0 {
 		return
 	}
-	if progress := jobProgressSummary(nil, job); progress != "" {
+	if progress := jobProgressSummary(database, job); progress != "" {
 		fmt.Println()
 		fmt.Printf("--- progress: %s ---\n", progress)
 	}
@@ -1482,7 +1534,7 @@ func printPostLogDiagnostics(job *db.Job, requestedAttempt int) {
 	}
 	fmt.Println()
 	fmt.Println("--- diagnosis ---")
-	printDiagnosisSummary(os.Stdout, job)
+	printDiagnosisSummary(database, os.Stdout, job)
 }
 
 // tryLogFromR2 attempts to fetch a log from R2 for an inventory host job.
@@ -1681,6 +1733,13 @@ func formatOpsEntry(entry oplog.Entry) {
 
 // runEventsLog displays lifecycle events from the database.
 func runEventsLog(cmd *cobra.Command) error {
+	jobID, err := parseOptionalJobIDFlag("job", logOpsJobRaw)
+	if err != nil {
+		return err
+	}
+	if logLines < 0 {
+		return fmt.Errorf("--lines/--tail must be nonnegative")
+	}
 	database, err := db.OpenForReading()
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
@@ -1698,6 +1757,7 @@ func runEventsLog(cmd *cobra.Command) error {
 	filter := db.LifecycleEventFilter{
 		Kind:     logEventsKind,
 		LaunchID: launchID,
+		JobID:    jobID,
 	}
 
 	// Use kind as prefix if it doesn't contain a dot (e.g. "relaunch" matches "relaunch.*")
@@ -1717,8 +1777,12 @@ func runEventsLog(cmd *cobra.Command) error {
 	if logEventsStats {
 		return runEventsStats(database, filter)
 	}
+	if logLines == 0 {
+		return nil
+	}
+	filter.Limit = logLines
 
-	events, err := db.ListLifecycleEvents(database, filter)
+	events, err := db.ListLifecycleEvents(cmd.Context(), database, filter)
 	if err != nil {
 		return fmt.Errorf("list lifecycle events: %w", err)
 	}

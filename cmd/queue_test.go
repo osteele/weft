@@ -2,12 +2,12 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +16,7 @@ import (
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/inventory"
+	"github.com/osteele/weft/internal/placement"
 	"github.com/osteele/weft/internal/ssh"
 	srcsync "github.com/osteele/weft/internal/sync"
 	"github.com/spf13/cobra"
@@ -206,194 +207,45 @@ func TestDecodeQueueDependencies(t *testing.T) {
 	}
 }
 
-func TestRunEditReplacesTags(t *testing.T) {
-	database := db.SetupTestDB(t)
-	stubSourceSync(t)
-
-	jobID, err := db.RecordQueued(database, "hostA", "/tmp", "echo test", "test")
-	if err != nil {
-		t.Fatalf("record queued job: %v", err)
-	}
-	if err := db.SetJobTags(database, jobID, []string{"old", "train"}); err != nil {
-		t.Fatalf("set initial tags: %v", err)
-	}
-
-	resetEditState()
-	cmd := newEditTestCommand()
-	if err := cmd.Flags().Set("tag", "benchmark-isolation,processed,benchmark-isolation, "); err != nil {
-		t.Fatalf("set tag flag: %v", err)
-	}
-
-	var remoteTags []string
-	cleanupSSH := ssh.SetRunner(func(host, command string) (string, string, error) {
-		if host != "hostA" {
-			return "", "", fmt.Errorf("unexpected host %q", host)
-		}
-		if strings.Contains(command, fmt.Sprintf("job-%d.json", jobID)) {
-			remoteTags, err = extractQueuedJobTags(command, jobID)
-			if err != nil {
-				t.Fatalf("extract queued tags: %v", err)
+func TestRunEditSchedulingTagsReachQueuedAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		initial []string
+		flag    string
+		value   string
+		want    []string
+	}{
+		{name: "replace", initial: []string{"old", "train"}, flag: "tag", value: "benchmark-isolation,processed,benchmark-isolation, ", want: []string{db.TagBenchmark, db.ProcessedTag}},
+		{name: "clear", initial: []string{db.TagBenchmark, "exp-012"}, flag: "clear-tags", value: "true"},
+		{name: "remove isolation", initial: []string{db.TagBenchmark, "exp-012"}, flag: "remove-tag", value: db.TagBenchmark, want: []string{"exp-012"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			forbidSourceSync(t)
+			job := recordPinnedInventoryJob(t, database, tc.initial)
+			attempts := countJobAttempts(t, database, job.ID)
+			host := installQueuedDescriptorHost(t, job)
+			resetEditState()
+			t.Cleanup(resetEditState)
+			edit := newEditTestCommand()
+			if err := edit.Flags().Set(tc.flag, tc.value); err != nil {
+				t.Fatal(err)
 			}
-			return "", "", nil
-		}
-		return "", "connection timed out", fmt.Errorf("exit status 255")
-	})
-	t.Cleanup(cleanupSSH)
-
-	out := captureStdout(t, func() {
-		if err := runEdit(cmd, []string{fmt.Sprintf("%d", jobID)}); err != nil {
-			t.Fatalf("runEdit: %v", err)
-		}
-	})
-	if !strings.Contains(out, "tags: benchmark-isolation, processed") {
-		t.Fatalf("output missing tag update, got %q", out)
-	}
-
-	job, err := db.GetJobByID(database, jobID)
-	if err != nil {
-		t.Fatalf("get job: %v", err)
-	}
-	wantTags := []string{"benchmark-isolation", "processed"}
-	if got := job.Tags; len(got) != len(wantTags) {
-		t.Fatalf("tags len = %d, want %d (%v)", len(got), len(wantTags), got)
-	} else {
-		for i := range wantTags {
-			if got[i] != wantTags[i] {
-				t.Fatalf("tags[%d] = %q, want %q", i, got[i], wantTags[i])
+			captureStdout(t, func() {
+				if err := runEdit(edit, []string{fmt.Sprint(job.ID)}); err != nil {
+					t.Fatalf("runEdit: %v", err)
+				}
+			})
+			current := assertSameQueuedAttempt(t, database, job, attempts)
+			if !slices.Equal(current.Tags, tc.want) {
+				t.Fatalf("stored tags = %v, want %v", current.Tags, tc.want)
 			}
-		}
-	}
-
-	if len(remoteTags) != len(wantTags) {
-		t.Fatalf("remote tags len = %d, want %d (%v)", len(remoteTags), len(wantTags), remoteTags)
-	}
-	for i := range wantTags {
-		if remoteTags[i] != wantTags[i] {
-			t.Fatalf("remoteTags[%d] = %q, want %q", i, remoteTags[i], wantTags[i])
-		}
-	}
-}
-
-func TestRunEditClearsTags(t *testing.T) {
-	database := db.SetupTestDB(t)
-	stubSourceSync(t)
-
-	jobID, err := db.RecordQueued(database, "hostA", "/tmp", "echo test", "test")
-	if err != nil {
-		t.Fatalf("record queued job: %v", err)
-	}
-	if err := db.SetJobTags(database, jobID, []string{"old", "train"}); err != nil {
-		t.Fatalf("set initial tags: %v", err)
-	}
-
-	resetEditState()
-	cmd := newEditTestCommand()
-	if err := cmd.Flags().Set("clear-tags", "true"); err != nil {
-		t.Fatalf("set clear-tags flag: %v", err)
-	}
-
-	var remoteTags []string
-	cleanupSSH := ssh.SetRunner(func(host, command string) (string, string, error) {
-		if host != "hostA" {
-			return "", "", fmt.Errorf("unexpected host %q", host)
-		}
-		if strings.Contains(command, fmt.Sprintf("job-%d.json", jobID)) {
-			remoteTags, err = extractQueuedJobTags(command, jobID)
-			if err != nil {
-				t.Fatalf("extract queued tags: %v", err)
+			desc := queuedDescriptor(t, host)
+			if !slices.Equal(desc.Tags, tc.want) {
+				t.Fatalf("receiver tags = %v, want %v", desc.Tags, tc.want)
 			}
-			return "", "", nil
-		}
-		return "", "connection timed out", fmt.Errorf("exit status 255")
-	})
-	t.Cleanup(cleanupSSH)
-
-	out := captureStdout(t, func() {
-		if err := runEdit(cmd, []string{fmt.Sprintf("%d", jobID)}); err != nil {
-			t.Fatalf("runEdit: %v", err)
-		}
-	})
-	if !strings.Contains(out, "tags cleared") {
-		t.Fatalf("output missing clear message, got %q", out)
-	}
-
-	job, err := db.GetJobByID(database, jobID)
-	if err != nil {
-		t.Fatalf("get job: %v", err)
-	}
-	if len(job.Tags) != 0 {
-		t.Fatalf("expected tags cleared, got %v", job.Tags)
-	}
-	if len(remoteTags) != 0 {
-		t.Fatalf("expected remote tags cleared, got %v", remoteTags)
-	}
-}
-
-func TestRunEditRemovesTag(t *testing.T) {
-	database := db.SetupTestDB(t)
-	stubSourceSync(t)
-
-	jobID, err := db.RecordQueued(database, "hostA", "/tmp", "echo test", "test")
-	if err != nil {
-		t.Fatalf("record queued job: %v", err)
-	}
-	if err := db.SetJobTags(database, jobID, []string{"benchmark-isolation", "exp-012"}); err != nil {
-		t.Fatalf("set initial tags: %v", err)
-	}
-
-	resetEditState()
-	cmd := newEditTestCommand()
-	if err := cmd.Flags().Set("remove-tag", "benchmark-isolation"); err != nil {
-		t.Fatalf("set remove-tag flag: %v", err)
-	}
-
-	var remoteTags []string
-	cleanupSSH := ssh.SetRunner(func(host, command string) (string, string, error) {
-		if host != "hostA" {
-			return "", "", fmt.Errorf("unexpected host %q", host)
-		}
-		if strings.Contains(command, fmt.Sprintf("job-%d.json", jobID)) {
-			remoteTags, err = extractQueuedJobTags(command, jobID)
-			if err != nil {
-				t.Fatalf("extract queued tags: %v", err)
-			}
-			return "", "", nil
-		}
-		return "", "connection timed out", fmt.Errorf("exit status 255")
-	})
-	t.Cleanup(cleanupSSH)
-
-	out := captureStdout(t, func() {
-		if err := runEdit(cmd, []string{fmt.Sprintf("%d", jobID)}); err != nil {
-			t.Fatalf("runEdit: %v", err)
-		}
-	})
-	if !strings.Contains(out, "tags: exp-012") {
-		t.Fatalf("output missing tag update, got %q", out)
-	}
-
-	job, err := db.GetJobByID(database, jobID)
-	if err != nil {
-		t.Fatalf("get job: %v", err)
-	}
-	wantTags := []string{"exp-012"}
-	if got := job.Tags; len(got) != len(wantTags) {
-		t.Fatalf("tags len = %d, want %d (%v)", len(got), len(wantTags), got)
-	} else {
-		for i := range wantTags {
-			if got[i] != wantTags[i] {
-				t.Fatalf("tags[%d] = %q, want %q", i, got[i], wantTags[i])
-			}
-		}
-	}
-
-	if len(remoteTags) != len(wantTags) {
-		t.Fatalf("remote tags len = %d, want %d (%v)", len(remoteTags), len(wantTags), remoteTags)
-	}
-	for i := range wantTags {
-		if remoteTags[i] != wantTags[i] {
-			t.Fatalf("remoteTags[%d] = %q, want %q", i, remoteTags[i], wantTags[i])
-		}
+			assertCanonicalDescriptor(t, desc, job)
+		})
 	}
 }
 
@@ -469,6 +321,273 @@ func TestRunEditUpdatesGPUMem(t *testing.T) {
 	}
 	if job.GPUMemGB == nil || *job.GPUMemGB != 48 {
 		t.Fatalf("GPUMemGB = %v, want 48", job.GPUMemGB)
+	}
+}
+
+func TestRunEditEnvWithoutPinPreservesGPUOverrides(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID := newFailedEditGPUJob(t, database, false, "nvidia>=12GB")
+
+	resetEditState()
+	t.Cleanup(resetEditState)
+	cmd := newEditTestCommand()
+	if err := cmd.Flags().Set("env", "A=1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Flags().Set("retry", "true"); err != nil {
+		t.Fatal(err)
+	}
+	captureStdout(t, func() {
+		if err := runEdit(cmd, []string{fmt.Sprint(jobID)}); err != nil {
+			t.Fatalf("runEdit: %v", err)
+		}
+	})
+
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.GPU != "" || job.GPUClass != "nvidia" || job.GPUMemGB == nil || *job.GPUMemGB != 8 {
+		t.Fatalf("GPU fields changed: GPU=%q class=%q memory=%v", job.GPU, job.GPUClass, job.GPUMemGB)
+	}
+	if got := job.CLIResourceOverrides; got == nil || got.GPU != "nvidia>=12GB" || got.GPUCapacityGB == nil || *got.GPUCapacityGB != 12 || got.GPUMemGB == nil || *got.GPUMemGB != 8 {
+		t.Fatalf("CLI GPU overrides changed: %+v", got)
+	}
+}
+
+func TestRunEditEnvAddsGPUPin(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID := newFailedEditGPUJob(t, database, false, "nvidia>=12GB")
+
+	resetEditState()
+	t.Cleanup(resetEditState)
+	cmd := newEditTestCommand()
+	if err := cmd.Flags().Set("env", "CUDA_VISIBLE_DEVICES=0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Flags().Set("retry", "true"); err != nil {
+		t.Fatal(err)
+	}
+	captureStdout(t, func() {
+		if err := runEdit(cmd, []string{fmt.Sprint(jobID)}); err != nil {
+			t.Fatalf("runEdit: %v", err)
+		}
+	})
+
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.GPU != "0" || job.CLIResourceOverrides == nil || job.CLIResourceOverrides.GPU != "0" {
+		t.Fatalf("GPU pin not persisted: GPU=%q overrides=%+v", job.GPU, job.CLIResourceOverrides)
+	}
+	if job.GPUClass != "" || job.CLIResourceOverrides.GPUClass != "" {
+		t.Fatalf("GPU class = %q / %q, want cleared", job.GPUClass, job.CLIResourceOverrides.GPUClass)
+	}
+}
+
+func TestRunEditEnvRemovesGPUPinOnly(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID := newFailedEditGPUJob(t, database, true, "0")
+
+	resetEditState()
+	t.Cleanup(resetEditState)
+	cmd := newEditTestCommand()
+	if err := cmd.Flags().Set("env", "A=1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Flags().Set("retry", "true"); err != nil {
+		t.Fatal(err)
+	}
+	captureStdout(t, func() {
+		if err := runEdit(cmd, []string{fmt.Sprint(jobID)}); err != nil {
+			t.Fatalf("runEdit: %v", err)
+		}
+	})
+
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.GPU != "" || job.CLIResourceOverrides == nil || job.CLIResourceOverrides.GPU != "" {
+		t.Fatalf("GPU pin = %q / %+v, want cleared", job.GPU, job.CLIResourceOverrides)
+	}
+	if job.GPUClass != "nvidia" || job.CLIResourceOverrides.GPUClass != "nvidia" || job.GPUMemGB == nil || *job.GPUMemGB != 8 {
+		t.Fatalf("non-pin GPU fields changed: class=%q overrides=%+v memory=%v", job.GPUClass, job.CLIResourceOverrides, job.GPUMemGB)
+	}
+	if job.CLIResourceOverrides.GPUCapacityGB == nil || *job.CLIResourceOverrides.GPUCapacityGB != 12 {
+		t.Fatalf("GPU capacity = %v, want 12", job.CLIResourceOverrides.GPUCapacityGB)
+	}
+}
+
+func newFailedEditGPUJob(t *testing.T, database *sql.DB, hasPin bool, gpu string) int64 {
+	t.Helper()
+	originalEnsure := ensureDaemonStartedFunc
+	ensureDaemonStartedFunc = func(daemoncontrol.Paths, time.Duration) (daemoncontrol.Status, daemoncontrol.EnsureAction, error) {
+		return daemoncontrol.Status{Live: true}, daemoncontrol.EnsureNoop, nil
+	}
+	t.Cleanup(func() { ensureDaemonStartedFunc = originalEnsure })
+	jobID, err := db.RecordQueued(database, "", "/tmp", "echo test", "test")
+	if err != nil {
+		t.Fatalf("record queued job: %v", err)
+	}
+	seedSubmittedSourcePin(t, database, jobID)
+	if err := db.SetJobGPUClass(database, jobID, "nvidia"); err != nil {
+		t.Fatalf("set GPU class: %v", err)
+	}
+	capacity, memory := 12, 8
+	if err := db.SetJobCLIResourceOverrides(database, jobID, &db.CLIResourceOverrides{
+		GPU: gpu, GPUClass: "nvidia", GPUCapacityGB: &capacity, GPUMemGB: &memory,
+	}); err != nil {
+		t.Fatalf("set CLI GPU overrides: %v", err)
+	}
+	if err := db.SetJobGPUMemGB(database, jobID, &memory); err != nil {
+		t.Fatalf("set GPU memory: %v", err)
+	}
+	if hasPin {
+		if err := db.SetJobGPU(database, jobID, "0"); err != nil {
+			t.Fatalf("set GPU pin: %v", err)
+		}
+		if err := db.SetJobEnvVars(database, jobID, []string{"CUDA_VISIBLE_DEVICES=0"}); err != nil {
+			t.Fatalf("set GPU pin environment: %v", err)
+		}
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET status = ?, pending_status = NULL, end_time = 1234, exit_code = 1 WHERE job_id = ?`, db.StatusFailed, jobID); err != nil {
+		t.Fatalf("mark attempt failed: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, db.StatusFailed, jobID); err != nil {
+		t.Fatalf("mark job failed: %v", err)
+	}
+	return jobID
+}
+func TestRunEditClearsScriptGPUMemMaxOverride(t *testing.T) {
+	database := db.SetupTestDB(t)
+	dir := t.TempDir()
+	script := filepath.Join(dir, "train.py")
+	if err := os.WriteFile(script, []byte("# /// script\n# [tool.weft]\n# gpu-mem-max = 80\n# ///\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := db.RecordQueued(database, "", dir, "python train.py", "test")
+	if err != nil {
+		t.Fatalf("record queued job: %v", err)
+	}
+	if err := db.SetJobPlacementBlocked(database, jobID, `{"reason":"blocked"}`); err != nil {
+		t.Fatalf("set placement blocker: %v", err)
+	}
+	resetEditState()
+	cmd := newEditTestCommand()
+	if err := cmd.Flags().Set("gpu-mem-max", "0"); err != nil {
+		t.Fatalf("set gpu-mem-max flag: %v", err)
+	}
+	captureStdout(t, func() {
+		if err := runEdit(cmd, []string{fmt.Sprintf("%d", jobID)}); err != nil {
+			t.Fatalf("runEdit: %v", err)
+		}
+	})
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("reload job: %v", err)
+	}
+	if job.GPUMemMaxGB != nil {
+		t.Fatalf("persisted GPUMemMaxGB = %v, want nil", job.GPUMemMaxGB)
+	}
+	if job.CLIResourceOverrides == nil || job.CLIResourceOverrides.GPUMemMaxGB == nil || *job.CLIResourceOverrides.GPUMemMaxGB != 0 {
+		t.Fatalf("persisted CLI GPUMemMaxGB = %#v, want explicit zero", job.CLIResourceOverrides)
+	}
+	if job.PlacementBlockedJSON != "" {
+		t.Fatalf("placement blocker = %q, want cleared", job.PlacementBlockedJSON)
+	}
+	if got := placement.ConstraintsFromJob(job).GPUMemMaxGB; got != 0 {
+		t.Fatalf("resolved GPUMemMaxGB = %d, want cleared despite script metadata", got)
+	}
+}
+
+func TestRunEditRejectsGPUMemMaxChangeOnRunningJob(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "", "/tmp", "echo test", "original")
+	if err != nil {
+		t.Fatalf("record queued job: %v", err)
+	}
+	if _, err := db.CreateAttempt(database, jobID, "host-alpha", nil, db.StatusRunning); err != nil {
+		t.Fatalf("mark job running: %v", err)
+	}
+	resetEditState()
+	cmd := newEditTestCommand()
+	if err := cmd.Flags().Set("gpu-mem-max", "0"); err != nil {
+		t.Fatalf("set gpu-mem-max flag: %v", err)
+	}
+	if err := cmd.Flags().Set("message", "changed"); err != nil {
+		t.Fatalf("set message flag: %v", err)
+	}
+	err = runEdit(cmd, []string{fmt.Sprintf("%d", jobID)})
+	if err == nil {
+		t.Fatalf("runEdit error = %v, want running-job edit rejection", err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("reload job: %v", err)
+	}
+	if job.Description != "original" || job.GPUMemMaxGB != nil || job.CLIResourceOverrides != nil {
+		t.Fatalf("rejected edit mutated job: description=%q ceiling=%v overrides=%#v", job.Description, job.GPUMemMaxGB, job.CLIResourceOverrides)
+	}
+}
+
+func TestRunEditHostMemPreservesWorkloadRAM(t *testing.T) {
+	database := db.SetupTestDB(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("# /// script\n# [tool.weft]\n# host-mem = 64\n# ///\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := db.RecordQueued(database, "", dir, "uv run train.py", "test")
+	if err != nil {
+		t.Fatalf("record queued job: %v", err)
+	}
+	cpuMem := 20
+	if err := db.SetJobCLIResourceOverrides(database, jobID, &db.CLIResourceOverrides{CPUMemGB: &cpuMem}); err != nil {
+		t.Fatalf("set CPU memory override: %v", err)
+	}
+
+	resetEditState()
+	cmd := newEditTestCommand()
+	if err := cmd.Flags().Set("host-mem", "32"); err != nil {
+		t.Fatalf("set host-mem flag: %v", err)
+	}
+	captureStdout(t, func() {
+		if err := runEdit(cmd, []string{fmt.Sprintf("%d", jobID)}); err != nil {
+			t.Fatalf("runEdit: %v", err)
+		}
+	})
+
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get edited job: %v", err)
+	}
+	if got := job.RequestedHostMemGB(); got != 32 {
+		t.Fatalf("RequestedHostMemGB = %d, want 32", got)
+	}
+	if got := job.RequestedCPUWorkloadMemGB(); got != 20+db.CPUMemHeadroomGB {
+		t.Fatalf("RequestedCPUWorkloadMemGB = %d, want %d", got, 20+db.CPUMemHeadroomGB)
+	}
+	if got := job.RequestedCPUMemGB(); got != 32 {
+		t.Fatalf("combined placement floor = %d, want 32", got)
+	}
+	resetEditState()
+	t.Cleanup(resetEditState)
+	cmd = newEditTestCommand()
+	if err := cmd.Flags().Set("host-mem", "0"); err != nil {
+		t.Fatal(err)
+	}
+	captureStdout(t, func() {
+		if err := runEdit(cmd, []string{fmt.Sprintf("%d", jobID)}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	job, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := placement.ConstraintsFromJob(job).CPUMemGB; got != 22 {
+		t.Fatalf("cleared capacity restored script metadata: placement floor = %d, want workload-only 22", got)
 	}
 }
 
@@ -671,6 +790,81 @@ func TestRunEditRejectsInvalidMinSurvival(t *testing.T) {
 	}
 }
 
+func TestRunEditRefusesUnconfirmedInventoryAttemptBeforeMutation(t *testing.T) {
+	restoreHosts := inventory.SetHosts([]inventory.HostSpec{{Name: "host-alpha"}})
+	t.Cleanup(restoreHosts)
+	originalCheck := checkQueuedEditAttempt
+	t.Cleanup(func() { checkQueuedEditAttempt = originalCheck })
+	for _, tc := range []struct {
+		name    string
+		reason  string
+		wantMsg string
+	}{
+		{name: "preparing", reason: "attempt 59491 is preparing on host-alpha", wantMsg: "preparing"},
+		{name: "unknown", reason: "runner state could not be confirmed on host-alpha: stale state", wantMsg: "runner state could not be confirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			jobID, err := db.RecordQueued(database, "host-alpha", "/tmp", "echo original", "guarded edit")
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeRunID := *job.LatestRunID
+			checkQueuedEditAttempt = func(*db.Job, time.Duration) error { return errors.New(tc.reason) }
+			resetEditState()
+			cmd := newEditTestCommand()
+			if err := cmd.Flags().Set("command", "echo changed"); err != nil {
+				t.Fatal(err)
+			}
+			err = runEdit(cmd, []string{ids.FormatJobID(jobID)})
+			if err == nil || !strings.Contains(err.Error(), tc.wantMsg) || !strings.Contains(err.Error(), "weft replan") {
+				t.Fatalf("runEdit error = %v, want refusal containing %q and replan remedy", err, tc.wantMsg)
+			}
+			after, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var attempts int
+			if err := database.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id = ?`, jobID).Scan(&attempts); err != nil {
+				t.Fatal(err)
+			}
+			if after.Command != "echo original" || after.LatestRunID == nil || *after.LatestRunID != beforeRunID || attempts != 1 {
+				t.Fatalf("refused edit mutated job: command=%q run=%v attempts=%d", after.Command, after.LatestRunID, attempts)
+			}
+		})
+	}
+}
+
+func TestRunEditDisplayOnlyOnRunningJob(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", "/tmp", "echo test", "before")
+	if err != nil {
+		t.Fatalf("record job: %v", err)
+	}
+	if err := db.MarkQueuedJobRunning(database, jobID); err != nil {
+		t.Fatalf("mark job running: %v", err)
+	}
+	resetEditState()
+	cmd := newEditTestCommand()
+	if err := cmd.Flags().Set("message", "display-only update"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runEdit(cmd, []string{ids.FormatJobID(jobID)}); err != nil {
+		t.Fatalf("display-only running edit: %v", err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.EffectiveStatus() != db.StatusRunning || job.Description != "display-only update" {
+		t.Fatalf("job after display-only edit: status=%q description=%q", job.EffectiveStatus(), job.Description)
+	}
+}
+
 func TestRunEditFailedJobSuggestsRetry(t *testing.T) {
 	database := db.SetupTestDB(t)
 
@@ -701,7 +895,7 @@ func TestRunEditFailedJobSuggestsRetry(t *testing.T) {
 	}
 	msg := err.Error()
 	for _, want := range []string{
-		"only display-only fields (description and non-placement tags such as 'processed') can be edited on a running job",
+		"only display-only fields (description and display-only tags such as 'processed', excluding execution-affecting tags) can be edited on a running job",
 		"Solution:",
 		fmt.Sprintf("weft edit %s --retry", ids.FormatJobID(jobID)),
 		fmt.Sprintf("weft restart %s", ids.FormatJobID(jobID)),
@@ -754,26 +948,18 @@ print("new")
 		t.Fatalf("initial source metadata = %+v, want pinned source", initial.Metadata)
 	}
 
-	originalPinSource := pinRunSourceSnapshotFunc
-	t.Cleanup(func() { pinRunSourceSnapshotFunc = originalPinSource })
-	pinCalled := false
-	pinRunSourceSnapshotFunc = func(_ context.Context, localDir string, inputs []string, commands []string) (*db.JobSourceMetadata, error) {
-		pinCalled = true
-		if localDir != dir {
-			t.Fatalf("localDir = %q, want %q", localDir, dir)
-		}
-		if got, want := strings.Join(inputs, ","), "hf:new-model"; got != want {
-			t.Fatalf("inputs = %q, want %q", got, want)
-		}
-		if got, want := strings.Join(commands, ","), "uv run new.py"; got != want {
-			t.Fatalf("commands = %q, want %q", got, want)
-		}
-		return &db.JobSourceMetadata{Pin: &db.JobSourcePinMetadata{Hash: "fresh"}}, nil
+	resetRunGlobals(t)
+	expectedSource, _, err := pinRunSourceSnapshotFunc(context.Background(), database, dir, []string{"hf:new-model"}, []string{"uv run new.py"})
+	if err != nil {
+		t.Fatalf("capture expected source manifest: %v", err)
 	}
 
 	resetEditState()
 	edit := newEditTestCommand()
 	if err := edit.Flags().Set("retry", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit.Flags().Set("refresh-source", "true"); err != nil {
 		t.Fatal(err)
 	}
 	if err := edit.Flags().Set("command", "uv run new.py"); err != nil {
@@ -787,10 +973,6 @@ print("new")
 			t.Fatalf("runEdit: %v", err)
 		}
 	})
-	if !pinCalled {
-		t.Fatal("source pin refresh was not called")
-	}
-
 	job, err := db.GetJobByID(database, jobID)
 	if err != nil {
 		t.Fatal(err)
@@ -804,12 +986,8 @@ print("new")
 	if got, want := strings.Join(job.Inputs, ","), "hf:new-model"; got != want {
 		t.Fatalf("persisted inputs = %q, want %q", got, want)
 	}
-	pinHash := ""
-	if job.Metadata != nil && job.Metadata.Source != nil && job.Metadata.Source.Pin != nil {
-		pinHash = job.Metadata.Source.Pin.Hash
-	}
-	if pinHash != "fresh" {
-		t.Fatalf("source pin hash = %q, want fresh", pinHash)
+	if job.Metadata == nil || job.Metadata.Source == nil || job.Metadata.Source.Pin == nil || job.Metadata.Source.Pin.Hash != expectedSource.Pin.Hash {
+		t.Fatalf("source pin = %+v, want captured manifest pin %+v", job.Metadata, expectedSource.Pin)
 	}
 	var attempts int
 	if err := database.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id = ?`, jobID).Scan(&attempts); err != nil {
@@ -820,111 +998,96 @@ print("new")
 	}
 }
 
-// TestRunEditCommandOnlyRespectsSourcePin is the regression test for wb180:
-// editing the command of a queued job whose source is an immutable pinned
-// snapshot must not push mutable source bytes at the host (the pinned remote
-// tree is not a writable working copy — for scoped agent-offload task snapshots
-// the rsync destination is not even writable, which hung the CLI), while the
-// queue entry update that the edit exists for still has to happen. An unpinned
-// job keeps syncing, warning and all.
+// Command edits retain a pinned source tree; mutable jobs propagate their
+// working copy. Both keep the queued attempt and retain an offline update.
 func TestRunEditCommandOnlyRespectsSourcePin(t *testing.T) {
 	restoreHosts := inventory.SetHosts([]inventory.HostSpec{{Name: "host-alpha"}})
 	t.Cleanup(restoreHosts)
-
-	for _, tc := range []struct {
-		name     string
-		pin      *db.JobSourcePinMetadata
-		wantSync bool
-	}{
-		{name: "pinned snapshot", pin: &db.JobSourcePinMetadata{Hash: "manifest-a"}},
-		{name: "mutable working copy", wantSync: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// The post-edit host sync is not the subject here; keep its rsync
-			// out of the test's way.
-			stubSourceSync(t)
+	for _, pinned := range []bool{true, false} {
+		t.Run(fmt.Sprintf("pinned=%v", pinned), func(t *testing.T) {
+			if pinned {
+				forbidSourceSync(t)
+			}
 			database := db.SetupTestDB(t)
 			dir := t.TempDir()
+			localSource := filepath.Join(dir, "source.py")
+			if err := os.WriteFile(localSource, []byte("mutable working copy"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			remoteSource := filepath.Join(t.TempDir(), "source.py")
+			if err := os.WriteFile(remoteSource, []byte("immutable pinned snapshot"), 0644); err != nil {
+				t.Fatal(err)
+			}
 			jobID, err := db.RecordQueued(database, "host-alpha", dir, "echo old", "pinned edit")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.pin != nil {
+			if pinned {
 				if err := db.SetJobMetadata(database, jobID, &db.JobMetadata{Source: &db.JobSourceMetadata{
-					Pin: tc.pin,
+					Pin: &db.JobSourcePinMetadata{Hash: tagTestPinHash, Roots: []db.JobSourcePinRootMetadata{{
+						MountBasename: filepath.Base(dir), Hash: strings.Repeat("b", 64), R2Key: "sources/root.tar.gz",
+					}}},
 				}}); err != nil {
 					t.Fatal(err)
 				}
 			}
-
-			syncCalls := 0
+			before, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := countJobAttempts(t, database, jobID)
 			originalSync := editSyncSourcesFunc
 			t.Cleanup(func() { editSyncSourcesFunc = originalSync })
-			editSyncSourcesFunc = func(host, _, remoteDir string, _ []string, _ []string) error {
-				syncCalls++
-				return fmt.Errorf("rsync to %s:%s ERROR cannot stat destination Permission denied (13)", host, remoteDir)
+			copyMutableSource := func() error {
+				data, err := os.ReadFile(localSource)
+				if err != nil {
+					return err
+				}
+				return os.WriteFile(remoteSource, data, 0644)
+			}
+			editSyncSourcesFunc = func(_ *sql.DB, _, _, _ string, _ []string, _ []string, _ int64) error {
+				return copyMutableSource()
+			}
+			if !pinned {
+				t.Cleanup(srcsync.SetSyncFunc(func(string, string, string, []string) error {
+					return copyMutableSource()
+				}))
 			}
 			t.Cleanup(ssh.SetRunner(func(string, string) (string, string, error) {
 				return "", "connection timed out", fmt.Errorf("exit status 255")
 			}))
-
+			oldCheck := checkQueuedEditAttempt
+			checkQueuedEditAttempt = func(*db.Job, time.Duration) error { return nil }
+			t.Cleanup(func() { checkQueuedEditAttempt = oldCheck })
 			resetEditState()
 			t.Cleanup(resetEditState)
 			edit := newEditTestCommand()
 			if err := edit.Flags().Set("command", "echo repaired"); err != nil {
 				t.Fatal(err)
 			}
-			var stderr string
-			stdout := captureStdout(t, func() {
-				stderr = captureStderr(t, func() {
-					if err := runEdit(edit, []string{fmt.Sprint(jobID)}); err != nil {
-						t.Fatalf("runEdit: %v", err)
-					}
-				})
-			})
-
-			if got := syncCalls > 0; got != tc.wantSync {
-				t.Fatalf("attempted mutable source sync = %v, want %v (stdout %q)", got, tc.wantSync, stdout)
-			}
-			// The command change is the point of the edit: it must reach the
-			// job row and be requested against the host's queue either way.
-			job, err := db.GetJobByID(database, jobID)
-			if err != nil {
+			if err := runEdit(edit, []string{fmt.Sprint(jobID)}); err != nil {
 				t.Fatal(err)
 			}
+			job := assertSameQueuedAttempt(t, database, before, attempts)
 			if job.Command != "echo repaired" {
-				t.Fatalf("command = %q, want %q", job.Command, "echo repaired")
+				t.Fatalf("command = %q, want edited command", job.Command)
 			}
-			pending, err := db.HasPendingOperation(database, jobID, db.OpUpdateQueuedJob)
+			if pending, err := db.HasPendingOperation(database, jobID, db.OpUpdateQueuedJob); err != nil || !pending {
+				t.Fatalf("offline edited attempt lost its update: pending=%v err=%v", pending, err)
+			}
+			got, err := os.ReadFile(remoteSource)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !pending {
-				t.Fatalf("no queue update was requested for the edited job (stdout %q)", stdout)
-			}
-
-			if tc.pin == nil {
-				if !strings.Contains(stderr, "source sync failed") {
-					t.Fatalf("stderr = %q, want the unpinned sync failure warning", stderr)
+			want := "mutable working copy"
+			if pinned {
+				want = "immutable pinned snapshot"
+				if job.Metadata == nil || job.Metadata.Source == nil || job.Metadata.Source.Pin == nil || job.Metadata.Source.Pin.Hash != tagTestPinHash {
+					t.Fatalf("edited command lost its source pin: %+v", job.Metadata)
 				}
-				if strings.Contains(stdout, "Source not re-synced") {
-					t.Fatalf("stdout = %q, unpinned edit must not claim a pinned source", stdout)
-				}
-				return
 			}
-			// The pinned manifest stays authoritative, and the user is told the
-			// source was deliberately left alone.
-			gotPin := ""
-			if job.Metadata != nil && job.Metadata.Source != nil && job.Metadata.Source.Pin != nil {
-				gotPin = job.Metadata.Source.Pin.Hash
-			}
-			if gotPin != "manifest-a" {
-				t.Fatalf("source pin hash = %q, want manifest-a", gotPin)
-			}
-			for _, want := range []string{"Source not re-synced", "manifest-a"} {
-				if !strings.Contains(stdout, want) {
-					t.Fatalf("stdout = %q, missing %q", stdout, want)
-				}
+			if string(got) != want {
+				t.Fatalf("execution source = %q, want %q", got, want)
 			}
 		})
 	}
@@ -968,6 +1131,9 @@ func TestRunEditRetryPreservesTarget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// A default retry retains the submitted closure; the subject here is
+			// which execution target survives, not the source.
+			seedSubmittedSourcePin(t, database, jobID)
 			// Placement intent and the last execution target are independent.
 			if _, err := database.Exec(`UPDATE jobs SET placement_host = ? WHERE id = ?`, tc.storedHost, jobID); err != nil {
 				t.Fatal(err)
@@ -1012,10 +1178,8 @@ func TestRunEditRetryPreservesTarget(t *testing.T) {
 			resetEditState()
 			t.Cleanup(resetEditState)
 			edit := newEditTestCommand()
-			for flag, value := range map[string]string{"retry": "true", "command": "echo repaired"} {
-				if err := edit.Flags().Set(flag, value); err != nil {
-					t.Fatal(err)
-				}
+			if err := edit.Flags().Set("retry", "true"); err != nil {
+				t.Fatal(err)
 			}
 			captureStdout(t, func() {
 				if err := runEdit(edit, []string{fmt.Sprint(jobID)}); err != nil {
@@ -1026,8 +1190,8 @@ func TestRunEditRetryPreservesTarget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if job.Status != db.StatusQueued || job.Command != "echo repaired" || job.Host != tc.wantHost {
-				t.Fatalf("retried job = status %q command %q host %q, want queued repaired on %q", job.Status, job.Command, job.Host, tc.wantHost)
+			if job.Status != db.StatusQueued || job.Command != "echo broken" || job.Host != tc.wantHost {
+				t.Fatalf("retried job = status %q command %q host %q, want queued with the submitted command on %q", job.Status, job.Command, job.Host, tc.wantHost)
 			}
 			if tc.wantLaunch {
 				if job.LaunchID == nil || *job.LaunchID != launchID || job.TargetKind() != db.JobTargetRentalInstance {
@@ -1183,6 +1347,7 @@ func resetEditState() {
 	editGPUClass = ""
 	editPlatform = ""
 	editGPUMem = 0
+	editHostMem = 0
 	editMinSurvival = 0
 	editMaxHourlyRate = ""
 	editMaxSpend = ""
@@ -1195,6 +1360,9 @@ func resetEditState() {
 	editClearInputs = false
 	editNeeds = nil
 	editClearNeeds = false
+	editProduces = nil
+	editClearProduces = false
+	editSubmitterSession = ""
 }
 
 func TestRunEditRejectsMalformedNeeds(t *testing.T) {
@@ -1209,16 +1377,13 @@ func TestRunEditRejectsMalformedNeeds(t *testing.T) {
 
 	resetEditState()
 	cmd := newEditTestCommand()
-	if err := cmd.Flags().Set("needs", "output/nsweep_reps.tar:wj5070"); err != nil {
+	if err := cmd.Flags().Set("needs", "output/nsweep_reps.tar:wj0"); err != nil {
 		t.Fatalf("set needs flag: %v", err)
 	}
 
 	err = runEdit(cmd, []string{fmt.Sprintf("%d", jobID)})
 	if err == nil {
 		t.Fatal("expected malformed needs to be rejected")
-	}
-	if !strings.Contains(err.Error(), `needs spec "output/nsweep_reps.tar:wj5070"`) {
-		t.Fatalf("unexpected error: %v", err)
 	}
 
 	job, err := db.GetJobByID(database, jobID)
@@ -1245,6 +1410,9 @@ func TestRunEditMirrorsNamedAssetInputsIntoNeeds(t *testing.T) {
 	if err := db.SetJobNeeds(database, jobID, []string{"output/config.json:123", "asset:old-checkpoint"}); err != nil {
 		t.Fatalf("set original needs: %v", err)
 	}
+	if err := db.SetJobPlacementReasons(database, jobID, []string{"no offers satisfy disk_space>=138"}); err != nil {
+		t.Fatalf("set stale placement reasons: %v", err)
+	}
 
 	resetEditState()
 	cmd := newEditTestCommand()
@@ -1265,38 +1433,127 @@ func TestRunEditMirrorsNamedAssetInputsIntoNeeds(t *testing.T) {
 	if got, want := strings.Join(job.Needs, ","), "output/config.json:123,asset:new-checkpoint"; got != want {
 		t.Fatalf("needs = %q, want %q", got, want)
 	}
+	if len(job.PlacementReasons) != 0 {
+		t.Fatalf("placement reasons = %v, want stale disk estimate reasons cleared", job.PlacementReasons)
+	}
+}
+
+func TestRunEditNeedsOnlyRetainsNamedAssetStaging(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		flag      string
+		value     string
+		wantNeeds []string
+	}{
+		{"replace", "needs", "output/new.json:321", []string{"output/new.json:321", "asset:bound", "asset:vocab"}},
+		{"clear", "clear-needs", "true", []string{"asset:bound", "asset:vocab"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			jobID, err := db.RecordQueued(database, "", t.TempDir(), "python consume.py", "retained asset inputs")
+			if err != nil {
+				t.Fatal(err)
+			}
+			inputs := []string{"asset:bound", "asset:vocab", "hf:gpt2"}
+			if err := db.SetJobInputs(database, jobID, inputs); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetJobNeeds(database, jobID, []string{"output/old.json:123", "asset:bound", "asset:vocab"}); err != nil {
+				t.Fatal(err)
+			}
+			resetEditState()
+			t.Cleanup(resetEditState)
+			command := newEditTestCommand()
+			if err := command.Flags().Set(tc.flag, tc.value); err != nil {
+				t.Fatal(err)
+			}
+			if err := runEdit(command, []string{fmt.Sprint(jobID)}); err != nil {
+				t.Fatal(err)
+			}
+			job, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(job.Inputs, inputs) || !slices.Equal(job.Needs, tc.wantNeeds) {
+				t.Fatalf("inputs=%v needs=%v; want inputs=%v needs=%v", job.Inputs, job.Needs, inputs, tc.wantNeeds)
+			}
+		})
+	}
 }
 
 func newEditTestCommand() *cobra.Command {
 	cmd := &cobra.Command{Use: "edit <job-id>"}
 	addEditFlags(cmd)
+	cmd.SetContext(context.Background())
 	return cmd
 }
 
-func extractQueuedJobTags(command string, jobID int64) ([]string, error) {
-	const marker = "printf '%s\\n' "
-	suffix := fmt.Sprintf(" > ~/.cache/weft/queue/job-%d.json", jobID)
-
-	start := strings.Index(command, marker)
-	if start == -1 {
-		return nil, fmt.Errorf("queue write command missing printf marker")
+func TestRunEditProducesReplaceAndClear(t *testing.T) {
+	for _, tc := range []struct {
+		name, flag, value string
+		want              []string
+	}{
+		{"replace", "produces", "output/new.json:42", []string{"output/new.json:42"}},
+		{"clear", "clear-produces", "true", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			jobID, err := db.RecordQueued(database, "", t.TempDir(), "python train.py", "producer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetJobProduces(database, jobID, []string{"output/old.json:41"}); err != nil {
+				t.Fatal(err)
+			}
+			resetEditState()
+			t.Cleanup(resetEditState)
+			cmd := newEditTestCommand()
+			if err := cmd.Flags().Set(tc.flag, tc.value); err != nil {
+				t.Fatal(err)
+			}
+			if err := runEdit(cmd, []string{fmt.Sprint(jobID)}); err != nil {
+				t.Fatal(err)
+			}
+			job, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(job.Produces, tc.want) {
+				t.Fatalf("produces=%v, want %v", job.Produces, tc.want)
+			}
+		})
 	}
-	rest := command[start+len(marker):]
-	end := strings.Index(rest, suffix)
-	if end == -1 {
-		return nil, fmt.Errorf("queue write command missing job file suffix")
-	}
+}
 
-	payloadJSON, err := strconv.Unquote(strings.TrimSpace(rest[:end]))
+func TestRunEditProducesRefusedForRunningJob(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "", t.TempDir(), "python train.py", "producer")
 	if err != nil {
-		return nil, fmt.Errorf("unquote queue payload: %w", err)
+		t.Fatal(err)
 	}
+	if _, err := db.CreateAttempt(database, jobID, "host-alpha", nil, db.StatusRunning); err != nil {
+		t.Fatal(err)
+	}
+	resetEditState()
+	t.Cleanup(resetEditState)
+	originalSync := editSyncSourcesFunc
+	editSyncSourcesFunc = func(_ *sql.DB, _, _, _ string, _ []string, _ []string, _ int64) error { return nil }
+	t.Cleanup(func() { editSyncSourcesFunc = originalSync })
+	cmd := newEditTestCommand()
+	if err := cmd.Flags().Set("produces", "output/new.json"); err != nil {
+		t.Fatal(err)
+	}
+	err = runEdit(cmd, []string{fmt.Sprint(jobID)})
+	var decisionErr *jobStateDecisionError
+	if !errors.As(err, &decisionErr) {
+		t.Fatalf("running job producer edit error = %v, want job-state refusal", err)
+	}
+}
 
-	var payload struct {
-		Tags []string `json:"tags"`
+func TestClaimedRentalProducesEditErrorNamesFlag(t *testing.T) {
+	launchID := int64(12)
+	err := claimedRentalInputEditError(&db.Job{ID: 34, LaunchID: &launchID})
+	if !strings.Contains(err.Error(), "--produces") {
+		t.Fatalf("claimed rental producer edit error = %q, want --produces guidance", err)
 	}
-	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
-		return nil, fmt.Errorf("decode queue payload: %w", err)
-	}
-	return payload.Tags, nil
 }

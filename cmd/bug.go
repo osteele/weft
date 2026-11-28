@@ -36,7 +36,9 @@ var (
 )
 
 type bugTracker interface {
-	Report(db.BugReport) error
+	// Report returns the tracker identifier when it exposes one. An empty id
+	// means the report succeeded but the tracker does not expose its id.
+	Report(db.BugReport) (string, error)
 	Note(id, note string) error
 	List(all bool) error
 	Show(id string) error
@@ -46,7 +48,7 @@ type bugTracker interface {
 
 var bugCmd = &cobra.Command{
 	Use:   "bug",
-	Short: "Report and inspect Weft issues (stored in the shared agent-issues ledger)",
+	Short: "Report and inspect Weft issues (stored in the shared issue-ledger)",
 }
 
 var bugReportCmd = &cobra.Command{
@@ -93,7 +95,7 @@ var bugReopenCmd = &cobra.Command{
 
 var bugTrackerCmd = &cobra.Command{
 	Use:   "tracker [issues|github|local]",
-	Short: "Show or set the Weft bug tracker backend (default: the shared agent-issues ledger)",
+	Short: "Show or set the Weft bug tracker backend (default: the shared issue-ledger)",
 	Args:  cobra.MaximumNArgs(1),
 	RunE:  runBugTrackerConfig,
 }
@@ -152,7 +154,7 @@ func runBugReport(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	return tracker.Report(db.BugReport{
+	_, err = tracker.Report(db.BugReport{
 		Title:       title,
 		Kind:        bugReportKind,
 		Scope:       bugReportScope,
@@ -165,6 +167,7 @@ func runBugReport(cmd *cobra.Command, args []string) error {
 		Detail:      bugReportDetail,
 		Note:        bugReportNote,
 	})
+	return err
 }
 
 func runBugNote(cmd *cobra.Command, args []string) error {
@@ -286,23 +289,24 @@ func currentBugTracker() (bugTracker, error) {
 
 type localBugTracker struct{}
 
-func (localBugTracker) Report(report db.BugReport) error {
+func (localBugTracker) Report(report db.BugReport) (string, error) {
 	database, err := db.OpenBugDB()
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer database.Close()
 
 	bug, created, err := db.ReportBug(database, report)
 	if err != nil {
-		return err
+		return "", err
 	}
 	verb := "Reported"
 	if !created {
 		verb = "Updated"
 	}
-	fmt.Printf("%s %s: %s\n", verb, db.FormatBugID(bug.ID), bug.Title)
-	return nil
+	id := db.FormatBugID(bug.ID)
+	fmt.Printf("%s %s: %s\n", verb, id, bug.Title)
+	return id, nil
 }
 
 func (localBugTracker) Note(idText, note string) error {
@@ -317,7 +321,9 @@ func (localBugTracker) Note(idText, note string) error {
 	}
 	if err := db.AddBugNote(database, id, note); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("bug %s not found", db.FormatBugID(id))
+			// Preserve the sentinel so edge admission can distinguish a
+			// confirmed missing bug from a tracker failure.
+			return fmt.Errorf("bug %s not found: %w", db.FormatBugID(id), sql.ErrNoRows)
 		}
 		return err
 	}

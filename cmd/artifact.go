@@ -44,8 +44,8 @@ var artifactCmd = &cobra.Command{
 	Short:   "Manage job artifacts",
 	Long: `Manage job artifacts produced by jobs.
 
-Artifacts are declared by writing a manifest on the remote host and then
-synced into a durable local store for retrieval.`,
+Synchronization records attempt-bound remote locators and optionally caches
+small files. Retrieve bodies from the local cache or their recorded remote copy.`,
 	// Error on an unknown subcommand (e.g. `weft artifact lsst`) instead of
 	// silently printing this command's help, which reads like success.
 	RunE: runArtifactRoot,
@@ -76,7 +76,7 @@ func unknownSubcommandError(parent *cobra.Command, name string) error {
 
 var artifactSyncCmd = &cobra.Command{
 	Use:   "sync [job-id]...",
-	Short: "Sync artifacts into the local store",
+	Short: "Register remote artifacts and optionally cache small files",
 	Args:  usageArgs(cobra.MinimumNArgs(0)),
 	RunE:  runArtifactSync,
 }
@@ -84,7 +84,7 @@ var artifactSyncCmd = &cobra.Command{
 var artifactListCmd = &cobra.Command{
 	Use:     "list <job-id>...",
 	Aliases: []string{"ls"},
-	Short:   "List cached artifacts for a job",
+	Short:   "List artifacts for a job",
 	Args:    usageArgs(cobra.MinimumNArgs(1)),
 	RunE:    runArtifactList,
 }
@@ -95,7 +95,9 @@ var artifactGetCmd = &cobra.Command{
 	Long: `Retrieve an artifact or output file from the local cache or cloud storage.
 
 Use --all to download all artifacts for a job.
-Use --tag with --latest to resolve the job ID from tags.`,
+Use --tag with --latest to resolve the job ID from tags.
+Use --attempt N to retrieve exactly one recorded attempt's bytes; the
+selection is a strict fence and never falls back to another attempt.`,
 	Args: usageArgs(func(cmd *cobra.Command, args []string) error {
 		if artifactAll {
 			if len(artifactTag) > 0 {
@@ -145,7 +147,9 @@ var artifactCatCmd = &cobra.Command{
 	Short: "Write an artifact or output file to stdout",
 	Long: `Write an artifact or output file from the local cache or cloud storage to stdout.
 
-Use --tag with --latest to resolve the job ID from tags.`,
+Use --tag with --latest to resolve the job ID from tags.
+Use --attempt N to stream exactly one recorded attempt's bytes; the
+selection is a strict fence and never falls back to another attempt.`,
 	Args: usageArgs(func(cmd *cobra.Command, args []string) error {
 		if len(artifactTag) > 0 {
 			if !artifactLatest {
@@ -163,11 +167,14 @@ Use --tag with --latest to resolve the job ID from tags.`,
 
 var (
 	artifactListSync bool
+	artifactListJSON bool
 	artifactOutput   string
 	artifactName     string
+	artifactOptional bool
 	artifactTag      []string
 	artifactLatest   bool
 	artifactAll      bool
+	artifactAttempt  int
 	artifactTimeout  time.Duration
 	artifactParallel int
 	pruneLocal       bool
@@ -184,6 +191,8 @@ var (
 
 const defaultArtifactTimeout = 2 * time.Minute
 
+var openArtifactListDatabase = db.OpenForReading
+
 func init() {
 	rootCmd.AddCommand(artifactCmd)
 	artifactCmd.AddCommand(artifactSyncCmd)
@@ -196,13 +205,16 @@ func init() {
 	addArtifactListFlags(artifactListCmd)
 	artifactGetCmd.Flags().StringVarP(&artifactOutput, "output", "o", "", "Output path (default: current directory, use '-' for stdout)")
 	artifactGetCmd.Flags().BoolVar(&artifactAll, "all", false, "Download all artifacts for the job")
-	artifactGetCmd.Flags().DurationVar(&artifactTimeout, "timeout", defaultArtifactTimeout, "Fail if no download progress occurs for this duration")
+	artifactGetCmd.Flags().DurationVar(&artifactTimeout, "timeout", defaultArtifactTimeout, "Fail after this much idle time during cloud metadata, response headers, or download; 0 disables")
 	artifactGetCmd.Flags().IntVar(&artifactParallel, "parallel", 8, "Maximum concurrent downloads for --all")
 	artifactGetCmd.Flags().StringSliceVar(&artifactTag, "tag", nil, "Resolve job ID by tag (can be repeated)")
 	artifactGetCmd.Flags().BoolVar(&artifactLatest, "latest", false, "Use the latest job when resolving by tag")
+	artifactGetCmd.Flags().IntVar(&artifactAttempt, "attempt", 0, "Retrieve from a specific attempt number (default: latest; see `weft info --all-attempts`)")
 	artifactAddCmd.Flags().StringVar(&artifactName, "name", "", "Optional artifact name")
+	artifactAddCmd.Flags().BoolVar(&artifactOptional, "optional", false, "Declare the artifact optional: if the job ends without producing it, the job's artifacts are still complete")
 	artifactCatCmd.Flags().StringSliceVar(&artifactTag, "tag", nil, "Resolve job ID by tag (can be repeated)")
 	artifactCatCmd.Flags().BoolVar(&artifactLatest, "latest", false, "Use the latest job when resolving by tag")
+	artifactCatCmd.Flags().IntVar(&artifactAttempt, "attempt", 0, "Retrieve from a specific attempt number (default: latest; see `weft info --all-attempts`)")
 	artifactPruneCmd.Flags().BoolVar(&pruneLocal, "local", false, "Target local restorable files (required; only local pruning is supported today)")
 	artifactPruneCmd.Flags().BoolVar(&pruneLocalApply, "apply", false, "Delete files (without this flag, only preview)")
 	artifactPruneCmd.Flags().BoolVar(&pruneLocalDryRun, "dry-run", false, "Preview deletions without deleting files")
@@ -217,22 +229,21 @@ func init() {
 
 func addArtifactListFlags(cmd *cobra.Command) {
 	cmd.Flags().BoolVar(&artifactListSync, "sync", false, "Sync artifacts from remote before listing")
+	cmd.Flags().IntVar(&artifactAttempt, "attempt", 0, "List one recorded attempt (default: all attempts)")
+	cmd.Flags().BoolVar(&artifactListJSON, "json", false, "Emit exact-attempt artifact identities as JSON (requires --attempt)")
 }
 
-// syncDestinationNote names where a sync actually wrote, for interpolation
-// into the "synced N ..." lines. Every artifact sync path lands in the
-// durable local store, never beside the caller's sources, so a bare count
-// reads as a silent no-op to anyone who then looks for the file in their
-// project tree (wb69). Empty when nothing was written.
-func syncDestinationNote(jobID int64, added int) string {
-	if added == 0 {
-		return ""
+// syncDestinationNote reports actual cache captures separately from registered
+// metadata. Metadata-only sync does not claim a local body or destination.
+func syncDestinationNote(jobID int64, cached int) string {
+	if cached == 0 {
+		return "; cached 0 files"
 	}
 	dir, err := artifacts.LocalJobDir(jobID)
 	if err != nil {
-		return ""
+		return fmt.Sprintf("; cached %d files", cached)
 	}
-	return " into " + workdir.ToTildeRelative(dir)
+	return fmt.Sprintf("; cached %d files in %s", cached, workdir.ToTildeRelative(dir))
 }
 
 func runArtifactSync(cmd *cobra.Command, args []string) error {
@@ -274,13 +285,19 @@ func runArtifactSync(cmd *cobra.Command, args []string) error {
 		}
 		if job.IsLaunchJob() {
 			result, syncErr := syncCloudJobArtifactsFunc(database, r2Client, job)
+			if syncErr != nil && result.Added > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: partially registered %d artifacts from R2%s (skipped %d)\n", ids.FormatJobID(jobID), result.Added, syncDestinationNote(jobID, result.Downloaded), result.Skipped)
+			}
 			if syncErr != nil {
 				if errors.Is(syncErr, artifacts.ErrManifestMissing) {
 					// No manifest in R2; try convention-based output sync
 					outResult, outErr := syncJobOutputsFunc(database, job)
 					if outErr == nil {
-						fmt.Fprintf(cmd.OutOrStdout(), "Job %s: synced %d convention-based outputs%s\n", ids.FormatJobID(jobID), outResult.Added, syncDestinationNote(jobID, outResult.Added))
+						fmt.Fprintf(cmd.OutOrStdout(), "Job %s: registered %d convention-based outputs%s\n", ids.FormatJobID(jobID), outResult.Added, syncDestinationNote(jobID, outResult.Downloaded))
 						continue
+					}
+					if outResult.Downloaded > 0 {
+						fmt.Fprintf(cmd.OutOrStdout(), "Job %s: partially downloaded %d cloud outputs (%d registered, %d bytes)\n", ids.FormatJobID(jobID), outResult.Downloaded, outResult.Added, outResult.DownloadedBytes)
 					}
 					// A missing manifest is expected for jobs without
 					// --produces declarations.
@@ -290,13 +307,18 @@ func runArtifactSync(cmd *cobra.Command, args []string) error {
 				errorsList = append(errorsList, fmt.Sprintf("job %s: sync cloud artifacts: %v", ids.FormatJobID(jobID), syncErr))
 				continue
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Job %s: synced %d artifacts from R2%s (skipped %d)\n", ids.FormatJobID(jobID), result.Added, syncDestinationNote(jobID, result.Added), result.Skipped)
+			fmt.Fprintf(cmd.OutOrStdout(), "Job %s: registered %d artifacts from R2%s (skipped %d)\n", ids.FormatJobID(jobID), result.Added, syncDestinationNote(jobID, result.Downloaded), result.Skipped)
 			continue
 		}
 		if jobUsesAttemptScopedSource(job) && r2Client != nil {
 			result, syncErr := syncCloudJobArtifactsFunc(database, r2Client, job)
 			if syncErr == nil {
-				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: synced %d artifacts from R2%s (skipped %d)\n", ids.FormatJobID(jobID), result.Added, syncDestinationNote(jobID, result.Added), result.Skipped)
+				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: registered %d artifacts from R2%s (skipped %d)\n", ids.FormatJobID(jobID), result.Added, syncDestinationNote(jobID, result.Downloaded), result.Skipped)
+				continue
+			}
+			if errors.Is(syncErr, errCloudArtifactSyncIncomplete) {
+				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: partially registered %d artifacts from R2%s (skipped %d)\n", ids.FormatJobID(jobID), result.Added, syncDestinationNote(jobID, result.Downloaded), result.Skipped)
+				errorsList = append(errorsList, fmt.Sprintf("job %s: %v", ids.FormatJobID(jobID), syncErr))
 				continue
 			}
 			if !errors.Is(syncErr, artifacts.ErrManifestMissing) {
@@ -307,20 +329,27 @@ func runArtifactSync(cmd *cobra.Command, args []string) error {
 		artifactJob, ok := hostArtifactJob(job)
 		if !ok {
 			outResult, syncErr := syncJobOutputsFunc(database, job)
+			if syncErr != nil && outResult.Downloaded > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: partially downloaded %d cloud outputs (%d registered, %d bytes)\n", ids.FormatJobID(jobID), outResult.Downloaded, outResult.Added, outResult.DownloadedBytes)
+			}
 			if syncErr == nil {
-				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: synced %d convention-based outputs%s\n", ids.FormatJobID(jobID), outResult.Added, syncDestinationNote(jobID, outResult.Added))
+				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: registered %d convention-based outputs%s\n", ids.FormatJobID(jobID), outResult.Added, syncDestinationNote(jobID, outResult.Downloaded))
 				continue
 			}
 			errorsList = append(errorsList, fmt.Sprintf("job %s: convention-based output sync failed: %v", ids.FormatJobID(jobID), syncErr))
 			continue
 		}
 		result, err := syncLocalJobArtifacts(database, artifactJob, NormalSyncTimeout)
+		enforceArtifactCacheAfterSync(database, result)
 		if err != nil {
 			if errors.Is(err, artifacts.ErrManifestMissing) {
 				// Try convention-based output sync instead
 				outResult, syncErr := syncJobOutputsFunc(database, job)
+				if syncErr != nil && outResult.Downloaded > 0 {
+					fmt.Fprintf(cmd.OutOrStdout(), "Job %s: partially downloaded %d cloud outputs (%d registered, %d bytes)\n", ids.FormatJobID(jobID), outResult.Downloaded, outResult.Added, outResult.DownloadedBytes)
+				}
 				if syncErr == nil {
-					fmt.Fprintf(cmd.OutOrStdout(), "Job %s: synced %d convention-based outputs%s\n", ids.FormatJobID(jobID), outResult.Added, syncDestinationNote(jobID, outResult.Added))
+					fmt.Fprintf(cmd.OutOrStdout(), "Job %s: registered %d convention-based outputs%s\n", ids.FormatJobID(jobID), outResult.Added, syncDestinationNote(jobID, outResult.Downloaded))
 					continue
 				}
 				// Surface the actual fallback failure rather than the misleading
@@ -329,12 +358,18 @@ func runArtifactSync(cmd *cobra.Command, args []string) error {
 				errorsList = append(errorsList, fmt.Sprintf("job %s: convention-based output sync failed: %v", ids.FormatJobID(jobID), syncErr))
 				continue
 			}
-			if hasFilesystemOutputDeclarations(job) {
-				if outResult, syncErr := syncJobOutputsFunc(database, job); syncErr == nil {
-					if outResult.Added > 0 {
-						fmt.Fprintf(cmd.OutOrStdout(), "Job %s: synced %d declared outputs%s\n", ids.FormatJobID(jobID), outResult.Added, syncDestinationNote(jobID, outResult.Added))
-						continue
+			if !errors.Is(err, artifacts.ErrCustodyUnavailable) && hasFilesystemOutputDeclarations(job) {
+				outResult, syncErr := syncJobOutputsFunc(database, job)
+				if syncErr == nil && outResult.Added > 0 {
+					fmt.Fprintf(cmd.OutOrStdout(), "Job %s: registered %d declared outputs%s\n", ids.FormatJobID(jobID), outResult.Added, syncDestinationNote(jobID, outResult.Downloaded))
+					continue
+				}
+				if syncErr != nil {
+					if outResult.Downloaded > 0 {
+						fmt.Fprintf(cmd.OutOrStdout(), "Job %s: partially downloaded %d cloud outputs (%d registered, %d bytes)\n", ids.FormatJobID(jobID), outResult.Downloaded, outResult.Added, outResult.DownloadedBytes)
 					}
+					errorsList = append(errorsList, fmt.Sprintf("job %s: output sync failed: %v", ids.FormatJobID(jobID), errors.Join(err, syncErr)))
+					continue
 				}
 			}
 			if ssh.IsConnectionError(err.Error()) {
@@ -345,9 +380,9 @@ func runArtifactSync(cmd *cobra.Command, args []string) error {
 			continue
 		}
 		if len(jobIDs) > 1 {
-			fmt.Fprintf(cmd.OutOrStdout(), "Job %s: synced %d artifacts%s (skipped %d)\n", ids.FormatJobID(jobID), result.Added, syncDestinationNote(jobID, result.Added), result.Skipped)
+			fmt.Fprintf(cmd.OutOrStdout(), "Job %s: registered %d artifacts%s (skipped %d)\n", ids.FormatJobID(jobID), result.Added, syncDestinationNote(jobID, result.Downloaded), result.Skipped)
 		} else {
-			fmt.Fprintf(cmd.OutOrStdout(), "Synced %d artifacts%s (skipped %d)\n", result.Added, syncDestinationNote(jobID, result.Added), result.Skipped)
+			fmt.Fprintf(cmd.OutOrStdout(), "Registered %d artifacts%s (skipped %d)\n", result.Added, syncDestinationNote(jobID, result.Downloaded), result.Skipped)
 		}
 	}
 
@@ -391,7 +426,10 @@ func runArtifactSyncOutstanding(cmd *cobra.Command, database *sql.DB) error {
 		}
 		if jobUsesAttemptScopedSource(job) && r2Client != nil {
 			cloudResult, syncErr := syncCloudJobArtifacts(database, r2Client, job)
-			if syncErr == nil {
+			if syncErr == nil || errors.Is(syncErr, errCloudArtifactSyncIncomplete) {
+				if syncErr != nil {
+					fmt.Fprintf(os.Stderr, "Warning: failed to sync R2 artifacts for job %s: %v\n", ids.FormatJobID(job.ID), syncErr)
+				}
 				if cloudResult.Added > 0 {
 					syncedJobs++
 					totalAdded += cloudResult.Added
@@ -408,6 +446,7 @@ func runArtifactSyncOutstanding(cmd *cobra.Command, database *sql.DB) error {
 			continue
 		}
 		result, err := syncOutstandingJobArtifacts(database, artifactJob, NormalSyncTimeout)
+		enforceArtifactCacheAfterSync(database, result)
 		if err != nil {
 			if errors.Is(err, artifacts.ErrManifestMissing) {
 				continue
@@ -432,16 +471,25 @@ func runArtifactSyncOutstanding(cmd *cobra.Command, database *sql.DB) error {
 		return nil
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "Synced %d artifacts across %d job(s) (skipped %d)\n", totalAdded, syncedJobs, totalSkipped)
+	fmt.Fprintf(cmd.OutOrStdout(), "Registered %d artifacts across %d job(s) (skipped %d)\n", totalAdded, syncedJobs, totalSkipped)
 	return nil
 }
 
 func runArtifactList(cmd *cobra.Command, args []string) error {
+	if artifactAttempt < 0 {
+		return usageErrorf("--attempt must be an attempt number (0 selects all attempts)")
+	}
+	if artifactAttempt > 0 && artifactListSync {
+		return usageErrorf("--sync cannot be combined with --attempt; exact-attempt listing is read-only")
+	}
+	if artifactListJSON && artifactAttempt == 0 {
+		return usageErrorf("--json requires --attempt")
+	}
 	jobIDs, err := ParseJobIDs(args)
 	if err != nil {
 		return err
 	}
-	database, err := db.OpenForReading()
+	database, err := openArtifactListDatabase()
 	if err != nil {
 		return err
 	}
@@ -457,7 +505,7 @@ func runArtifactList(cmd *cobra.Command, args []string) error {
 
 	var errorsList []string
 	for i, jobID := range jobIDs {
-		if len(jobIDs) > 1 {
+		if len(jobIDs) > 1 && !artifactListJSON {
 			if i > 0 {
 				fmt.Fprintln(cmd.OutOrStdout())
 			}
@@ -471,6 +519,20 @@ func runArtifactList(cmd *cobra.Command, args []string) error {
 		}
 		if job == nil {
 			errorsList = append(errorsList, fmt.Sprintf("job %s not found", ids.FormatJobID(jobID)))
+			continue
+		}
+		if artifactAttempt > 0 {
+			listing, listErr := listAttemptArtifacts(database, store, jobID, artifactAttempt)
+			if artifactListJSON {
+				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(listing); err != nil {
+					return fmt.Errorf("encode artifact list: %w", err)
+				}
+			} else {
+				writeAttemptArtifactListing(cmd.OutOrStdout(), listing)
+			}
+			if listErr != nil {
+				errorsList = append(errorsList, fmt.Sprintf("job %s attempt #%d: %v", ids.FormatJobID(jobID), artifactAttempt, listErr))
+			}
 			continue
 		}
 
@@ -514,7 +576,7 @@ func runArtifactList(cmd *cobra.Command, args []string) error {
 			case job.EffectiveStatus() == db.StatusQueued && job.StartTime == 0:
 				fmt.Fprintln(cmd.OutOrStdout(), "No cached artifacts.")
 				fmt.Fprintf(cmd.OutOrStdout(), "Job %s has not started yet; no artifacts are available.\n", ids.FormatJobID(job.ID))
-				for _, line := range queuedPlacementLines(database, job) {
+				for _, line := range queuedPlacementLines(cmd.Context(), database, job) {
 					fmt.Fprintf(cmd.OutOrStdout(), "%-12s %s\n", line.Label+":", line.Value)
 				}
 			case resolution.r2ListErr != nil:
@@ -541,8 +603,156 @@ func runArtifactList(cmd *cobra.Command, args []string) error {
 	if len(errorsList) > 0 {
 		return fmt.Errorf("errors: %s", strings.Join(errorsList, "; "))
 	}
-	writeSessionUnprocessedReminder(database, cmd.OutOrStdout())
+	if !artifactListJSON {
+		writeSessionUnprocessedReminder(database, cmd.OutOrStdout())
+	}
 	return nil
+}
+
+type attemptArtifactList struct {
+	Version          string                     `json:"version"`
+	JobID            int64                      `json:"job_id"`
+	AttemptNumber    int                        `json:"attempt_number"`
+	RunID            int64                      `json:"run_id"`
+	State            string                     `json:"state"`
+	PublicationState string                     `json:"publication_state"`
+	Error            string                     `json:"error,omitempty"`
+	Artifacts        []attemptArtifactListEntry `json:"artifacts"`
+	// OptionalNotProduced lists declarations marked optional whose source the
+	// agent confirmed missing. They are neither published nor failed.
+	OptionalNotProduced []string `json:"optional_not_produced,omitempty"`
+}
+
+type attemptArtifactListEntry struct {
+	Path             string `json:"path"`
+	Key              string `json:"key"`
+	SizeBytes        int64  `json:"size_bytes"`
+	SHA256           string `json:"sha256,omitempty"`
+	PublicationState string `json:"publication_state"`
+}
+
+func listAttemptArtifacts(database *sql.DB, store cloudOutputStore, jobID int64, attemptNumber int) (attemptArtifactList, error) {
+	listing := attemptArtifactList{
+		Version: "weft.artifact.attempt-list.v1", JobID: jobID,
+		AttemptNumber: attemptNumber, State: "unknown",
+		PublicationState: db.PublicationStateUnknown,
+		Artifacts:        []attemptArtifactListEntry{},
+	}
+	fence, err := artifactAttemptSelectionForJob(database, jobID, attemptNumber)
+	if err != nil {
+		listing.Error = err.Error()
+		return listing, err
+	}
+	listing.RunID = fence.runID
+	if store == nil {
+		err = errR2NotConfigured
+		listing.Error = err.Error()
+		return listing, err
+	}
+	publication, publicationErr := db.GetAttemptPublicationState(database, fence.runID)
+	if publicationErr == nil && publication != nil {
+		if publication.JobID != jobID {
+			publicationErr = fmt.Errorf("publication run %d does not belong to job %s", fence.runID, ids.FormatJobID(jobID))
+		} else {
+			listing.PublicationState = "unpublished"
+		}
+	}
+	if publicationErr != nil {
+		listing.Error = "read attempt publication: " + publicationErr.Error()
+	}
+	files, listErr := listCloudOutputFilesForRunsExact(store, jobID, []int64{fence.runID})
+	if listErr != nil {
+		if listing.Error != "" {
+			listing.Error += "; "
+		}
+		listing.Error += "R2 listing failed: " + listErr.Error()
+	}
+	for _, file := range files {
+		entry := attemptArtifactListEntry{
+			Path: file.RelPath, Key: file.R2Key, SizeBytes: file.SizeBytes,
+			PublicationState: db.PublicationStateUnknown,
+		}
+		if publicationErr == nil && publication != nil {
+			entry.PublicationState = "unpublished"
+		}
+		if publicationErr == nil && publication != nil && publicationArtifactBacksObject(publication.Artifacts, file.R2Key) {
+			entry.PublicationState = db.PublicationStateReady
+		}
+		hash := sha256.New()
+		n, hashErr := store.DownloadObjectToWriterWithIdleTimeout(context.Background(), file.R2Key, hash, defaultArtifactTimeout)
+		if hashErr != nil {
+			if listing.Error != "" {
+				listing.Error += "; "
+			}
+			listing.Error += fmt.Sprintf("hash %s: %v", file.R2Key, hashErr)
+		} else if n != file.SizeBytes {
+			if listing.Error != "" {
+				listing.Error += "; "
+			}
+			listing.Error += fmt.Sprintf("hash %s: downloaded %d bytes, listing reported %d", file.R2Key, n, file.SizeBytes)
+		} else {
+			entry.SHA256 = fmt.Sprintf("%x", hash.Sum(nil))
+		}
+		listing.Artifacts = append(listing.Artifacts, entry)
+	}
+	if len(files) == 0 && listErr == nil {
+		if listing.Error != "" {
+			listing.Error += "; "
+		}
+		listing.Error += "R2 returned no objects for this attempt; output availability is unknown"
+	}
+	switch {
+	case publicationErr != nil:
+		listing.PublicationState = db.PublicationStateUnknown
+	case publication != nil:
+		for _, artifact := range publication.Artifacts {
+			switch artifact.State {
+			case db.PublicationStateReady:
+				listing.PublicationState = db.PublicationStateReady
+			case db.PublicationStateAbsent:
+				path := artifact.Path
+				if path == "" {
+					path = artifact.Name
+				}
+				listing.OptionalNotProduced = append(listing.OptionalNotProduced, path)
+			}
+		}
+	}
+	if listing.Error == "" {
+		listing.State = "known"
+		return listing, nil
+	}
+	return listing, errors.New(listing.Error)
+}
+
+func writeAttemptArtifactListing(out io.Writer, listing attemptArtifactList) {
+	fmt.Fprintf(out, "Attempt #%d (run %d): %s; publication %s\n",
+		listing.AttemptNumber, listing.RunID, listing.State, listing.PublicationState)
+	for _, artifact := range listing.Artifacts {
+		fmt.Fprintf(out, "%s\t%s\t%d\t%s\t%s\n", artifact.Path, artifact.Key, artifact.SizeBytes, artifact.SHA256, artifact.PublicationState)
+	}
+	for _, path := range listing.OptionalNotProduced {
+		fmt.Fprintf(out, "%s\toptional, not produced\n", path)
+	}
+	if listing.Error != "" {
+		fmt.Fprintf(out, "Unknown: %s\n", listing.Error)
+	}
+}
+
+func publicationArtifactBacksObject(publications []db.AttemptPublicationArtifact, objectKey string) bool {
+	for _, publication := range publications {
+		if publication.State != db.PublicationStateReady || publication.PayloadKey == "" {
+			continue
+		}
+		// Publication rows do not record whether a payload is a file or a
+		// directory. Exact-key equality is therefore the only supported proof;
+		// treating an unknown payload as a directory could mark unrelated child
+		// objects ready.
+		if objectKey == strings.TrimSuffix(publication.PayloadKey, "/") {
+			return true
+		}
+	}
+	return false
 }
 
 func warnOnFailedCloudOutputUpload(cmd *cobra.Command, jobID int64) {
@@ -573,6 +783,11 @@ func warnOnFailedCloudOutputUpload(cmd *cobra.Command, jobID int64) {
 	if rec.OutputUpload == nil {
 		return
 	}
+	for _, d := range rec.OutputUpload.Dirs {
+		if d.Status == runner.UploadStatusAbsent {
+			fmt.Fprintf(cmd.ErrOrStderr(), "NOTE: optional artifact %s was not produced\n", d.Dir)
+		}
+	}
 	if rec.OutputUpload.Status != runner.UploadStatusFailed && rec.OutputUpload.Status != runner.UploadStatusPartial {
 		return
 	}
@@ -590,6 +805,9 @@ func warnOnFailedCloudOutputUpload(cmd *cobra.Command, jobID int64) {
 }
 
 func runArtifactGet(cmd *cobra.Command, args []string) error {
+	if artifactAttempt < 0 {
+		return usageErrorf("--attempt must be an attempt number (0 selects the default)")
+	}
 	if artifactAll {
 		var jobIDs []int64
 		if len(artifactTag) > 0 {
@@ -633,6 +851,10 @@ func fetchArtifactForJobs(cmd *cobra.Command, jobIDs []int64, token string) erro
 		return err
 	}
 	defer database.Close()
+	tracker, ownsMaintenance := trackArtifactRetrievalAdmission(cmd)
+	if ownsMaintenance {
+		defer enforceArtifactCacheAfterRetrieval(database, tracker)
+	}
 
 	multiple := len(jobIDs) > 1
 	var errorsList []string
@@ -640,6 +862,12 @@ func fetchArtifactForJobs(cmd *cobra.Command, jobIDs []int64, token string) erro
 		// A nil job (missing row or lookup error) still allows the cache
 		// fast path inside deliverArtifactToken.
 		job, _ := db.GetJobByID(database, jobID)
+		fence, fenceErr := artifactAttemptSelectionForJob(database, jobID, artifactAttempt)
+		if fenceErr != nil {
+			errorsList = append(errorsList, fmt.Sprintf("job %s: %v", ids.FormatJobID(jobID), fenceErr))
+			continue
+		}
+		setArtifactAttemptFence(cmd, fence)
 		if err := deliverArtifactToken(cmd, database, jobID, job, token, multiple, false); err != nil {
 			errorsList = append(errorsList, err.Error())
 		}
@@ -682,8 +910,8 @@ type resolvedArtifact struct {
 	RunID       *int64 // attempt/run ID that produced this artifact, when known
 
 	// sizeKnown reports that a cloud row's SizeBytes was observed (listing
-	// or HEAD probe). When false, delivery treats the object as too large
-	// to buffer through the cache.
+	// or HEAD probe). Only known-small objects are eligible for write-through
+	// caching while streaming to stdout.
 	sizeKnown bool
 
 	// Retrieval handles; exactly one is non-nil, matching Source.
@@ -740,7 +968,7 @@ func resolveJobArtifacts(database *sql.DB, r2Client cloudOutputStore, job *db.Jo
 	var r2ListErr error
 	if r2Client != nil {
 		var files []runner.OutputFile
-		files, r2ListErr = listCloudJobOutputFiles(r2Client, job)
+		files, r2ListErr = listCloudJobOutputFiles(database, r2Client, job)
 		for _, f := range files {
 			file := f
 			var runID *int64
@@ -821,11 +1049,24 @@ func (a resolvedArtifact) listLine() string {
 // deliverResolvedArtifact writes one resolved row to the destination destFor
 // yields ("-" streams to stdout). The row's handle defines retrieval: cache
 // rows copy from the local store, cloud rows download the listed R2 object,
-// host rows run the on-demand sync and serve the freshly cached entry.
+// and host rows synchronize registration before serving resident bytes or
+// explicitly fetching their recorded frozen custody.
 func deliverResolvedArtifact(cmd *cobra.Command, database *sql.DB, r2Client cloudOutputStore, job *db.Job, art resolvedArtifact, destFor func(string) (string, error)) error {
 	switch art.Source {
 	case artifactSourceCache:
-		return serveCachedArtifact(cmd, art.cacheEntry, destFor)
+		if art.cacheEntry == nil {
+			return fmt.Errorf("resolved artifact %q has no cache identity", art.DisplayPath)
+		}
+		var err error
+		if art.cacheEntry.StoredPath == "" {
+			err = os.ErrNotExist
+		} else {
+			err = serveCachedArtifact(cmd, database, art.cacheEntry, destFor)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return deliverRecordedArtifactCopy(cmd, database, r2Client, job, art.cacheEntry, destFor, err)
 	case artifactSourceCloud:
 		dest, err := destFor(art.cloudFile.RelPath)
 		if err != nil {
@@ -846,145 +1087,892 @@ func deliverResolvedArtifact(cmd *cobra.Command, database *sql.DB, r2Client clou
 		if synced == nil {
 			return fmt.Errorf("%q: %w", art.RelPath, r2resolve.ErrArtifactMissing)
 		}
-		return serveCachedArtifact(cmd, synced, destFor)
+		return deliverResolvedArtifact(cmd, database, r2Client, job, cacheResolvedRows([]db.Artifact{*synced})[0], destFor)
 	}
 	return fmt.Errorf("resolved artifact %q has no retrieval handle", art.DisplayPath)
 }
 
-const maxWriteThroughCacheSizeBytes = 100 << 20 // 100 MB
+// recordedArtifactCopyError marks that an exact registered locator was
+// selected. Callers must surface its cause, not fall through to another attempt.
+type recordedArtifactCopyError struct{ err error }
 
-func deliverCloudArtifactAndCache(cmd *cobra.Command, database *sql.DB, r2Client cloudOutputStore, job *db.Job, art resolvedArtifact, dest string) error {
-	localRoot, err := artifacts.LocalArtifactsDir()
-	isTerminal := job != nil && (job.EndTime != nil || db.IsTerminalStatus(job.Status))
-	canCache := err == nil && database != nil && job != nil && job.ID > 0 && isTerminal
+func (e *recordedArtifactCopyError) Error() string { return e.err.Error() }
+func (e *recordedArtifactCopyError) Unwrap() error { return e.err }
 
-	storedPath := ""
-	localCachePath := ""
-	if canCache {
-		storedPath = artifacts.LocalStoredPath(job.ID, art.RelPath)
-		localCachePath = filepath.Join(localRoot, storedPath)
+// deliverRecordedArtifactCopy recovers the exact physical attempt and immutable
+// locator recorded at registration. It deliberately does not re-resolve the
+// job, inspect a newer attempt, or consult a reusable working directory.
+func deliverRecordedArtifactCopy(cmd *cobra.Command, database *sql.DB, r2Client cloudOutputStore, job *db.Job, entry *db.Artifact, destFor func(string) (string, error), cacheErr error) error {
+	if database == nil || entry == nil {
+		return cacheErr
 	}
-
-	if dest == "-" {
-		// Stream directly when caching is disabled or the object is not known
-		// to fit the write-through threshold: an unknown size must not buffer
-		// a multi-GB object to disk before the first byte reaches stdout.
-		if !canCache || !art.sizeKnown || art.SizeBytes > maxWriteThroughCacheSizeBytes {
-			return downloadSingleCloudFileToPath(cmd, r2Client, job, *art.cloudFile, "-", false)
-		}
-
-		if err := os.MkdirAll(filepath.Dir(localCachePath), 0o755); err != nil {
-			return downloadSingleCloudFileToPath(cmd, r2Client, job, *art.cloudFile, "-", false)
-		}
-
-		// Buffer into a per-invocation temp file in the cache directory so
-		// concurrent readers of the same artifact cannot collide.
-		tmp, err := os.CreateTemp(filepath.Dir(localCachePath), filepath.Base(localCachePath)+".stream-*")
+	locator, err := db.ArtifactRemoteCopyForPath(database, entry.JobID, runIDValue(entry.JobRunID), entry.Path)
+	if err != nil {
+		return fmt.Errorf("load recorded remote copy for %s: %w", entry.Path, err)
+	}
+	if locator == nil {
+		locator, err = recoverArtifactAttemptLocator(r2Client, entry)
 		if err != nil {
-			return downloadSingleCloudFileToPath(cmd, r2Client, job, *art.cloudFile, "-", false)
+			return &recordedArtifactCopyError{err: errors.Join(cacheErr, err)}
 		}
-		tmpPath := tmp.Name()
-		_ = tmp.Close()
-		defer func() { _ = os.Remove(tmpPath) }()
-		size, sha, dlErr := downloadSingleCloudFileToPathWithHash(cmd, r2Client, job, *art.cloudFile, tmpPath, false)
-		if dlErr != nil {
-			return dlErr
+	}
+	var deliverErr error
+	switch {
+	case locator.R2Key != "":
+		if r2Client == nil {
+			deliverErr = fmt.Errorf("cached bytes for %s are absent and R2 is not configured", entry.Path)
+		} else {
+			deliverErr = deliverRecordedR2Copy(cmd, database, r2Client, job, entry, locator, destFor)
 		}
+	case locator.Host != "" && locator.RemotePath != "":
+		deliverErr = deliverRecordedHostCopy(cmd, database, entry, locator, destFor)
+		var started *artifactStreamStartedError
+		if deliverErr != nil && r2Client != nil && !errors.As(deliverErr, &started) {
+			r2Copy, recoveryErr := recoverArtifactAttemptLocator(r2Client, entry)
+			if recoveryErr == nil {
+				deliverErr = deliverRecordedR2Copy(cmd, database, r2Client, job, entry, r2Copy, destFor)
+				if deliverErr == nil {
+					locator = r2Copy
+				}
+			} else {
+				deliverErr = errors.Join(deliverErr, recoveryErr)
+			}
+		}
+	default:
+		deliverErr = fmt.Errorf("recorded remote copy for %s has no complete locator", entry.Path)
+	}
+	if deliverErr != nil {
+		return &recordedArtifactCopyError{err: deliverErr}
+	}
+	return nil
+}
 
-		// Stream the downloaded file to stdout (never download twice)
-		if err := copyToWriter(tmpPath, cmd.OutOrStdout()); err != nil {
+// recoverArtifactAttemptLocator probes only the row's physical namespace.
+// Null attribution selects the documented pre-attempt namespace, never latest.
+func recoverArtifactAttemptLocator(store cloudOutputStore, entry *db.Artifact) (*db.ArtifactRemoteCopy, error) {
+	if store == nil {
+		return nil, fmt.Errorf("exact artifact %s has no configured remote backing", entry.Path)
+	}
+	rel, ok := normalizeLocalRelPath(entry.Path)
+	if !ok {
+		return nil, fmt.Errorf("invalid recorded artifact path %q", entry.Path)
+	}
+	runID := runIDValue(entry.JobRunID)
+	outputs := r2keys.JobAttemptOutputsPrefix(entry.JobID, runID)
+	files := r2keys.JobAttemptArtifactFilesPrefix(entry.JobID, runID)
+	ctx, cancel := boundedCloudMetaContext()
+	defer cancel()
+	shape, found, err := probeCloudArtifactKeys(ctx, store, []string{outputs + rel, files + rel})
+	if err != nil {
+		return nil, fmt.Errorf("probe exact artifact attempt: %w", err)
+	}
+	if !found {
+		objects, err := store.ListObjects(ctx, outputs)
+		if err != nil {
+			return nil, fmt.Errorf("list exact artifact attempt: %w", err)
+		}
+		candidates := make(map[string]struct{})
+		for _, object := range objects {
+			if !strings.HasPrefix(object.Key, outputs) {
+				return nil, fmt.Errorf("exact attempt listing escaped prefix %q", outputs)
+			}
+			listed := strings.TrimPrefix(object.Key, outputs)
+			if strings.HasSuffix(listed, "/"+rel) {
+				candidates[object.Key] = struct{}{}
+			}
+			if at := strings.Index("/"+listed, "/"+rel+"/"); at >= 0 {
+				candidates[outputs+listed[:at+len(rel)]] = struct{}{}
+			}
+		}
+		if len(candidates) != 1 {
+			if len(candidates) == 0 {
+				return nil, fmt.Errorf("artifact %s in physical attempt %d: %w", entry.Path, runID, r2resolve.ErrArtifactMissing)
+			}
+			return nil, fmt.Errorf("artifact %s has ambiguous backing within physical attempt %d", entry.Path, runID)
+		}
+		for key := range candidates {
+			shape, found, err = probeCloudArtifactKeys(ctx, store, []string{key})
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("artifact backing changed during exact-attempt lookup: %w", r2resolve.ErrArtifactMissing)
+		}
+	}
+	locator := &db.ArtifactRemoteCopy{
+		JobID: entry.JobID, AttemptID: runID, Path: entry.Path, Name: entry.Name,
+		R2Key: shape.key, SizeBytes: shape.knownSize(),
+	}
+	return locator, nil
+}
+
+func deliverRecordedR2Copy(cmd *cobra.Command, database *sql.DB, store cloudOutputStore, job *db.Job, entry *db.Artifact, locator *db.ArtifactRemoteCopy, destFor func(string) (string, error)) error {
+	listCtx, cancel := boundedCloudMetaContext()
+	objects, err := store.ListObjects(listCtx, locator.R2Key)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("list recorded R2 locator %s: %w", locator.R2Key, err)
+	}
+	var exact *r2.ObjectInfo
+	children := make([]r2.ObjectInfo, 0)
+	prefix := strings.TrimSuffix(locator.R2Key, "/") + "/"
+	for i := range objects {
+		switch {
+		case objects[i].Key == locator.R2Key:
+			exact = &objects[i]
+		case strings.HasPrefix(objects[i].Key, prefix):
+			children = append(children, objects[i])
+		}
+	}
+	if exact != nil {
+		runID := locator.AttemptID
+		var runRef *int64
+		if runID > 0 {
+			runRef = &runID
+		}
+		size, known := locator.SizeBytes, locator.SizeBytes >= 0
+		if !known && exact.SizeBytes >= 0 {
+			size, known = exact.SizeBytes, true
+		}
+		art := resolvedArtifact{
+			Name: entry.Name, DisplayPath: entry.Path, RelPath: entry.Path,
+			SizeBytes: size, sizeKnown: known, SHA256: entry.SHA256,
+			Source: artifactSourceCache, RunID: runRef,
+			cloudFile: &runner.OutputFile{RelPath: entry.Path, R2Key: locator.R2Key, SizeBytes: size},
+		}
+		// The delivery routine needs only the listed cloud handle; retaining the
+		// cache source here would make its recovery branch recurse.
+		art.Source = artifactSourceCloud
+		return deliverResolvedArtifact(cmd, database, store, job, art, destFor)
+	}
+	if len(children) == 0 {
+		return fmt.Errorf("recorded R2 locator %s: %w", locator.R2Key, r2resolve.ErrArtifactMissing)
+	}
+	dest, err := destFor(entry.Path)
+	if err != nil {
+		return err
+	}
+	if dest == "-" {
+		return fmt.Errorf("cannot stream directory artifact %q to stdout", entry.Path)
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(filepath.Dir(dest), "."+filepath.Base(dest)+".fetch-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	body := filepath.Join(staging, "body")
+	if err := os.Mkdir(body, 0o755); err != nil {
+		return err
+	}
+	for _, child := range children {
+		rel, ok := normalizeLocalRelPath(strings.TrimPrefix(child.Key, prefix))
+		if !ok {
+			return fmt.Errorf("recorded directory locator returned unsafe key %q", child.Key)
+		}
+		member := filepath.Join(body, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(member), 0o755); err != nil {
 			return err
 		}
+		file, err := os.Create(member)
+		if err != nil {
+			return err
+		}
+		n, downloadErr := store.DownloadObjectToWriterWithIdleTimeout(context.Background(), child.Key, file, artifactTimeout)
+		if err := errors.Join(downloadErr, file.Close()); err != nil {
+			return fmt.Errorf("download recorded directory member %s: %w", child.Key, err)
+		}
+		if child.SizeBytes >= 0 && n != child.SizeBytes {
+			return fmt.Errorf("recorded directory member %s changed size during retrieval", child.Key)
+		}
+	}
+	content, err := dataloc.DigestPath(body)
+	if err != nil {
+		return err
+	}
+	if err := verifyRecordedArtifactBytes(entry, locator, content.SizeBytes, content.Hash); err != nil {
+		return err
+	}
+	if err := publishStagedArtifactPath(body, dest); err != nil {
+		return err
+	}
+	entry.SizeBytes, entry.SHA256 = content.SizeBytes, content.Hash
+	if err := db.UpsertArtifactExact(database, *entry); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: delivered artifact identity could not be recorded: %v\n", err)
+	}
+	locator.SizeBytes = content.SizeBytes
+	if err := db.RecordArtifactRemoteCopy(database, *locator); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: delivered remote artifact provenance could not be recorded: %v\n", err)
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s\n", dest)
+	return nil
+}
 
-		// If measured size is within cache limit, rename into cache and record in DB
-		if size <= maxWriteThroughCacheSizeBytes {
-			if err := os.Rename(tmpPath, localCachePath); err == nil {
-				recordDeliveredArtifactInDB(database, job, art, storedPath, size, sha)
+var (
+	copyHostArtifact   = ssh.CopyFromWithRetry
+	streamHostArtifact = ssh.RunStreaming
+)
+
+type artifactByteCounter struct{ n int64 }
+
+func (w *artifactByteCounter) Write(p []byte) (int, error) {
+	w.n += int64(len(p))
+	return len(p), nil
+}
+
+type artifactStreamStartedError struct{ err error }
+
+func (e *artifactStreamStartedError) Error() string { return e.err.Error() }
+func (e *artifactStreamStartedError) Unwrap() error { return e.err }
+
+// Directory delivery merges verified members, preserving unrelated user files.
+// A mismatched source is rejected before this function touches the destination.
+func publishStagedArtifactPath(staged, dest string) error {
+	source, err := os.Lstat(staged)
+	if err != nil {
+		return err
+	}
+	if !source.IsDir() {
+		if !source.Mode().IsRegular() {
+			return fmt.Errorf("artifact delivery contains a non-regular file %s", staged)
+		}
+		return os.Rename(staged, dest)
+	}
+	target, err := os.Lstat(dest)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.Rename(staged, dest)
+	}
+	if err != nil {
+		return err
+	}
+	if !target.IsDir() {
+		return fmt.Errorf("directory artifact destination %s is not a directory", dest)
+	}
+	children, err := os.ReadDir(staged)
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		if err := publishStagedArtifactPath(filepath.Join(staged, child.Name()), filepath.Join(dest, child.Name())); err != nil {
+			return err
+		}
+	}
+	return os.Remove(staged)
+}
+
+func deliverRecordedHostCopy(cmd *cobra.Command, database *sql.DB, entry *db.Artifact, locator *db.ArtifactRemoteCopy, destFor func(string) (string, error)) error {
+	dest, err := destFor(entry.Path)
+	if err != nil {
+		return err
+	}
+	var size int64
+	var sha string
+	if dest == "-" {
+		h := sha256.New()
+		counter := new(artifactByteCounter)
+		remotePath := shellQuote(locator.RemotePath)
+		if strings.HasPrefix(locator.RemotePath, "~/") {
+			remotePath = `"$HOME"/` + shellQuote(strings.TrimPrefix(locator.RemotePath, "~/"))
+		}
+		command := "cat -- " + remotePath
+		if err := streamHostArtifact(locator.Host, command, io.MultiWriter(cmd.OutOrStdout(), h, counter), cmd.ErrOrStderr()); err != nil {
+			fetchErr := fmt.Errorf("fetch retained artifact %s from %s: %w", locator.RemotePath, locator.Host, err)
+			if counter.n > 0 {
+				return &artifactStreamStartedError{err: fetchErr}
+			}
+			return fetchErr
+		}
+		size = counter.n
+		sha = fmt.Sprintf("%x", h.Sum(nil))
+	} else {
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return err
+		}
+		staging, err := os.MkdirTemp(filepath.Dir(dest), "."+filepath.Base(dest)+".fetch-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(staging)
+		tmp := filepath.Join(staging, "body")
+		if err := copyHostArtifact(locator.RemotePath, locator.Host, tmp); err != nil {
+			return fmt.Errorf("fetch retained artifact %s from %s: %w", locator.RemotePath, locator.Host, err)
+		}
+		info, err := os.Lstat(tmp)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return fmt.Errorf("retained artifact is not a regular file or directory")
+		}
+		content, err := dataloc.DigestPath(tmp)
+		if err != nil {
+			return err
+		}
+		size, sha = content.SizeBytes, content.Hash
+		if err := verifyRecordedArtifactBytes(entry, locator, size, sha); err != nil {
+			return err
+		}
+		if err := publishStagedArtifactPath(tmp, dest); err != nil {
+			return err
+		}
+	}
+	if dest == "-" {
+		if err := verifyRecordedArtifactBytes(entry, locator, size, sha); err != nil {
+			return &artifactStreamStartedError{err: err}
+		}
+	}
+	if size >= 0 {
+		entry.SizeBytes = size
+	}
+	entry.SHA256 = sha
+	if err := db.UpsertArtifactExact(database, *entry); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: delivered artifact identity could not be recorded: %v\n", err)
+	}
+	if dest != "-" {
+		fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s\n", dest)
+	}
+	return nil
+}
+
+func verifyRecordedArtifactBytes(entry *db.Artifact, locator *db.ArtifactRemoteCopy, size int64, sha string) error {
+	if locator.SizeBytes >= 0 && size >= 0 && size != locator.SizeBytes {
+		return fmt.Errorf("retrieved artifact %s size mismatch: got %d bytes, recorded %d", entry.Path, size, locator.SizeBytes)
+	}
+	if entry.SHA256 != "" && !strings.EqualFold(entry.SHA256, sha) {
+		return fmt.Errorf("retrieved artifact %s SHA-256 mismatch: got %s, recorded %s", entry.Path, sha, entry.SHA256)
+	}
+	return nil
+}
+
+// beginArtifactCacheStage opens an optional capture's owned staging body in
+// the cache root's staging registry (artifacts.BeginCacheCaptureStage).
+// Tests override this to exercise cache-write failures without disturbing
+// stdout delivery.
+var beginArtifactCacheStage = func() (*artifacts.CacheCaptureStage, *os.File, error) {
+	stage, err := artifacts.BeginCacheCaptureStage()
+	if err != nil {
+		return nil, nil, err
+	}
+	body, err := stage.CreateBodyFile()
+	if err != nil {
+		return nil, nil, errors.Join(err, stage.Release())
+	}
+	return stage, body, nil
+}
+
+type artifactRetrievalAdmissionKey struct{}
+type artifactRetrievalAdmission struct {
+	policy       *artifacts.CacheAdmissionPolicy
+	policyErr    error
+	policyLoaded bool
+}
+
+// trackArtifactRetrievalAdmission shares one receipt across nested retrieval
+// calls and all members of get --all. The outermost operation owns the single
+// post-delivery maintenance pass.
+func trackArtifactRetrievalAdmission(cmd *cobra.Command) (*artifactRetrievalAdmission, bool) {
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if existing, ok := ctx.Value(artifactRetrievalAdmissionKey{}).(*artifactRetrievalAdmission); ok {
+		return existing, false
+	}
+	tracker := new(artifactRetrievalAdmission)
+	cmd.SetContext(context.WithValue(ctx, artifactRetrievalAdmissionKey{}, tracker))
+	return tracker, true
+}
+
+func artifactRetrievalCachePolicy(cmd *cobra.Command, database *sql.DB) (*artifacts.CacheAdmissionPolicy, error) {
+	tracker, _ := trackArtifactRetrievalAdmission(cmd)
+	if !tracker.policyLoaded {
+		tracker.policy, tracker.policyErr = artifacts.LoadCacheAdmissionPolicy(database)
+		tracker.policyLoaded = true
+	}
+	return tracker.policy, tracker.policyErr
+}
+
+func enforceArtifactCacheAfterRetrieval(database *sql.DB, tracker *artifactRetrievalAdmission) {
+	if tracker == nil || database == nil {
+		return
+	}
+	if err := enforceArtifactCacheBudget(database); err != nil {
+		syncOutputWarnf("warning: artifact cache retention deferred: %v\n", err)
+	}
+}
+
+// artifactCacheWriter keeps optional cache failures from truncating stdout.
+type artifactCacheWriter struct {
+	file   *os.File
+	failed bool
+}
+
+func (w *artifactCacheWriter) Write(p []byte) (int, error) {
+	if !w.failed {
+		n, err := w.file.Write(p)
+		w.failed = err != nil || n != len(p)
+	}
+	return len(p), nil
+}
+
+func deliverCloudArtifactAndCache(cmd *cobra.Command, database *sql.DB, r2Client cloudOutputStore, job *db.Job, art resolvedArtifact, dest string) error {
+	if art.RunID == nil && art.cloudFile != nil {
+		if runID := r2keys.ExtractRunID(art.cloudFile.R2Key); runID > 0 {
+			art.RunID = &runID
+		}
+	}
+	policy, err := artifactRetrievalCachePolicy(cmd, database)
+	if err != nil {
+		return err
+	}
+	localRoot, rootErr := artifacts.ArtifactCacheDir()
+	if rootErr == nil {
+		// An unisolated client root disables only the optional capture; the
+		// requested bytes are still delivered.
+		if rootErr = artifacts.ClientCacheIsolation(); rootErr != nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: optional artifact cache capture disabled: %v\n", rootErr)
+		}
+	}
+	terminal := job != nil && db.IsTerminalStatus(job.Status)
+	eligible := rootErr == nil && database != nil && job != nil && job.ID > 0 && terminal && art.sizeKnown
+	canCache := eligible && policy.Admit(art.SizeBytes)
+	if eligible && !canCache {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Note: optional central artifact cache capture skipped: %s; requested destination delivery continues\n", policy.Reason())
+	}
+	storedPath, cachePath := "", ""
+	if canCache {
+		storedPath = artifacts.LocalAttemptStoredPath(job.ID, runIDValue(art.RunID), art.RelPath)
+		cachePath = filepath.Join(localRoot, storedPath)
+	}
+
+	deliver := func() error {
+		writer := cmd.OutOrStdout()
+		sameDestination := canCache && dest != "-" && filepath.Clean(dest) == filepath.Clean(cachePath)
+		var destination *os.File
+		if dest != "-" && !sameDestination {
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return err
+			}
+			destination, err = os.CreateTemp(filepath.Dir(dest), "."+filepath.Base(dest)+".fetch-*")
+			if err != nil {
+				return err
+			}
+			defer os.Remove(destination.Name())
+			writer = destination
+		}
+		// The optional capture stages into an owned, lease-held entry of the
+		// cache root's staging registry, never an anonymous temporary beside
+		// the final cache path: an interrupted capture must stay positively
+		// owned (its lease proves whose bytes they are) and natively
+		// reclaimable once its owner is gone.
+		var cacheStage *artifacts.CacheCaptureStage
+		var cacheWriter *artifactCacheWriter
+		if canCache {
+			stage, body, stageErr := beginArtifactCacheStage()
+			if stageErr != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: optional artifact cache capture deferred: %v\n", stageErr)
+				if sameDestination {
+					return fmt.Errorf("stage requested cache destination: %w", stageErr)
+				}
+			} else {
+				cacheStage = stage
+				defer cacheStage.Release()
+				if sameDestination {
+					// The requested destination is the cache body itself; its
+					// write errors propagate like any destination failure.
+					destination = body
+					writer = destination
+				} else {
+					cacheWriter = &artifactCacheWriter{file: body}
+					writer = io.MultiWriter(writer, cacheWriter)
+				}
+			}
+		}
+		var status *statusLine
+		if dest != "-" && art.SizeBytes >= downloadProgressThresholdBytes {
+			status = newStatusLine(cmd.ErrOrStderr())
+			writer = &progressStatusWriter{dst: writer, status: status, label: art.RelPath, total: art.SizeBytes}
+		}
+		size, sha, downloadErr := downloadSingleCloudFileToWriterWithHash(database, r2Client, job, *art.cloudFile, writer)
+		if status != nil {
+			status.Clear()
+		}
+		if destination != nil {
+			downloadErr = errors.Join(downloadErr, destination.Close())
+		}
+		var cacheCloseErr error
+		if cacheWriter != nil {
+			cacheCloseErr = cacheWriter.file.Close()
+		}
+		if downloadErr != nil {
+			return downloadErr
+		}
+		if err := verifyDeliveredCloudArtifact(art, size, sha); err != nil {
+			return err
+		}
+		// Write-ahead lineage: bind the row and its remote locator to the
+		// stored path before any byte becomes resident there. Every
+		// interruption window then lands in natively recoverable state —
+		// leased staging bytes a later prune reclaims, or a bound row whose
+		// body is absent (an ordinary cache miss whose stale residency
+		// maintenance clears) — never an unregistered body in the numbered
+		// cache tree.
+		cacheBound := false
+		if sameDestination {
+			if err := artifacts.DiscardVerifiedCacheBody(database, job.ID, art.RunID, storedPath); err != nil {
+				return err
+			}
+			if err := recordDeliveredArtifactInDB(database, job, art, storedPath, size, sha); err != nil {
+				return fmt.Errorf("record requested cache destination: %w", err)
+			}
+			cacheBound = true
+		}
+		if sameDestination {
+			if err := publishArtifactCacheTemp(cacheStage.Path, cachePath); err != nil {
+				return err
+			}
+		} else if destination != nil {
+			if err := os.Rename(destination.Name(), dest); err != nil {
+				return err
+			}
+		}
+		if !sameDestination && cacheStage != nil {
+			if cacheWriter.failed || cacheCloseErr != nil {
+				fmt.Fprintln(cmd.ErrOrStderr(), "Warning: optional artifact cache write failed; requested bytes were delivered")
+			} else if err := artifacts.DiscardVerifiedCacheBody(database, job.ID, art.RunID, storedPath); err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: optional artifact cache publication deferred: %v\n", err)
+			} else if err := recordDeliveredArtifactInDB(database, job, art, storedPath, size, sha); err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: delivered artifact identity could not be recorded: %v\n", err)
+			} else {
+				cacheBound = true
+				if err := publishArtifactCacheTemp(cacheStage.Path, cachePath); err != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: optional artifact cache publication deferred: %v\n", err)
+				}
+			}
+		}
+		if !cacheBound && database != nil && job != nil && art.cloudFile.R2Key != "" {
+			if err := db.RecordArtifactRemoteCopy(database, db.ArtifactRemoteCopy{
+				JobID: job.ID, AttemptID: runIDValue(art.RunID), Path: art.RelPath, Name: art.Name,
+				R2Key: art.cloudFile.R2Key, SizeBytes: size,
+			}); err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: delivered remote artifact provenance could not be recorded: %v\n", err)
 			}
 		}
 		return nil
 	}
-
-	showProgress := dest != "-"
-	size, sha, dlErr := downloadSingleCloudFileToPathWithHash(cmd, r2Client, job, *art.cloudFile, dest, showProgress)
-	if dlErr != nil {
-		return dlErr
+	if canCache {
+		return artifacts.WithCacheLock(true, func(_ string) error { return deliver() })
 	}
+	return deliver()
+}
 
-	if canCache && size <= maxWriteThroughCacheSizeBytes {
-		cacheWritten := false
-		if filepath.Clean(dest) == filepath.Clean(localCachePath) {
-			cacheWritten = true
-		} else {
-			if err := os.MkdirAll(filepath.Dir(localCachePath), 0o755); err == nil {
-				// Copy into cache instead of hard-linking so user edits to dest
-				// do not alter the durable cached artifact copy.
-				if copyErr := copyFile(dest, localCachePath); copyErr == nil {
-					cacheWritten = true
-				}
-			}
-		}
-		if cacheWritten {
-			recordDeliveredArtifactInDB(database, job, art, storedPath, size, sha)
-		}
+// publishArtifactCacheTemp publishes a regular-file capture without
+// overwriting another body. Lineage is bound first; Release removes the
+// staging link, including after an interrupted publication.
+var publishArtifactCacheTemp = func(staged, destination string) error {
+	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+		return err
+	}
+	return os.Link(staged, destination)
+}
+
+func verifyDeliveredCloudArtifact(art resolvedArtifact, size int64, sha string) error {
+	if art.sizeKnown && art.SizeBytes >= 0 && size != art.SizeBytes {
+		return fmt.Errorf("downloaded artifact %s size mismatch: got %d bytes, recorded %d", art.RelPath, size, art.SizeBytes)
+	}
+	if art.SHA256 != "" && !strings.EqualFold(art.SHA256, sha) {
+		return fmt.Errorf("downloaded artifact %s SHA-256 mismatch: got %s, recorded %s", art.RelPath, sha, art.SHA256)
 	}
 	return nil
 }
 
-// recordDeliveredArtifactInDB records a write-through cache fill. The stored
-// file may already be described by a row sync wrote under its manifest name;
-// that row keeps its name and path and takes the new size and checksum, so
-// one stored file is never described by two rows with different bytes.
-func recordDeliveredArtifactInDB(database *sql.DB, job *db.Job, art resolvedArtifact, storedPath string, size int64, sha string) {
+// recordDeliveredArtifactInDB records an admitted cache fill, reusing the
+// exact physical attempt's existing logical row and declaration identity.
+func recordDeliveredArtifactInDB(database *sql.DB, job *db.Job, art resolvedArtifact, storedPath string, size int64, sha string) error {
 	if database == nil || job == nil || storedPath == "" {
-		return
+		return nil
 	}
 	runID := art.RunID
-	if runID == nil && art.cloudFile != nil && art.cloudFile.R2Key != "" {
-		if rid := r2keys.ExtractRunID(art.cloudFile.R2Key); rid > 0 {
-			runID = &rid
+	if runID == nil && art.cloudFile != nil {
+		if physicalID := r2keys.ExtractRunID(art.cloudFile.R2Key); physicalID > 0 {
+			runID = &physicalID
 		}
 	}
-	name, relPath := art.Name, art.RelPath
-	existing, err := db.FindArtifactByStoredPath(database, job.ID, runID, storedPath)
-	switch {
-	case err == nil:
-		name, relPath = existing.Name, existing.Path
-	case !errors.Is(err, sql.ErrNoRows):
-		// Whether a row already describes this file is unknown; inserting
-		// could duplicate it, and the cached bytes serve without a row.
-		return
+	entry := db.Artifact{JobID: job.ID, JobRunID: runID, Name: art.Name, Path: art.RelPath}
+	var existing *db.Artifact
+	var err error
+	if storedPath != "" {
+		existing, err = db.FindArtifactByExactStoredPath(database, job.ID, runID, storedPath)
 	}
-	_ = db.UpsertArtifact(database, db.Artifact{
-		JobID:      job.ID,
-		JobRunID:   runID,
-		Name:       name,
-		Path:       relPath,
-		StoredPath: storedPath,
-		SizeBytes:  size,
-		SHA256:     sha,
-	})
+	if existing == nil && (err == nil || errors.Is(err, sql.ErrNoRows)) {
+		existing, err = db.FindArtifactByRunPath(database, job.ID, runID, art.RelPath, art.Name)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if existing != nil {
+		entry = *existing
+	}
+	if storedPath != "" {
+		entry.StoredPath = storedPath
+	}
+	entry.SizeBytes, entry.SHA256 = size, sha
+	if err := db.UpsertArtifactExact(database, entry); err != nil {
+		return err
+	}
+	if art.cloudFile != nil && art.cloudFile.R2Key != "" {
+		return db.RecordArtifactRemoteCopy(database, db.ArtifactRemoteCopy{
+			JobID: job.ID, AttemptID: runIDValue(runID), Path: entry.Path, Name: entry.Name,
+			R2Key: art.cloudFile.R2Key, SizeBytes: size,
+		})
+	}
+	return nil
 }
 
 // serveCachedArtifact writes a cached artifact row to its destination and
-// reports the write on stdout (except when streaming).
-func serveCachedArtifact(cmd *cobra.Command, entry *db.Artifact, destFor func(string) (string, error)) error {
-	localPath, err := artifacts.LocalPathFromStored(entry.StoredPath)
+// reports the write on stdout (except when streaming). It holds a shared
+// cache lock for the full duration of the copy, so cache maintenance cannot
+// unlink bytes mid-read, and records the content's last-access time for
+// least-recently-used eviction order.
+func serveCachedArtifact(cmd *cobra.Command, database *sql.DB, entry *db.Artifact, destFor func(string) (string, error)) error {
+	return artifacts.WithCacheLock(false, func(_ string) error {
+		localPath, err := artifacts.LocalCachePathFromStored(entry.StoredPath)
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(localPath)
+		if errors.Is(err, os.ErrNotExist) {
+			// An OS-evicted body is a cache miss. Only residency is cleared;
+			// the caller recovers this row's exact attempt from its locator.
+			if database != nil {
+				if clearErr := db.ClearArtifactCacheBindings(database, []string{entry.StoredPath}); clearErr != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: missing artifact cache residency could not be reconciled: %v\n", clearErr)
+				} else {
+					entry.StoredPath = ""
+				}
+			}
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return fmt.Errorf("cached artifact is not a regular file or directory")
+		}
+		// A resident body must still describe the row it is bound to. A body
+		// that contradicts its recorded identity is not the recorded output —
+		// refusing it keeps a same-named file from another attempt (or any
+		// external rewrite) from being served under this row's identity
+		// (wb331). Unknown size (-1) and an absent digest stay distinct from
+		// observed values: nothing is invented to force a verdict.
+		if !info.IsDir() {
+			if err := verifyCachedArtifactBody(entry, localPath, info); err != nil {
+				return err
+			}
+		}
+		dest, err := destFor(localPath)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if dest == "-" {
+				return fmt.Errorf("cannot stream directory artifact %q to stdout", entry.Path)
+			}
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return err
+			}
+			staging, err := os.MkdirTemp(filepath.Dir(dest), "."+filepath.Base(dest)+".fetch-*")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(staging)
+			body := filepath.Join(staging, "body")
+			if err := artifacts.CopyLocalArtifactBody(localPath, body); err != nil {
+				return err
+			}
+			content, err := dataloc.DigestPath(body)
+			if err != nil {
+				return err
+			}
+			if err := verifyRecordedArtifactBytes(entry, &db.ArtifactRemoteCopy{SizeBytes: -1}, content.SizeBytes, content.Hash); err != nil {
+				return err
+			}
+			if err := publishStagedArtifactPath(body, dest); err != nil {
+				return err
+			}
+		} else if dest == "-" {
+			if err := copyToWriter(localPath, cmd.OutOrStdout()); err != nil {
+				return err
+			}
+		} else if err := copyFile(localPath, dest); err != nil {
+			return err
+		}
+		if database != nil && entry.SHA256 != "" {
+			if err := db.RecordArtifactCacheAccess(database, entry.SHA256, time.Now().Unix()); err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: artifact cache access could not be recorded: %v\n", err)
+			}
+		}
+		if dest != "-" {
+			fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s\n", dest)
+		}
+		return nil
+	})
+}
+
+// verifyCachedArtifactBody checks a resident regular-file body against the
+// cache row's recorded size and digest before any byte reaches a destination.
+// A row with no observed size (-1) or no digest skips that check rather than
+// inventing one; zero means an observed empty body and is enforced.
+func verifyCachedArtifactBody(entry *db.Artifact, localPath string, info os.FileInfo) error {
+	if entry == nil {
+		return nil
+	}
+	if entry.SizeBytes >= 0 && info.Size() != entry.SizeBytes {
+		return fmt.Errorf("cached artifact %s identity mismatch: body is %d bytes, row recorded %d; refusing to serve bytes its own row does not describe",
+			entry.Path, info.Size(), entry.SizeBytes)
+	}
+	if entry.SHA256 == "" {
+		return nil
+	}
+	content, err := dataloc.DigestPath(localPath)
 	if err != nil {
 		return err
 	}
-	dest, err := destFor(localPath)
-	if err != nil {
-		return err
+	if !strings.EqualFold(entry.SHA256, content.Hash) {
+		return fmt.Errorf("cached artifact %s identity mismatch: body digest %s differs from recorded %s; refusing to serve bytes its own row does not describe",
+			entry.Path, content.Hash, entry.SHA256)
 	}
-	if dest == "-" {
-		return copyToWriter(localPath, cmd.OutOrStdout())
-	}
-	if err := copyFile(localPath, dest); err != nil {
-		return err
-	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s\n", dest)
 	return nil
+}
+
+// sameArtifactRunID reports whether two optional run references name the same
+// physical attempt. A nil reference is not interchangeable with a known one.
+func sameArtifactRunID(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// artifactAttemptFence is the exact physical attempt an invocation selected
+// with --attempt. runID is the job_attempts.id behind the attempt number, so
+// every retrieval source can be fenced to one physical attempt; number is
+// kept for messages. The zero value selects the default (unqualified)
+// resolution policy.
+type artifactAttemptFence struct {
+	number int
+	runID  int64
+}
+
+type artifactAttemptFenceKey struct{}
+
+// withArtifactAttemptFence attaches a resolved --attempt selection to the
+// command context, mirroring the shared retrieval-admission tracker: nested
+// delivery calls and every member of `get --all` inherit one fence.
+func withArtifactAttemptFence(ctx context.Context, fence artifactAttemptFence) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, artifactAttemptFenceKey{}, fence)
+}
+
+// artifactAttemptSelectionFrom reads the active fence from a command context.
+func artifactAttemptSelectionFrom(ctx context.Context) artifactAttemptFence {
+	if ctx == nil {
+		return artifactAttemptFence{}
+	}
+	if fence, ok := ctx.Value(artifactAttemptFenceKey{}).(artifactAttemptFence); ok {
+		return fence
+	}
+	return artifactAttemptFence{}
+}
+
+// setArtifactAttemptFence binds a resolved selection to cmd's context for the
+// rest of the invocation.
+func setArtifactAttemptFence(cmd *cobra.Command, fence artifactAttemptFence) {
+	cmd.SetContext(withArtifactAttemptFence(cmd.Context(), fence))
+}
+
+// artifactAttemptSelectionForJob applies the same attempt-selection convention
+// as `weft log`/`weft source`: attempt number 0 selects the default policy,
+// a positive number selects exactly that recorded attempt (resolved to its
+// physical run ID) and never falls back, and an unknown number is an error.
+func artifactAttemptSelectionForJob(database *sql.DB, jobID int64, attemptNumber int) (artifactAttemptFence, error) {
+	if attemptNumber < 0 {
+		return artifactAttemptFence{}, usageErrorf("--attempt must be an attempt number (0 selects the default)")
+	}
+	if attemptNumber == 0 {
+		return artifactAttemptFence{}, nil
+	}
+	attempts, err := db.ListAttempts(database, jobID)
+	if err != nil {
+		return artifactAttemptFence{}, fmt.Errorf("list attempts: %w", err)
+	}
+	if len(attempts) == 0 {
+		return artifactAttemptFence{}, fmt.Errorf("job %s has no recorded attempts; --attempt %d cannot select one",
+			ids.FormatJobID(jobID), attemptNumber)
+	}
+	for _, attempt := range attempts {
+		if attempt.AttemptNumber == attemptNumber {
+			return artifactAttemptFence{number: attemptNumber, runID: attempt.ID}, nil
+		}
+	}
+	return artifactAttemptFence{}, fmt.Errorf("job %s has no attempt #%d (have attempts 1..%d); see `weft info %s --all-attempts`",
+		ids.FormatJobID(jobID), attemptNumber, attempts[0].AttemptNumber, ids.FormatJobID(jobID))
+}
+
+// retrievalDestinationRunID selects the physical attempt a retrieval
+// destination is scoped to: the explicit --attempt selection when present,
+// otherwise the job's current recorded run.
+func retrievalDestinationRunID(cmd *cobra.Command, job *db.Job) int64 {
+	if fence := artifactAttemptSelectionFrom(cmd.Context()); fence.runID > 0 {
+		return fence.runID
+	}
+	return artifactRunID(job)
+}
+
+// currentAttemptPublicationMatch resolves token against the job's current
+// canonical attempt's publication manifest. Per-file readiness is the only
+// evidence it needs: an individually ready artifact stays retrievable even
+// when the attempt's overall drain later failed.
+func currentAttemptPublicationMatch(database *sql.DB, job *db.Job, token string) attemptPublicationMatch {
+	if database == nil || job == nil || job.LatestRunID == nil || *job.LatestRunID <= 0 {
+		return attemptPublicationMatch{}
+	}
+	cleaned := path.Clean(strings.TrimSpace(token))
+	return recordedAttemptPublicationArtifact(database, job.ID, *job.LatestRunID, cleaned, cleaned)
+}
+
+// discloseSupersededArtifactProvenance announces on stderr — never on the
+// raw stdout byte stream — that unqualified retrieval served bytes whose
+// physical attempt is not the job's current canonical attempt. Explicit
+// --attempt selection already names its attempt, so it is exempt.
+func discloseSupersededArtifactProvenance(cmd *cobra.Command, job *db.Job, source artifactSource, runID *int64, relPath string) {
+	if cmd == nil || job == nil || job.LatestRunID == nil || *job.LatestRunID <= 0 {
+		return
+	}
+	if artifactAttemptSelectionFrom(cmd.Context()).runID > 0 {
+		return
+	}
+	if source == artifactSourceHost {
+		// A pointer row dereferences into the completion-time snapshot of the
+		// attempt that recorded it; the client-side row carries no attempt
+		// identity, so claiming staleness would be speculation.
+		return
+	}
+	if runID != nil && *runID == *job.LatestRunID {
+		return
+	}
+	servedRun := "unknown"
+	if runID != nil && *runID > 0 {
+		servedRun = strconv.FormatInt(*runID, 10)
+	}
+	fmt.Fprintf(cmd.ErrOrStderr(),
+		"Note: job %s artifact %q current_run=%d served_run=%s; default retrieval did not establish current-attempt provenance. Use --attempt to select an attempt explicitly.\n",
+		ids.FormatJobID(job.ID), relPath, *job.LatestRunID, servedRun)
 }
 
 type attemptPublicationMatch struct {
@@ -1010,7 +1998,12 @@ func recordedAttemptPublicationArtifact(database *sql.DB, jobID, runID int64, ar
 		SELECT apa.payload_key, COALESCE(apa.path, ''), COALESCE(apa.name, ''), ja.id
 		FROM attempt_publication_artifacts apa
 		JOIN job_attempts ja ON ja.id = apa.attempt_id
-		WHERE ja.job_id = ?`
+		WHERE ja.job_id = ?
+		  AND (NOT EXISTS (
+		    SELECT 1 FROM hedge_attempts ha
+		    JOIN job_attempts hedged ON hedged.id = ha.attempt_id
+		    WHERE hedged.job_id = ja.job_id
+		  ) OR ja.id = (SELECT latest_run_id FROM job_status WHERE id = ja.job_id))`
 	args := []any{jobID}
 	if runID > 0 {
 		query += ` AND ja.id = ?`
@@ -1037,6 +2030,15 @@ func recordedAttemptPublicationPayloadKey(database *sql.DB, jobID, runID int64, 
 	return recordedAttemptPublicationArtifact(database, jobID, runID, artifactPath, name).PayloadKey
 }
 
+// boundedCloudMetaContext applies the configured no-progress interval to one
+// metadata request. Its failure leaves object presence and size unknown.
+func boundedCloudMetaContext() (context.Context, context.CancelFunc) {
+	if artifactTimeout <= 0 {
+		return context.WithCancel(context.Background())
+	}
+	return context.WithTimeout(context.Background(), artifactTimeout)
+}
+
 // directCloudArtifactForToken resolves token to one R2 object without listing
 // the job's prefixes: first through a ready, attempt-owned publication row,
 // then through a declared output's convention key under the latest attempt.
@@ -1048,10 +2050,15 @@ func directCloudArtifactForToken(database *sql.DB, store cloudOutputStore, job *
 		return resolvedArtifact{}, false
 	}
 	cleaned := path.Clean(strings.TrimSpace(token))
-	if database != nil {
-		match := recordedAttemptPublicationArtifact(database, job.ID, 0, cleaned, cleaned)
+	if database != nil && job.LatestRunID != nil {
+		// The direct path may not let publication recency outrank attempt
+		// authority. Older attempts remain eligible through the shared
+		// resolver's normal candidate order if this attempt has no usable row.
+		match := recordedAttemptPublicationArtifact(database, job.ID, *job.LatestRunID, cleaned, cleaned)
 		if match.PayloadKey != "" {
-			size, err := store.ObjectSize(context.Background(), match.PayloadKey)
+			sizeCtx, sizeCancel := boundedCloudMetaContext()
+			size, err := store.ObjectSize(sizeCtx, match.PayloadKey)
+			sizeCancel()
 			if err == nil && size < 0 {
 				return resolvedArtifact{}, false
 			}
@@ -1083,7 +2090,9 @@ func directCloudArtifactForToken(database *sql.DB, store cloudOutputStore, job *
 	}
 
 	keyCandidate := r2keys.JobAttemptOutputsPrefix(job.ID, *runID) + cleaned
-	size, err := store.ObjectSize(context.Background(), keyCandidate)
+	sizeCtx, sizeCancel := boundedCloudMetaContext()
+	size, err := store.ObjectSize(sizeCtx, keyCandidate)
+	sizeCancel()
 	if err != nil || size < 0 {
 		return resolvedArtifact{}, false
 	}
@@ -1092,7 +2101,7 @@ func directCloudArtifactForToken(database *sql.DB, store cloudOutputStore, job *
 
 func directCloudRow(name, rel, key string, runID *int64, size int64, sizeKnown bool) resolvedArtifact {
 	if !sizeKnown {
-		size = 0
+		size = -1
 	}
 	return resolvedArtifact{
 		Name:        name,
@@ -1113,11 +2122,19 @@ func directCloudRow(name, rel, key string, runID *int64, size int64, sizeKnown b
 // deliverArtifactToken retrieves the artifact named token for one job and
 // writes it to its destination (stream forces stdout, as `cat` does).
 //
-// Resolution order:
+// With an explicit --attempt selection (artifactAttemptFence on the command
+// context), retrieval is fenced to exactly that physical attempt and a miss
+// refuses; see deliverArtifactTokenForAttempt.
+//
+// Default (unqualified) resolution order:
 //  1. The local artifact cache (db.FindArtifactByNameOrPath) — serving
 //     cached bytes must not depend on R2 reachability. For terminal jobs, a
 //     cache row captured before job end yields to a same-path cloud row so
-//     final overwrites beat incremental snapshots.
+//     final overwrites beat incremental snapshots. Cache rows from another
+//     or unknown physical attempt yield to the current attempt's ready
+//     publication, even if its global drain failed (wb331). The current
+//     attempt's resident post-end copy remains usable offline. Superseded
+//     bytes announce their provenance on stderr without changing raw stdout.
 //  2. The shared resolver (resolveJobArtifacts): the same materialized rows
 //     `artifact list` prints, matched with the same matcher, each carrying
 //     its own retrieval handle — so any spelling list printed resolves here
@@ -1129,7 +2146,15 @@ func directCloudRow(name, rel, key string, runID *int64, size int64, sizeKnown b
 // cause; "not found" is reported only when every source misses (wb20).
 func deliverArtifactToken(cmd *cobra.Command, database *sql.DB, jobID int64, job *db.Job, token string, multiple, stream bool) error {
 	if strings.HasPrefix(token, "payload:") {
+		if artifactAttemptSelectionFrom(cmd.Context()).runID > 0 {
+			return fmt.Errorf("payload %q is a logical-job-scoped input with no attempt identity; --attempt cannot select one",
+				strings.TrimPrefix(token, "payload:"))
+		}
 		return deliverPayloadToken(cmd, database, jobID, strings.TrimPrefix(token, "payload:"), multiple, stream)
+	}
+	tracker, ownsMaintenance := trackArtifactRetrievalAdmission(cmd)
+	if ownsMaintenance {
+		defer enforceArtifactCacheAfterRetrieval(database, tracker)
 	}
 	if err := externalArtifactUnsupported(job); err != nil {
 		return err
@@ -1138,14 +2163,23 @@ func deliverArtifactToken(cmd *cobra.Command, database *sql.DB, jobID int64, job
 		if stream {
 			return "-", nil
 		}
-		return resolveArtifactOutputPathForJob(source, artifactOutput, jobID, multiple)
+		return resolveArtifactOutputPathForJob(source, artifactOutput, jobID, retrievalDestinationRunID(cmd, job), multiple)
+	}
+
+	// An explicit --attempt selection is a strict fence: registry, cache,
+	// publication manifest, and R2 are all restricted to that one physical
+	// attempt, and a miss refuses rather than falling back (wb331).
+	if fence := artifactAttemptSelectionFrom(cmd.Context()); fence.runID > 0 {
+		return deliverArtifactTokenForAttempt(cmd, database, jobID, job, token, destFor, fence)
 	}
 
 	var cachedEntry *db.Artifact
+	var registeredEntry *db.Artifact
 	if database != nil {
 		entry, err := db.FindArtifactByNameOrPath(database, jobID, token)
 		if err == nil {
-			if localPath, pathErr := artifacts.LocalPathFromStored(entry.StoredPath); pathErr == nil {
+			registeredEntry = entry
+			if localPath, pathErr := artifacts.LocalCachePathFromStored(entry.StoredPath); pathErr == nil {
 				if _, statErr := os.Stat(localPath); statErr == nil {
 					cachedEntry = entry
 				} else if !errors.Is(statErr, os.ErrNotExist) {
@@ -1159,9 +2193,20 @@ func deliverArtifactToken(cmd *cobra.Command, database *sql.DB, jobID int64, job
 
 	r2Client := buildArtifactR2Client()
 	isLiveJob := job != nil && job.EndTime == nil && !db.IsTerminalStatus(job.Status)
-	if cachedEntry != nil && !isLiveJob {
-		if cachedArtifactMayPredateFinalUpload(cachedEntry, job) && r2Client != nil {
-			if directArt, ok := directCloudArtifactForToken(database, r2Client, job, token); ok && canonicalArtifactRelPath(directArt.RelPath) == canonicalArtifactRelPath(cachedEntry.Path) {
+	currentPublication := currentAttemptPublicationMatch(database, job, token)
+	if currentPublication.PayloadKey != "" && r2Client == nil &&
+		(cachedEntry == nil || job == nil || !sameArtifactRunID(cachedEntry.JobRunID, job.LatestRunID) ||
+			cachedArtifactMayPredateFinalUpload(cachedEntry, job)) {
+		return fmt.Errorf("job %s: current-attempt publication cannot be retrieved: %w", ids.FormatJobID(jobID), errR2NotConfigured)
+	}
+	if registeredEntry != nil && !isLiveJob {
+		// Ready publication displaces other-attempt cache rows regardless of
+		// capture time. The current attempt's own post-end cache retains the
+		// offline fast path; pre-end captures still yield to final overwrites.
+		differentPublishedAttempt := currentPublication.PayloadKey != "" &&
+			!sameArtifactRunID(registeredEntry.JobRunID, job.LatestRunID)
+		if (cachedEntry != nil && cachedArtifactMayPredateFinalUpload(cachedEntry, job) || differentPublishedAttempt) && r2Client != nil {
+			if directArt, ok := directCloudArtifactForToken(database, r2Client, job, token); ok && canonicalArtifactRelPath(directArt.RelPath) == canonicalArtifactRelPath(registeredEntry.Path) {
 				deliverErr := deliverResolvedArtifact(cmd, database, r2Client, job, directArt, destFor)
 				if deliverErr == nil {
 					return nil
@@ -1174,9 +2219,10 @@ func deliverArtifactToken(cmd *cobra.Command, database *sql.DB, jobID int64, job
 			if err != nil {
 				return fmt.Errorf("job %s: %w", ids.FormatJobID(job.ID), err)
 			}
-			if cloudArt, ok := matchingSamePathCloudArtifact(resolution.rows, token, cachedEntry.Path); ok {
+			if cloudArt, ok := matchingSamePathCloudArtifact(resolution.rows, token, registeredEntry.Path); ok {
 				deliverErr := deliverResolvedArtifact(cmd, database, r2Client, job, cloudArt, destFor)
 				if deliverErr == nil {
+					discloseSupersededArtifactProvenance(cmd, job, cloudArt.Source, cloudArt.RunID, cloudArt.RelPath)
 					return nil
 				}
 				if !errors.Is(deliverErr, r2resolve.ErrArtifactMissing) && !r2.IsNotFound(deliverErr) {
@@ -1184,10 +2230,28 @@ func deliverArtifactToken(cmd *cobra.Command, database *sql.DB, jobID int64, job
 				}
 			}
 		}
-		if serveErr := serveCachedArtifact(cmd, cachedEntry, destFor); serveErr != nil {
+	}
+	if cachedEntry != nil && !isLiveJob {
+		if serveErr := serveCachedArtifactOrRecover(cmd, database, r2Client, job, cachedEntry, destFor); serveErr != nil {
 			return fmt.Errorf("job %s: %w", ids.FormatJobID(jobID), serveErr)
 		}
+		discloseSupersededArtifactProvenance(cmd, job, artifactSourceCache, cachedEntry.JobRunID, cachedEntry.Path)
 		return nil
+	}
+	if registeredEntry != nil && cachedEntry == nil {
+		registered := cacheResolvedRows([]db.Artifact{*registeredEntry})[0]
+		deliverErr := deliverResolvedArtifact(cmd, database, r2Client, job, registered, destFor)
+		if deliverErr == nil {
+			discloseSupersededArtifactProvenance(cmd, job, artifactSourceCache, registeredEntry.JobRunID, registeredEntry.Path)
+			return nil
+		}
+		var recordedErr *recordedArtifactCopyError
+		if errors.As(deliverErr, &recordedErr) {
+			return fmt.Errorf("job %s: %w", ids.FormatJobID(jobID), deliverErr)
+		}
+		if !errors.Is(deliverErr, os.ErrNotExist) && !errors.Is(deliverErr, r2resolve.ErrArtifactMissing) && !r2.IsNotFound(deliverErr) {
+			return fmt.Errorf("job %s: %w", ids.FormatJobID(jobID), deliverErr)
+		}
 	}
 	if job == nil {
 		return fmt.Errorf("artifact %q not found for job %s", token, ids.FormatJobID(jobID))
@@ -1219,7 +2283,12 @@ func deliverArtifactToken(cmd *cobra.Command, database *sql.DB, jobID int64, job
 		}
 		deliverErr := deliverResolvedArtifact(cmd, database, r2Client, job, art, destFor)
 		if deliverErr == nil {
+			discloseSupersededArtifactProvenance(cmd, job, art.Source, art.RunID, art.RelPath)
 			return nil
+		}
+		var recordedErr *recordedArtifactCopyError
+		if errors.As(deliverErr, &recordedErr) {
+			return fmt.Errorf("job %s: %w", ids.FormatJobID(job.ID), deliverErr)
 		}
 		if art.Source == artifactSourceCache && errors.Is(deliverErr, os.ErrNotExist) {
 			continue // stale local cache row; try cloud/host matches
@@ -1237,19 +2306,159 @@ func deliverArtifactToken(cmd *cobra.Command, database *sql.DB, jobID int64, job
 				token, ids.FormatJobID(job.ID), job.Host, syncErr)
 		}
 		if synced != nil {
-			if serveErr := serveCachedArtifact(cmd, synced, destFor); serveErr != nil {
+			if serveErr := deliverResolvedArtifact(cmd, database, r2Client, job, cacheResolvedRows([]db.Artifact{*synced})[0], destFor); serveErr != nil {
 				return fmt.Errorf("job %s: %w", ids.FormatJobID(job.ID), serveErr)
 			}
 			return nil
 		}
 	}
 	if cachedEntry != nil {
-		if serveErr := serveCachedArtifact(cmd, cachedEntry, destFor); serveErr != nil {
+		if serveErr := serveCachedArtifactOrRecover(cmd, database, r2Client, job, cachedEntry, destFor); serveErr != nil {
 			return fmt.Errorf("job %s: %w", ids.FormatJobID(job.ID), serveErr)
 		}
+		discloseSupersededArtifactProvenance(cmd, job, artifactSourceCache, cachedEntry.JobRunID, cachedEntry.Path)
 		return nil
 	}
 	return errors.New(artifactNotFoundMessage(job, token, r2Client != nil, resolution.r2ListErr != nil))
+}
+
+// serveCachedArtifactOrRecover serves a resident cache body. A body that the
+// OS evicted after it was observed is a cache miss, not an absent output: the
+// row's exact recorded attempt is recovered from its remote locator, and no
+// other attempt or working directory is consulted.
+func serveCachedArtifactOrRecover(cmd *cobra.Command, database *sql.DB, r2Client cloudOutputStore, job *db.Job, entry *db.Artifact, destFor func(string) (string, error)) error {
+	err := serveCachedArtifact(cmd, database, entry, destFor)
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return deliverRecordedArtifactCopy(cmd, database, r2Client, job, entry, destFor, err)
+}
+
+// deliverArtifactTokenForAttempt retrieves token from exactly one physical
+// attempt — the job_attempts row that --attempt N named. The selection is a
+// strict fence across every retrieval source:
+//
+//  1. The attempt's own ready publication row, when its payload key lies
+//     under the attempt's own prefixes (foreign keys never deliver, wb168).
+//  2. The attempt's own registered cache rows (exact attempt attribution;
+//     unknown-attribution rows cannot prove they belong to this attempt and
+//     are excluded) and the attempt's own R2 prefixes, matched with the
+//     shared matcher. Cache bodies are validated against their recorded
+//     identity before any byte is served.
+//  3. Nothing else. A miss refuses: retrieval never falls back to another
+//     run, never fabricates success, and never runs the on-demand host sync,
+//     which can only serve the job's selected recorded run (wb331).
+//
+// Cache-source rows also recover their exact recorded locator on a body miss
+// (deliverRecordedArtifactCopy); that recovery stays inside the attempt by
+// construction.
+func deliverArtifactTokenForAttempt(cmd *cobra.Command, database *sql.DB, jobID int64, job *db.Job, token string, destFor func(string) (string, error), fence artifactAttemptFence) error {
+	runID := fence.runID
+	cleaned := path.Clean(strings.TrimSpace(token))
+
+	// externalArtifactUnsupported already refused SkyPilot-backed jobs before
+	// dispatch, so this store is the ordinary retrieval client.
+	r2Client := buildArtifactR2Client()
+
+	// 1. The attempt's own ready publication.
+	if database != nil && r2Client != nil {
+		if match := recordedAttemptPublicationArtifact(database, jobID, runID, cleaned, cleaned); match.PayloadKey != "" && match.RunID == runID {
+			sizeCtx, sizeCancel := boundedCloudMetaContext()
+			size, sizeErr := r2Client.ObjectSize(sizeCtx, match.PayloadKey)
+			sizeCancel()
+			// A confirmed-absent payload yields no fast path; a failed probe
+			// keeps the key with an unknown size, mirroring the default route.
+			if !(sizeErr == nil && size < 0) {
+				rel := match.Path
+				if rel == "" {
+					rel = cleaned
+				}
+				run := runID
+				direct := directCloudRow(match.Name, rel, match.PayloadKey, &run, size, sizeErr == nil)
+				if deliverErr := deliverResolvedArtifact(cmd, database, r2Client, job, direct, destFor); deliverErr != nil {
+					if !errors.Is(deliverErr, r2resolve.ErrArtifactMissing) && !r2.IsNotFound(deliverErr) {
+						return fmt.Errorf("job %s attempt #%d: %w", ids.FormatJobID(jobID), fence.number, deliverErr)
+					}
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+
+	// 2. The attempt's own cache rows and R2 prefixes.
+	var rows []resolvedArtifact
+	var r2ListErr error
+	if database != nil {
+		entries, err := db.ListArtifactsByRun(database, runID)
+		if err != nil {
+			return fmt.Errorf("list attempt #%d artifacts: %w", fence.number, err)
+		}
+		for _, entry := range entries {
+			if entry.JobID != jobID {
+				continue
+			}
+			rows = append(rows, cacheResolvedRows([]db.Artifact{entry})[0])
+		}
+	}
+	if r2Client != nil {
+		files, listErr := listCloudOutputFilesForRuns(r2Client, jobID, []int64{runID})
+		r2ListErr = listErr
+		for _, f := range files {
+			file := f
+			run := runID
+			rows = append(rows, resolvedArtifact{
+				DisplayPath: file.RelPath,
+				RelPath:     file.RelPath,
+				SizeBytes:   file.SizeBytes,
+				sizeKnown:   true,
+				Source:      artifactSourceCloud,
+				RunID:       &run,
+				cloudFile:   &file,
+			})
+		}
+	}
+	for _, art := range rows {
+		if !art.matchesToken(token) {
+			continue
+		}
+		deliverErr := deliverResolvedArtifact(cmd, database, r2Client, job, art, destFor)
+		if deliverErr == nil {
+			return nil
+		}
+		var recordedErr *recordedArtifactCopyError
+		if errors.As(deliverErr, &recordedErr) {
+			return fmt.Errorf("job %s attempt #%d: %w", ids.FormatJobID(jobID), fence.number, deliverErr)
+		}
+		if art.Source == artifactSourceCache && errors.Is(deliverErr, os.ErrNotExist) {
+			continue // non-resident row; its locator recovery already failed fenced
+		}
+		if errors.Is(deliverErr, r2resolve.ErrArtifactMissing) || r2.IsNotFound(deliverErr) {
+			continue // the listing row went stale within this attempt
+		}
+		return fmt.Errorf("job %s attempt #%d: %w", ids.FormatJobID(jobID), fence.number, deliverErr)
+	}
+
+	// 3. Refuse. Unqualified retrieval keeps its superseded-run recovery, but
+	// an explicit selection never substitutes another attempt's bytes.
+	checked := []string{"the attempt's registered cache rows"}
+	if r2Client != nil {
+		if r2ListErr != nil {
+			checked = append(checked, "the attempt's R2 prefixes (listing failed; status unknown)")
+		} else {
+			checked = append(checked, "the attempt's R2 prefixes")
+		}
+	}
+	msg := fmt.Sprintf("artifact %q not found in attempt #%d (run %d) of job %s (checked %s)",
+		token, fence.number, runID, ids.FormatJobID(jobID), strings.Join(checked, ", "))
+	if r2ListErr != nil {
+		msg += "; the R2 listing failed, so availability within this attempt is unknown"
+	}
+	msg += "; --attempt never serves another attempt's bytes"
+	if job != nil && job.HasInventoryHost() {
+		msg += "; on-demand host sync serves only the job's selected recorded run, so it was not attempted here"
+	}
+	return errors.New(msg)
 }
 
 func deliverPayloadToken(cmd *cobra.Command, database *sql.DB, jobID int64, name string, multiple, stream bool) error {
@@ -1263,63 +2472,143 @@ func deliverPayloadToken(cmd *cobra.Command, database *sql.DB, jobID int64, name
 		}
 		return err
 	}
-	localPath, err := artifacts.LocalPathFromStored(payload.StoredPath)
-	if err != nil {
-		return err
-	}
-	matches, err := artifacts.VerifyPayloadFile(localPath, payload.SizeBytes, payload.SHA256)
-	if err != nil {
-		return err
-	}
-	if !matches {
-		store := buildArtifactR2Client()
-		if store == nil {
-			return fmt.Errorf("payload %q is not cached locally and R2 is not configured", name)
-		}
-		if err := os.MkdirAll(filepath.Dir(localPath), 0o700); err != nil {
-			return err
-		}
-		tmp, err := os.CreateTemp(filepath.Dir(localPath), ".payload-download-*")
+	dest := "-"
+	if !stream {
+		job, err := db.GetJobByID(database, jobID)
 		if err != nil {
 			return err
 		}
-		tmpPath := tmp.Name()
-		if closeErr := tmp.Close(); closeErr != nil {
-			_ = os.Remove(tmpPath)
-			return closeErr
-		}
-		defer os.Remove(tmpPath)
-		if _, err := store.DownloadObjectToFileWithIdleTimeout(context.Background(), payload.R2Key, tmpPath, artifactTimeout); err != nil {
-			return fmt.Errorf("download payload %q: %w", name, err)
-		}
-		matches, err := artifacts.VerifyPayloadFile(tmpPath, payload.SizeBytes, payload.SHA256)
+		dest, err = resolveArtifactOutputPathForJob(name, artifactOutput, jobID, artifactRunID(job), multiple)
 		if err != nil {
 			return err
 		}
-		if !matches {
-			return fmt.Errorf("payload %q failed size or SHA-256 verification", name)
-		}
-		if err := os.Chmod(tmpPath, 0o600); err != nil {
-			return err
-		}
-		if err := os.Rename(tmpPath, localPath); err != nil {
-			return err
-		}
 	}
-	if stream {
-		return copyToWriter(localPath, cmd.OutOrStdout())
+	// An accepted packet's verified local body (a legacy capture or a
+	// handed-off stage) remains a retrieval source: reading it needs no R2,
+	// and retrieval never removes or rewrites it.
+	local, localState := artifacts.OpenVerifiedPayloadBody(payload.StoredPath, payload.SizeBytes, payload.SHA256)
+	if local != nil {
+		defer local.Close()
+		return deliverPayloadBody(cmd, local, dest)
 	}
-	dest, err := resolveArtifactOutputPathForJob(name, artifactOutput, jobID, multiple)
+	store := buildArtifactR2Client()
+	if store == nil {
+		return fmt.Errorf("payload %q is not available locally (%s) and R2 is not configured", name, localState)
+	}
+	return deliverRemotePayload(cmd, database, store, payload, dest)
+}
+
+// deliverRemotePayload fetches a payload object into this retrieval's owned
+// stage, verifies size and SHA-256 before any byte reaches the destination,
+// and releases the stage on success, error, and writer failure. Nothing is
+// kept in the data root afterwards: retrieval is not a cache.
+func deliverRemotePayload(cmd *cobra.Command, database *sql.DB, store cloudOutputStore, payload *db.JobPayload, dest string) error {
+	stage, body, err := artifacts.BeginPayloadStage(artifacts.PayloadStageDownload)
+	if err != nil {
+		return fmt.Errorf("stage payload %q download: %w", payload.Name, err)
+	}
+	// Staging accumulated, so this retrieval pays one bounded collection
+	// pass (after its own stage is released; deferred calls run LIFO).
+	remote, _ := store.(artifacts.PayloadRemote)
+	defer runPayloadStagingSweep(context.Background(), database, remote, cmd.ErrOrStderr())
+	defer func() {
+		if releaseErr := stage.Release(); releaseErr != nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: payload download staging was not removed: %v\n", releaseErr)
+		}
+	}()
+	hash := sha256.New()
+	limited := &payloadSizeLimitWriter{w: io.MultiWriter(body, hash), remaining: payload.SizeBytes}
+	n, downloadErr := store.DownloadObjectToWriterWithIdleTimeout(context.Background(), payload.R2Key, limited, artifactTimeout)
+	closeErr := body.Close()
+	if limited.exceeded {
+		return fmt.Errorf("payload %q failed size or SHA-256 verification", payload.Name)
+	}
+	if downloadErr != nil {
+		return fmt.Errorf("download payload %q: %w", payload.Name, downloadErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("stage payload %q download: %w", payload.Name, closeErr)
+	}
+	if n != payload.SizeBytes || fmt.Sprintf("%x", hash.Sum(nil)) != payload.SHA256 {
+		return fmt.Errorf("payload %q failed size or SHA-256 verification", payload.Name)
+	}
+	if dest == "-" {
+		return copyToWriter(stage.Path, cmd.OutOrStdout())
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	// The verified stage becomes the destination without a second copy
+	// when both are on one filesystem.
+	if renameErr := os.Rename(stage.Path, dest); renameErr != nil {
+		staged, openErr := os.Open(stage.Path)
+		if openErr != nil {
+			return openErr
+		}
+		defer staged.Close()
+		return deliverPayloadBody(cmd, staged, dest)
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s\n", dest)
+	return nil
+}
+
+// deliverPayloadBody writes verified payload bytes to stdout ("-") or to an
+// owner-private destination file, replacing it atomically.
+func deliverPayloadBody(cmd *cobra.Command, body io.Reader, dest string) error {
+	if dest == "-" {
+		_, err := io.Copy(cmd.OutOrStdout(), body)
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	tmp := dest + ".part"
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	if err := copyFile(localPath, dest); err != nil {
+	_, copyErr := io.Copy(out, body)
+	syncErr := error(nil)
+	if copyErr == nil {
+		syncErr = out.Sync()
+	}
+	closeErr := out.Close()
+	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s\n", dest)
 	return nil
 }
 
+// payloadSizeLimitWriter refuses bytes beyond the recorded payload size, so
+// an oversized or wrong remote object is rejected without staging all of it.
+type payloadSizeLimitWriter struct {
+	w         io.Writer
+	remaining int64
+	exceeded  bool
+}
+
+func (l *payloadSizeLimitWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > l.remaining {
+		l.exceeded = true
+		return 0, fmt.Errorf("payload object is larger than its recorded size")
+	}
+	n, err := l.w.Write(p)
+	l.remaining -= int64(n)
+	return n, err
+}
+
+// cachedArtifactMayPredateFinalUpload reports that a terminal job's cache row
+// was captured at or before job end, so a same-path final upload may supersede
+// it. Capture time is a heuristic, not physical-attempt identity: a row
+// fetched after job end for a superseded attempt passes this check, which is
+// why default precedence also consults the current attempt's publication
+// manifest (wb331).
 func cachedArtifactMayPredateFinalUpload(entry *db.Artifact, job *db.Job) bool {
 	return entry != nil && job != nil && job.EndTime != nil && entry.CreatedAt > 0 && entry.CreatedAt <= *job.EndTime
 }
@@ -1383,23 +2672,19 @@ type cloudOutputStore interface {
 // distinct: a missing object surfaces as r2resolve.ErrArtifactMissing, while
 // a stalled or interrupted transfer surfaces with its real cause (it must
 // never be reported as "not found" — see wb20).
-func downloadSingleCloudFileToPathWithHash(cmd *cobra.Command, r2Client cloudOutputStore, job *db.Job, f runner.OutputFile, dest string, showProgress bool) (int64, string, error) {
+func downloadSingleCloudFileToPathWithHash(cmd *cobra.Command, database *sql.DB, r2Client cloudOutputStore, job *db.Job, f runner.OutputFile, dest string, showProgress bool) (int64, string, error) {
 	key := f.R2Key
 	if key == "" {
-		var err error
-		key, err = resolveCloudOutputKey(context.Background(), r2Client, job, f.RelPath)
-		if err != nil {
-			return 0, "", err
+		keyCtx, keyCancel := boundedCloudMetaContext()
+		var keyErr error
+		key, keyErr = resolveCloudOutputKey(keyCtx, database, r2Client, job, f.RelPath)
+		keyCancel()
+		if keyErr != nil {
+			return 0, "", keyErr
 		}
 	}
 	if dest == "-" {
-		h := sha256.New()
-		w := io.MultiWriter(cmd.OutOrStdout(), h)
-		n, err := r2Client.DownloadObjectToWriterWithIdleTimeout(context.Background(), key, w, artifactTimeout)
-		if err != nil {
-			return n, "", fmt.Errorf("download %s from R2: %w", key, err)
-		}
-		return n, fmt.Sprintf("%x", h.Sum(nil)), nil
+		return downloadCloudKeyToWriterWithHash(r2Client, key, cmd.OutOrStdout(), artifactTimeout)
 	}
 	var status *statusLine
 	if showProgress && f.SizeBytes >= downloadProgressThresholdBytes {
@@ -1413,8 +2698,31 @@ func downloadSingleCloudFileToPathWithHash(cmd *cobra.Command, r2Client cloudOut
 	return n, fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
-func downloadSingleCloudFileToPath(cmd *cobra.Command, r2Client cloudOutputStore, job *db.Job, f runner.OutputFile, dest string, showProgress bool) error {
-	_, _, err := downloadSingleCloudFileToPathWithHash(cmd, r2Client, job, f, dest, showProgress)
+func downloadSingleCloudFileToWriterWithHash(database *sql.DB, r2Client cloudOutputStore, job *db.Job, f runner.OutputFile, dst io.Writer) (int64, string, error) {
+	key := f.R2Key
+	if key == "" {
+		keyCtx, keyCancel := boundedCloudMetaContext()
+		var keyErr error
+		key, keyErr = resolveCloudOutputKey(keyCtx, database, r2Client, job, f.RelPath)
+		keyCancel()
+		if keyErr != nil {
+			return 0, "", keyErr
+		}
+	}
+	return downloadCloudKeyToWriterWithHash(r2Client, key, dst, artifactTimeout)
+}
+
+func downloadCloudKeyToWriterWithHash(r2Client cloudOutputDownloader, key string, dst io.Writer, idleTimeout time.Duration) (int64, string, error) {
+	h := sha256.New()
+	n, err := r2Client.DownloadObjectToWriterWithIdleTimeout(context.Background(), key, io.MultiWriter(dst, h), idleTimeout)
+	if err != nil {
+		return n, "", fmt.Errorf("download %s from R2: %w", key, err)
+	}
+	return n, fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+func downloadSingleCloudFileToPath(cmd *cobra.Command, database *sql.DB, r2Client cloudOutputStore, job *db.Job, f runner.OutputFile, dest string, showProgress bool) error {
+	_, _, err := downloadSingleCloudFileToPathWithHash(cmd, database, r2Client, job, f, dest, showProgress)
 	return err
 }
 
@@ -1424,14 +2732,14 @@ func downloadSingleCloudFileToPath(cmd *cobra.Command, r2Client cloudOutputStore
 // prefix is ambiguous: it normally marks the artifact-files prefix, but a
 // job can also write a literal artifacts/ directory under output/. The
 // trimmed spelling is probed first (the common case), then the raw one.
-func resolveCloudOutputKey(ctx context.Context, store cloudOutputStore, job *db.Job, relPath string) (string, error) {
+func resolveCloudOutputKey(ctx context.Context, database *sql.DB, store cloudOutputStore, job *db.Job, relPath string) (string, error) {
 	rels := []string{relPath}
 	if trimmed := canonicalArtifactRelPath(relPath); trimmed != relPath {
 		rels = []string{trimmed, relPath}
 	}
 	var lastMissing error
 	for _, rel := range rels {
-		key, err := r2resolve.NeedR2Key(ctx, store, job.ID, job.LatestRunID, rel)
+		key, err := r2resolve.NeedR2Key(ctx, store, database, job.ID, job.LatestRunID, rel)
 		if err == nil {
 			return key, nil
 		}
@@ -1444,9 +2752,12 @@ func resolveCloudOutputKey(ctx context.Context, store cloudOutputStore, job *db.
 }
 
 // downloadCloudOutputFiles downloads all cloud output files for a job.
-func downloadCloudOutputFiles(cmd *cobra.Command, r2Client cloudOutputStore, job *db.Job, files []runner.OutputFile, multiple bool) (int, error) {
+func downloadCloudOutputFiles(cmd *cobra.Command, database *sql.DB, r2Client cloudOutputStore, job *db.Job, files []runner.OutputFile, multiple bool) (int, error) {
 	if len(files) == 0 {
 		return 0, nil
+	}
+	if r2Client == nil {
+		return 0, errR2NotConfigured
 	}
 	parallel := artifactParallel
 	if parallel <= 0 {
@@ -1463,12 +2774,13 @@ func downloadCloudOutputFiles(cmd *cobra.Command, r2Client cloudOutputStore, job
 	}
 	jobs := make(chan runner.OutputFile)
 	results := make(chan result, len(files))
+	destRunID := retrievalDestinationRunID(cmd, job)
 	for i := 0; i < parallel; i++ {
 		go func() {
 			for f := range jobs {
-				dest, err := resolveArtifactOutputPathForAll(f.RelPath, artifactOutput, job.ID, multiple)
+				dest, err := resolveArtifactOutputPathForAll(f.RelPath, artifactOutput, job.ID, destRunID, multiple)
 				if err == nil {
-					err = downloadSingleCloudFileToPath(cmd, r2Client, job, f, dest, false)
+					err = downloadSingleCloudFileToPath(cmd, database, r2Client, job, f, dest, false)
 				}
 				results <- result{file: f, dest: dest, err: err}
 			}
@@ -1490,6 +2802,11 @@ func downloadCloudOutputFiles(cmd *cobra.Command, r2Client cloudOutputStore, job
 			continue
 		}
 		downloaded++
+		var servedRun *int64
+		if runID := r2keys.ExtractRunID(res.file.R2Key); runID > 0 {
+			servedRun = &runID
+		}
+		discloseSupersededArtifactProvenance(cmd, job, artifactSourceCloud, servedRun, res.file.RelPath)
 		if res.dest != "-" {
 			fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s\n", res.dest)
 		}
@@ -1510,6 +2827,10 @@ func fetchAllArtifactsForJobs(cmd *cobra.Command, jobIDs []int64) error {
 		return err
 	}
 	defer database.Close()
+	tracker, ownsMaintenance := trackArtifactRetrievalAdmission(cmd)
+	if ownsMaintenance {
+		defer enforceArtifactCacheAfterRetrieval(database, tracker)
+	}
 
 	r2Client := buildArtifactR2Client()
 
@@ -1520,20 +2841,29 @@ func fetchAllArtifactsForJobs(cmd *cobra.Command, jobIDs []int64) error {
 			errorsList = append(errorsList, fmt.Sprintf("job %s: get job: %v", ids.FormatJobID(jobID), jobErr))
 			continue
 		}
-		resolution, resolveErr := resolveAllArtifactRows(database, r2Client, jobID, job)
+		fence, fenceErr := artifactAttemptSelectionForJob(database, jobID, artifactAttempt)
+		if fenceErr != nil {
+			errorsList = append(errorsList, fmt.Sprintf("job %s: %v", ids.FormatJobID(jobID), fenceErr))
+			continue
+		}
+		setArtifactAttemptFence(cmd, fence)
+		resolution, resolveErr := resolveAllArtifactRows(database, r2Client, jobID, job, fence)
 		if resolveErr != nil {
 			errorsList = append(errorsList, fmt.Sprintf("job %s: %v", ids.FormatJobID(jobID), resolveErr))
 			continue
 		}
 
-		if job != nil && job.HasInventoryHost() && rowsNeedHostSync(resolution.rows) {
+		if fence.runID == 0 && job != nil && job.HasInventoryHost() && rowsNeedHostSync(resolution.rows) {
 			// Outputs may exist only on the job's host: sync at most once per
 			// job, then re-resolve so host-pointer rows become cache rows.
+			// An explicit attempt fence skips this: the host route serves only
+			// the job's selected recorded run and cannot prove the selected
+			// attempt's identity.
 			if _, syncErr := syncArtifactOnDemand(job, ""); syncErr != nil {
 				errorsList = append(errorsList, fmt.Sprintf("job %s: sync from %s: %v", ids.FormatJobID(jobID), job.Host, syncErr))
 				continue
 			}
-			if resolution, resolveErr = resolveAllArtifactRows(database, r2Client, jobID, job); resolveErr != nil {
+			if resolution, resolveErr = resolveAllArtifactRows(database, r2Client, jobID, job, fence); resolveErr != nil {
 				errorsList = append(errorsList, fmt.Sprintf("job %s: %v", ids.FormatJobID(jobID), resolveErr))
 				continue
 			}
@@ -1550,6 +2880,8 @@ func fetchAllArtifactsForJobs(cmd *cobra.Command, jobIDs []int64) error {
 			if r2ListErr != nil {
 				// Already recorded in errorsList; don't claim a confident "none".
 				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: R2 listing failed; artifact availability could not be confirmed\n", ids.FormatJobID(jobID))
+			} else if fence.runID > 0 {
+				errorsList = append(errorsList, fmt.Sprintf("job %s: no artifacts found in attempt #%d (run %d)", ids.FormatJobID(jobID), fence.number, fence.runID))
 			} else {
 				fmt.Fprintf(cmd.OutOrStdout(), "Job %s: no artifacts found\n", ids.FormatJobID(jobID))
 			}
@@ -1557,23 +2889,26 @@ func fetchAllArtifactsForJobs(cmd *cobra.Command, jobIDs []int64) error {
 		}
 
 		multiple := len(rows) > 1 || len(jobIDs) > 1
+		destRunID := retrievalDestinationRunID(cmd, job)
 		var cloudFiles []runner.OutputFile
 		for _, art := range rows {
 			if art.Source == artifactSourceCloud {
 				cloudFiles = append(cloudFiles, *art.cloudFile)
 				continue
 			}
-			dest, destErr := resolveArtifactOutputPathForAll(art.DisplayPath, artifactOutput, jobID, multiple)
+			dest, destErr := resolveArtifactOutputPathForAll(art.DisplayPath, artifactOutput, jobID, destRunID, multiple)
 			if destErr != nil {
 				return destErr
 			}
 			destFor := func(string) (string, error) { return dest, nil }
 			if deliverErr := deliverResolvedArtifact(cmd, database, r2Client, job, art, destFor); deliverErr != nil {
 				errorsList = append(errorsList, fmt.Sprintf("job %s artifact %q: %v", ids.FormatJobID(jobID), art.DisplayPath, deliverErr))
+			} else {
+				discloseSupersededArtifactProvenance(cmd, job, art.Source, art.RunID, art.RelPath)
 			}
 		}
 		if len(cloudFiles) > 0 {
-			if _, dlErr := downloadCloudOutputFiles(cmd, r2Client, job, cloudFiles, multiple); dlErr != nil {
+			if _, dlErr := downloadCloudOutputFiles(cmd, database, r2Client, job, cloudFiles, multiple); dlErr != nil {
 				errorsList = append(errorsList, fmt.Sprintf("job %s: %v", ids.FormatJobID(jobID), dlErr))
 			}
 		}
@@ -1601,38 +2936,140 @@ func rowsNeedHostSync(rows []resolvedArtifact) bool {
 }
 
 // resolveAllArtifactRows materializes the deduplicated row set `get --all`
-// delivers for one job. A nil job row still serves the local cache.
-func resolveAllArtifactRows(database *sql.DB, r2Client cloudOutputStore, jobID int64, job *db.Job) (jobArtifactResolution, error) {
-	if job == nil {
+// delivers for one job. A nil job row still serves the local cache. An
+// explicit attempt fence restricts the row set to that attempt.
+func resolveAllArtifactRows(database *sql.DB, r2Client cloudOutputStore, jobID int64, job *db.Job, fence artifactAttemptFence) (jobArtifactResolution, error) {
+	if fence.runID == 0 && job == nil {
 		entries, err := db.ListArtifactsByJob(database, jobID)
 		if err != nil {
 			return jobArtifactResolution{}, err
 		}
 		return jobArtifactResolution{rows: cacheResolvedRows(entries)}, nil
 	}
-	resolution, err := resolveJobArtifacts(database, r2Client, job)
+	var resolution jobArtifactResolution
+	var err error
+	publicationRunID := fence.runID
+	if fence.runID > 0 {
+		resolution, err = resolveJobArtifactsForAttempt(database, r2Client, jobID, fence.runID)
+	} else {
+		resolution, err = resolveJobArtifacts(database, r2Client, job)
+		publicationRunID = artifactRunID(job)
+	}
 	if err != nil {
 		return jobArtifactResolution{}, err
 	}
-	resolution.rows = dedupeResolvedForAll(job, resolution.rows)
+	if database != nil && publicationRunID > 0 && (r2Client != nil || fence.runID == 0) {
+		publication, err := db.GetAttemptPublicationState(database, publicationRunID)
+		if err != nil {
+			return jobArtifactResolution{}, fmt.Errorf("read attempt publication: %w", err)
+		}
+		if publication != nil {
+			if publication.JobID != jobID {
+				return jobArtifactResolution{}, fmt.Errorf("publication run %d does not belong to job %s", publicationRunID, ids.FormatJobID(jobID))
+			}
+			for _, artifact := range publication.Artifacts {
+				if artifact.State != db.PublicationStateReady {
+					continue
+				}
+				match := recordedAttemptPublicationArtifact(database, jobID, publicationRunID, artifact.Path, artifact.Name)
+				if match.PayloadKey == "" {
+					continue
+				}
+				rel := match.Path
+				if rel == "" {
+					rel = match.Name
+				}
+				if rel == "" {
+					continue
+				}
+				resolution.rows = append(resolution.rows, directCloudRow(match.Name, rel, match.PayloadKey, &publicationRunID, -1, false))
+			}
+		}
+	}
+	resolution.rows = dedupeResolvedForAll(database, job, resolution.rows, fence.runID)
+	return resolution, nil
+}
+
+// resolveJobArtifactsForAttempt materializes the union for exactly one
+// physical attempt: that attempt's registered cache rows and that attempt's
+// own R2 prefixes. It deliberately omits host_data pointer rows and the
+// on-demand host sync — a pointer record names no physical attempt, and the
+// host custody route serves only the job's selected recorded run — so neither
+// can be claimed as the explicitly selected attempt's bytes (wb331).
+func resolveJobArtifactsForAttempt(database *sql.DB, r2Client cloudOutputStore, jobID, runID int64) (jobArtifactResolution, error) {
+	var resolution jobArtifactResolution
+	if database != nil {
+		entries, err := db.ListArtifactsByRun(database, runID)
+		if err != nil {
+			return jobArtifactResolution{}, err
+		}
+		for _, entry := range entries {
+			if entry.JobID != jobID {
+				continue
+			}
+			resolution.rows = append(resolution.rows, cacheResolvedRows([]db.Artifact{entry})[0])
+		}
+	}
+	if r2Client != nil {
+		files, listErr := listCloudOutputFilesForRuns(r2Client, jobID, []int64{runID})
+		resolution.r2ListErr = listErr
+		for _, f := range files {
+			file := f
+			run := runID
+			resolution.rows = append(resolution.rows, resolvedArtifact{
+				DisplayPath: file.RelPath,
+				RelPath:     file.RelPath,
+				SizeBytes:   file.SizeBytes,
+				sizeKnown:   true,
+				Source:      artifactSourceCloud,
+				RunID:       &run,
+				cloudFile:   &file,
+			})
+		}
+	}
 	return resolution, nil
 }
 
 // dedupeResolvedForAll keeps one row per canonical path, preferring the
-// local cache, then the cloud listing, then host-pointer records. Two
+// local cache, then the cloud listing, then host-pointer records. Three
 // exceptions, per rule ArtifactListGetConsistency
 // (specs/job-lifecycle.allium): a terminal job's pre-end cache row yields
-// to its same-path cloud row (wb57), and same-source rows whose sizes
-// disagree are distinct objects and are all kept.
-func dedupeResolvedForAll(job *db.Job, rows []resolvedArtifact) []resolvedArtifact {
+// to its same-path cloud row (wb57), and other-attempt cache rows yield
+// to the current attempt's ready publication regardless of capture time
+// (wb331). Default retrieval preserves a resident current-attempt post-end
+// cache copy for offline use. An explicitly selected ready publication
+// outranks other copies of its canonical path. Without that authority,
+// same-source rows whose sizes disagree remain distinct objects.
+func dedupeResolvedForAll(database *sql.DB, job *db.Job, rows []resolvedArtifact, selectedRunID int64) []resolvedArtifact {
+	publicationRunID := artifactRunID(job)
+	if selectedRunID > 0 {
+		publicationRunID = selectedRunID
+	}
 	rank := func(row resolvedArtifact) int {
+		var publication attemptPublicationMatch
+		if job != nil && publicationRunID > 0 {
+			publication = recordedAttemptPublicationArtifact(database, job.ID, publicationRunID, row.RelPath, row.Name)
+		}
 		switch row.Source {
 		case artifactSourceCache:
-			if cachedArtifactMayPredateFinalUpload(row.cacheEntry, job) {
+			if selectedRunID == 0 && publication.PayloadKey != "" && row.RunID != nil &&
+				*row.RunID == publicationRunID && row.cacheEntry != nil &&
+				!cachedArtifactMayPredateFinalUpload(row.cacheEntry, job) {
+				localPath, err := artifacts.LocalCachePathFromStored(row.cacheEntry.StoredPath)
+				if err == nil {
+					if info, err := os.Stat(localPath); err == nil && info.Mode().IsRegular() {
+						return -2
+					}
+				}
+			}
+			if cachedArtifactMayPredateFinalUpload(row.cacheEntry, job) || publication.PayloadKey != "" {
 				return 2
 			}
 			return 0
 		case artifactSourceCloud:
+			if publication.PayloadKey != "" && row.cloudFile != nil && row.cloudFile.R2Key == publication.PayloadKey {
+				return -1
+			}
 			return 1
 		default:
 			return 3
@@ -1640,6 +3077,19 @@ func dedupeResolvedForAll(job *db.Job, rows []resolvedArtifact) []resolvedArtifa
 	}
 	bestIdx := make(map[string]int, len(rows))
 	out := make([]resolvedArtifact, 0, len(rows))
+	// Ready publication rows follow listings; seed their declared paths first.
+	// Older copies of those paths cannot become additional bulk writes.
+	for i := len(rows) - 1; i >= 0; i-- {
+		row := rows[i]
+		if row.Source != artifactSourceCloud || rank(row) != -1 {
+			continue
+		}
+		key := canonicalArtifactRelPath(row.RelPath)
+		if _, exists := bestIdx[key]; !exists {
+			bestIdx[key] = len(out)
+			out = append(out, row)
+		}
+	}
 	for _, row := range rows {
 		key := canonicalArtifactRelPath(row.RelPath)
 		i, ok := bestIdx[key]
@@ -1648,11 +3098,28 @@ func dedupeResolvedForAll(job *db.Job, rows []resolvedArtifact) []resolvedArtifa
 			out = append(out, row)
 			continue
 		}
+		rowRank, existingRank := rank(row), rank(out[i])
+		if existingRank < 0 {
+			if rowRank < existingRank {
+				out[i] = row
+				continue
+			}
+			sameObject := row.cloudFile != nil && out[i].cloudFile != nil &&
+				row.cloudFile.R2Key == out[i].cloudFile.R2Key
+			if row.RelPath != out[i].RelPath && row.SizeBytes != out[i].SizeBytes && !sameObject {
+				out = append(out, row)
+			}
+			continue
+		}
+		if rowRank < 0 {
+			out[i] = row
+			continue
+		}
 		if row.Source == out[i].Source && row.SizeBytes != out[i].SizeBytes {
 			out = append(out, row)
 			continue
 		}
-		if rank(row) < rank(out[i]) {
+		if rowRank < existingRank {
 			out[i] = row
 		}
 	}
@@ -1660,6 +3127,9 @@ func dedupeResolvedForAll(job *db.Job, rows []resolvedArtifact) []resolvedArtifa
 }
 
 func runArtifactCat(cmd *cobra.Command, args []string) error {
+	if artifactAttempt < 0 {
+		return usageErrorf("--attempt must be an attempt number (0 selects the default)")
+	}
 	var token string
 	jobID, err := resolveArtifactJobID(args)
 	if err != nil {
@@ -1676,6 +3146,15 @@ func runArtifactCat(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	defer database.Close()
+
+	// An explicit --attempt N resolves through the same recorded-attempt
+	// listing as `weft log --attempt`/`weft source --attempt`, then fences
+	// every retrieval source to that one physical attempt.
+	fence, err := artifactAttemptSelectionForJob(database, jobID, artifactAttempt)
+	if err != nil {
+		return err
+	}
+	setArtifactAttemptFence(cmd, fence)
 
 	// A nil job (missing row or lookup error) still allows the cache fast
 	// path inside deliverArtifactToken.
@@ -1720,8 +3199,9 @@ func runArtifactAdd(cmd *cobra.Command, args []string) error {
 	}
 
 	manifest.Artifacts = upsertArtifactSpec(manifest.Artifacts, artifacts.ArtifactSpec{
-		Name: strings.TrimSpace(artifactName),
-		Path: artifactPath,
+		Name:     strings.TrimSpace(artifactName),
+		Path:     artifactPath,
+		Optional: artifactOptional,
 	})
 
 	if err := writeRemoteManifest(job.Host, manifest); err != nil {
@@ -1789,7 +3269,14 @@ func resolveArtifactOutputPath(source, output string) (string, error) {
 	return output, nil
 }
 
-func resolveArtifactOutputPathForJob(source, output string, jobID int64, multiple bool) (string, error) {
+func resolveArtifactOutputPathForJob(source, output string, jobID, runID int64, multiple bool) (string, error) {
+	if output == "" && !dirIsWritable(".") {
+		name := filepath.Base(source)
+		if multiple {
+			name = fmt.Sprintf("%d-%s", jobID, name)
+		}
+		return attemptArtifactCachePath(jobID, runID, name)
+	}
 	if !multiple {
 		return resolveArtifactOutputPath(source, output)
 	}
@@ -1812,7 +3299,7 @@ func resolveArtifactOutputPathForJob(source, output string, jobID int64, multipl
 	return "", err
 }
 
-func resolveArtifactOutputPathForAll(source, output string, jobID int64, multiple bool) (string, error) {
+func resolveArtifactOutputPathForAll(source, output string, jobID, runID int64, multiple bool) (string, error) {
 	rel, ok := normalizeLocalRelPath(source)
 	if !ok {
 		return "", fmt.Errorf("invalid artifact path %q", source)
@@ -1836,11 +3323,77 @@ func resolveArtifactOutputPathForAll(source, output string, jobID int64, multipl
 			return "", fmt.Errorf("output must be a directory when retrieving all artifacts")
 		}
 		base = output
+	} else if !dirIsWritable(base) {
+		cacheRoot, err := attemptArtifactCacheRoot(jobID, runID)
+		if err != nil {
+			return "", err
+		}
+		base = cacheRoot
 	}
 	if multiple {
 		base = filepath.Join(base, ids.FormatJobID(jobID))
 	}
 	return filepath.Join(base, filepath.FromSlash(rel)), nil
+}
+
+func artifactRunID(job *db.Job) int64 {
+	if job == nil || job.LatestRunID == nil || *job.LatestRunID <= 0 {
+		return 0
+	}
+	return *job.LatestRunID
+}
+
+// attemptArtifactCacheRoot is the client-cache fallback destination used when
+// the requested directory is not writable. It is never producer storage.
+func attemptArtifactCacheRoot(jobID, runID int64) (string, error) {
+	localRoot, err := artifacts.ArtifactCacheDir()
+	if err != nil {
+		return "", err
+	}
+	if err := artifacts.ClientCacheIsolation(); err != nil {
+		return "", err
+	}
+	if runID > 0 {
+		return filepath.Join(localRoot, fmt.Sprintf("%d", jobID), "attempts", fmt.Sprintf("%d", runID)), nil
+	}
+	return artifacts.LocalJobDir(jobID)
+}
+
+func attemptArtifactCachePath(jobID, runID int64, relPath string) (string, error) {
+	root, err := attemptArtifactCacheRoot(jobID, runID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, filepath.FromSlash(artifacts.LocalRelativePath(relPath))), nil
+}
+
+// dirIsWritable probes actual create permission instead of inferring it from
+// mode bits, which do not account for ACLs or read-only mounts.
+func dirIsWritable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".weft-write-check-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return false
+	}
+	return os.Remove(name) == nil
+}
+
+func outputDestRoot(localDir string, jobID, runID int64) (string, bool, error) {
+	if dirIsWritable(localDir) {
+		return localDir, false, nil
+	}
+	cacheRoot, err := attemptArtifactCacheRoot(jobID, runID)
+	if err != nil {
+		return "", false, err
+	}
+	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
+		return "", false, fmt.Errorf("create attempt artifact cache %s: %w", cacheRoot, err)
+	}
+	return cacheRoot, true, nil
 }
 
 // downloadProgressThresholdBytes is the payload size above which single-file
@@ -2014,6 +3567,8 @@ type localPruneCandidate struct {
 	RelPath string
 	Size    int64
 	ModTime time.Time
+	Info    fs.FileInfo
+	Proof   *pruneRecoveryProof
 }
 
 type localPrunePlan struct {
@@ -2070,28 +3625,61 @@ func runArtifactPrune(cmd *cobra.Command, _ []string) error {
 	effectiveDryRun := !pruneLocalApply || pruneLocalDryRun
 	multiProject := len(scopes) > 1
 
-	runScopes := func(dryRun bool) (int, int64, int, error) {
+	store, storeErr := pruneStoreFactory()
+	if storeErr != nil {
+		progress.Clear()
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: R2 recovery discovery unavailable: %v\n", storeErr)
+	}
+	planner := localPrunePlanner{
+		database: database, jobs: jobs, store: store, scopes: scopes,
+		includeOutputs: pruneOutputs, includeArtifacts: pruneArtifacts,
+		filter: filter, now: time.Now(),
+	}
+	var prepared []localPrunePlan
+	runPlans := func(dryRun, reuse bool) (int, int64, int, error) {
 		totalDeleteFailures := 0
 		var rollupFiles int
 		var rollupBytes int64
-		for i, scope := range scopes {
+		projectIndex := 0
+		consume := func(plan localPrunePlan) error {
+			progress.Clear()
 			if multiProject {
-				if i > 0 {
+				if projectIndex > 0 {
 					fmt.Fprintln(cmd.OutOrStdout())
 				}
-				rel, _ := filepath.Rel(scopeRoot, scope)
+				rel, _ := filepath.Rel(scopeRoot, plan.ScopeRoot)
 				if rel == "" || rel == "." {
-					rel = scope
+					rel = plan.ScopeRoot
 				}
 				fmt.Fprintf(cmd.OutOrStdout(), "== %s ==\n", rel)
 			}
-			result, err := pruneOneScope(cmd, database, scope, filter, dryRun, progress, jobs)
+			projectIndex++
+			if dryRun {
+				prepared = append(prepared, plan)
+			}
+			result, err := pruneOneScope(cmd, plan, dryRun, store, scopes)
 			if err != nil {
-				return 0, 0, 0, err
+				return err
 			}
 			totalDeleteFailures += result.DeleteFailures
 			rollupFiles += result.Files
 			rollupBytes += result.Bytes
+			if !reuse && projectIndex < len(scopes) {
+				progress.Update("Scanning local files and recovery copies...")
+			}
+			return nil
+		}
+		if reuse {
+			for _, plan := range prepared {
+				if err := consume(plan); err != nil {
+					return 0, 0, 0, err
+				}
+			}
+		} else {
+			progress.Update("Scanning local files and recovery copies...")
+			if err := preparePrunePlans(cmd.Context(), scopes, planner.plan, consume); err != nil {
+				return 0, 0, 0, err
+			}
 		}
 		if multiProject {
 			printPruneRollup(cmd, len(scopes), rollupFiles, rollupBytes, dryRun)
@@ -2099,7 +3687,7 @@ func runArtifactPrune(cmd *cobra.Command, _ []string) error {
 		return rollupFiles, rollupBytes, totalDeleteFailures, nil
 	}
 
-	_, _, totalDeleteFailures, err := runScopes(effectiveDryRun)
+	_, _, totalDeleteFailures, err := runPlans(effectiveDryRun, false)
 	if err != nil {
 		return err
 	}
@@ -2111,7 +3699,7 @@ func runArtifactPrune(cmd *cobra.Command, _ []string) error {
 		}
 		if confirmed {
 			fmt.Fprintln(cmd.OutOrStdout())
-			_, _, totalDeleteFailures, err = runScopes(false)
+			_, _, totalDeleteFailures, err = runPlans(false, true)
 			if err != nil {
 				return err
 			}
@@ -2174,12 +3762,7 @@ func printPruneRollup(cmd *cobra.Command, projects, files int, bytes int64, dryR
 	}
 }
 
-func pruneOneScope(cmd *cobra.Command, database *sql.DB, scopeRoot string, filter pruneTimeFilter, effectiveDryRun bool, progress *statusLine, jobs []*db.Job) (pruneScopeResult, error) {
-	plan, err := buildLocalPrunePlan(database, scopeRoot, pruneOutputs, pruneArtifacts, filter, progress, jobs)
-	if err != nil {
-		return pruneScopeResult{}, err
-	}
-	progress.Clear()
+func pruneOneScope(cmd *cobra.Command, plan localPrunePlan, effectiveDryRun bool, store pruneObjectStore, scopes []string) (pruneScopeResult, error) {
 
 	for _, warning := range plan.Warnings {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", warning)
@@ -2189,6 +3772,15 @@ func pruneOneScope(cmd *cobra.Command, database *sql.DB, scopeRoot string, filte
 		fmt.Fprintf(cmd.OutOrStdout(), "No restorable local files matched in %s\n", plan.ScopeRoot)
 		printLocalPruneSummary(cmd, plan, effectiveDryRun, 0, 0)
 		return pruneScopeResult{}, nil
+	}
+	var verifier *pruneVerifier
+	if !effectiveDryRun {
+		var err error
+		verifier, err = newPruneVerifier(store, plan.ScopeRoot, scopes)
+		if err != nil {
+			return pruneScopeResult{}, err
+		}
+		defer verifier.Close()
 	}
 
 	sort.Slice(plan.Files, func(i, j int) bool {
@@ -2207,16 +3799,16 @@ func pruneOneScope(cmd *cobra.Command, database *sql.DB, scopeRoot string, filte
 	var deletedBytes int64
 	if !effectiveDryRun {
 		for _, f := range plan.Files {
-			if err := os.Remove(f.AbsPath); err != nil {
+			if err := verifier.remove(cmd.Context(), f); err != nil {
 				deleteFailures++
-				fmt.Fprintf(cmd.ErrOrStderr(), "Failed to delete %s: %v\n", f.RelPath, err)
+				fmt.Fprintf(cmd.ErrOrStderr(), "Retained %s: %v\n", f.RelPath, err)
 				continue
 			}
 			deletedFiles++
 			deletedBytes += f.Size
 		}
 		if pruneRemoveEmpty {
-			removed, err := removeEmptyOutputDirs(scopeRoot)
+			removed, err := removeEmptyOutputDirs(plan.ScopeRoot, verifier.root)
 			if err != nil {
 				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: remove empty dirs: %v\n", err)
 			} else if removed > 0 {
@@ -2477,92 +4069,6 @@ func parseOlderThanDuration(raw string) (time.Duration, error) {
 	return d, nil
 }
 
-func buildLocalPrunePlan(database *sql.DB, scopeRoot string, includeOutputs bool, includeArtifacts bool, filter pruneTimeFilter, progress *statusLine, jobs []*db.Job) (localPrunePlan, error) {
-	plan := localPrunePlan{ScopeRoot: scopeRoot}
-
-	project, _ := workdir.ResolveProjectName("", scopeRoot)
-	if jobs == nil {
-		var err error
-		jobs, err = db.ListJobsByStatuses(database, nil, "", "", 0, nil, "")
-		if err != nil {
-			return plan, fmt.Errorf("list jobs: %w", err)
-		}
-	}
-	scopeJobs := filterJobsForScope(jobs, scopeRoot, project)
-
-	restorable := make(map[string]struct{})
-	if includeOutputs {
-		cfg, cfgErr := config.Load()
-		var r2Client *r2.Client
-		if cfgErr == nil {
-			r2Client, _ = buildR2Client(cfg)
-		}
-		if r2Client == nil {
-			plan.Warnings = append(plan.Warnings, "R2 not configured; cloud output discovery is limited to locally indexed entries")
-		}
-		for i, job := range scopeJobs {
-			progress.Update(fmt.Sprintf("Scanning R2 outputs for %s (%d/%d)...", filepath.Base(scopeRoot), i+1, len(scopeJobs)))
-			entries, err := listJobOutputAssets(database, job.ID)
-			if err == nil {
-				for _, entry := range entries {
-					if rel, ok := normalizeLocalRelPath(entry.Path); ok {
-						restorable[rel] = struct{}{}
-					}
-				}
-			}
-			if r2Client != nil && job.IsLaunchJob() {
-				// A list error is intentionally ignored here: this builds the
-				// set of files considered restorable from R2 before a local
-				// prune. On error the set only shrinks, so fewer local files are
-				// treated as safe to delete — the conservative, non-destructive
-				// direction. Never expand `restorable` on unknown R2 status.
-				files, _ := listCloudJobOutputFiles(r2Client, job)
-				for _, f := range files {
-					if rel, ok := normalizeLocalRelPath(f.RelPath); ok {
-						restorable[rel] = struct{}{}
-					}
-				}
-			}
-		}
-	}
-	if includeArtifacts {
-		for i, job := range scopeJobs {
-			progress.Update(fmt.Sprintf("Scanning artifacts for %s (%d/%d)...", filepath.Base(scopeRoot), i+1, len(scopeJobs)))
-			arts, err := db.ListArtifactsByJob(database, job.ID)
-			if err != nil {
-				continue
-			}
-			for _, art := range arts {
-				if rel, ok := normalizeLocalRelPath(art.Path); ok {
-					restorable[rel] = struct{}{}
-				}
-			}
-		}
-	}
-
-	progress.Update(fmt.Sprintf("Walking %s...", filepath.Base(scopeRoot)))
-	candidates, err := collectLocalPruneCandidates(scopeRoot, includeArtifacts, restorable)
-	if err != nil {
-		return plan, err
-	}
-	plan.ScannedCandidateFiles = len(candidates)
-
-	now := time.Now()
-	for _, candidate := range candidates {
-		if _, ok := restorable[candidate.RelPath]; !ok {
-			continue
-		}
-		plan.RestorableMatchedFiles++
-		if !passesPruneTimeFilter(candidate.ModTime, filter, now) {
-			plan.TimeFilteredFiles++
-			continue
-		}
-		plan.Files = append(plan.Files, candidate)
-		plan.Bytes += candidate.Size
-	}
-	return plan, nil
-}
-
 func filterJobsForScope(jobs []*db.Job, scopeRoot string, project string) []*db.Job {
 	filtered := make([]*db.Job, 0, len(jobs))
 	for _, job := range jobs {
@@ -2576,82 +4082,6 @@ func filterJobsForScope(jobs []*db.Job, scopeRoot string, project string) []*db.
 		}
 	}
 	return filtered
-}
-
-func collectLocalPruneCandidates(scopeRoot string, includeArtifacts bool, restorable map[string]struct{}) ([]localPruneCandidate, error) {
-	outputDirs := config.ProjectOutputDirs(scopeRoot)
-	seen := make(map[string]struct{})
-	result := make([]localPruneCandidate, 0)
-
-	addCandidate := func(absPath string, info fs.FileInfo) {
-		rel, err := filepath.Rel(scopeRoot, absPath)
-		if err != nil {
-			return
-		}
-		rel, ok := normalizeLocalRelPath(rel)
-		if !ok {
-			return
-		}
-		if !isWithinScope(scopeRoot, absPath) {
-			return
-		}
-		if _, exists := seen[rel]; exists {
-			return
-		}
-		seen[rel] = struct{}{}
-		result = append(result, localPruneCandidate{
-			AbsPath: absPath,
-			RelPath: rel,
-			Size:    info.Size(),
-			ModTime: info.ModTime(),
-		})
-	}
-
-	for _, dir := range outputDirs {
-		dir = strings.TrimSuffix(strings.TrimSpace(dir), "/")
-		if dir == "" {
-			continue
-		}
-		absDir := filepath.Join(scopeRoot, filepath.FromSlash(dir))
-		walkErr := filepath.WalkDir(absDir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.Type()&os.ModeSymlink != 0 {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if d.IsDir() {
-				return nil
-			}
-			info, infoErr := d.Info()
-			if infoErr != nil || !info.Mode().IsRegular() {
-				return nil
-			}
-			addCandidate(path, info)
-			return nil
-		})
-		if walkErr != nil && !os.IsNotExist(walkErr) {
-			return nil, walkErr
-		}
-	}
-
-	if includeArtifacts {
-		for relPath := range restorable {
-			absPath := filepath.Join(scopeRoot, filepath.FromSlash(relPath))
-			if !isWithinScope(scopeRoot, absPath) {
-				continue
-			}
-			info, err := os.Stat(absPath)
-			if err != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			addCandidate(absPath, info)
-		}
-	}
-	return result, nil
 }
 
 func normalizeLocalRelPath(p string) (string, bool) {
@@ -2689,7 +4119,7 @@ func passesPruneTimeFilter(modTime time.Time, filter pruneTimeFilter, now time.T
 	return true
 }
 
-func removeEmptyOutputDirs(scopeRoot string) (int, error) {
+func removeEmptyOutputDirs(scopeRoot string, root *os.Root) (int, error) {
 	outputDirs := config.ProjectOutputDirs(scopeRoot)
 	removed := 0
 	for _, dir := range outputDirs {
@@ -2697,24 +4127,45 @@ func removeEmptyOutputDirs(scopeRoot string) (int, error) {
 		if dir == "" {
 			continue
 		}
-		root := filepath.Join(scopeRoot, filepath.FromSlash(dir))
-		dirs := make([]string, 0)
-		if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
+		if dir != "." {
+			normalized, valid := normalizeLocalRelPath(dir)
+			if !valid {
+				return removed, fmt.Errorf("invalid output directory %q", dir)
+			}
+			dir = normalized
+		}
+		type emptyDir struct {
+			path string
+			info fs.FileInfo
+		}
+		var dirs []emptyDir
+		if err := fs.WalkDir(root.FS(), dir, func(path string, d fs.DirEntry, err error) error {
+			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
-			if d.IsDir() {
-				dirs = append(dirs, path)
+			if err != nil {
+				return err
+			}
+			if d.IsDir() && path != "." {
+				info, err := d.Info()
+				if err != nil {
+					return err
+				}
+				dirs = append(dirs, emptyDir{path, info})
 			}
 			return nil
-		}); err != nil && !os.IsNotExist(err) {
+		}); err != nil {
 			return removed, err
 		}
 		sort.Slice(dirs, func(i, j int) bool {
-			return len(dirs[i]) > len(dirs[j])
+			return len(dirs[i].path) > len(dirs[j].path)
 		})
 		for _, d := range dirs {
-			if err := os.Remove(d); err == nil {
+			current, err := root.Lstat(d.path)
+			if err != nil || !current.IsDir() || !os.SameFile(d.info, current) {
+				continue
+			}
+			if err := root.Remove(d.path); err == nil {
 				removed++
 			}
 		}
@@ -2743,6 +4194,14 @@ func humanizeBytes(n int64) string {
 // listJobOutputAssets returns job-output entries from the host_data table for a given job.
 // Asset IDs have the format "<jobID>/<relative-path>".
 func listJobOutputAssets(database *sql.DB, jobID int64) ([]dataloc.HostDataEntry, error) {
+	hedged, err := db.IsHedgedJob(database, jobID)
+	if err != nil {
+		return nil, err
+	}
+	if hedged {
+		// Host asset IDs carry no attempt provenance.
+		return nil, nil
+	}
 	prefix := fmt.Sprintf("%d/", jobID)
 	all, err := dataloc.ListAllAssets(database)
 	if err != nil {
@@ -2767,18 +4226,30 @@ func listJobOutputAssets(database *sql.DB, jobID int64) ([]dataloc.HostDataEntry
 // Files found in the submitter's LOCAL working tree are never attributed to a
 // job (the local tree holds the user's own files and other jobs' synced
 // outputs), except when the job actually executed on this machine.
-func syncJobOutputs(database *sql.DB, job *db.Job) (artifacts.SyncResult, error) {
+func syncJobOutputs(database *sql.DB, job *db.Job) (result artifacts.SyncResult, resultErr error) {
+	// A full cache still needs maintenance when every output stays metadata-only.
+	// One bounded pass follows this registration operation, outside all captures.
+	defer func() {
+		if result.Added == 0 && result.Downloaded == 0 {
+			return
+		}
+		if err := enforceArtifactCacheBudget(database); err != nil {
+			syncOutputWarnf("warning: artifact cache retention deferred: %v\n", err)
+		}
+	}()
 	if job.IsLaunchJob() {
 		return syncCloudJobOutputsFunc(database, job)
 	}
 
 	cloudResult, cloudErr := syncCloudJobOutputsFunc(database, job)
-	if cloudErr == nil && cloudResult.Added > 0 {
+	if cloudErr == nil && (cloudResult.Added > 0 || cloudResult.Downloaded > 0) {
 		return cloudResult, nil
 	}
 	if cloudErr != nil && !errors.Is(cloudErr, errR2NotConfigured) {
-		syncOutputWarnf("warning: job %s: R2 output sync failed (%v); falling back to the host's recorded runtime directory\n",
-			ids.FormatJobID(job.ID), cloudErr)
+		// A failed cloud read/registration is not evidence that the cloud
+		// contains no outputs. In particular, do not replace its receipt with
+		// files discovered in the mutable host working tree.
+		return cloudResult, cloudErr
 	}
 
 	if !job.HasInventoryHost() || job.WorkingDir == "" {
@@ -2802,10 +4273,8 @@ func syncJobOutputs(database *sql.DB, job *db.Job) (artifacts.SyncResult, error)
 
 	// Backfill start_time from the host-side completion record when the DB
 	// row lacks it. Missing start_time on a completed attempt is itself a bug
-	// in the completion sync path (a swallowed metadata read at the recording
-	// tick; see internal/ops/sync.go BackfillStartTimeFromCompletionRecord) —
-	// recover here so time-window attribution still works for rows closed
-	// before that fix.
+	// in the completion sync path — recover here so time-window attribution
+	// still works for rows closed by older controllers.
 	if job.StartTime == 0 && rec != nil && rec.StartTime > 0 {
 		if err := db.UpdateStartTime(database, job.ID, rec.StartTime); err == nil {
 			job.StartTime = rec.StartTime
@@ -2822,7 +4291,6 @@ func syncJobOutputs(database *sql.DB, job *db.Job) (artifacts.SyncResult, error)
 	}
 	remoteJob := *job
 	remoteJob.WorkingDir = remoteDir
-
 	if result, err := syncRecordedJobOutputAssets(database, &remoteJob); err != nil {
 		return artifacts.SyncResult{}, err
 	} else if result.Added > 0 {
@@ -2851,7 +4319,7 @@ func syncJobOutputs(database *sql.DB, job *db.Job) (artifacts.SyncResult, error)
 			if err != nil {
 				return artifacts.SyncResult{}, err
 			}
-			return storeLocalOutputFiles(database, job.ID, localDir, files)
+			return storeLocalOutputFiles(database, job.ID, artifactRunID(job), localDir, files, nil)
 		}
 		discovered, err := discoverRemoteJobOutputFilesFunc(&remoteJob, lower, upper)
 		if err != nil {
@@ -2863,18 +4331,38 @@ func syncJobOutputs(database *sql.DB, job *db.Job) (artifacts.SyncResult, error)
 		return artifacts.SyncResult{}, nil
 	}
 	totalMB := runner.TotalSizeMB(outputFiles)
-	if err := syncOutputFilesBackFunc(job.Host, remoteDir, localDir, outputFilePaths(outputFiles), totalMB, 0); err != nil {
+	destDir, fellBack, err := outputDestRoot(localDir, job.ID, artifactRunID(job))
+	if err != nil {
+		return artifacts.SyncResult{}, err
+	}
+	if fellBack {
+		syncOutputWarnf("note: job %s: working directory %s is not writable; writing outputs to %s instead\n",
+			ids.FormatJobID(job.ID), localDir, destDir)
+	}
+	var capture *artifacts.CacheCaptureStage
+	if fellBack {
+		capture, err = artifacts.BeginCacheCaptureStage()
+		if err != nil {
+			return artifacts.SyncResult{}, err
+		}
+		defer capture.Release()
+		destDir = capture.Path
+		if err := os.Mkdir(destDir, 0o700); err != nil {
+			return artifacts.SyncResult{}, err
+		}
+	}
+	if err := syncOutputFilesBackFunc(job.Host, remoteDir, destDir, outputFilePaths(outputFiles), totalMB, 0); err != nil {
 		return artifacts.SyncResult{}, err
 	}
 	// rsync -a preserves mtimes, so the synced copies carry the remote
 	// attempt-window timestamps (spec: OutputDiscoveryUsesAttemptStartCutoff).
-	sinceFiltered := runner.FilterOutputFilesSince(localDir, outputFiles, lower)
-	windowed := runner.FilterOutputFilesUntil(localDir, sinceFiltered, upper)
+	sinceFiltered := runner.FilterOutputFilesSince(destDir, outputFiles, lower)
+	windowed := runner.FilterOutputFilesUntil(destDir, sinceFiltered, upper)
 	if dropped := len(sinceFiltered) - len(windowed); dropped > 0 {
 		syncOutputWarnf("warning: job %s: %d output file(s) were modified after the attempt ended (likely overwritten by a later job in the same directory) and were not attributed\n",
 			ids.FormatJobID(job.ID), dropped)
 	}
-	return storeLocalOutputFiles(database, job.ID, localDir, windowed)
+	return storeLocalOutputFiles(database, job.ID, artifactRunID(job), destDir, windowed, capture)
 }
 
 func jobUsesAttemptScopedSource(job *db.Job) bool {
@@ -2937,6 +4425,8 @@ func syncRecordedJobOutputAssets(database *sql.DB, job *db.Job) (artifacts.SyncR
 			return result, err
 		}
 		result.Added++
+		result.Downloaded++
+		result.DownloadedBytes += entry.SizeBytes
 	}
 	return result, nil
 }
@@ -2968,36 +4458,55 @@ func syncCloudJobOutputs(database *sql.DB, job *db.Job) (artifacts.SyncResult, e
 	if r2Client == nil {
 		return artifacts.SyncResult{}, fmt.Errorf("%w; cannot fetch cloud job outputs", errR2NotConfigured)
 	}
+	policy, err := artifacts.NewCacheAdmissionPolicy(database, cfg)
+	if err != nil {
+		return artifacts.SyncResult{}, err
+	}
 
-	var lastErr error
+	var syncErrors []error
 	syncRun := func(runID int64) artifacts.SyncResult {
 		result := artifacts.SyncResult{}
 		for _, prefix := range []string{
 			r2keys.JobAttemptOutputsPrefix(job.ID, runID),
 			r2keys.JobAttemptArtifactFilesPrefix(job.ID, runID),
 		} {
-			added, err := downloadCloudPrefix(database, r2Client, prefix, localDir, job.ID, runID)
+			part, err := downloadCloudPrefixWithPolicy(database, r2Client, prefix, localDir, job.ID, runID, policy)
+			result.Added += part.Added
+			result.Downloaded += part.Downloaded
+			result.DownloadedBytes += part.DownloadedBytes
 			if err != nil {
-				lastErr = err
-				continue
+				syncErrors = append(syncErrors, err)
 			}
-			result.Added += added
 		}
 		return result
 	}
-	// Discovery-list errors are non-fatal here: probe the recorded runs and
-	// download whatever prefixes do list. A missing superseded attempt only
-	// costs a re-sync, not a false "absent".
-	runIDCandidates, _ := artifactRunIDCandidates(r2Client, job)
+	// Probe recorded attempts even when discovery fails, retaining both their
+	// known transfer receipts and the discovery error. An incomplete listing
+	// cannot establish cloud absence or authorize mutable host fallback.
+	runIDCandidates, candidateErr := artifactRunIDCandidates(database, r2Client, job)
+	if candidateErr != nil && len(runIDCandidates) == 0 {
+		return artifacts.SyncResult{}, candidateErr
+	}
+	var total artifacts.SyncResult
 	for _, runID := range runIDCandidates {
-		if result := syncRun(runID); result.Added > 0 {
-			return result, nil
+		result := syncRun(runID)
+		total.Added += result.Added
+		total.Downloaded += result.Downloaded
+		total.DownloadedBytes += result.DownloadedBytes
+		// A transfer, registered receipt, or registration failure identifies
+		// this attempt as the source. Never fall through to another run and
+		// relabel its files as this run's outputs.
+		if result.Downloaded > 0 || result.Added > 0 || len(syncErrors) > 0 {
+			if candidateErr != nil {
+				syncErrors = append(syncErrors, candidateErr)
+			}
+			return total, errors.Join(syncErrors...)
 		}
 	}
-	if lastErr != nil {
-		return artifacts.SyncResult{}, lastErr
+	if candidateErr != nil {
+		return total, candidateErr
 	}
-	return artifacts.SyncResult{}, nil
+	return total, errors.Join(syncErrors...)
 }
 
 // artifactRunIDCandidates returns the run IDs to probe for a job's R2
@@ -3010,7 +4519,17 @@ func syncCloudJobOutputs(database *sql.DB, job *db.Job) (artifacts.SyncResult, e
 // set may be missing superseded attempts. Callers that must not report a
 // confident "absent" propagate this; download/sync callers may ignore it and
 // proceed with the recorded runs.
-func artifactRunIDCandidates(lister cloudOutputLister, job *db.Job) ([]int64, error) {
+func artifactRunIDCandidates(database *sql.DB, lister cloudOutputLister, job *db.Job) ([]int64, error) {
+	hedged, err := db.IsHedgedJob(database, job.ID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve artifact attempt authority: %w", err)
+	}
+	if hedged {
+		if job.LatestRunID == nil || *job.LatestRunID <= 0 {
+			return nil, fmt.Errorf("job %d has no selected artifact attempt", job.ID)
+		}
+		return []int64{*job.LatestRunID}, nil
+	}
 	runIDs := jobAttemptRunIDs(job)
 	tried := make(map[int64]struct{}, len(runIDs))
 	for _, id := range runIDs {
@@ -3157,7 +4676,7 @@ func discoverRemoteJobOutputFiles(job *db.Job, lower, upper time.Time) ([]runner
 	// form as internal/ops probes).
 	remoteCmd := fmt.Sprintf(
 		`cd %s 2>/dev/null || exit 0; for d in %s; do [ -e "$d" ] || continue; find "$d" -type f 2>/dev/null; done | head -n %d | while IFS= read -r f; do m=$(stat -c %%Y "$f" 2>/dev/null || stat -f %%m "$f" 2>/dev/null); s=$(stat -c %%s "$f" 2>/dev/null || stat -f %%z "$f" 2>/dev/null); [ -n "$m" ] && [ -n "$s" ] && printf '%%s|%%s|%%s\n' "$m" "$s" "$f"; done`,
-		job.WorkingDir, strings.Join(quoted, " "), maxRemoteOutputDiscoveryEntries)
+		remoteShellDir(job.WorkingDir), strings.Join(quoted, " "), maxRemoteOutputDiscoveryEntries)
 	stdout, _, err := ssh.RunWithTimeout(job.Host, remoteCmd, NormalSyncTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("discover outputs on %s: %w", job.Host, err)
@@ -3188,49 +4707,207 @@ func discoverRemoteJobOutputFiles(job *db.Job, lower, upper time.Time) ([]runner
 		}
 		files = append(files, runner.OutputFile{RelPath: filepath.ToSlash(relPath), SizeBytes: size})
 	}
-	return files, nil
+	return dropRemoteUnchangedStagedInputs(job, files), nil
 }
 
-func storeLocalOutputFiles(database *sql.DB, jobID int64, localDir string, files []runner.OutputFile) (artifacts.SyncResult, error) {
+// dropRemoteUnchangedStagedInputs applies the runner's staged-input filter to
+// a remote rediscovery: files whose current bytes still hash to the identity
+// the remote attempt recorded at staging are inputs, not outputs. Declared
+// outputs are kept. Any failure to read the manifest or a hash keeps the
+// file, so a lookup problem errs toward publishing.
+func dropRemoteUnchangedStagedInputs(job *db.Job, files []runner.OutputFile) []runner.OutputFile {
+	if len(files) == 0 {
+		return files
+	}
+	quotedDir := remoteShellDir(job.WorkingDir)
+	manifestCmd := fmt.Sprintf(`cd %s 2>/dev/null || exit 0; cat %s 2>/dev/null || true`, quotedDir, runner.StagedInputIdentitiesRelPath)
+	stdout, _, err := ssh.RunWithTimeout(job.Host, manifestCmd, NormalSyncTimeout)
+	if err != nil {
+		syncOutputWarnf("warning: cannot read staged-input identities for job %s on %s: %v; keeping discovered outputs\n", ids.FormatJobID(job.ID), job.Host, err)
+		return files
+	}
+	if strings.TrimSpace(stdout) == "" {
+		return files
+	}
+	var staged map[string]string
+	if err := json.Unmarshal([]byte(stdout), &staged); err != nil {
+		syncOutputWarnf("warning: unreadable staged-input identities for job %s on %s: %v; keeping discovered outputs\n", ids.FormatJobID(job.ID), job.Host, err)
+		return files
+	}
+	declared := runner.DeclaredOutputRefs(job.Outputs, job.Produces)
+	var candidates []string
+	for _, f := range files {
+		if identity := staged[f.RelPath]; identity != "" && !runner.OutputRefsContain(declared, f.RelPath) {
+			candidates = append(candidates, "'"+strings.ReplaceAll(f.RelPath, "'", `'\''`)+"'")
+		}
+	}
+	if len(candidates) == 0 {
+		return files
+	}
+	hashCmd := fmt.Sprintf(`cd %s 2>/dev/null || exit 0; for f in %s; do h=$( (shasum -a 256 "$f" 2>/dev/null || sha256sum "$f" 2>/dev/null) | cut -d' ' -f1); [ -n "$h" ] && printf '%%s|%%s\n' "$h" "$f"; done`,
+		quotedDir, strings.Join(candidates, " "))
+	stdout, _, err = ssh.RunWithTimeout(job.Host, hashCmd, NormalSyncTimeout)
+	if err != nil {
+		syncOutputWarnf("warning: cannot hash staged inputs for job %s on %s: %v; keeping discovered outputs\n", ids.FormatJobID(job.ID), job.Host, err)
+		return files
+	}
+	unchanged := map[string]bool{}
+	for _, line := range strings.Split(stdout, "\n") {
+		hash, rel, ok := strings.Cut(strings.TrimSpace(line), "|")
+		if ok && hash != "" && staged[rel] == hash {
+			unchanged[rel] = true
+		}
+	}
+	kept := files[:0]
+	for _, f := range files {
+		if !unchanged[f.RelPath] {
+			kept = append(kept, f)
+		}
+	}
+	return kept
+}
+
+// remoteShellDir renders a remote working directory as one shell word. A
+// leading "~" becomes "$HOME" so the remote shell expands it; the rest of the
+// path stays single-quoted.
+func remoteShellDir(dir string) string {
+	switch {
+	case dir == "~":
+		return `"$HOME"`
+	case strings.HasPrefix(dir, "~/"):
+		return `"$HOME"/` + shellQuote(strings.TrimPrefix(dir, "~/"))
+	default:
+		return shellQuote(dir)
+	}
+}
+
+func storeLocalOutputFiles(database *sql.DB, jobID, runID int64, localDir string, files []runner.OutputFile, capture *artifacts.CacheCaptureStage) (artifacts.SyncResult, error) {
 	result := artifacts.SyncResult{}
 	for _, f := range files {
 		relPath := filepath.ToSlash(f.RelPath)
 		sourcePath := filepath.Join(localDir, filepath.FromSlash(relPath))
-		if err := artifacts.StoreLocalArtifact(database, jobID, relPath, sourcePath); err != nil {
+		var err error
+		if capture != nil {
+			err = capture.StoreArtifactForRun(database, jobID, runID, relPath, sourcePath)
+		} else {
+			err = artifacts.StoreLocalArtifactForRun(database, jobID, runID, relPath, sourcePath)
+		}
+		if err != nil {
 			return result, err
 		}
 		result.Added++
+		result.Downloaded++
+		result.DownloadedBytes += f.SizeBytes
 	}
 	return result, nil
 }
 
-func downloadCloudPrefix(database *sql.DB, r2Client *r2.Client, prefix, localDir string, jobID, runID int64) (int, error) {
+func downloadCloudPrefix(database *sql.DB, r2Client *r2.Client, prefix, localDir string, jobID, runID int64) (artifacts.SyncResult, error) {
+	policy, err := artifacts.LoadCacheAdmissionPolicy(database)
+	if err != nil {
+		return artifacts.SyncResult{}, err
+	}
+	return downloadCloudPrefixWithPolicy(database, r2Client, prefix, localDir, jobID, runID, policy)
+}
+
+func downloadCloudPrefixWithPolicy(database *sql.DB, r2Client *r2.Client, prefix, localDir string, jobID, runID int64, policy *artifacts.CacheAdmissionPolicy) (artifacts.SyncResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	files, err := r2Client.ListObjects(ctx, prefix)
 	cancel()
 	if err != nil {
-		return 0, err
+		return artifacts.SyncResult{}, err
+	}
+	if len(files) == 0 {
+		return artifacts.SyncResult{}, nil
 	}
 
-	added := 0
+	result := artifacts.SyncResult{}
+	var failures []error
+	admissionReported := false
 	for _, f := range files {
 		rel := strings.TrimPrefix(f.Key, prefix)
 		rel = strings.TrimPrefix(rel, "/")
-		// Listing-derived paths must not escape localDir.
+		// Listing-derived paths must not escape the selected destination root.
 		relPath, ok := normalizeLocalRelPath(rel)
 		if !ok {
 			continue
 		}
-		localPath := filepath.Join(localDir, filepath.FromSlash(relPath))
-		if _, err := r2Client.DownloadObjectToFileWithIdleTimeout(context.Background(), f.Key, localPath, artifactTimeout); err != nil {
-			return added, fmt.Errorf("download %s: %w", f.Key, err)
+		// Metadata-first: an over-limit or size-unknown body is registered
+		// with its identity and locator and left in R2. `artifact get`
+		// fetches it on demand; neither the output cache nor the working
+		// directory is filled with bytes nobody asked for. The digest is
+		// unknown until such a fetch hashes the exact bytes.
+		if !policy.Admit(f.SizeBytes) {
+			if !admissionReported {
+				syncOutputWarnf("optional output cache admission skipped: %s; remote metadata remains available\n", policy.Reason())
+				admissionReported = true
+			}
+			if err := registerRemoteOutputMetadata(database, jobID, runID, "", relPath, f.Key, f.SizeBytes); err != nil {
+				failures = append(failures, fmt.Errorf("register %s: %w", f.Key, err))
+				continue
+			}
+			result.Added++
+			continue
 		}
-		if err := artifacts.StoreLocalArtifactForRun(database, jobID, runID, relPath, localPath); err != nil {
-			return added, err
+		destRoot, fellBack, err := outputDestRoot(localDir, jobID, runID)
+		if err != nil {
+			return result, err
 		}
-		added++
+		if fellBack {
+			syncOutputWarnf("note: job %s: working directory %s is not writable; writing outputs to %s instead\n",
+				ids.FormatJobID(jobID), localDir, destRoot)
+		}
+		if err := db.RecordArtifactRemoteCopy(database, db.ArtifactRemoteCopy{
+			JobID:     jobID,
+			AttemptID: runID,
+			Path:      relPath,
+			R2Key:     f.Key,
+			SizeBytes: f.SizeBytes,
+		}); err != nil {
+			failures = append(failures, fmt.Errorf("record locator %s: %w", f.Key, err))
+			continue
+		}
+		err = func() error {
+			localPath := filepath.Join(destRoot, filepath.FromSlash(relPath))
+			var capture *artifacts.CacheCaptureStage
+			if fellBack {
+				capture, err = artifacts.BeginCacheCaptureStage()
+				if err != nil {
+					return err
+				}
+				defer capture.Release()
+				localPath = capture.Path
+			}
+			if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+				return fmt.Errorf("prepare %s: %w", f.Key, err)
+			}
+			n, err := r2Client.DownloadObjectToFileWithIdleTimeout(context.Background(), f.Key, localPath, artifactTimeout)
+			if err != nil {
+				return fmt.Errorf("download %s: %w", f.Key, err)
+			}
+			result.Downloaded++
+			result.DownloadedBytes += n
+			if capture != nil {
+				return capture.StoreArtifactForRun(database, jobID, runID, relPath, localPath)
+			}
+			return artifacts.StoreLocalArtifactForRun(database, jobID, runID, relPath, localPath)
+		}()
+		if err != nil {
+			failures = append(failures, fmt.Errorf("capture %s: %w", f.Key, err))
+			continue
+		}
+		result.Added++
 	}
-	return added, nil
+	return result, errors.Join(failures...)
+}
+
+func enforceArtifactCacheAfterSync(database *sql.DB, result artifacts.SyncResult) {
+	if database == nil || (result.Added == 0 && result.Downloaded == 0) {
+		return
+	}
+	if err := enforceArtifactCacheBudget(database); err != nil {
+		syncOutputWarnf("warning: artifact cache retention deferred: %v\n", err)
+	}
 }
 
 var (
@@ -3254,7 +4931,7 @@ var (
 		client, err := buildR2Client(cfg)
 		if err != nil || client == nil {
 			// The nil check matters: returning a nil *r2.Client through the
-			// interface would make `!= nil` checks pass on a typed nil.
+			// interface would make `!= nil` checks pass for a typed nil.
 			return nil
 		}
 		return client
@@ -3418,6 +5095,8 @@ func syncArtifactsForJob(database *sql.DB, job *db.Job, r2Client *r2.Client, tim
 	if jobUsesAttemptScopedSource(job) && r2Client != nil {
 		if _, r2Err := syncCloudJobArtifactsFunc(database, r2Client, job); r2Err == nil {
 			return nil
+		} else if errors.Is(r2Err, errCloudArtifactSyncIncomplete) {
+			return r2Err
 		} else if !errors.Is(r2Err, artifacts.ErrManifestMissing) {
 			syncOutputWarnf("warning: job %s: R2 artifact sync failed (%v); trying the host runtime directory\n",
 				ids.FormatJobID(job.ID), r2Err)
@@ -3430,12 +5109,17 @@ func syncArtifactsForJob(database *sql.DB, job *db.Job, r2Client *r2.Client, tim
 		return err
 	}
 
-	_, err := syncLocalJobArtifacts(database, artifactJob, timeout)
+	result, err := syncLocalJobArtifacts(database, artifactJob, timeout)
+	enforceArtifactCacheAfterSync(database, result)
 	if errors.Is(err, artifacts.ErrManifestMissing) {
 		_, err = syncJobOutputsFunc(database, job)
-	} else if err != nil && hasFilesystemOutputDeclarations(job) {
+	} else if err != nil && !errors.Is(err, artifacts.ErrCustodyUnavailable) && hasFilesystemOutputDeclarations(job) {
 		if result, outputErr := syncJobOutputsFunc(database, job); outputErr == nil && result.Added > 0 {
 			err = nil
+		} else if outputErr != nil && result.Downloaded > 0 {
+			// Do not hide a cloud transfer whose local receipt could not be
+			// registered behind the earlier host-manifest error.
+			err = outputErr
 		}
 	}
 	if err != nil {
@@ -3466,11 +5150,16 @@ func hasFilesystemOutputDeclarations(job *db.Job) bool {
 	return false
 }
 
-// syncCloudJobArtifacts fetches the artifact manifest from R2, downloads each
-// declared artifact into the local artifact store, and registers them in the DB.
+// syncCloudJobArtifacts fetches the artifact manifest from R2, admits eligible
+// bodies into the local artifact store, and registers all declared artifacts.
 func syncCloudJobArtifacts(database *sql.DB, r2Client *r2.Client, job *db.Job) (artifacts.SyncResult, error) {
 	return syncCloudJobArtifactsWithStore(database, r2Client, job)
 }
+
+// A declared payload whose availability or transfer failed is not confirmed
+// absent. Keep partial progress, but do not turn that failure into success or
+// fall back to a different source after selecting an attempt's manifest.
+var errCloudArtifactSyncIncomplete = errors.New("cloud artifact sync incomplete")
 
 type cloudArtifactObjectStore interface {
 	GetObject(context.Context, string) ([]byte, error)
@@ -3502,7 +5191,10 @@ func syncCloudJobArtifactsWithStore(database *sql.DB, store cloudArtifactObjectS
 		err          error
 	)
 	foundManifest := false
-	candidateRunIDs, _ := artifactRunIDCandidates(store, job)
+	candidateRunIDs, candidateErr := artifactRunIDCandidates(database, store, job)
+	if candidateErr != nil && len(candidateRunIDs) == 0 {
+		return artifacts.SyncResult{}, candidateErr
+	}
 	for _, candidateRunID := range candidateRunIDs {
 		manifestKey := r2keys.JobAttemptArtifactManifest(job.ID, candidateRunID)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -3527,25 +5219,117 @@ func syncCloudJobArtifactsWithStore(database *sql.DB, store cloudArtifactObjectS
 		return artifacts.SyncResult{}, err
 	}
 
-	localRoot, err := artifacts.LocalArtifactsDir()
+	localRoot, err := artifacts.ArtifactCacheDir()
 	if err != nil {
 		return artifacts.SyncResult{}, err
 	}
 
 	filesPrefix := r2keys.JobAttemptArtifactFilesPrefix(job.ID, runID)
 	outputsPrefix := r2keys.JobAttemptOutputsPrefix(job.ID, runID)
+
+	listCtx, listCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	listedOutputs, outputsListErr := store.ListObjects(listCtx, outputsPrefix)
+	listCancel()
+
+	policy, err := artifacts.LoadCacheAdmissionPolicy(database)
+	if err != nil {
+		return artifacts.SyncResult{}, err
+	}
+	defer func() {
+		if err := enforceArtifactCacheBudget(database); err != nil {
+			syncOutputWarnf("warning: artifact cache retention deferred: %v\n", err)
+		}
+	}()
+
 	result := artifacts.SyncResult{}
 	var failures []string
+	var transferFailures []error
+	// The outputs listing is this attempt's inventory, not only a mapping aid
+	// for declarations (wb306). Record which keys the declaration loop probed
+	// and which it refused as ambiguous, so the inventory pass below visits
+	// only outputs that no declaration claimed.
+	probedKeys := make(map[string]struct{})
+	contestedKeys := make(map[string]struct{})
+	// captureAttemptBody materializes one already-registered artifact's body
+	// into the central cache under the shared admission rules: an owned,
+	// lease-held staging copy, digest verification against the registered
+	// row, and a single atomic publish after the row is bound to the stored
+	// path. The declared and inventory passes share it so neither becomes a
+	// second caching protocol.
+	captureAttemptBody := func(name, effectivePath string, shape cloudArtifactShape, observedSize int64) (int64, error) {
+		storedPath := artifacts.LocalAttemptStoredPath(job.ID, runID, effectivePath)
+		localPath := filepath.Join(localRoot, storedPath)
+		var downloaded int64
+		err := artifacts.WithCacheLock(true, func(_ string) error {
+			if _, err := os.Lstat(localPath); err == nil {
+				return fmt.Errorf("preserving an existing untracked cache body at %s", localPath)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			// The stage lives in the cache root's staging registry with a
+			// flock-held lease, so an interrupted capture stays positively
+			// owned and natively reclaimable instead of stranding an
+			// anonymous temporary beside the final cache path.
+			stage, err := artifacts.BeginCacheCaptureStage()
+			if err != nil {
+				return err
+			}
+			defer stage.Release()
+			size, sha, err := downloadCloudArtifactShape(store, shape, stage.Path, artifactTimeout)
+			if err != nil {
+				return err
+			}
+			if size != observedSize {
+				return fmt.Errorf("remote artifact size changed during cache capture")
+			}
+			known, err := db.FindArtifactByRunPath(database, job.ID, runIDPtr(runID), effectivePath, name)
+			if err != nil {
+				return err
+			}
+			if known.SHA256 != "" && !strings.EqualFold(known.SHA256, sha) {
+				return fmt.Errorf("remote artifact differs from its recorded identity")
+			}
+			if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+				return err
+			}
+			if _, err := os.Lstat(localPath); err == nil {
+				return fmt.Errorf("preserving an existing untracked cache body at %s", localPath)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			// Write-ahead residency: bind the row to the stored path before
+			// any byte becomes resident there, so an interruption leaves a
+			// bound row whose absent body is an ordinary cache miss, never an
+			// unregistered body in the numbered tree.
+			known.StoredPath, known.SizeBytes, known.SHA256 = storedPath, size, sha
+			if err := db.UpsertArtifactExact(database, *known); err != nil {
+				return err
+			}
+			if shape.isFile {
+				if err := os.Link(stage.Path, localPath); err != nil {
+					return err
+				}
+			} else if err := os.Rename(stage.Path, localPath); err != nil {
+				return err
+			}
+			downloaded = size
+			return nil
+		})
+		return downloaded, err
+	}
 	for _, spec := range manifest.Artifacts {
 		if strings.TrimSpace(spec.Path) == "" {
 			result.Skipped++
 			continue
 		}
 
-		relPath := artifacts.LocalRelativePath(spec.Path)
-		storedPath := artifacts.LocalStoredPath(job.ID, spec.Path)
-		localPath := filepath.Join(localRoot, storedPath)
+		effectivePath := spec.Path
+		if outputRel, ok := r2resolve.ConventionOutputRelPath(manifest, spec.Path, job.OutputDirs); ok {
+			effectivePath = outputRel
+		}
 
+		ambiguousListedMatch := false
+		var ambiguousListedSuffix string
 		objectKeys := make([]string, 0, 4)
 		if recordedKey := recordedAttemptPublicationPayloadKey(database, job.ID, runID, spec.Path, spec.Name); recordedKey != "" {
 			objectKeys = append(objectKeys, recordedKey)
@@ -3561,57 +5345,237 @@ func syncCloudJobArtifactsWithStore(database *sql.DB, store cloudArtifactObjectS
 		// captured-output mapping). Decide from the raw declaration: an
 		// absolute or escaping path has no workdir-relative spelling, and
 		// its sanitized basename must not probe an unrelated outputs/ object.
-		if strings.TrimSpace(manifest.ArtifactRoot) == "" {
+		if r2resolve.IsDefaultArtifactRoot(manifest.ArtifactRoot) {
 			if workdirRel, ok := artifacts.DeclaredWorkdirRelPath(spec.Path); ok {
 				candidate := outputsPrefix + workdirRel
 				if !slices.Contains(objectKeys, candidate) {
 					objectKeys = append(objectKeys, candidate)
 				}
+				// An exact path outranks suffix matches; a suffix must identify
+				// one object before it can determine the downloaded payload.
+				if len(listedOutputs) > 0 {
+					var matchedKey, matchedRel string
+					suffix := "/" + workdirRel
+					for _, info := range listedOutputs {
+						rel := strings.TrimPrefix(strings.TrimPrefix(info.Key, outputsPrefix), "/")
+						if rel == effectivePath {
+							matchedKey, matchedRel = info.Key, rel
+							ambiguousListedMatch = false
+							break
+						}
+						if strings.HasSuffix(rel, suffix) {
+							if matchedKey != "" && matchedKey != info.Key {
+								ambiguousListedMatch = true
+							} else {
+								matchedKey, matchedRel = info.Key, rel
+							}
+						}
+					}
+					if ambiguousListedMatch {
+						ambiguousListedSuffix = suffix
+					}
+					if matchedKey != "" && !ambiguousListedMatch {
+						effectivePath = matchedRel
+						if !slices.Contains(objectKeys, matchedKey) {
+							objectKeys = append([]string{matchedKey}, objectKeys...)
+						}
+					}
+				}
 			}
 		}
+
 		// Keep the artifact-files key as a compatibility fallback for runs
 		// uploaded before convention-output declarations shared one backing.
-		if candidate := filesPrefix + relPath; !slices.Contains(objectKeys, candidate) {
+		rawRel := artifacts.LocalRelativePath(spec.Path)
+		if candidate := filesPrefix + rawRel; !slices.Contains(objectKeys, candidate) {
 			objectKeys = append(objectKeys, candidate)
 		}
-		size, sha, err := downloadCloudArtifactKeys(store, objectKeys, localPath, artifactTimeout)
-		if err != nil {
-			// One unfetchable entry must not withhold the rest. A declared
-			// output that was never written is a real thing to report, but
-			// aborting means the artifacts that DO exist are not retrieved
-			// either, and `artifact get` can still fetch them one by one —
-			// so the sync was refusing to do what the user could do by hand.
-			failures = append(failures, fmt.Sprintf("%s: %v", spec.Path, err))
+		for _, candidate := range objectKeys {
+			probedKeys[candidate] = struct{}{}
+		}
+
+		// Probe the candidates from listings before touching any body bytes:
+		// the decision to materialize needs the observed size, and a listing
+		// failure is an unknown, not a confirmed absence.
+		shape, found, probeErr := probeCloudArtifactKeys(context.Background(), store, objectKeys)
+		if ambiguousListedMatch && (probeErr != nil || !found) {
+			for _, info := range listedOutputs {
+				if strings.HasSuffix(info.Key, ambiguousListedSuffix) {
+					contestedKeys[info.Key] = struct{}{}
+				}
+			}
+		}
+		if probeErr != nil {
+			if ambiguousListedMatch {
+				transferFailures = append(transferFailures, fmt.Errorf("%s: ambiguous R2 output mapping", spec.Path))
+			}
+			failures = append(failures, fmt.Sprintf("%s: %v", spec.Path, probeErr))
+			transferFailures = append(transferFailures, fmt.Errorf("%s: %w", spec.Path, probeErr))
 			result.Skipped++
 			continue
 		}
+		if !found {
+			if ambiguousListedMatch {
+				transferFailures = append(transferFailures, fmt.Errorf("%s: ambiguous R2 output mapping", spec.Path))
+			}
+			if outputsListErr != nil {
+				failures = append(failures, fmt.Sprintf("%s: output mapping status unknown: %v", spec.Path, outputsListErr))
+				transferFailures = append(transferFailures, outputsListErr)
+				result.Skipped++
+				continue
+			}
+			// An optional declaration the producer never wrote is not a
+			// failure: the same confirmed absence (a clean probe and a clean
+			// outputs listing) that reports a required one as missing.
+			if spec.Optional {
+				result.Skipped++
+				continue
+			}
+			// A declared output that was never written is a real thing to
+			// report; it is confirmed absent, not an unavailable transfer.
+			missing := fmt.Errorf("%w: artifact object %s not found", r2resolve.ErrArtifactMissing, spec.Path)
+			failures = append(failures, fmt.Sprintf("%s: %v", spec.Path, missing))
+			result.Skipped++
+			continue
+		}
+		if !shape.isFile {
+			for _, childKey := range shape.childKeys {
+				probedKeys[childKey] = struct{}{}
+			}
+		}
+		observedSize := shape.knownSize()
 
-		// Stamp the run whose manifest was found, not latest_run_id
-		// (spec: ArtifactRetrievalCoversAllRuns in job-lifecycle.allium).
-		if err := db.UpsertArtifact(database, db.Artifact{
-			JobID:      job.ID,
-			JobRunID:   &runID,
-			Name:       spec.Name,
-			Path:       spec.Path,
-			StoredPath: storedPath,
-			SizeBytes:  size,
-			SHA256:     sha,
-		}); err != nil {
+		prior, lookupErr := db.FindArtifactByRunPath(database, job.ID, runIDPtr(runID), effectivePath, spec.Name)
+		if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+			return result, lookupErr
+		}
+		if err := registerRemoteOutputMetadata(database, job.ID, runID, spec.Name, effectivePath, shape.key, observedSize); err != nil {
 			return result, err
 		}
 		result.Added++
+
+		// Registration never rehydrates an existing lineage row. Directories,
+		// active producers, unknown sizes and large bodies stay on demand.
+		if prior != nil || !shape.isFile || !db.IsTerminalStatus(job.Status) || !policy.Admit(observedSize) {
+			continue
+		}
+		downloaded, captureErr := captureAttemptBody(spec.Name, effectivePath, shape, observedSize)
+		if captureErr != nil {
+			syncOutputWarnf("warning: job %s artifact %s metadata registered; optional cache capture deferred: %v\n", ids.FormatJobID(job.ID), effectivePath, captureErr)
+			continue
+		}
+		result.Downloaded++
+		result.DownloadedBytes += downloaded
+	}
+
+	// Union pass (wb306): a driver manifest snapshot can be older than the
+	// attempt's final R2 inventory — each child's files land after the last
+	// manifest save, so a completed result can exist only in R2. Every listed
+	// output that no declaration probed, and that no declaration refused as
+	// ambiguous, is still this exact attempt's output: register its remote
+	// locator and admit its body under the same policy, so a partial manifest
+	// cannot silently omit later R2 outputs. listedOutputs came from this
+	// attempt's outputs prefix alone; no other attempt's objects are
+	// consulted and no project file is substituted for them.
+	var inventoryFailures []error
+	for _, info := range listedOutputs {
+		rel := strings.TrimPrefix(strings.TrimPrefix(info.Key, outputsPrefix), "/")
+		if rel == "" {
+			continue
+		}
+		if _, probed := probedKeys[info.Key]; probed {
+			// The declaration pass owns this object's disposition: it is
+			// registered under a resolved spelling, or its failure is
+			// already reported. Revisiting it would double-count one body.
+			continue
+		}
+		if _, contested := contestedKeys[info.Key]; contested {
+			// An unresolved declaration could not choose a backing. Keep
+			// that refusal visible even if another declaration succeeded.
+			inventoryFailures = append(inventoryFailures, fmt.Errorf("output %s has an ambiguous declaration mapping", info.Key))
+			result.Skipped++
+			continue
+		}
+		// Listing-derived paths must never escape the attempt's cache root.
+		safeRel, ok := normalizeLocalRelPath(rel)
+		if !ok {
+			// An unspellable listing entry is neither registrable nor
+			// provably foreign; report it rather than skip it silently.
+			inventoryFailures = append(inventoryFailures, fmt.Errorf("output %s has an unsafe backing key", info.Key))
+			result.Skipped++
+			continue
+		}
+		prior, lookupErr := db.FindArtifactByRunPath(database, job.ID, runIDPtr(runID), safeRel, "")
+		if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+			return result, lookupErr
+		}
+		if prior != nil {
+			// Already synchronized under this exact attempt (under any alias
+			// name): not a new inventory row, and never a rehydration of
+			// evicted or on-demand bytes.
+			continue
+		}
+		shape := cloudArtifactShape{key: info.Key, isFile: true, size: info.SizeBytes}
+		observedSize := shape.knownSize()
+		if err := registerRemoteOutputMetadata(database, job.ID, runID, "", safeRel, info.Key, observedSize); err != nil {
+			return result, err
+		}
+		result.Added++
+		// Large, unknown-size and nonterminal-producer bodies stay on demand
+		// under the same admission policy as declared artifacts.
+		if !db.IsTerminalStatus(job.Status) || !policy.Admit(observedSize) {
+			continue
+		}
+		downloaded, captureErr := captureAttemptBody("", safeRel, shape, observedSize)
+		if captureErr != nil {
+			syncOutputWarnf("warning: job %s artifact %s metadata registered; optional cache capture deferred: %v\n", ids.FormatJobID(job.ID), safeRel, captureErr)
+			continue
+		}
+		result.Downloaded++
+		result.DownloadedBytes += downloaded
+	}
+	if len(inventoryFailures) > 0 {
+		messages := make([]string, 0, len(inventoryFailures))
+		for _, failure := range inventoryFailures {
+			messages = append(messages, failure.Error())
+		}
+		syncOutputWarnf("warning: job %s: %d listed outputs could not be registered: %s\n",
+			ids.FormatJobID(job.ID), len(inventoryFailures), strings.Join(messages, "; "))
 	}
 	if len(failures) > 0 {
-		// Only a total failure is an error. Anything else is a partial sync,
-		// which is more useful than none and is reported rather than hidden.
+		// Confirmed-missing declarations retain best-effort registration.
+		// Failed discovery or registration leaves availability unknown.
+		if len(transferFailures) > 0 {
+			syncOutputWarnf("warning: job %s: %d of %d declared artifacts could not be resolved "+
+				"and were skipped; the rest were registered: %s\n",
+				ids.FormatJobID(job.ID), len(failures), len(manifest.Artifacts),
+				strings.Join(failures, "; "))
+			return result, fmt.Errorf("%w for job %s: registered %d, skipped %d: %w",
+				errCloudArtifactSyncIncomplete, ids.FormatJobID(job.ID), result.Added, result.Skipped,
+				errors.Join(transferFailures...))
+		}
 		if result.Added == 0 {
-			return result, fmt.Errorf("no artifacts could be downloaded for job %s: %s",
+			return result, fmt.Errorf("no artifacts could be resolved for job %s: %s",
 				ids.FormatJobID(job.ID), strings.Join(failures, "; "))
 		}
-		syncOutputWarnf("warning: job %s: %d of %d declared artifacts could not be downloaded "+
-			"and were skipped; the rest were synced: %s\n",
+		syncOutputWarnf("warning: job %s: %d of %d declared artifacts could not be resolved "+
+			"and were skipped; the rest were registered: %s\n",
 			ids.FormatJobID(job.ID), len(failures), len(manifest.Artifacts),
 			strings.Join(failures, "; "))
+	}
+	if len(inventoryFailures) > 0 {
+		// The union above is not complete when listed outputs had to be
+		// refused; never report that as a clean success.
+		return result, fmt.Errorf("%w for job %s: registered %d, skipped %d: %w",
+			errCloudArtifactSyncIncomplete, ids.FormatJobID(job.ID), result.Added, result.Skipped,
+			errors.Join(inventoryFailures...))
+	}
+	if outputsListErr != nil {
+		// The attempt's outputs inventory is unknown, so unlisted late
+		// outputs could not be enumerated: an incomplete union is an
+		// incomplete sync, not a complete success.
+		return result, fmt.Errorf("%w for job %s: registered %d, skipped %d: %w",
+			errCloudArtifactSyncIncomplete, ids.FormatJobID(job.ID), result.Added, result.Skipped, outputsListErr)
 	}
 	return result, nil
 }
@@ -3623,11 +5587,29 @@ func jobAttemptRunIDs(job *db.Job) []int64 {
 	return []int64{0}
 }
 
+// objectReaderWithFirstResponseBound bounds the initial response wait. Its
+// timer stops before body copying, which has its own progress-based watchdog.
+func objectReaderWithFirstResponseBound(ctx context.Context, cancel context.CancelFunc, store cloudArtifactObjectStore, key string, idleTimeout time.Duration) (io.ReadCloser, error) {
+	if idleTimeout <= 0 {
+		return store.GetObjectReader(ctx, key)
+	}
+
+	timer := time.AfterFunc(idleTimeout, cancel)
+	body, err := store.GetObjectReader(ctx, key)
+	if !timer.Stop() {
+		if body != nil {
+			body.Close()
+		}
+		return nil, fmt.Errorf("get object %s: no response headers within %s: %w", key, idleTimeout, context.DeadlineExceeded)
+	}
+	return body, err
+}
+
 func copyCloudObjectToWriterWithIdleTimeout(store cloudArtifactObjectStore, key string, dst io.Writer, idleTimeout time.Duration) (int64, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	body, err := store.GetObjectReader(ctx, key)
+	body, err := objectReaderWithFirstResponseBound(ctx, cancel, store, key, idleTimeout)
 	if err != nil {
 		return 0, err
 	}
@@ -3722,73 +5704,174 @@ func downloadCloudArtifact(store cloudArtifactObjectStore, filesPrefix, relPath,
 }
 
 func downloadCloudArtifactKeys(store cloudArtifactObjectStore, objectKeys []string, localPath string, idleTimeout time.Duration) (int64, string, error) {
-	var lastMissing error
-	for _, r2Key := range objectKeys {
-		size, sha, found, err := downloadCloudArtifactKey(store, r2Key, localPath, idleTimeout)
-		if err != nil {
-			return 0, "", err
-		}
-		if found {
-			return size, sha, nil
-		}
-		lastMissing = fmt.Errorf("%w: artifact object %s not found", r2resolve.ErrArtifactMissing, r2Key)
+	shape, found, err := probeCloudArtifactKeys(context.Background(), store, objectKeys)
+	if err != nil {
+		return 0, "", err
 	}
-	return 0, "", lastMissing
+	if !found {
+		return 0, "", fmt.Errorf("%w: artifact object %s not found", r2resolve.ErrArtifactMissing, strings.Join(objectKeys, ", "))
+	}
+	return downloadCloudArtifactShape(store, shape, localPath, idleTimeout)
 }
 
-func downloadCloudArtifactKey(store cloudArtifactObjectStore, r2Key, localPath string, idleTimeout time.Duration) (int64, string, bool, error) {
-	listCtx, listCancel := context.WithTimeout(context.Background(), 30*time.Second)
+// cloudArtifactShape reports what one candidate R2 key resolves to, decided
+// from a listing probe alone: an exact object with its observed size, or a
+// directory of child objects with their observed total. SizeBytes stays -1
+// when the listing did not report a usable size; callers must treat unknown
+// as over-limit, never as an empty body.
+type cloudArtifactShape struct {
+	key        string
+	isFile     bool
+	size       int64
+	childKeys  []string
+	childBytes int64
+}
+
+// knownSize returns the observed body size, or -1 when it is unknown. A
+// negative size is never eligible for automatic admission.
+func (s cloudArtifactShape) knownSize() int64 {
+	if s.isFile {
+		return s.size
+	}
+	return s.childBytes
+}
+
+// probeCloudArtifactShape lists one candidate key's prefix to decide whether
+// it names a single object or a directory tree. This is metadata only: no
+// body bytes are transferred.
+func probeCloudArtifactShape(ctx context.Context, store cloudOutputLister, r2Key string) (cloudArtifactShape, error) {
+	listCtx, listCancel := context.WithTimeout(ctx, 30*time.Second)
 	objects, err := store.ListObjects(listCtx, r2Key)
 	listCancel()
 	if err != nil {
-		return 0, "", false, err
+		return cloudArtifactShape{}, err
 	}
-
+	shape := cloudArtifactShape{key: r2Key, size: -1}
 	dirPrefix := r2Key + "/"
-	isFile := false
-	var childKeys []string
 	for _, obj := range objects {
 		switch {
 		case obj.Key == r2Key:
-			isFile = true
+			shape.isFile = true
+			shape.size = obj.SizeBytes
 		case strings.HasPrefix(obj.Key, dirPrefix):
-			childKeys = append(childKeys, obj.Key)
+			shape.childKeys = append(shape.childKeys, obj.Key)
+			if shape.childBytes >= 0 {
+				if obj.SizeBytes < 0 {
+					shape.childBytes = -1
+				} else {
+					shape.childBytes += obj.SizeBytes
+				}
+			}
 		}
 	}
+	return shape, nil
+}
 
-	if isFile {
-		h := sha256.New()
-		n, err := downloadCloudObjectToPathAtomic(store, r2Key, localPath, h, idleTimeout)
+// probeCloudArtifactKeys probes candidate keys in priority order and returns
+// the first confirmed shape. found is false when every candidate is
+// confirmed absent; a listing failure surfaces as its own error because an
+// unknown listing cannot establish absence.
+func probeCloudArtifactKeys(ctx context.Context, store cloudOutputLister, objectKeys []string) (cloudArtifactShape, bool, error) {
+	for _, r2Key := range objectKeys {
+		shape, err := probeCloudArtifactShape(ctx, store, r2Key)
 		if err != nil {
-			return 0, "", false, err
+			return cloudArtifactShape{}, false, err
 		}
-		return n, fmt.Sprintf("%x", h.Sum(nil)), true, nil
+		if shape.isFile || len(shape.childKeys) > 0 {
+			return shape, true, nil
+		}
 	}
+	return cloudArtifactShape{}, false, nil
+}
 
-	if len(childKeys) == 0 {
-		return 0, "", false, nil
+// downloadCloudArtifactShape materializes an already-probed object or
+// directory into localPath and returns its byte count and digest. A
+// directory has no single digest; its digest stays empty, exactly as before.
+func downloadCloudArtifactShape(store cloudArtifactObjectStore, shape cloudArtifactShape, localPath string, idleTimeout time.Duration) (int64, string, error) {
+	if shape.isFile {
+		h := sha256.New()
+		n, err := downloadCloudObjectToPathAtomic(store, shape.key, localPath, h, idleTimeout)
+		if err != nil {
+			return 0, "", err
+		}
+		return n, fmt.Sprintf("%x", h.Sum(nil)), nil
 	}
 
 	if err := os.MkdirAll(localPath, 0o755); err != nil {
-		return 0, "", false, err
+		return 0, "", err
 	}
 
 	var totalSize int64
-	for _, key := range childKeys {
+	for _, key := range shape.childKeys {
 		// Listing-derived paths must not escape localPath.
-		relChild, ok := normalizeLocalRelPath(strings.TrimPrefix(key, dirPrefix))
+		relChild, ok := normalizeLocalRelPath(strings.TrimPrefix(key, shape.key+"/"))
 		if !ok {
-			continue
+			return 0, "", fmt.Errorf("directory artifact contains unsafe backing key %q", key)
 		}
 		childPath := filepath.Join(localPath, filepath.FromSlash(relChild))
 		n, err := downloadCloudObjectToPathAtomic(store, key, childPath, nil, idleTimeout)
 		if err != nil {
-			return 0, "", false, err
+			return 0, "", err
 		}
 		totalSize += n
 	}
 
-	return totalSize, "", true, nil
+	return totalSize, "", nil
+}
+
+// registerRemoteOutputMetadata records a remote-backed output's identity —
+// job, physical attempt, logical path, observed size, and R2 locator —
+// without fetching its body. The digest stays empty until an explicit fetch
+// hashes the exact bytes; a size that was not observed is recorded as
+// unknown (-1), never as an empty body. An existing lineage row keeps its
+// digest, stored-path reference, and observed metadata: registration never
+// downgrades a verified or legacy local-only row.
+func registerRemoteOutputMetadata(database *sql.DB, jobID, runID int64, name, relPath, r2Key string, sizeBytes int64) error {
+	if sizeBytes < 0 {
+		sizeBytes = -1
+	}
+	_, err := db.FindArtifactByRunPath(database, jobID, runIDPtr(runID), relPath, name)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		// Never downgrade an existing lineage row, whether it holds verified
+		// bytes, a legacy local-only path, or previously observed metadata.
+		return db.RecordArtifactRemoteCopy(database, db.ArtifactRemoteCopy{
+			JobID:     jobID,
+			AttemptID: runID,
+			Path:      relPath,
+			Name:      name,
+			R2Key:     r2Key,
+			SizeBytes: sizeBytes,
+		})
+	}
+	if err := db.UpsertArtifactExact(database, db.Artifact{
+		JobID:      jobID,
+		JobRunID:   runIDPtr(runID),
+		Name:       name,
+		Path:       relPath,
+		StoredPath: "",
+		SizeBytes:  sizeBytes,
+	}); err != nil {
+		return err
+	}
+	return db.RecordArtifactRemoteCopy(database, db.ArtifactRemoteCopy{
+		JobID:     jobID,
+		AttemptID: runID,
+		Path:      relPath,
+		Name:      name,
+		R2Key:     r2Key,
+		SizeBytes: sizeBytes,
+	})
+}
+
+// runIDPtr preserves unknown attempt attribution as nil.
+func runIDPtr(runID int64) *int64 {
+	if runID <= 0 {
+		return nil
+	}
+	return &runID
 }
 
 // listCloudJobOutputFiles lists output files for a job by checking R2 for
@@ -3800,8 +5883,8 @@ func downloadCloudArtifactKey(store cloudArtifactObjectStore, r2Key, localPath s
 // list) failed, so the returned file set may be incomplete — the caller must
 // treat this as "cloud status unknown", never "confirmed absent" (wb40). The
 // files that did list are still returned.
-func listCloudJobOutputFiles(r2Client cloudOutputLister, job *db.Job) ([]runner.OutputFile, error) {
-	runIDs, discErr := artifactRunIDCandidates(r2Client, job)
+func listCloudJobOutputFiles(database *sql.DB, r2Client cloudOutputLister, job *db.Job) ([]runner.OutputFile, error) {
+	runIDs, discErr := artifactRunIDCandidates(database, r2Client, job)
 	result, listErr := listCloudOutputFilesForRuns(r2Client, job.ID, runIDs)
 	result = dedupeArtifactSpellings(result)
 	sort.Slice(result, func(i, j int) bool {
@@ -3821,6 +5904,23 @@ func listCloudJobOutputFiles(r2Client cloudOutputLister, job *db.Job) ([]runner.
 // writes to its own slot, so the caller's precedence rather than arrival time
 // decides which attempt's copy `weft artifact get` hands back (wb70).
 func listCloudOutputFilesForRuns(r2Client cloudOutputLister, jobID int64, runIDs []int64) ([]runner.OutputFile, error) {
+	files, err := listCloudOutputFilesForRunsExact(r2Client, jobID, runIDs)
+	result := make([]runner.OutputFile, 0, len(files))
+	seen := make(map[string]struct{}, len(files))
+	for _, file := range files {
+		if file.RelPath == "" {
+			continue
+		}
+		if _, ok := seen[file.RelPath]; ok {
+			continue
+		}
+		seen[file.RelPath] = struct{}{}
+		result = append(result, file)
+	}
+	return result, err
+}
+
+func listCloudOutputFilesForRunsExact(r2Client cloudOutputLister, jobID int64, runIDs []int64) ([]runner.OutputFile, error) {
 	// Two slots per run: outputs prefix first, then artifact files.
 	slots := make([][]runner.OutputFile, 2*len(runIDs))
 	var mu sync.Mutex
@@ -3867,17 +5967,11 @@ func listCloudOutputFilesForRuns(r2Client cloudOutputLister, jobID int64, runIDs
 	wg.Wait()
 
 	result := make([]runner.OutputFile, 0)
-	seen := make(map[string]struct{})
 	for _, slot := range slots {
 		for _, f := range slot {
-			if f.RelPath == "" {
-				continue
+			if f.RelPath != "" {
+				result = append(result, f)
 			}
-			if _, ok := seen[f.RelPath]; ok {
-				continue
-			}
-			seen[f.RelPath] = struct{}{}
-			result = append(result, f)
 		}
 	}
 	return result, errors.Join(listErrs...)

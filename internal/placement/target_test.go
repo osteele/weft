@@ -410,3 +410,113 @@ func hasVersionRequirement(c Constraints, axis compat.Axis) bool {
 		return req.Axis == axis
 	})
 }
+
+func TestEvaluateEligibility_GPUMemMaxGB(t *testing.T) {
+	target80 := TargetSpec{
+		Name: "host-80gb",
+		Devices: []TargetDevice{
+			{Name: "NVIDIA A100-SXM4-80GB", Class: "a100-sxm4", MemoryGB: 80, Family: "nvidia", Count: 1},
+		},
+		GPUInventoryKnown: true,
+	}
+	target40 := TargetSpec{
+		Name: "host-40gb",
+		Devices: []TargetDevice{
+			{Name: "NVIDIA A100-SXM4-40GB", Class: "a100-sxm4", MemoryGB: 40, Family: "nvidia", Count: 1},
+		},
+		GPUInventoryKnown: true,
+	}
+
+	c40Max := Constraints{
+		GPUClass:    "a100-sxm4",
+		GPUMemGB:    40,
+		GPUMemMaxGB: 40,
+	}
+
+	if got := EvaluateEligibility(c40Max, target80); got.Eligible {
+		t.Errorf("EvaluateEligibility(target80) = eligible, want rejected by GPUMemMaxGB")
+	}
+	if got := EvaluateEligibility(c40Max, target40); !got.Eligible {
+		t.Errorf("EvaluateEligibility(target40) = ineligible (%v), want eligible", got.Messages())
+	}
+}
+
+// Physical VRAM selection must not turn a smaller workload reservation into
+// a 24 GiB live-memory reservation, or admit an undersized card.
+func TestIndependentGPUCapacityAndReservationEligibility(t *testing.T) {
+	c := Constraints{GPUClass: "nvidia", GPUCapacityGB: 24, GPUMemGB: 10}
+	reported := inventory.HostSpec{Name: "reported-24", GPUs: []inventory.GPUSpec{{Name: "NVIDIA sample", Class: "rtx3090", Memory: "24564MiB", Indices: []int{0}}}}
+	if got := EvaluateEligibility(c, TargetSpecFromHostSpec(reported, nil, nil)); !got.Eligible {
+		t.Fatalf("24564 MiB reported physical VRAM rejected despite 512 MiB allowance: %v", got.Messages())
+	}
+	for _, tc := range []struct {
+		memory int
+		want   bool
+	}{{24, true}, {16, false}, {0, false}} {
+		target := TargetSpec{Name: "fictional", Devices: []TargetDevice{{Name: "NVIDIA sample", Class: "rtx3090", Family: "nvidia", MemoryGB: tc.memory, Count: 1}}, GPUInventoryKnown: true}
+		if got := EvaluateEligibility(c, target).Eligible; got != tc.want {
+			t.Fatalf("%d GiB card eligible=%v, want %v", tc.memory, got, tc.want)
+		}
+	}
+}
+
+// An inventory host reporting an uncatalogued positively branded NVIDIA part
+// (wj16121: offer said RTX 8000, the bootstrap probe found a Quadro RTX 8000)
+// must satisfy a broad nvidia request exactly like catalogued NVIDIA parts do,
+// while every architecture fact stays unknown: branding is not a generation,
+// a compute cap, or a catalog model.
+func TestUncataloguedNVIDIABrandingSatisfiesBroadFamilyOnly(t *testing.T) {
+	quadroHost := inventory.HostSpec{
+		Name: "quadro-host",
+		GPUs: []inventory.GPUSpec{{Name: "Quadro RTX 8000", Class: "quadro rtx 8000", Memory: "48GB", Indices: []int{0}}},
+	}
+	target := TargetSpecFromHostSpec(quadroHost, nil, nil)
+	device := target.Devices[0]
+	if device.Family != "nvidia" {
+		t.Fatalf("device family = %q, want nvidia from positive branding", device.Family)
+	}
+	if device.Generation != GenUnknown {
+		t.Fatalf("device generation = %d, want GenUnknown: branding invents no generation", device.Generation)
+	}
+	if device.ComputeCap != "" {
+		t.Fatalf("device compute cap = %q, want empty: branding invents no capability", device.ComputeCap)
+	}
+
+	eligible := map[string]bool{
+		"nvidia": true,
+		// Pre-existing uncatalogued-name boundary: the exact-model request
+		// "rtx8000" keeps its full-name substring match ("quadroRTX8000"
+		// contains "rtx8000"), independent of family recognition.
+		"rtx8000":  true,
+		"rtx8000+": true,
+		"turing":   false,
+		"turing+":  false,
+		"ampere":   false,
+		"m2max":    false,
+	}
+	for class, want := range eligible {
+		if got := EvaluateEligibility(Constraints{GPUClass: class}, target).Eligible; got != want {
+			t.Errorf("Quadro RTX 8000 vs %q eligible=%v, want %v", class, got, want)
+		}
+	}
+
+	// A min-cap requirement has no evidence to compare against: the device
+	// stays excluded instead of passing on branding.
+	if got := EvaluateEligibility(Constraints{GPUMemGB: 16, MinComputeCap: "7.0"}, target).Eligible; got {
+		t.Error("unknown compute cap admitted under a min-cap requirement")
+	}
+
+	// The same shape with no vendor evidence anywhere must not become
+	// NVIDIA just because its family is empty.
+	unknownHost := inventory.HostSpec{
+		Name: "unknown-host",
+		GPUs: []inventory.GPUSpec{{Name: "Future Accelerator Z9", Class: "futureacceleratorz9", Memory: "48GB", Indices: []int{0}}},
+	}
+	unknown := TargetSpecFromHostSpec(unknownHost, nil, nil)
+	if unknown.Devices[0].Family != "" {
+		t.Fatalf("unknown vendor family = %q, want empty", unknown.Devices[0].Family)
+	}
+	if got := EvaluateEligibility(Constraints{GPUClass: "nvidia"}, unknown).Eligible; got {
+		t.Error("unbranded device admitted as nvidia")
+	}
+}

@@ -47,6 +47,10 @@ const (
 	// defaultMultipartPartSizeBytes matches the S3 upload manager's default
 	// part size and satisfies the 5 MiB minimum for non-final parts.
 	defaultMultipartPartSizeBytes = 8 << 20
+	// MultipartPartSizeBytes is the default multipart part size. Integrity
+	// checks derive the S3 composite ETag of objects this client uploaded
+	// from it without downloading the object.
+	MultipartPartSizeBytes = defaultMultipartPartSizeBytes
 	// multipartPartAttempts bounds the explicit per-part retries layered on
 	// top of the SDK's request-level retryer, so a failed part is resent
 	// without restarting the upload.
@@ -135,11 +139,16 @@ type Config struct {
 	AccessKeyID     string
 	SecretAccessKey string
 	Bucket          string
+	// Endpoint overrides the account-derived URL for compatible S3 endpoints.
+	Endpoint string
 }
 
 // New creates a new R2 client.
 func New(cfg Config) (*Client, error) {
-	endpoint := fmt.Sprintf("https://%s.r2.cloudflarestorage.com", cfg.AccountID)
+	endpoint := cfg.Endpoint
+	if endpoint == "" {
+		endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", cfg.AccountID)
+	}
 
 	awsCfg, err := config.LoadDefaultConfig(context.Background(),
 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
@@ -153,6 +162,7 @@ func New(cfg Config) (*Client, error) {
 
 	s3Client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(endpoint)
+		o.UsePathStyle = cfg.Endpoint != ""
 	})
 
 	return &Client{s3: s3Client, bucket: cfg.Bucket, endpoint: endpoint}, nil
@@ -1072,18 +1082,39 @@ func (c *Client) downloadObject(ctx context.Context, key string, localPath strin
 }
 
 // DownloadObjectToWriterWithIdleTimeout streams an object to a writer and only
-// fails when no transfer progress is made for idleTimeout.
+// fails when no transfer progress is made for idleTimeout. The wait for the
+// GET's response headers is bounded by the same interval — the body watchdog
+// cannot observe it — but the transfer itself is never limited to a total
+// walltime: ongoing progress keeps resetting the idle clock.
 func (c *Client) DownloadObjectToWriterWithIdleTimeout(parent context.Context, key string, dst io.Writer, idleTimeout time.Duration) (int64, error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	body, err := c.GetObjectReader(ctx, key)
+	body, err := c.objectReaderWithFirstResponseBound(ctx, cancel, key, idleTimeout)
 	if err != nil {
 		return 0, err
 	}
 	defer body.Close()
 
 	return copyWithIdleTimeout(ctx, cancel, body, dst, idleTimeout)
+}
+
+// objectReaderWithFirstResponseBound limits the initial response wait without
+// imposing a deadline on a subsequently progressing response body.
+func (c *Client) objectReaderWithFirstResponseBound(ctx context.Context, cancel context.CancelFunc, key string, idleTimeout time.Duration) (io.ReadCloser, error) {
+	if idleTimeout <= 0 {
+		return c.GetObjectReader(ctx, key)
+	}
+
+	timer := time.AfterFunc(idleTimeout, cancel)
+	body, err := c.GetObjectReader(ctx, key)
+	if !timer.Stop() {
+		if body != nil {
+			body.Close()
+		}
+		return nil, fmt.Errorf("get object %s: no response headers within %s: %w", key, idleTimeout, context.DeadlineExceeded)
+	}
+	return body, err
 }
 
 // DownloadObjectToFileWithIdleTimeout streams an object to localPath and only

@@ -864,3 +864,104 @@ func TestSpec_RunawayBreakerTrips_OnMixedOrphans(t *testing.T) {
 		t.Fatal("expected breaker to trip: 5 non-infra orphans form a chain >= 3")
 	}
 }
+
+// seedRejectedDestinations records count never-started destination attempts
+// that the receiver positively rejected: each attempt is orphaned on a
+// non-infrastructure termination (so without the rejection record it would
+// count) and carries the given destination-rejection abandonment reason.
+func seedRejectedDestinations(t *testing.T, database *sql.DB, jobID int64, count int, reason string) {
+	t.Helper()
+	for i := 0; i < count; i++ {
+		seedOrphanedLaunches(t, database, jobID, 1, nil)
+		if _, err := database.Exec(
+			`UPDATE job_attempts SET abandoned_at = ?, abandoned_reason = ?
+			  WHERE id = (SELECT id FROM job_attempts WHERE job_id = ? ORDER BY attempt_number DESC, id DESC LIMIT 1)`,
+			time.Now().Unix(), reason, jobID,
+		); err != nil {
+			t.Fatalf("stamp rejected destination[%d]: %v", i, err)
+		}
+	}
+}
+
+func runawayPolicyForRejectionTest() RelaunchConfig {
+	return RelaunchConfig{RunawayPolicy: &RunawayPolicy{
+		Enabled:                  true,
+		Window:                   24 * time.Hour,
+		ChainNoProgressLimit:     3,
+		OrphanChurnLimit:         8,
+		SpendNoProgressLimitCent: 1_000_000,
+	}}
+}
+
+// Rejected move and reuse destinations are neutral: they neither count as
+// orphans nor extend or break the trailing chain. Genuine never-started
+// orphans around them still count, and the existing thresholds still trip on
+// exactly the genuine evidence.
+func TestSpec_RunawayMetricsTreatRejectedDestinationsAsNeutral(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp/project", "python train.py", "queued", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two genuine orphans, then a burst shaped like the incident: many
+	// destinations that positively rejected the request before starting.
+	seedOrphanedLaunches(t, database, jobID, 2, nil)
+	seedRejectedDestinations(t, database, jobID, 15, db.AttemptAbandonedMoveDestinationRejected)
+	seedRejectedDestinations(t, database, jobID, 11, db.AttemptAbandonedReuseDestinationRejected)
+
+	since := time.Now().Add(-time.Hour).Unix()
+	metrics, err := queryRunawayMetrics(database, 0, []int64{jobID}, since, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metrics.OrphanedCount != 2 || metrics.MaxTrailingOrphaned != 2 {
+		t.Fatalf("metrics = %+v, want only the 2 genuine orphans in count and chain", metrics)
+	}
+	cfg := runawayPolicyForRejectionTest()
+	cfg.Database = database
+	job, _ := db.GetJobByID(database, jobID)
+	if tripped, reason, err := evaluateRunawayBreaker(database, cfg, []*db.Job{job}, time.Now()); err != nil || tripped {
+		t.Fatalf("breaker tripped on rejected destinations: tripped=%v reason=%q err=%v", tripped, reason, err)
+	}
+
+	// One more genuine orphan: the rejections did not break the chain, so
+	// the genuine chain reaches the unchanged limit of 3 and trips.
+	seedOrphanedLaunches(t, database, jobID, 1, nil)
+	metrics, err = queryRunawayMetrics(database, 0, []int64{jobID}, since, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metrics.OrphanedCount != 3 || metrics.MaxTrailingOrphaned != 3 {
+		t.Fatalf("metrics = %+v, want 3 genuine orphans in count and chain", metrics)
+	}
+	job, _ = db.GetJobByID(database, jobID)
+	if tripped, _, err := evaluateRunawayBreaker(database, cfg, []*db.Job{job}, time.Now()); err != nil || !tripped {
+		t.Fatalf("breaker did not trip on a genuine chain of 3: tripped=%v err=%v", tripped, err)
+	}
+}
+
+// A never-started orphan without destination-rejection evidence is not
+// exempt: the neutral treatment is evidence-based, not start-time based.
+func TestSpec_RunawayMetricsCountNeverStartedOrphansWithoutRejection(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp/project", "python train.py", "queued", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOrphanedLaunches(t, database, jobID, 3, nil)
+	// A different abandonment reason is not rejection evidence.
+	if _, err := database.Exec(
+		`UPDATE job_attempts SET abandoned_at = ?, abandoned_reason = ?
+		  WHERE id = (SELECT id FROM job_attempts WHERE job_id = ? ORDER BY attempt_number DESC, id DESC LIMIT 1)`,
+		time.Now().Unix(), db.AttemptAbandonedDuplicateSuperseded, jobID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	metrics, err := queryRunawayMetrics(database, 0, []int64{jobID}, time.Now().Add(-time.Hour).Unix(), time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metrics.OrphanedCount != 3 || metrics.MaxTrailingOrphaned != 3 {
+		t.Fatalf("metrics = %+v, want all 3 never-started orphans counted", metrics)
+	}
+}

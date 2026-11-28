@@ -19,9 +19,11 @@ var (
 	describeGPU        string
 	describeGPUs       string
 	describeGPUMem     int
+	describeGPUMemMax  int
 	describeCPU        int
 	describeCPUCores   int
 	describeCPUMem     int
+	describeHostMem    int
 	describeCPUReserve int
 	describeGPUClass   string
 	describeProvider   string
@@ -58,10 +60,12 @@ func init() {
 	describeCmd.Flags().StringVar(&describeCommand, "command", "", "Set command")
 	describeCmd.Flags().IntVar(&describeCPU, "cpu", 0, "Set CPU allotment percent")
 	describeCmd.Flags().IntVar(&describeCPUCores, "cpu-cores", 0, "Set minimum CPU cores/vCPUs for rental placement (0 clears)")
-	describeCmd.Flags().IntVar(&describeCPUMem, "cpu-mem", 0, "Set host/system RAM floor in GB (0 clears)")
+	describeCmd.Flags().IntVar(&describeCPUMem, "cpu-mem", 0, "Set workload RAM floor in GiB; placement adds 2 GiB headroom unless strict (0 clears)")
+	describeCmd.Flags().IntVar(&describeHostMem, "host-mem", 0, "Set reported host RAM capacity floor in GiB, without headroom (0 clears)")
 	describeCmd.Flags().IntVar(&describeCPUReserve, "cpu-reserve", 0, "Set per-job CPU reservation in cores, normalized on the destination host (0 clears)")
 	describeCmd.Flags().StringVar(&describeGPUs, "gpus", "", "Set GPUs (CUDA_VISIBLE_DEVICES)")
-	describeCmd.Flags().IntVar(&describeGPUMem, "gpu-mem", 0, "Set GPU memory reservation in GB per device")
+	describeCmd.Flags().IntVar(&describeGPUMem, "gpu-mem", 0, "Set workload GPU VRAM reservation in GiB per device; pair with --gpu class>=NGB for physical capacity")
+	describeCmd.Flags().IntVar(&describeGPUMemMax, "gpu-mem-max", 0, "Set maximum GPU memory in GB per device (0 clears)")
 	describeCmd.Flags().StringVar(&describeGPU, "gpu", "", "Set GPU: device index, class, or class>=NGB (e.g., 1, a100, nvidia>=24GB)")
 	describeCmd.Flags().StringVar(&describeGPUClass, "gpu-class", "", "GPU class or generation (e.g., a100, ampere, ampere+); '+' means that generation or newer")
 	describeCmd.Flags().StringVar(&describeProvider, "provider", "", "Cloud provider preference for rental placement (vastai or runpod)")
@@ -92,7 +96,7 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("job %s not found", ids.FormatJobID(jobID))
 	}
 	if job.Backend == db.BackendSkyPilot {
-		for _, flag := range []string{"directory", "command", "gpu", "gpus", "gpu-mem", "cpu", "cpu-cores", "cpu-mem", "cpu-reserve", "gpu-class", "provider"} {
+		for _, flag := range []string{"directory", "command", "gpu", "gpus", "gpu-mem", "gpu-mem-max", "cpu", "cpu-cores", "cpu-mem", "host-mem", "cpu-reserve", "gpu-class", "provider"} {
 			if cmd.Flags().Changed(flag) {
 				return fmt.Errorf("SkyPilot execution fields cannot be changed by Weft; submit a new external job instead")
 			}
@@ -105,8 +109,16 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 		gpuValue = describeGPUs
 	}
 
-	// Handle non-numeric --gpu as GPU class, with optional >=NGB syntax
+	// Handle non-numeric --gpu as GPU class, with optional >=NGB syntax.
+	gpuCapacityGB := 0
+	hasGPUMem := cmd.Flags().Changed("gpu-mem")
 	gpuClassValue := describeGPUClass
+	if err := rejectCPUSelectorEdit("--gpu", gpuValue); err != nil {
+		return err
+	}
+	if err := rejectCPUSelectorEdit("--gpu-class", gpuClassValue); err != nil {
+		return err
+	}
 	if gpuValue != "" && !isNumericGPU(gpuValue) {
 		parsedClass, parsedMem, err := parseGPUFlag(gpuValue)
 		if err != nil {
@@ -114,18 +126,24 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 		}
 		gpuClassValue = parsedClass
 		if parsedMem > 0 {
-			if describeGPUMem > 0 {
-				return fmt.Errorf("--gpu with >=NGB and --gpu-mem cannot be used together")
+			if hasGPUMem {
+				gpuCapacityGB = parsedMem
+			} else {
+				describeGPUMem = parsedMem
+				hasGPUMem = true
 			}
-			describeGPUMem = parsedMem
 		}
 		gpuValue = ""
 	}
 
-	hasGPUMem := cmd.Flags().Changed("gpu-mem")
+	hasGPUMemMax := cmd.Flags().Changed("gpu-mem-max")
 	hasCPU := cmd.Flags().Changed("cpu")
 	hasCPUCores := cmd.Flags().Changed("cpu-cores")
 	hasCPUMem := cmd.Flags().Changed("cpu-mem")
+	hasHostMem := cmd.Flags().Changed("host-mem")
+	if hasHostMem && describeHostMem < 0 {
+		return fmt.Errorf("--host-mem must be >= 0")
+	}
 	hasCPUReserve := cmd.Flags().Changed("cpu-reserve")
 	hasGPUClass := gpuClassValue != ""
 	hasProvider := cmd.Flags().Changed("provider")
@@ -133,7 +151,7 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 	// Check if trying to update command/directory/gpu/allotments on a job that
 	// may already have run.
 	effectiveStatus := job.EffectiveStatus()
-	if (describeProject != "" || describeCommand != "" || describeDirectory != "" || gpuValue != "" || hasGPUClass || hasGPUMem || hasCPU || hasCPUCores || hasCPUMem || hasCPUReserve || hasProvider) && effectiveStatus != db.StatusQueued && effectiveStatus != db.StatusDraft {
+	if (describeProject != "" || describeCommand != "" || describeDirectory != "" || gpuValue != "" || hasGPUClass || hasGPUMem || hasGPUMemMax || hasCPU || hasCPUCores || hasCPUMem || hasHostMem || hasCPUReserve || hasProvider) && effectiveStatus != db.StatusQueued && effectiveStatus != db.StatusDraft {
 		return fmt.Errorf("can only update command/directory/project/gpu/allotments on queued or draft jobs (job %s has status: %s)", ids.FormatJobID(jobID), effectiveStatus)
 	}
 
@@ -233,13 +251,21 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 		updates = append(updates, fmt.Sprintf("gpu-class: %s", gpuClassValue))
 	}
 
+	if gpuCapacityGB > 0 {
+		capacity := gpuCapacityGB
+		if err := updateJobCLIResourceOverrides(database, job, func(o *db.CLIResourceOverrides) { o.GPUCapacityGB = &capacity }); err != nil {
+			return fmt.Errorf("update GPU capacity floor: %w", err)
+		}
+		updates = append(updates, fmt.Sprintf("physical GPU capacity: %d GB", capacity))
+	}
+
 	// Update GPU memory reservation if provided.
 	if hasGPUMem {
 		mem := describeGPUMem
-		var memPtr *int
-		if mem > 0 {
-			memPtr = &mem
+		if gpuCapacityGB > 0 && mem > 0 {
+			mem = applyGPUMemHeadroom(mem, true, false, false, gpuClassValue)
 		}
+		memPtr := &mem // zero is an explicit clear, not an absent request
 		if err := db.SetJobGPUMemGB(database, jobID, memPtr); err != nil {
 			return fmt.Errorf("update GPU memory: %w", err)
 		}
@@ -247,10 +273,30 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 		if err := setJobCLIGPUMemOverride(database, job, memPtr); err != nil {
 			return fmt.Errorf("update GPU memory override: %w", err)
 		}
-		if memPtr != nil {
+		if mem > 0 {
 			updates = append(updates, fmt.Sprintf("gpu-mem: %d GB", mem))
 		} else {
 			updates = append(updates, "gpu-mem: cleared")
+		}
+	}
+
+	if hasGPUMemMax {
+		mem := describeGPUMemMax
+		var memPtr *int
+		if mem > 0 {
+			memPtr = &mem
+		}
+		if err := db.SetJobGPUMemMaxGB(database, jobID, memPtr); err != nil {
+			return fmt.Errorf("update GPU memory ceiling: %w", err)
+		}
+		job.GPUMemMaxGB = memPtr
+		if err := setJobCLIGPUMemMaxOverride(database, job, &mem); err != nil {
+			return fmt.Errorf("update GPU memory ceiling override: %w", err)
+		}
+		if memPtr != nil {
+			updates = append(updates, fmt.Sprintf("gpu-mem-max: %d GB", mem))
+		} else {
+			updates = append(updates, "gpu-mem-max: cleared")
 		}
 	}
 
@@ -285,17 +331,27 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Update the host-RAM floor if provided. The raw pre-headroom value is
-	// stored, matching `weft run --cpu-mem` semantics; RequestedCPUMemGB
-	// applies headroom unless the job is strict.
+	// Update the CPU workload RAM floor with its existing headroom semantics.
 	if hasCPUMem {
-		if err := setJobCLICPUMemOverride(database, job, intPtrOrNil(describeCPUMem)); err != nil {
+		if err := setJobCLICPUMemOverride(database, job, &describeCPUMem); err != nil {
 			return fmt.Errorf("update CPU memory: %w", err)
 		}
 		if describeCPUMem > 0 {
-			updates = append(updates, fmt.Sprintf("cpu-mem: %d GB", describeCPUMem))
+			updates = append(updates, fmt.Sprintf("cpu-mem: %d GiB", describeCPUMem))
 		} else {
 			updates = append(updates, "cpu-mem: cleared")
+		}
+	}
+
+	// Update the reported host capacity floor without workload headroom.
+	if hasHostMem {
+		if err := setJobCLIHostMemOverride(database, job, intPtrOrNil(describeHostMem)); err != nil {
+			return fmt.Errorf("update host memory: %w", err)
+		}
+		if describeHostMem > 0 {
+			updates = append(updates, fmt.Sprintf("host-mem: %d GiB", describeHostMem))
+		} else {
+			updates = append(updates, "host-mem: cleared")
 		}
 	}
 
@@ -324,7 +380,7 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 		if providerErr != nil {
 			return fmt.Errorf("--provider: %w", providerErr)
 		}
-		if err := db.SetJobTags(database, jobID, newTags); err != nil {
+		if err := db.SetJobTagsContext(cmd.Context(), database, jobID, newTags); err != nil {
 			return fmt.Errorf("update provider tag: %w", err)
 		}
 		job.Tags = newTags
@@ -335,15 +391,22 @@ func runDescribe(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// A provider change rewrites the job's tags; an inventory host's queued
+	// descriptor carries those tags, so it is refreshed like any other field.
 	needsRemoteUpdate := effectiveStatus == db.StatusQueued && job.Host != "" &&
-		(hasDescription || cmd.Flags().Changed("project") || describeCommand != "" || describeDirectory != "" || gpuValue != "" || hasGPUClass || hasGPUMem || hasCPU || hasCPUCores || hasCPUMem || hasCPUReserve)
+		(hasDescription || cmd.Flags().Changed("project") || describeCommand != "" || describeDirectory != "" || gpuValue != "" || hasGPUClass || hasGPUMem || hasGPUMemMax || hasCPU || hasCPUCores || hasCPUMem || hasCPUReserve ||
+			(hasProvider && job.HasInventoryHost()))
 	if needsRemoteUpdate {
 		result, err := ops.RequestQueueUpdate(database, job, ops.DefaultOptions())
 		if err != nil {
 			return err
 		}
 		if result.Deferred {
-			fmt.Printf("Note: remote host not reachable; changes will be applied automatically when the host is reachable\n")
+			if result.Message != "" {
+				fmt.Printf("Note: %s\n", result.Message)
+			} else {
+				fmt.Printf("Note: queued update pending; application is not confirmed on %s\n", job.TargetDisplay())
+			}
 		}
 		if syncErr := syncHostAfterQueueChange(database, job.Host); syncErr != nil && !result.Deferred {
 			reportQueueChangeSyncFailure(job.Host, syncErr)

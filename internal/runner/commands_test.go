@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osteele/weft/internal/artifacts"
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/opsqueue"
 )
 
@@ -125,12 +128,21 @@ func TestProcessCommands_AddSkipsPendingWhenJobFileWriteFails(t *testing.T) {
 	})
 
 	cp := NewCommandProcessor(cmdFile, queueDir, queueDir)
+	if _, err := cp.ProcessCommands(state); err == nil {
+		t.Fatal("job-file write failure was silently accepted")
+	}
+
+	if len(state.Pending) != 0 || state.CursorLine != 0 {
+		t.Fatalf("failed write consumed work: cursor=%d pending=%v", state.CursorLine, state.Pending)
+	}
+	if err := os.MkdirAll(queueDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := cp.ProcessCommands(state); err != nil {
 		t.Fatal(err)
 	}
-
-	if len(state.Pending) != 0 {
-		t.Fatalf("expected no pending jobs when job file write fails, got %v", state.Pending)
+	if !state.IsPending(42) || state.CursorLine != 1 {
+		t.Fatalf("valid retry did not admit retained work: cursor=%d pending=%v", state.CursorLine, state.Pending)
 	}
 }
 
@@ -296,7 +308,10 @@ func TestProcessCommands_MissingFile(t *testing.T) {
 	}
 }
 
-func TestProcessCommands_RejectsFutureProtocolWithoutAdvancingCursor(t *testing.T) {
+// A command this agent cannot interpret must stay ahead of the durable cursor:
+// an add from a newer client is replayed once the runner is upgraded, never
+// dropped.
+func TestProcessCommands_HoldsFutureProtocolCommandForReplay(t *testing.T) {
 	dir := t.TempDir()
 	cmdFile := filepath.Join(dir, "default.commands")
 	state := NewState()
@@ -306,21 +321,23 @@ func TestProcessCommands_RejectsFutureProtocolWithoutAdvancingCursor(t *testing.
 		Op:              opsqueue.OpAdd,
 		Job:             &opsqueue.CommandJob{ID: 42, Cmd: "echo hello"},
 	})
+	appendCmd(t, cmdFile, opsqueue.QueueCommand{
+		ProtocolVersion: opsqueue.QueueProtocolVersion,
+		Timestamp:       "2024-01-01T00:00:01Z",
+		Op:              opsqueue.OpStop,
+	})
 
 	cp := NewCommandProcessor(cmdFile, dir, dir)
-	_, err := cp.ProcessCommands(state)
+	result, err := cp.ProcessCommands(state)
 	if err == nil || !strings.Contains(err.Error(), "requires protocol") {
-		t.Fatalf("error = %v, want protocol incompatibility", err)
+		t.Fatalf("error = %v, want unsupported protocol", err)
 	}
-	if state.CursorLine != 0 {
-		t.Fatalf("CursorLine = %d, want 0 so an upgraded agent can retry", state.CursorLine)
-	}
-	if len(state.Pending) != 0 {
-		t.Fatalf("Pending = %v, want no accepted job", state.Pending)
+	if state.CursorLine != 0 || result.StopRequested || len(state.Pending) != 0 {
+		t.Fatalf("cursor=%d stop=%v pending=%v, want the add held at cursor 0 for replay", state.CursorLine, result.StopRequested, state.Pending)
 	}
 }
 
-func TestProcessCommands_RejectsUnknownOperationWithoutAdvancingCursor(t *testing.T) {
+func TestProcessCommands_HoldsUnknownOperationForReplay(t *testing.T) {
 	dir := t.TempDir()
 	cmdFile := filepath.Join(dir, "default.commands")
 	state := NewState()
@@ -336,7 +353,88 @@ func TestProcessCommands_RejectsUnknownOperationWithoutAdvancingCursor(t *testin
 		t.Fatalf("error = %v, want unsupported operation", err)
 	}
 	if state.CursorLine != 0 {
-		t.Fatalf("CursorLine = %d, want 0 so a compatible agent can retry", state.CursorLine)
+		t.Fatalf("CursorLine = %d, want 0 so a compatible agent can replay it", state.CursorLine)
+	}
+}
+
+// A held command must not block the restart that delivers an upgraded agent:
+// the restart is taken out of order with the cursor still held, and it is
+// taken once, so a still-incompatible agent does not restart in a loop.
+func TestProcessCommands_HeldCommandStillTakesLaterRestartOnce(t *testing.T) {
+	dir := t.TempDir()
+	cmdFile := filepath.Join(dir, "default.commands")
+	state := NewState()
+	appendCmd(t, cmdFile, opsqueue.QueueCommand{
+		ProtocolVersion: opsqueue.QueueProtocolVersion + 1,
+		Timestamp:       "2024-01-01T00:00:00Z",
+		Op:              opsqueue.OpAdd,
+		Job:             &opsqueue.CommandJob{ID: 42, Cmd: "echo hello"},
+	})
+	appendCmd(t, cmdFile, opsqueue.QueueCommand{
+		ProtocolVersion: opsqueue.QueueProtocolVersion,
+		Timestamp:       "2024-01-01T00:00:01Z",
+		Op:              opsqueue.OpStop,
+	})
+	appendCmd(t, cmdFile, opsqueue.QueueCommand{
+		ProtocolVersion: 1,
+		Timestamp:       "2024-01-01T00:00:02Z",
+		Op:              opsqueue.OpRestart,
+		Env:             []string{"WEFT_TEST=1"},
+	})
+
+	cp := NewCommandProcessor(cmdFile, dir, dir)
+	result, err := cp.ProcessCommands(state)
+	if err == nil || !strings.Contains(err.Error(), "requires protocol") {
+		t.Fatalf("error = %v, want the held command reported", err)
+	}
+	if !result.RestartRequested || len(result.RestartEnv) != 1 {
+		t.Fatalf("restart=%v env=%v, want the later restart taken", result.RestartRequested, result.RestartEnv)
+	}
+	if state.CursorLine != 0 || result.StopRequested || len(state.Pending) != 0 {
+		t.Fatalf("cursor=%d stop=%v pending=%v, want everything from the held add kept for replay", state.CursorLine, result.StopRequested, state.Pending)
+	}
+	if state.RestartHonoredLine != 3 {
+		t.Fatalf("RestartHonoredLine = %d, want 3", state.RestartHonoredLine)
+	}
+
+	// The same agent after re-exec: still held, and the restart is not repeated.
+	result, err = cp.ProcessCommands(state)
+	if err == nil || result.RestartRequested {
+		t.Fatalf("restart=%v err=%v, want the held command reported and no second restart", result.RestartRequested, err)
+	}
+}
+
+// After an upgrade replays the held commands, the restart already taken out of
+// order is passed over rather than taken again.
+func TestProcessCommands_ReplayPassesOverHonoredRestart(t *testing.T) {
+	dir := t.TempDir()
+	cmdFile := filepath.Join(dir, "default.commands")
+	state := NewState()
+	state.RestartHonoredLine = 3
+	appendCmd(t, cmdFile, opsqueue.QueueCommand{
+		ProtocolVersion: opsqueue.QueueProtocolVersion,
+		Timestamp:       "2024-01-01T00:00:00Z",
+		Op:              opsqueue.OpAdd,
+		Job:             &opsqueue.CommandJob{ID: 42, Cmd: "echo hello"},
+	})
+	appendCmd(t, cmdFile, opsqueue.QueueCommand{
+		ProtocolVersion: opsqueue.QueueProtocolVersion,
+		Timestamp:       "2024-01-01T00:00:01Z",
+		Op:              opsqueue.OpStop,
+	})
+	appendCmd(t, cmdFile, opsqueue.QueueCommand{
+		ProtocolVersion: 1,
+		Timestamp:       "2024-01-01T00:00:02Z",
+		Op:              opsqueue.OpRestart,
+	})
+
+	cp := NewCommandProcessor(cmdFile, dir, dir)
+	result, err := cp.ProcessCommands(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RestartRequested || !result.StopRequested || state.CursorLine != 3 || len(state.Pending) != 1 {
+		t.Fatalf("restart=%v stop=%v cursor=%d pending=%v, want replayed add and stop, restart passed over", result.RestartRequested, result.StopRequested, state.CursorLine, state.Pending)
 	}
 }
 
@@ -645,6 +743,7 @@ func TestProcessCommands_Add_IgnoresSameRunTerminalDuplicate(t *testing.T) {
 		t.Fatalf("seed completion: %v", err)
 	}
 	state.AddPending(jobID)
+	state.PendingRuns = map[string]int64{strconv.FormatInt(jobID, 10): runID}
 
 	appendCmd(t, cmdFile, opsqueue.QueueCommand{
 		Timestamp: "2024-01-01T00:00:00Z",
@@ -653,8 +752,12 @@ func TestProcessCommands_Add_IgnoresSameRunTerminalDuplicate(t *testing.T) {
 	})
 
 	cp := NewCommandProcessor(cmdFile, dir, dir)
-	if _, err := cp.ProcessCommands(state); err != nil {
+	result, err := cp.ProcessCommands(state)
+	if err != nil {
 		t.Fatalf("ProcessCommands: %v", err)
+	}
+	if len(result.RecoveredCompletions) != 1 || !result.RecoveredCompletions[0].SkipOutputs {
+		t.Fatalf("duplicate without an attempt start must skip output recovery: %+v", result.RecoveredCompletions)
 	}
 
 	if slices.Contains(state.Pending, jobID) {
@@ -672,6 +775,49 @@ func TestProcessCommands_Add_IgnoresSameRunTerminalDuplicate(t *testing.T) {
 	}
 }
 
+func TestProcessCommands_FailedTerminalDuplicateRetainsDeclaredArtifacts(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	cmdFile := filepath.Join(dir, "default.commands")
+	state := NewState()
+	const jobID, runID = int64(4243), int64(100)
+	paths := NewJobPaths(dir, jobID)
+	if err := os.WriteFile(paths.Status, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteCompletionRecord(paths, ExitInfo{ExitCode: 1}, RunningJobState{RunID: runID}, "", "", 1, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := ExpandTilde(artifacts.RemoteManifestPath(jobID))
+	if err := os.MkdirAll(filepath.Dir(manifestPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, []byte("byproduct.txt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appendCmd(t, cmdFile, opsqueue.QueueCommand{
+		Op:  opsqueue.OpAdd,
+		Job: &opsqueue.CommandJob{ID: jobID, RunID: runID, Produces: []string{"result.json"}},
+	})
+	cp := NewCommandProcessor(cmdFile, dir, dir)
+	result, err := cp.ProcessCommands(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.RecoveredCompletions) != 1 || result.RecoveredCompletions[0].ExitCode != 1 || slices.Contains(state.Pending, jobID) {
+		t.Fatalf("duplicate failed attempt changed lifecycle: %+v, pending=%v", result, state.Pending)
+	}
+	manifest, err := artifacts.ReadManifestFile(manifestPath, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"result.json", "byproduct.txt"} {
+		if !slices.ContainsFunc(manifest.Artifacts, func(a artifacts.ArtifactSpec) bool { return a.Path == path }) {
+			t.Fatalf("duplicate dispatch lost %s: %+v", path, manifest)
+		}
+	}
+}
+
 // Re-observing an old completion preserves its execution timestamp while
 // retaining the terminal entry long enough for the submitter to reconcile.
 func TestProcessCommands_Add_SameRunDuplicateWithoutStatusKeepsFinishedEntry(t *testing.T) {
@@ -682,7 +828,7 @@ func TestProcessCommands_Add_SameRunDuplicateWithoutStatusKeepsFinishedEntry(t *
 	const jobID int64 = 4242
 	const runID int64 = 99
 	endTime := time.Now().Add(-48 * time.Hour).Unix()
-	data, err := json.Marshal(CompletionRecord{RunID: runID, ExitCode: 3, EndTime: endTime})
+	data, err := json.Marshal(CompletionRecord{RunID: runID, ExitCode: 3, StartTime: endTime - 60, EndTime: endTime})
 	if err != nil {
 		t.Fatalf("marshal completion: %v", err)
 	}
@@ -690,6 +836,7 @@ func TestProcessCommands_Add_SameRunDuplicateWithoutStatusKeepsFinishedEntry(t *
 		t.Fatalf("seed completion: %v", err)
 	}
 	state.AddPending(jobID)
+	state.PendingRuns = map[string]int64{strconv.FormatInt(jobID, 10): runID}
 
 	appendCmd(t, cmdFile, opsqueue.QueueCommand{
 		Timestamp: "2024-01-01T00:00:00Z",
@@ -698,8 +845,16 @@ func TestProcessCommands_Add_SameRunDuplicateWithoutStatusKeepsFinishedEntry(t *
 	})
 
 	cp := NewCommandProcessor(cmdFile, dir, dir)
-	if _, err := cp.ProcessCommands(state); err != nil {
+	result, err := cp.ProcessCommands(state)
+	if err != nil {
 		t.Fatalf("ProcessCommands: %v", err)
+	}
+	if len(result.RecoveredCompletions) != 1 {
+		t.Fatalf("recovered completions = %+v", result.RecoveredCompletions)
+	}
+	capture := result.RecoveredCompletions[0]
+	if capture.SkipOutputs || !capture.OutputWindowEnd.Equal(time.Unix(endTime, 0).Add(artifacts.AttemptOutputEndSlack)) {
+		t.Fatalf("status-less duplicate did not preserve completion output cutoff: %+v", capture)
 	}
 
 	if slices.Contains(state.Pending, jobID) {
@@ -821,4 +976,196 @@ func appendCmd(t *testing.T, path string, cmd opsqueue.QueueCommand) {
 	}
 	defer f.Close()
 	f.Write(append(data, '\n'))
+}
+
+func TestQueuedUpdateRequiresTheSameStillPendingAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		state       string
+		runID       int64
+		updateID    int64
+		sourceSHA   string
+		unversioned bool
+		wantUpdate  bool
+	}{
+		{name: "queued", state: "pending", runID: 99, updateID: 6, wantUpdate: true},
+		{name: "running", state: "running", runID: 99, updateID: 6},
+		{name: "preparing", state: "preparing", runID: 99, updateID: 6},
+		{name: "finished", state: "finished", runID: 99, updateID: 6},
+		{name: "wrong attempt", state: "pending", runID: 100, updateID: 6},
+		{name: "source rebind", state: "pending", runID: 99, updateID: 6, sourceSHA: "different-source"},
+		{name: "stale update", state: "pending", runID: 99, updateID: 4},
+		{name: "unversioned update", state: "pending", runID: 99, updateID: 6, unversioned: true},
+		{name: "unbound update", state: "pending", runID: 99},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			state := NewState()
+			switch tc.state {
+			case "pending":
+				state.AddPending(42)
+			case "preparing":
+				state.AddPending(42)
+				state.Preparing["42"] = PreparingJobState{RunID: 99, Token: 1}
+			case "running":
+				state.AddRunning("42", RunningJobState{RunID: 99, StartedAt: 1})
+			case "finished":
+				state.Finished["42"] = FinishedJobState{RunID: 99, ExitCode: 0, FinishedAt: 2}
+			}
+			cpu := 5
+			original := &opsqueue.CommandJob{
+				ID: 42, RunID: 99, UpdateID: 5, Cmd: "printf old",
+				Tags: []string{db.TagBenchmark}, SourceSHA: "recorded-legacy-source",
+				SourceR2Key: "sources/recorded.tar.gz",
+				CPU:         &cpu,
+			}
+			if err := writeJobFile(dir, original); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "job-42.json")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending := slices.Clone(state.Pending)
+			cp := NewCommandProcessor(filepath.Join(dir, "default.commands"), dir, dir)
+			command := opsqueue.NewUpdateCommand(opsqueue.QueueEntry{
+				JobID: 42, RunID: tc.runID, Command: "printf new", SourceSHA256: tc.sourceSHA,
+			}, tc.updateID)
+			if tc.unversioned {
+				command.ProtocolVersion = 0
+			}
+			appendCmd(t, cp.commandsFile, command)
+			if _, err := cp.ProcessCommands(state); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(state.Pending, pending) {
+				t.Fatalf("update changed admission membership: %v -> %v", pending, state.Pending)
+			}
+			if tc.name == "preparing" {
+				rejection, ok := state.RefusedUpdates["6"]
+				if !ok || rejection.JobID != 42 || rejection.RunID != 99 || rejection.UpdateID != 6 || !strings.Contains(rejection.Reason, "preparing") {
+					t.Fatalf("preparing update refusal was not recorded with exact identity: %+v", rejection)
+				}
+			}
+			if tc.name == "queued" {
+				ack, ok := state.AppliedUpdates["6"]
+				if !ok || ack.JobID != 42 || ack.RunID != 99 || ack.UpdateID != 6 {
+					t.Fatalf("applied update was not acknowledged with exact identity: %+v", ack)
+				}
+			}
+			if !tc.wantUpdate {
+				if !bytes.Equal(before, after) {
+					t.Fatalf("ineligible update changed an attempt descriptor: %s -> %s", before, after)
+				}
+				return
+			}
+			current, err := ReadJobFile(dir, 42)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.RunID != 99 || current.UpdateID != 6 || current.Cmd != "printf new" || len(current.Tags) != 0 || current.CPU != nil {
+				t.Fatalf("queued update did not change only the admitted attempt: %+v", current)
+			}
+		})
+	}
+}
+
+func TestQueuedUpdateCannotBeUndoneByDelayedCommands(t *testing.T) {
+	dir := t.TempDir()
+	state := NewState()
+	state.AddPending(42)
+	initial := &opsqueue.CommandJob{ID: 42, RunID: 99, Cmd: "original", Tags: []string{db.TagBenchmark}}
+	if err := writeJobFile(dir, initial); err != nil {
+		t.Fatal(err)
+	}
+	cp := NewCommandProcessor(filepath.Join(dir, "default.commands"), dir, dir)
+	appendCmd(t, cp.commandsFile, opsqueue.NewUpdateCommand(opsqueue.QueueEntry{
+		JobID: 42, RunID: 99, Command: "new desired command",
+	}, 20))
+	appendCmd(t, cp.commandsFile, opsqueue.NewUpdateCommand(opsqueue.QueueEntry{
+		JobID: 42, RunID: 99, Command: "stale command", Tags: []string{db.TagBenchmark},
+	}, 10))
+	appendCmd(t, cp.commandsFile, opsqueue.QueueCommand{Op: opsqueue.OpAdd, Job: initial})
+	if _, err := cp.ProcessCommands(state); err != nil {
+		t.Fatal(err)
+	}
+	current, err := ReadJobFile(dir, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.UpdateID != 20 || current.Cmd != "new desired command" || len(current.Tags) != 0 ||
+		!slices.Equal(state.Pending, []int64{42}) {
+		t.Fatalf("delayed publication rolled back desired state or duplicated work: %+v pending=%v", current, state.Pending)
+	}
+}
+
+func TestQueuedTagRefreshStillRequiresPinnedSourceMaterialization(t *testing.T) {
+	r, _ := initTestRunner(t)
+	r.cpuConfig.HostLoadCeiling = 0
+	r.gpuInv = &GPUInventory{}
+	dir := t.TempDir()
+	cpu := 1
+	initial := &opsqueue.CommandJob{
+		ID: 42, RunID: 99, Dir: dir, Cmd: "touch must-not-run", CPU: &cpu,
+		Tags:           []string{db.TagBenchmark},
+		SourceManifest: &opsqueue.SourceManifest{SHA256: strings.Repeat("a", 64)},
+	}
+	if err := writeJobFile(r.queueDir, initial); err != nil {
+		t.Fatal(err)
+	}
+	r.state.AddPending(42)
+	cp := NewCommandProcessor(filepath.Join(r.queueDir, "default.commands"), r.queueDir, r.logDir)
+	appendCmd(t, cp.commandsFile, opsqueue.NewUpdateCommand(opsqueue.QueueEntry{
+		JobID: 42, RunID: 99, WorkingDir: dir, Command: initial.Cmd, CPUAllotment: &cpu,
+	}, 1))
+	if _, err := cp.ProcessCommands(r.state); err != nil {
+		t.Fatal(err)
+	}
+	r.tryStartNextJob()
+	rejection, ok := r.state.Rejected["42"]
+	if !ok || rejection.RunID != 99 || rejection.FailureReason != db.FailureReasonPinnedSourceUnavailable {
+		t.Fatalf("tag refresh bypassed pinned-source admission: %+v", rejection)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "must-not-run")); !os.IsNotExist(err) {
+		t.Fatalf("mutable checkout command executed despite unavailable pin: %v", err)
+	}
+}
+
+func TestProcessCommands_TargetedStopIgnoresDifferentRunnerPID(t *testing.T) {
+	dir := t.TempDir()
+	cmdFile := filepath.Join(dir, "default.commands")
+	state := NewState()
+	command := opsqueue.NewStopCommandForRunnerPID(os.Getpid() + 1)
+	appendCmd(t, cmdFile, command)
+	result, err := NewCommandProcessor(cmdFile, dir, dir).ProcessCommands(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.StopRequested || state.StopRequested {
+		t.Fatal("stop for another runner PID was applied")
+	}
+}
+
+func TestProcessCommands_HandoverStopPreservesPending(t *testing.T) {
+	dir := t.TempDir()
+	cmdFile := filepath.Join(dir, "default.commands")
+	state := NewState()
+	state.AddPending(42)
+	appendCmd(t, cmdFile, opsqueue.NewHandoverStopCommandForRunnerPID(os.Getpid()))
+	cp := NewCommandProcessor(cmdFile, dir, dir)
+	result, err := cp.ProcessCommands(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.HandoverStopRequested || !state.IsHandoverStopRequested() {
+		t.Fatalf("result=%+v handover=%v", result, state.IsHandoverStopRequested())
+	}
+	if state.PendingEmpty() || len(state.PendingSnapshot()) != 1 || state.PendingSnapshot()[0] != 42 {
+		t.Fatalf("pending jobs changed: %v", state.PendingSnapshot())
+	}
 }

@@ -1,6 +1,9 @@
 package db
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"testing"
 	"time"
 )
@@ -14,7 +17,7 @@ func TestRecordProviderStatus_RecordsFirstObservation(t *testing.T) {
 	launchID := createTestLaunch(t, database, LaunchStatusLaunching)
 
 	first := time.Now().Add(-3 * time.Minute)
-	if err := RecordProviderStatus(database, launchID, first, "", "loading"); err != nil {
+	if err := RecordProviderStatus(context.Background(), database, launchID, first, "", "loading"); err != nil {
 		t.Fatalf("RecordProviderStatus: %v", err)
 	}
 
@@ -43,7 +46,7 @@ func TestLastProviderStatusTransitionTime_IgnoresFirstObservation(t *testing.T) 
 	launchID := createTestLaunch(t, database, LaunchStatusLaunching)
 
 	first := time.Now().Add(-5 * time.Minute)
-	if err := RecordProviderStatus(database, launchID, first, "", "loading"); err != nil {
+	if err := RecordProviderStatus(context.Background(), database, launchID, first, "", "loading"); err != nil {
 		t.Fatalf("RecordProviderStatus: %v", err)
 	}
 
@@ -70,7 +73,7 @@ func TestRecordProviderStatus_FirstObservationYieldsMeasurableLatency(t *testing
 	if _, err := database.Exec(`UPDATE launches SET launched_at = ? WHERE id = ?`, launchedAt.Unix(), launchID); err != nil {
 		t.Fatalf("set launched_at: %v", err)
 	}
-	if err := RecordProviderStatus(database, launchID, launchedAt.Add(4*time.Minute), "", "loading"); err != nil {
+	if err := RecordProviderStatus(context.Background(), database, launchID, launchedAt.Add(4*time.Minute), "", "loading"); err != nil {
 		t.Fatalf("RecordProviderStatus: %v", err)
 	}
 
@@ -116,7 +119,7 @@ func TestRecordProviderStatus_RepeatedFirstObservationsCollapse(t *testing.T) {
 		// Every call reports an empty oldStatus, as a freshly built
 		// reconciler does.
 		at := first.Add(time.Duration(i) * 3 * time.Second)
-		if err := RecordProviderStatus(database, launchID, at, "", "running"); err != nil {
+		if err := RecordProviderStatus(context.Background(), database, launchID, at, "", "running"); err != nil {
 			t.Fatalf("RecordProviderStatus %d: %v", i, err)
 		}
 	}
@@ -142,11 +145,11 @@ func TestRecordProviderStatus_RecoversPredecessorAcrossObserverRestart(t *testin
 	launchID := createTestLaunch(t, database, LaunchStatusLaunching)
 
 	start := time.Now().Add(-20 * time.Minute)
-	if err := RecordProviderStatus(database, launchID, start, "", "running"); err != nil {
+	if err := RecordProviderStatus(context.Background(), database, launchID, start, "", "running"); err != nil {
 		t.Fatalf("first observation: %v", err)
 	}
 	// Observer restarts, so it reports "" again — but the status has changed.
-	if err := RecordProviderStatus(database, launchID, start.Add(5*time.Minute), "", "exited"); err != nil {
+	if err := RecordProviderStatus(context.Background(), database, launchID, start.Add(5*time.Minute), "", "exited"); err != nil {
 		t.Fatalf("post-restart observation: %v", err)
 	}
 
@@ -159,5 +162,100 @@ func TestRecordProviderStatus_RecoversPredecessorAcrossObserverRestart(t *testin
 	}
 	if transitions[1].OldStatus != "running" || transitions[1].NewStatus != "exited" {
 		t.Errorf("second transition = %q→%q, want \"running\"→\"exited\" — the predecessor comes from the table, not the caller", transitions[1].OldStatus, transitions[1].NewStatus)
+	}
+}
+
+func TestRecordProviderStatusRollsBackWhenRunningTimestampWriteFails(t *testing.T) {
+	database := setupTestDB(t)
+	launchID := createTestLaunch(t, database, LaunchStatusRunning)
+	if _, err := database.Exec(`CREATE TRIGGER reject_provider_running_time BEFORE UPDATE OF provider_running_at ON launches BEGIN SELECT RAISE(ABORT, 'private timestamp write refusal'); END`); err != nil {
+		t.Fatal(err)
+	}
+	observedAt := time.Now()
+	if err := RecordProviderStatus(context.Background(), database, launchID, observedAt, "", "running"); err == nil {
+		t.Fatal("rejected first-running timestamp was reported committed")
+	}
+	transitions, err := GetProviderStatusTransitions(database, launchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(transitions) != 0 {
+		t.Fatalf("rejected timestamp left partial provider history: %+v", transitions)
+	}
+	if _, err := database.Exec("DROP TRIGGER reject_provider_running_time"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordProviderStatus(context.Background(), database, launchID, observedAt, "", "running"); err != nil {
+		t.Fatal(err)
+	}
+	transitions, err = GetProviderStatusTransitions(database, launchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(transitions) != 1 || transitions[0].OldStatus != "" || transitions[0].NewStatus != "running" {
+		t.Fatalf("recovered write lost the first provider transition: %+v", transitions)
+	}
+	var recordedAt sql.NullInt64
+	if err := database.QueryRow("SELECT provider_running_at FROM launches WHERE id = ?", launchID).Scan(&recordedAt); err != nil {
+		t.Fatal(err)
+	}
+	if !recordedAt.Valid || recordedAt.Int64 != observedAt.Unix() {
+		t.Fatalf("first-running timestamp = %+v, want %d", recordedAt, observedAt.Unix())
+	}
+}
+
+func TestRecordProviderStatusOwningCancellationReleasesPoolWait(t *testing.T) {
+	database := setupTestDB(t)
+	launchID := createTestLaunch(t, database, LaunchStatusRunning)
+	database.SetMaxOpenConns(1)
+	held, err := database.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	baseline := database.Stats().WaitCount
+	done := make(chan error, 1)
+	go func() { done <- RecordProviderStatus(ctx, database, launchID, time.Now(), "", "running") }()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for database.Stats().WaitCount == baseline {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatal("writer did not enter the occupied pool")
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("owning cancellation returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider writer outlived its canceled pool wait")
+	}
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	transitions, err := GetProviderStatusTransitions(database, launchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(transitions) != 0 {
+		t.Fatalf("canceled write advanced provider history: %+v", transitions)
+	}
+	if err := RecordProviderStatus(context.Background(), database, launchID, time.Now(), "", "running"); err != nil {
+		t.Fatal(err)
+	}
+	transitions, err = GetProviderStatusTransitions(database, launchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(transitions) != 1 || transitions[0].NewStatus != "running" {
+		t.Fatalf("healthy writer did not recover after cancellation: %+v", transitions)
 	}
 }

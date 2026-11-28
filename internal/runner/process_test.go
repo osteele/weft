@@ -1,9 +1,16 @@
 package runner
 
 import (
+	"bufio"
+	"context"
+	"errors"
+	"math"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -111,141 +118,230 @@ func TestReadPIDFileDetailedReadsLastPIDLine(t *testing.T) {
 	}
 }
 
-func TestWrapCommandWithExitCapture(t *testing.T) {
-	wrapped := WrapCommandWithExitCapture("python train.py", "/tmp/test.status")
-	// Must contain the original command
-	if !strings.Contains(wrapped, "python train.py; EXIT_CODE=$?") {
-		t.Errorf("wrapped command should embed the original command followed by EXIT_CODE=$?, got: %s", wrapped)
-	}
-	// Must capture exit code
-	if !strings.Contains(wrapped, "EXIT_CODE=$?") {
-		t.Errorf("wrapped command should capture EXIT_CODE, got: %s", wrapped)
-	}
-	// Must write footer to stdout (which Go redirects to log file)
-	if !strings.Contains(wrapped, `echo "=== END exit=$EXIT_CODE`) {
-		t.Errorf("wrapped command should write log footer, got: %s", wrapped)
-	}
-	// Must write status file (variable-quoted form)
-	if !strings.Contains(wrapped, `echo "$EXIT_CODE" > "$_weft_status_file"`) {
-		t.Errorf("wrapped command should write status file, got: %s", wrapped)
-	}
-	// Must install SIGTERM and SIGINT traps so kill flows produce a status file.
-	if !strings.Contains(wrapped, `trap '_weft_on_signal 143 SIGTERM' TERM`) {
-		t.Errorf("wrapped command should install SIGTERM trap, got: %s", wrapped)
-	}
-	if !strings.Contains(wrapped, `trap '_weft_on_signal 130 SIGINT' INT`) {
-		t.Errorf("wrapped command should install SIGINT trap, got: %s", wrapped)
-	}
-	// Must propagate exit code
-	if !strings.HasSuffix(wrapped, `exit "$EXIT_CODE"`) {
-		t.Errorf("wrapped command should end with exit propagation, got: %s", wrapped)
-	}
-}
-
-// TestWrapCommandWithExitCapture_SigtermWritesStatus runs the wrapper as a
-// real bash subprocess, sends SIGTERM, and asserts that the status file gets
-// written before the wrapper exits. This guards against regressing the
-// SIGTERM trap that prevents the zombie-without-status state #1 was filed for.
-func TestWrapCommandWithExitCapture_SigtermWritesStatus(t *testing.T) {
-	dir := t.TempDir()
-	statusFile := filepath.Join(dir, "test.status")
-
-	// Long-running command so the wrapper is alive when we SIGTERM it.
-	wrapped := WrapCommandWithExitCapture("sleep 30", statusFile)
-
-	cmd := exec.Command("bash", "-c", wrapped)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start wrapper: %v", err)
-	}
-	t.Cleanup(func() {
-		// Ensure no leftover child if the test fails midway.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_, _ = cmd.Process.Wait()
-	})
-
-	// Give bash a moment to install the trap and enter sleep.
-	time.Sleep(200 * time.Millisecond)
-
-	// Send SIGTERM to the process group — that's how the killer reaches both
-	// the wrapper bash and the foreground sleep child.
-	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err != nil {
-		t.Fatalf("kill -TERM: %v", err)
-	}
-
-	// Wrapper should exit shortly; wait with a generous deadline.
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("wrapper did not exit within 5s after SIGTERM")
-	}
-
-	// Status file must exist and contain a kill-style exit code.
-	data, err := os.ReadFile(statusFile)
-	if err != nil {
-		t.Fatalf("status file should have been written by the SIGTERM trap: %v", err)
-	}
-	got := strings.TrimSpace(string(data))
-	// SIGTERM-killed sleep exits 143 (128 + SIGTERM); SIGINT would give 130.
-	// The trap doesn't override the user command's exit code, so this should
-	// reliably be 143 — the foreground sleep got SIGTERM via the pgroup.
-	if got != "143" && got != "130" {
-		t.Fatalf("status file should record signal exit (143 or 130), got %q", got)
+func TestWrapCommandWithExitCapturePreservesShellBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command string
+		exit    int
+	}{
+		{name: "single line", command: `printf 'payload\n'`},
+		{name: "trailing newline", command: "printf 'payload\\n'\n"},
+		{name: "trailing semicolon", command: `printf 'payload\n';`},
+		{name: "trailing comment", command: `printf 'payload\n' # user comment`},
+		{name: "here document", command: "cat <<'DATA'\npayload\nDATA"},
+		{name: "nonzero multiline", command: "printf 'payload\\n'\nfalse\n", exit: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statusFile := filepath.Join(t.TempDir(), "command.status")
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", "-c", WrapCommandWithExitCapture(tc.command, statusFile))
+			output, err := cmd.CombinedOutput()
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.exit {
+				t.Fatalf("wrapped command exit: %v, want %d; output: %s", err, tc.exit, output)
+			}
+			if !strings.HasPrefix(string(output), "payload\n") {
+				t.Fatalf("user command output lost: %s", output)
+			}
+			status, err := os.ReadFile(statusFile)
+			if err != nil {
+				t.Fatalf("read recorded exit: %v; output: %s", err, output)
+			}
+			if got := strings.TrimSpace(string(status)); got != strconv.Itoa(tc.exit) {
+				t.Fatalf("recorded exit = %q, want %d", got, tc.exit)
+			}
+		})
 	}
 }
 
-// TestWrapCommandWithExitCapture_UserCatchesSigtermExitsZero confirms the
-// SIGTERM trap does NOT override the user's intentional clean exit. The
-// realistic scenario: user runs a child process (Python, training script,
-// etc.) that installs its own SIGTERM handler that saves state and exits 0.
-// SIGTERM goes to the pgroup, the child catches it and exits 0, bash's
-// `wait` returns 0, and the wrapper's trap then fires with $?=0 — it must
-// preserve the 0, not rewrite it as 143. Regression guard for a focused-fix
-// review finding: the original trap had `if [ "$_e" = 0 ]; then _e=$1; fi`
-// which clobbered the user's choice.
-func TestWrapCommandWithExitCapture_UserCatchesSigtermExitsZero(t *testing.T) {
-	dir := t.TempDir()
-	statusFile := filepath.Join(dir, "test.status")
-
-	// User command runs in a child bash that traps SIGTERM and exits 0
-	// — modelling a Python script with a signal.signal handler. The
-	// outer wrapper's trap stays installed because the user's trap is in
-	// a different shell process.
-	userCmd := `bash -c 'trap "exit 0" TERM; sleep 30'`
-	wrapped := WrapCommandWithExitCapture(userCmd, statusFile)
-
-	cmd := exec.Command("bash", "-c", wrapped)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start wrapper: %v", err)
+func TestWrapCommandWithExitCaptureSignalOutcomes(t *testing.T) {
+	// Exercise the wrapper without user startup files or their signal/exit hooks.
+	t.Setenv("BASH_ENV", "")
+	for _, tc := range []struct {
+		name    string
+		command string
+		exit    string
+	}{
+		{name: "terminated child", command: `bash -c 'printf "ready\n"; exec sleep 30'`, exit: "143"},
+		{name: "graceful child", command: `bash -c 'trap "exit 0" TERM; sleep 30 & printf "ready\n"; wait'`, exit: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statusFile := filepath.Join(t.TempDir(), "command.status")
+			cmd := exec.Command("bash", "-c", WrapCommandWithExitCapture(tc.command, statusFile))
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stdout.Close()
+			if err := cmd.Start(); err != nil {
+				t.Fatalf("start wrapper: %v", err)
+			}
+			done := make(chan struct{})
+			go func() {
+				_ = cmd.Wait()
+				close(done)
+			}()
+			t.Cleanup(func() {
+				select {
+				case <-done:
+				default:
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+					<-done
+				}
+			})
+			// The foreground child announces readiness after the wrapper's
+			// traps and, for graceful exit, its own handler are installed.
+			ready := make(chan string, 1)
+			go func() {
+				line, err := bufio.NewReader(stdout).ReadString('\n')
+				if err != nil {
+					ready <- err.Error()
+					return
+				}
+				ready <- line
+			}()
+			select {
+			case line := <-ready:
+				if line != "ready\n" {
+					t.Fatalf("foreground child readiness: %q", line)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("foreground child did not become ready")
+			}
+			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err != nil {
+				t.Fatalf("kill -TERM: %v", err)
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("wrapper did not exit after SIGTERM")
+			}
+			status, err := os.ReadFile(statusFile)
+			if err != nil {
+				t.Fatalf("read recorded exit: %v", err)
+			}
+			if got := strings.TrimSpace(string(status)); got != tc.exit {
+				t.Fatalf("recorded exit = %q, want %s", got, tc.exit)
+			}
+			if got := cmd.ProcessState.ExitCode(); strconv.Itoa(got) != tc.exit {
+				t.Fatalf("wrapper exit = %d, want %s", got, tc.exit)
+			}
+		})
 	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_, _ = cmd.Process.Wait()
-	})
+}
 
-	time.Sleep(200 * time.Millisecond)
-	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err != nil {
-		t.Fatalf("kill -TERM: %v", err)
+func TestRunnerPaneHangupDoesNotSignalJobProcessGroup(t *testing.T) {
+	const childEnv = "_WEFT_TEST_RUNNER_PANE_CHILD"
+	if os.Getenv(childEnv) == "1" {
+		bash, err := exec.LookPath("bash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// exec resets caught signals to default. signal.Reset would restore
+		// the detached runner's inherited SIG_IGN instead.
+		signal.Notify(make(chan os.Signal, 1), syscall.SIGHUP)
+		t.Fatalf("exec pane fixture: %v", syscall.Exec(bash, []string{bash, "-c", "trap 'exit 0' HUP; printf 'ready\\n'; while :; do sleep 0.01; done"}, os.Environ()))
 	}
-
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("wrapper did not exit within 5s after SIGTERM")
-	}
-
-	data, err := os.ReadFile(statusFile)
+	logPath := filepath.Join(t.TempDir(), "job.log")
+	pane := exec.Command(os.Args[0], "-test.run=^TestRunnerPaneHangupDoesNotSignalJobProcessGroup$")
+	pane.Env = append(os.Environ(), childEnv+"=1")
+	stdout, err := pane.StdoutPipe()
 	if err != nil {
-		t.Fatalf("status file should exist: %v", err)
+		t.Fatal(err)
 	}
-	got := strings.TrimSpace(string(data))
-	if got != "0" {
-		t.Fatalf("user caught SIGTERM and exited 0; status should record 0, got %q (trap is overriding the user's clean exit)", got)
+	pane.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := pane.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan string, 1)
+	go func() {
+		line, err := bufio.NewReader(stdout).ReadString('\n')
+		if err != nil {
+			ready <- err.Error()
+			return
+		}
+		ready <- line
+	}()
+	panePID := pane.Process.Pid
+	job, err := startProcess("sleep 30", "", nil, logPath, "")
+	if err != nil {
+		_ = pane.Process.Kill()
+		_ = pane.Wait()
+		t.Fatal(err)
+	}
+	jobWaited := false
+	t.Cleanup(func() {
+		if !jobWaited {
+			KillProcessGroup(job.PGID)
+			_ = job.Wait()
+		}
+		if pane.ProcessState == nil {
+			_ = pane.Process.Kill()
+			_ = pane.Wait()
+		}
+	})
+	if job.PGID == panePID {
+		t.Fatalf("job wrapper shares pane process group %d", panePID)
+	}
+	if got, err := syscall.Getpgid(job.PID); err != nil || got != job.PGID || got == panePID {
+		t.Fatalf("job pgid=%d err=%v; want independent group %d, distinct from pane %d", got, err, job.PID, panePID)
+	}
+	select {
+	case line := <-ready:
+		if line != "ready\n" {
+			t.Fatalf("pane readiness: %q", line)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("pane did not install its HUP trap")
+	}
+	if err := syscall.Kill(-panePID, syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	paneDone := make(chan error, 1)
+	go func() { paneDone <- pane.Wait() }()
+	select {
+	case <-paneDone:
+	case <-time.After(time.Second):
+		t.Fatal("pane process group did not exit after SIGHUP")
+	}
+	if !CheckProcessGroupAlive(job.PGID) {
+		t.Fatal("pane-group SIGHUP also stopped the independent job wrapper")
+	}
+	KillProcessGroup(job.PGID)
+	_ = job.Wait()
+	jobWaited = true
+}
+
+func TestStartProcessWithLimitsPreservesProcessGroupAndExitCode(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args")
+	wrapper := filepath.Join(dir, "with-limits")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" + argsFile + "\"\n[ \"$1\" = --foreground ] || exit 91\nshift\n[ \"$1\" = --quiet ] || exit 92\nshift\n[ \"$1\" = -- ] || exit 93\nshift\nexec \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	proc, err := startProcessWithLimits("exit 37", dir, nil, filepath.Join(dir, "job.log"), wrapper)
+	if err != nil {
+		t.Fatalf("startProcessWithLimits: %v", err)
+	}
+	if proc.PID != proc.PGID {
+		t.Fatalf("PID=%d, PGID=%d; want process-group leader", proc.PID, proc.PGID)
+	}
+	err = proc.Wait()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 37 {
+		t.Fatalf("Wait() = %v, want exit code 37", err)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(args), "--background") || strings.Contains(string(args), "--no-background") {
+		t.Fatalf("wrapper overrode host priority policy: %s", args)
+	}
+	if !strings.Contains(string(args), "--foreground\n--quiet\n--\nbash\n-c\nexit 37\n") {
+		t.Fatalf("unexpected wrapper arguments: %q", args)
 	}
 }
 
@@ -301,7 +397,7 @@ func TestKillProcessGroupWithGrace_AllowsSigtermHandlerToRun(t *testing.T) {
 	KillProcessGroupWithGrace(proc.PGID, 5*time.Second, paths, "test-reason")
 
 	waited := make(chan error, 1)
-	go func() { waited <- proc.Cmd.Wait() }()
+	go func() { waited <- proc.Wait() }()
 	select {
 	case <-waited:
 	case <-time.After(4 * time.Second):
@@ -313,5 +409,107 @@ func TestKillProcessGroupWithGrace_AllowsSigtermHandlerToRun(t *testing.T) {
 	}
 	if got := ReadKillReasonFile(paths.KillReason); got != "test-reason" {
 		t.Fatalf("kill reason = %q, want %q", got, "test-reason")
+	}
+}
+
+// wb308: the default scratch must be short enough for AF_UNIX sockets,
+// private, unique per execution, and released; an explicit TMPDIR must be
+// honored untouched.
+
+func TestEnsureWritableTMPDIR_RespectsExplicitTMPDIR(t *testing.T) {
+	owned := filepath.Join(t.TempDir(), "user-owned")
+	if err := os.MkdirAll(owned, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"A=1", "TMPDIR=" + owned, "B=2"}
+
+	got, release, err := ensureWritableTMPDIR(env, 55390)
+	if err != nil {
+		t.Fatalf("ensureWritableTMPDIR: %v", err)
+	}
+	if !slices.Equal(got, env) {
+		t.Errorf("env changed for an explicit TMPDIR: %v", got)
+	}
+	release() // must be a no-op for a user-owned directory
+	info, err := os.Stat(owned)
+	if err != nil {
+		t.Fatalf("user-owned TMPDIR removed by release: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Errorf("user-owned TMPDIR mode = %o, want untouched 755", got)
+	}
+}
+
+func TestEnsureWritableTMPDIR_CreatesShortPrivateUniqueScratch(t *testing.T) {
+	t.Setenv("TMPDIR", "")
+
+	first, releaseFirst, err := ensureWritableTMPDIR(nil, 55390)
+	if err != nil {
+		t.Fatalf("first ensureWritableTMPDIR: %v", err)
+	}
+	firstDir := envValue(first, "TMPDIR")
+	if firstDir == "" {
+		t.Fatal("no TMPDIR appended")
+	}
+	info, err := os.Stat(firstDir)
+	if err != nil {
+		t.Fatalf("scratch not created: %v", err)
+	}
+	if !info.IsDir() {
+		t.Errorf("scratch %s is not a directory", firstDir)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Errorf("scratch mode = %o, want owner-only 700", got)
+	}
+
+	// Repeated executions of the same logical job get fresh scratch, never a
+	// job-ID-only reuse.
+	second, releaseSecond, err := ensureWritableTMPDIR(nil, 55390)
+	if err != nil {
+		t.Fatalf("second ensureWritableTMPDIR: %v", err)
+	}
+	secondDir := envValue(second, "TMPDIR")
+	if secondDir == "" || secondDir == firstDir {
+		t.Fatalf("second execution reused scratch %q", secondDir)
+	}
+
+	releaseFirst()
+	releaseSecond()
+	for _, dir := range []string{firstDir, secondDir} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("scratch %q survived release: %v", dir, err)
+		}
+	}
+	// Releasing is idempotent.
+	releaseFirst()
+}
+
+func TestEnsureWritableTMPDIR_KeepsDefaultShortUnderLongTempRoot(t *testing.T) {
+	longBase := filepath.Join(t.TempDir(), strings.Repeat("nested-attempt-segment/", 8))
+	if err := os.MkdirAll(longBase, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if len(longBase) <= maxJobScratchBaseLen {
+		t.Fatalf("test setup: base %q (%d bytes) does not exercise the length guard (%d)",
+			longBase, len(longBase), maxJobScratchBaseLen)
+	}
+	t.Setenv("TMPDIR", longBase)
+
+	// A maximal job ID must not change the outcome.
+	env, release, err := ensureWritableTMPDIR(nil, math.MaxInt64)
+	if err != nil {
+		t.Fatalf("ensureWritableTMPDIR: %v", err)
+	}
+	defer release()
+	tmpdir := envValue(env, "TMPDIR")
+	if strings.HasPrefix(tmpdir, longBase) {
+		t.Fatalf("default scratch %q inherited the long temp root; sockets beneath it would overflow the AF_UNIX limit", tmpdir)
+	}
+	if len(tmpdir)+1+36 > unixSocketPathLimit {
+		t.Errorf("default TMPDIR %q (%d bytes) leaves no room for a UUID socket within %d bytes",
+			tmpdir, len(tmpdir), unixSocketPathLimit)
+	}
+	if _, err := os.Stat(tmpdir); err != nil {
+		t.Fatalf("scratch not created: %v", err)
 	}
 }

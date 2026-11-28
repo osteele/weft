@@ -4,6 +4,8 @@ package campaign
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -62,16 +64,18 @@ func normalizedGPUCount(n int) int {
 type InstanceGroup struct {
 	GPUClass          string   // Normalized GPU class (uppercase), e.g. "H100"
 	Provider          string   // Requested provider ("vastai" or "runpod"), empty = any
+	RentalBudgetID    int64    // cumulative financial scope; zero is unbudgeted
 	RunpodCloudType   string   // RunPod cloud type override ("community" or "secure"), empty = config/default
 	NumGPUs           int      // Exact number of GPUs requested on one host/rental (0/1 = one)
 	SlotGPUs          bool     // Run one single-GPU job per GPU concurrently on this rental
+	GPUCapacityGB     int      // Per-device physical VRAM floor, not a reservation
 	GPUMemGB          int      // Supremum of GPU memory across all jobs in the group
 	CPUCores          int      // Minimum effective CPU cores/vCPUs
 	CPUMemGB          int      // Supremum of host/system RAM (effective) across all jobs in the group
 	Interconnect      string   // Requested intra-host interconnect; see placement.InterconnectValues
 	Platform          string   // Required execution OS/architecture; empty permits any known target
 	AuthorizedTargets []string // Authenticated execution-target grant for edge jobs; empty for hub-local jobs
-	MaxGPUMemGB       int      // Legacy metadata retained for old rows; not used for placement
+	MaxGPUMemGB       int      // Upper bound on GPU memory in GB; 0 = no upper bound
 	DiskGB            int      // Estimated disk space needed (0 = use default)
 	// JobDiskGB holds per-job disk floors so SplitToParallel can size each
 	// single-job candidate; EstimateGroupDisks fills it for multi-job groups.
@@ -138,8 +142,11 @@ type jobPlacementIntent struct {
 	GPUClass          string
 	Provider          string
 	RunpodCloudType   string
+	RentalBudgetID    int64
 	NumGPUs           int
+	GPUCapacityGB     int
 	GPUMemGB          int
+	GPUMemMaxGB       int
 	CPUCores          int
 	CPUMemGB          int
 	Interconnect      string
@@ -158,12 +165,19 @@ func placementIntentForJob(job *db.Job) jobPlacementIntent {
 	if job.GPUMemGB != nil {
 		mem = *job.GPUMemGB
 	}
+	maxMem := 0
+	if job.GPUMemMaxGB != nil {
+		maxMem = *job.GPUMemMaxGB
+	}
 	return jobPlacementIntent{
 		GPUClass:          strings.TrimSpace(job.GPUClass),
 		Provider:          provider,
+		RentalBudgetID:    job.RentalBudgetID,
 		RunpodCloudType:   job.RequestedRunpodCloudType(),
 		NumGPUs:           job.RequestedGPUCount(),
+		GPUCapacityGB:     job.RequestedGPUCapacityGB(),
 		GPUMemGB:          mem,
+		GPUMemMaxGB:       maxMem,
 		CPUCores:          job.RequestedCPUCores(),
 		CPUMemGB:          job.RequestedCPUMemGB(),
 		Interconnect:      strings.TrimSpace(job.RequestedInterconnect()),
@@ -178,9 +192,12 @@ func (intent jobPlacementIntent) newGroup(job *db.Job) InstanceGroup {
 	return InstanceGroup{
 		GPUClass:          strings.ToUpper(intent.GPUClass),
 		Provider:          intent.Provider,
+		RentalBudgetID:    intent.RentalBudgetID,
 		RunpodCloudType:   intent.RunpodCloudType,
 		NumGPUs:           intent.NumGPUs,
+		GPUCapacityGB:     intent.GPUCapacityGB,
 		GPUMemGB:          intent.GPUMemGB,
+		MaxGPUMemGB:       intent.GPUMemMaxGB,
 		CPUCores:          intent.CPUCores,
 		CPUMemGB:          intent.CPUMemGB,
 		Interconnect:      intent.Interconnect,
@@ -192,6 +209,9 @@ func (intent jobPlacementIntent) newGroup(job *db.Job) InstanceGroup {
 }
 
 func (intent jobPlacementIntent) matchesGroup(g InstanceGroup) bool {
+	if intent.RentalBudgetID != g.RentalBudgetID {
+		return false
+	}
 	if intent.RentalPolicy != groupRentalPolicy(g) {
 		return false
 	}
@@ -214,6 +234,9 @@ func (intent jobPlacementIntent) matchesGroup(g InstanceGroup) bool {
 		return false
 	}
 	if !equalTargetSetsFold(g.AuthorizedTargets, intent.AuthorizedTargets) {
+		return false
+	}
+	if g.MaxGPUMemGB != intent.GPUMemMaxGB {
 		return false
 	}
 	if vramTierOf(g.GPUMemGB) != vramTierOf(intent.GPUMemGB) {
@@ -239,6 +262,9 @@ func equalTargetSetsFold(a, b []string) bool {
 func mergePlacementIntent(g *InstanceGroup, intent jobPlacementIntent, job *db.Job, supremumGPUClass string) {
 	g.GPUClass = supremumGPUClass
 	g.Jobs = append(g.Jobs, job)
+	if intent.GPUCapacityGB > g.GPUCapacityGB {
+		g.GPUCapacityGB = intent.GPUCapacityGB
+	}
 	if intent.GPUMemGB > g.GPUMemGB {
 		g.GPUMemGB = intent.GPUMemGB
 	}
@@ -327,9 +353,13 @@ func GroupByGPUSupremum(jobs []*db.Job) []InstanceGroup {
 //
 // Returns groups sorted by descending GPU memory.
 func GroupByAffinity(jobs []*db.Job, sizeFunc ModelSizeFunc) []InstanceGroup {
-	var pinned, floatable []*db.Job
+	var pinned, floatable, checkpointJobs []*db.Job
 	for _, job := range jobs {
 		if job == nil || job.EffectiveStatus() != db.StatusQueued || job.HasAssignedHost() {
+			continue
+		}
+		if isAllocationCheckpointBoundJob(job) {
+			checkpointJobs = append(checkpointJobs, job)
 			continue
 		}
 		gpuClass := strings.TrimSpace(job.GPUClass)
@@ -343,6 +373,11 @@ func GroupByAffinity(jobs []*db.Job, sizeFunc ModelSizeFunc) []InstanceGroup {
 	groups := groupConstrained(pinned)
 	affinityGroups := affinityGroupUnconstrained(floatable, sizeFunc)
 	groups = append(groups, affinityGroups...)
+	// Checkpoint producers and mains stay separate from ordinary work, even
+	// when their placement requirements otherwise match another job's group.
+	for _, job := range checkpointJobs {
+		groups = append(groups, placementIntentForJob(job).newGroup(job))
+	}
 
 	sortJobsWithinGroups(groups)
 	sortGroups(groups)
@@ -357,7 +392,7 @@ func groupConstrained(jobs []*db.Job) []InstanceGroup {
 
 		merged := false
 		for i := range groups {
-			if !intent.matchesGroup(groups[i]) {
+			if !intent.matchesGroup(groups[i]) || jobsShareDistinctGroup(groups[i].Jobs, []*db.Job{job}) {
 				continue
 			}
 			supremum, ok := gpuClassSupremum(groups[i].GPUClass, job.GPUClass)
@@ -427,7 +462,7 @@ func affinityGroupUnconstrained(jobs []*db.Job, sizeFunc ModelSizeFunc) []Instan
 		bestIdx := -1
 		var bestScore float64
 		for i, g := range groups {
-			if !intent.matchesGroup(g.group) {
+			if !intent.matchesGroup(g.group) || jobsShareDistinctGroup(g.group.Jobs, []*db.Job{info.job}) {
 				continue
 			}
 			// Skip groups with incompatible GPU constraints (e.g. ampere vs hopper).
@@ -541,8 +576,15 @@ func pairwiseAssetOverlapBytes(a, b map[dataloc.DataAsset]struct{}) float64 {
 }
 
 func assetOverlapWeight(asset dataloc.DataAsset) float64 {
-	if asset.Kind == dataloc.AssetHFModel {
+	switch asset.Kind {
+	case dataloc.AssetHFModel:
 		if sz, ok := dataloc.LookupCachedModelSize(asset.ID); ok && sz > 0 {
+			return float64(sz)
+		}
+	case dataloc.AssetHFFile:
+		// Exact-file inputs group by their own pinned-file bytes, not by the
+		// enclosing repo's footprint.
+		if sz, ok := dataloc.LookupCachedHFFileSize(asset.ID); ok && sz >= 0 {
 			return float64(sz)
 		}
 	}
@@ -568,7 +610,7 @@ func jobInputAssets(job *db.Job) map[dataloc.DataAsset]struct{} {
 }
 
 func isOverlapAsset(asset dataloc.DataAsset) bool {
-	return asset.Kind == dataloc.AssetHFModel || asset.Kind == dataloc.AssetHFDataset
+	return asset.Kind == dataloc.AssetHFModel || asset.Kind == dataloc.AssetHFDataset || asset.Kind == dataloc.AssetHFFile
 }
 
 func sortGroups(groups []InstanceGroup) {
@@ -643,7 +685,9 @@ func combineComputeCaps(a, b string, keepLower bool) string {
 // instance launch overhead and rental minimums when jobs have no data affinity.
 // Groups are merged greedily: each group joins the first compatible group found.
 func MergeCompatibleGroups(groups []InstanceGroup) []InstanceGroup {
-	return MergeCompatibleGroupsWithDisk(groups, nil)
+	// The nil estimator can never fail, so the refusal path is unreachable here.
+	merged, _ := MergeCompatibleGroupsWithDisk(groups, nil)
+	return merged
 }
 
 // MergeCompatibleGroupsWithDisk is MergeCompatibleGroups with an optional
@@ -653,42 +697,51 @@ func MergeCompatibleGroups(groups []InstanceGroup) []InstanceGroup {
 // create requests use the same floor for derived merged candidates.
 // Pass-through groups keep the disk they were prepared with, which may be
 // r2-informed where this estimator is not.
-func MergeCompatibleGroupsWithDisk(groups []InstanceGroup, estimator func(InstanceGroup) int) []InstanceGroup {
+//
+// The estimator is error-aware: an error (or a non-positive result) means the
+// merged requirement is unknown. An unknown estimate never becomes a zero
+// disk floor and never erases the sources' max-of-source floor — the source
+// floors are qualified for the original groups only, and prove nothing about
+// a fabricated merged group whose aggregate requirement can exceed
+// max(source floors). The affected merge is therefore refused: its original
+// groups are restored exactly as they were independently qualified, the error
+// is returned for the caller to surface, and unrelated merges and
+// pass-through groups remain usable.
+func MergeCompatibleGroupsWithDisk(groups []InstanceGroup, estimator GroupDiskEstimatorFunc) ([]InstanceGroup, error) {
 	if len(groups) <= 1 {
-		return groups
+		return groups, nil
 	}
-
 	var merged []InstanceGroup
 	var absorbed []bool
-	for _, g := range groups {
+	var sourceSlots []int
+	if estimator != nil {
+		absorbed = make([]bool, 0, len(groups))
+		sourceSlots = make([]int, len(groups))
+	}
+	for sourceIndex, g := range groups {
 		found := false
 		for i := range merged {
-			if !rentalPoliciesMatch(merged[i], g) {
+			if groupHasAllocationCheckpointBoundJob(merged[i]) || groupHasAllocationCheckpointBoundJob(g) {
+				continue
+			}
+			if merged[i].RentalBudgetID != g.RentalBudgetID || !rentalPoliciesMatch(merged[i], g) {
+				continue
+			}
+			// A merged candidate is one rental: it must not pair two members
+			// of a --distinct-group.
+			if jobsShareDistinctGroup(merged[i].Jobs, g.Jobs) {
 				continue
 			}
 			gpuSup, gpuOK := gpuClassSupremum(merged[i].GPUClass, g.GPUClass)
-			if !gpuOK {
+			if !gpuOK || merged[i].Preemptible != g.Preemptible {
 				continue
 			}
-			if merged[i].Preemptible != g.Preemptible {
-				continue
-			}
-			if !strings.EqualFold(merged[i].Provider, g.Provider) {
-				continue
-			}
-			if !strings.EqualFold(strings.TrimSpace(merged[i].RunpodCloudType), strings.TrimSpace(g.RunpodCloudType)) {
-				continue
-			}
-			if normalizedGPUCount(merged[i].NumGPUs) != normalizedGPUCount(g.NumGPUs) {
-				continue
-			}
-			if !strings.EqualFold(strings.TrimSpace(merged[i].Interconnect), strings.TrimSpace(g.Interconnect)) {
-				continue
-			}
-			if merged[i].Platform != g.Platform {
-				continue
-			}
-			if vramTierOf(merged[i].GPUMemGB) != vramTierOf(g.GPUMemGB) {
+			if !strings.EqualFold(merged[i].Provider, g.Provider) ||
+				!strings.EqualFold(strings.TrimSpace(merged[i].RunpodCloudType), strings.TrimSpace(g.RunpodCloudType)) ||
+				normalizedGPUCount(merged[i].NumGPUs) != normalizedGPUCount(g.NumGPUs) ||
+				!strings.EqualFold(strings.TrimSpace(merged[i].Interconnect), strings.TrimSpace(g.Interconnect)) ||
+				merged[i].Platform != g.Platform || merged[i].MaxGPUMemGB != g.MaxGPUMemGB ||
+				vramTierOf(merged[i].GPUMemGB) != vramTierOf(g.GPUMemGB) {
 				continue
 			}
 			imgSup, imgOK := imageSupremum(merged[i].Image, g.Image)
@@ -697,50 +750,79 @@ func MergeCompatibleGroupsWithDisk(groups []InstanceGroup, estimator func(Instan
 			}
 			merged[i].GPUClass = gpuSup
 			merged[i].Image = imgSup
-			// Capture per-job disk before the Jobs append below: jobDiskEntries
-			// synthesizes entries only while a side is still single-job.
+			// Capture singleton disk entries before appending the jobs.
 			merged[i].JobDiskGB = mergeJobDiskGB(jobDiskEntries(merged[i]), jobDiskEntries(g))
 			merged[i].Jobs = append(merged[i].Jobs, g.Jobs...)
-			if g.GPUMemGB > merged[i].GPUMemGB {
-				merged[i].GPUMemGB = g.GPUMemGB
-			}
-			if g.DiskGB > merged[i].DiskGB {
-				merged[i].DiskGB = g.DiskGB
-			}
-			if g.CPUCores > merged[i].CPUCores {
-				merged[i].CPUCores = g.CPUCores
-			}
-			if g.CPUMemGB > merged[i].CPUMemGB {
-				merged[i].CPUMemGB = g.CPUMemGB
-			}
+			merged[i].GPUMemGB = max(merged[i].GPUMemGB, g.GPUMemGB)
+			merged[i].DiskGB = max(merged[i].DiskGB, g.DiskGB)
+			merged[i].CPUCores = max(merged[i].CPUCores, g.CPUCores)
+			merged[i].CPUMemGB = max(merged[i].CPUMemGB, g.CPUMemGB)
 			merged[i].MaxComputeCap = mergeMaxComputeCap(merged[i].MaxComputeCap, g.MaxComputeCap)
+			merged[i].GPUCapacityGB = max(merged[i].GPUCapacityGB, g.GPUCapacityGB)
 			merged[i].MinComputeCap = mergeMinComputeCap(merged[i].MinComputeCap, g.MinComputeCap)
-			// Preserve hard CUDA/driver floors across the merge — they're
-			// later read by offerConstraintsForGroup to filter Vast offers,
-			// and dropping them would defeat the back-fill set up in
-			// SplitGroupsByImage / ResolveJobImageSettings.
 			merged[i].MinDriverVersion = maxInt(merged[i].MinDriverVersion, g.MinDriverVersion)
 			merged[i].MinCUDAVersion = maxCUDAVersionString(merged[i].MinCUDAVersion, g.MinCUDAVersion)
-			absorbed[i] = true
+			if estimator != nil {
+				absorbed[i] = true
+				sourceSlots[sourceIndex] = i
+			}
 			found = true
 			break
 		}
 		if !found {
-			// Copy the group to avoid mutating the original
+			if estimator != nil {
+				sourceSlots[sourceIndex] = len(merged)
+				absorbed = append(absorbed, false)
+			}
 			merged = append(merged, cloneInstanceGroupWithJobs(g, g.Jobs))
-			absorbed = append(absorbed, false)
 		}
 	}
 
+	var mergeErr error
+	var refused []bool
 	if estimator != nil {
 		for i := range merged {
-			if absorbed[i] {
-				merged[i].DiskGB = estimator(merged[i])
+			if !absorbed[i] {
+				continue
 			}
+			diskGB, err := estimator(merged[i])
+			if err == nil && diskGB <= 0 {
+				err = fmt.Errorf("merged disk estimate must be positive, got %d", diskGB)
+			}
+			if err != nil {
+				if refused == nil {
+					refused = make([]bool, len(merged))
+				}
+				refused[i] = true
+				if mergeErr == nil {
+					mergeErr = err
+				} else {
+					mergeErr = errors.Join(mergeErr, err)
+				}
+				continue
+			}
+			merged[i].DiskGB = diskGB
 		}
 	}
+	if refused != nil {
+		// Membership indices avoid copying source groups on the healthy path.
+		qualified := make([]InstanceGroup, 0, len(groups))
+		for slotIndex, group := range merged {
+			if !refused[slotIndex] {
+				qualified = append(qualified, group)
+				continue
+			}
+			for sourceIndex, slot := range sourceSlots {
+				if slot == slotIndex {
+					source := groups[sourceIndex]
+					qualified = append(qualified, cloneInstanceGroupWithJobs(source, source.Jobs))
+				}
+			}
+		}
+		merged = qualified
+	}
 	sortGroups(merged)
-	return merged
+	return merged, mergeErr
 }
 
 // jobDiskEntries returns the group's per-job disk floors, synthesizing a
@@ -776,7 +858,6 @@ func SplitToParallel(groups []InstanceGroup) []InstanceGroup {
 	for _, g := range groups {
 		if len(g.Jobs) <= 1 {
 			split := cloneInstanceGroupWithJobs(g, g.Jobs)
-			split.MaxGPUMemGB = 0
 			result = append(result, split)
 			continue
 		}
@@ -785,12 +866,19 @@ func SplitToParallel(groups []InstanceGroup) []InstanceGroup {
 			if job.GPUMemGB != nil {
 				mem = *job.GPUMemGB
 			}
+			maxMem := 0
+			if job.GPUMemMaxGB != nil {
+				maxMem = *job.GPUMemMaxGB
+			} else {
+				maxMem = g.MaxGPUMemGB
+			}
 			split := cloneInstanceGroupWithJobs(g, []*db.Job{job})
+			split.GPUCapacityGB = job.RequestedGPUCapacityGB()
 			split.GPUMemGB = mem
 			if disk, ok := g.JobDiskGB[job.ID]; ok && disk > 0 {
 				split.DiskGB = disk
 			}
-			split.MaxGPUMemGB = 0
+			split.MaxGPUMemGB = maxMem
 			split.MaxComputeCap = groupMaxComputeCap(nil, []*db.Job{job})
 			split.MinComputeCap = groupMinComputeCap([]*db.Job{job})
 			result = append(result, split)
@@ -806,22 +894,56 @@ const maxPackedGPUSlots = 4
 // rental group whose jobs can run concurrently, one job per GPU. Benchmark and
 // exclusive jobs stay on the sequential path because their semantics require an
 // otherwise idle host.
-func PackSingleGPUJobs(groups []InstanceGroup, estimator func(InstanceGroup) int) []InstanceGroup {
-	var result []InstanceGroup
+//
+// The packed shape is a derived group, so its disk floor is only what the
+// estimator proves. An estimator error (or a non-positive result) refuses the
+// packing — the group keeps its prepared shape and disk — and the error is
+// returned for the caller to surface instead of being folded into a zero
+// floor.
+func PackSingleGPUJobs(groups []InstanceGroup, estimator GroupDiskEstimatorFunc) ([]InstanceGroup, error) {
+	result := make([]InstanceGroup, 0, len(groups))
+	var packErr error
 	for _, g := range groups {
 		packed := cloneInstanceGroupWithJobs(g, g.Jobs)
 		if groupCanUseGPUSlots(g) {
 			packed.NumGPUs = len(g.Jobs)
 			packed.SlotGPUs = true
-			packed.MaxGPUMemGB = 0
 			if estimator != nil {
-				packed.DiskGB = estimator(packed)
+				diskGB, err := estimator(packed)
+				if err == nil && diskGB <= 0 {
+					err = fmt.Errorf("packed disk estimate must be positive, got %d", diskGB)
+				}
+				if err != nil {
+					packed.NumGPUs = g.NumGPUs
+					packed.SlotGPUs = g.SlotGPUs
+					if packErr == nil {
+						packErr = err
+					} else {
+						packErr = errors.Join(packErr, err)
+					}
+				} else {
+					packed.DiskGB = diskGB
+				}
 			}
 		}
 		result = append(result, packed)
 	}
 	sortGroups(result)
-	return result
+	return result, packErr
+}
+
+func isAllocationCheckpointBoundJob(job *db.Job) bool {
+	return job != nil && job.Metadata != nil &&
+		(job.Metadata.AllocationCheckpoint != nil || job.Metadata.CheckpointRequirement != nil)
+}
+
+func groupHasAllocationCheckpointBoundJob(group InstanceGroup) bool {
+	for _, job := range group.Jobs {
+		if isAllocationCheckpointBoundJob(job) {
+			return true
+		}
+	}
+	return false
 }
 
 func groupCanUseGPUSlots(g InstanceGroup) bool {
@@ -832,7 +954,7 @@ func groupCanUseGPUSlots(g InstanceGroup) bool {
 		return false
 	}
 	for _, job := range g.Jobs {
-		if job == nil || job.RequestedGPUCount() != 1 {
+		if job == nil || job.RequestedGPUCount() != 1 || isAllocationCheckpointBoundJob(job) {
 			return false
 		}
 		if db.HasBenchmarkTag(job.Tags) || job.HasTag(db.TagExclusive) {
@@ -840,6 +962,10 @@ func groupCanUseGPUSlots(g InstanceGroup) bool {
 		}
 	}
 	if groupHasIntraGroupNeedsEdge(g) || groupHasIntraGroupDepSpecEdge(g) {
+		return false
+	}
+	// GPU slots of one rental share its physical machine.
+	if jobsContainDistinctGroupPair(g.Jobs) {
 		return false
 	}
 	return true
@@ -946,7 +1072,7 @@ func SplitGroupsByImage(database *sql.DB, groups []InstanceGroup) []InstanceGrou
 
 		for _, job := range g.Jobs {
 			localDir := workdir.ResolveLocal(job.EffectiveWorkingDir())
-			img, rfFloor, imagePullSecret := ResolveJobImageSettings(localDir, job.Command)
+			img, rfFloor, imagePullSecret := ResolveJobImageSettings(localDir, job.Command, job.SetupPolicy, job.EnvVars)
 			// Apply per-job CLI overrides (e.g. --cuda-driver-min) on top of
 			// project / script / lockfile-derived requirements. The CLI flag
 			// is the only place where the operator can express a constraint
@@ -1101,7 +1227,7 @@ func SplitGroupsByImage(database *sql.DB, groups []InstanceGroup) []InstanceGrou
 // per-script project defaults, or the project image. Returns empty string if no
 // source specifies an image.
 func ResolveJobImage(localDir, command string) string {
-	img, _, _ := ResolveJobImageSettings(localDir, command)
+	img, _, _ := ResolveJobImageSettings(localDir, command, "", nil)
 	return img
 }
 
@@ -1128,9 +1254,11 @@ func ValidateCUDADriverMinOverride(cliMinCUDA string) error {
 
 // ResolveJobImageSettings returns the Docker image and the resolved NVIDIA
 // runtime floor (with CUDA-origin provenance and explicit-driver tracking)
-// from project config and PEP 723 metadata.
-func ResolveJobImageSettings(localDir, command string) (string, placement.RuntimeFloor, string) {
-	runtime, err := placement.ResolveEffectiveRuntime(localDir, command, placement.EffectiveRuntimeOptions{FloorMode: placement.RuntimeFloorExact})
+// from project config, PEP 723 metadata, setup ownership, and job environment.
+func ResolveJobImageSettings(localDir, command, setupPolicy string, envVars []string) (string, placement.RuntimeFloor, string) {
+	runtime, err := placement.ResolveEffectiveRuntime(localDir, command, placement.EffectiveRuntimeOptions{
+		FloorMode: placement.RuntimeFloorExact, JobSetupPolicy: setupPolicy, EnvVars: envVars,
+	})
 	if err != nil {
 		slog.Warn("runtime requirement error", "component", "campaign", "error", err)
 	}
@@ -1213,18 +1341,15 @@ func cmpVersionComponents(a, b []int) int {
 	return 0
 }
 
-// groupMaxComputeCap reduces per-job arch caps into the most restrictive
-// (lowest) cap for a group, reading jobs.max_compute_cap. Empty caps are
-// lazily resolved against the current torch pin and persisted back, so
-// legacy rows and post-refresh retries pick up a fresh value here rather
-// than requiring a separate refresh call.
+// groupMaxComputeCap combines the current commands' architecture ceilings and
+// persists refreshed values, including cleared caps for self-owned environments.
 func groupMaxComputeCap(database *sql.DB, jobs []*db.Job) string {
 	resolveAndPersist := func(job *db.Job) string {
-		if job == nil || !job.RequestsGPU() {
+		if job == nil {
 			return ""
 		}
 		v := placement.ResolveConstraintsFromJob(job).MaxComputeCapForPersistence
-		if v != "" && v != job.MaxComputeCap && database != nil {
+		if v != job.MaxComputeCap && database != nil {
 			if err := db.SetJobMaxComputeCap(database, job.ID, v); err != nil {
 				slog.Warn("failed to persist resolved max_compute_cap",
 					"component", "campaign", "job_id", job.ID, "error", err)
@@ -1238,18 +1363,14 @@ func groupMaxComputeCap(database *sql.DB, jobs []*db.Job) string {
 	minCap := ""
 	for _, job := range jobs {
 		cap := job.MaxComputeCap
-		if cap == "" {
+		if cap != placement.MaxComputeCapAny {
 			cap = resolveAndPersist(job)
-		} else if cap != placement.MaxComputeCapAny {
-			if resolved := resolveAndPersist(job); resolved != "" && resolved != placement.MaxComputeCapAny && resolved != cap {
-				cap = resolved
-			}
 		}
 		switch {
 		case cap == "":
-			// Backfill failed (source unreadable). Don't constrain this job;
-			// the group's filter still reflects the resolved jobs.
-			slog.Warn("max_compute_cap unresolved at launch; arch filter not applied for job",
+			// No ceiling is not a failed source lookup; other GPU runtime
+			// constraints are still checked by eligibility.
+			slog.Debug("no resolved max_compute_cap; arch ceiling not applied for job",
 				"component", "campaign", "job_id", job.ID)
 		case cap == placement.MaxComputeCapAny:
 			// "any" is scoped to the declaring job and contributes no cap.
@@ -1324,13 +1445,13 @@ func normalizeRunpodGroupImage(image string) string {
 }
 
 // SourceDirs returns the unique local absolute paths for all jobs in the group.
-// Each path is resolved from the job's working directory to a local absolute path.
+// Pinned jobs use their recorded root; legacy jobs use the command-derived root.
 // Paths that cannot be resolved (relative, unrecognized prefix) are skipped.
 func (g InstanceGroup) SourceDirs() []string {
 	seen := make(map[string]bool)
 	var dirs []string
 	for _, job := range g.Jobs {
-		d := workdir.ResolveLocal(job.EffectiveWorkingDir())
+		d := workdir.ResolveLocal(sourceWorkingDirForJob(job))
 		if d == "" || seen[d] {
 			continue
 		}
@@ -1388,6 +1509,11 @@ func (g InstanceGroup) HasPreemptibleJob() bool {
 func (g InstanceGroup) GPUSpec() string {
 	var spec string
 	switch {
+	case g.GPUClass != "" && g.GPUCapacityGB > 0:
+		spec = g.GPUClass + " ≥" + strconv.Itoa(g.GPUCapacityGB) + "GB capacity"
+		if g.GPUMemGB > 0 {
+			spec += " / " + strconv.Itoa(g.GPUMemGB) + "GB reserved"
+		}
 	case g.GPUClass != "" && g.GPUMemGB > 0:
 		spec = g.GPUClass + " ≥" + strconv.Itoa(g.GPUMemGB) + "GB"
 	case g.GPUClass != "":

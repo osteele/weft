@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/osteele/weft/internal/issuer"
 )
 
 // Admission is a submission the hub has decided to run.
@@ -213,7 +216,50 @@ type Ack struct {
 	HubHost    string    `json:"hub_host,omitempty"`
 	AckedAt    time.Time `json:"acked_at"`
 	PhaseSince time.Time `json:"phase_since,omitempty"`
+	// Issuer is the hub's own control-plane scope (host and ledger
+	// namespace) for an admitted job's JobID, observed by the hub when it
+	// recorded the job. Like the rest of the ack it is unsigned and carries
+	// no authority. An edge never fills it in: an ack without it, including
+	// every legacy ack, leaves the issuer unknown.
+	Issuer *issuer.Envelope `json:"issuer,omitempty"`
+
+	// issuerErr explains why a present issuer was dropped while decoding.
+	issuerErr error
 }
+
+// UnmarshalJSON decodes the acknowledgement with its optional issuer isolated:
+// an issuer of the wrong JSON type or with invalid fields leaves Issuer nil
+// (unknown) and is reported by IssuerError, while the rest of the
+// acknowledgement, including an accepted JobID, still decodes.
+func (a *Ack) UnmarshalJSON(data []byte) error {
+	type plain Ack
+	var wire struct {
+		plain
+		Issuer json.RawMessage `json:"issuer,omitempty"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*a = Ack(wire.plain)
+	a.Issuer, a.issuerErr = nil, nil
+	if len(wire.Issuer) == 0 || string(wire.Issuer) == "null" {
+		return nil
+	}
+	var env issuer.Envelope
+	if err := json.Unmarshal(wire.Issuer, &env); err != nil {
+		a.issuerErr = err
+		return nil
+	}
+	if err := env.Validate(); err != nil {
+		a.issuerErr = err
+		return nil
+	}
+	a.Issuer = &env
+	return nil
+}
+
+// IssuerError reports why a present issuer was treated as unknown, or nil.
+func (a *Ack) IssuerError() error { return a.issuerErr }
 
 // ContentSeenKey derives the seen-set key for a content-idempotent submission.
 //

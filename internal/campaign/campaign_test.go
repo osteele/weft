@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,7 +17,9 @@ import (
 	"github.com/osteele/weft/internal/bidding"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/config"
+	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/logging"
 )
 
 func intPtr(n int) *int { return &n }
@@ -454,11 +457,14 @@ func TestMergeCompatibleGroupsWithDisk_UsesEstimator(t *testing.T) {
 	}
 	var calls int
 	var seen InstanceGroup
-	merged := MergeCompatibleGroupsWithDisk(groups, func(group InstanceGroup) int {
+	merged, err := MergeCompatibleGroupsWithDisk(groups, func(group InstanceGroup) (int, error) {
 		calls++
 		seen = group
-		return 141
+		return 141, nil
 	})
+	if err != nil {
+		t.Fatalf("merge with healthy estimator returned error: %v", err)
+	}
 	if len(merged) != 2 {
 		t.Fatalf("expected 2 groups (merged pair + pass-through), got %d", len(merged))
 	}
@@ -1037,6 +1043,34 @@ func TestResolveJobVastCapAdd(t *testing.T) {
 	}
 }
 
+func TestResolveJobImageSettingsRedirectedPythonRetainsProjectFloor(t *testing.T) {
+	dir := t.TempDir()
+	dataloc.WriteTestTorchPin(t, dir, "2.6.0", "cu124")
+	if err := os.WriteFile(filepath.Join(dir, "plain.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\nname = 'test'\ndependencies = ['torch==2.6.0']\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "env.py"), []byte("# /// script\n# dependencies = []\n# [tool.weft.env]\n# PYTHONHOME = '/project'\n# ///\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		command string
+		env     []string
+		want    string
+	}{
+		{"python plain.py", nil, ""},
+		{"python plain.py", []string{"PATH=/project/bin"}, "12.4"},
+		{"python env.py", nil, "12.4"},
+	} {
+		_, floor, _ := ResolveJobImageSettings(dir, tc.command, "none", tc.env)
+		if floor.Req.MinCUDAVersion != tc.want {
+			t.Errorf("%s: CUDA floor = %q, want %q", tc.command, floor.Req.MinCUDAVersion, tc.want)
+		}
+	}
+}
+
 func TestResolveJobImageSettings_ImageOverridePattern(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, ".weft.toml"), []byte(`[cloud]
@@ -1051,7 +1085,7 @@ image = "ghcr.io/example/project:latest"
 		t.Fatalf("write script: %v", err)
 	}
 
-	img, _, _ := ResolveJobImageSettings(dir, "uv run python train_model.py")
+	img, _, _ := ResolveJobImageSettings(dir, "uv run python train_model.py", "", nil)
 	if img != "ghcr.io/example/train:cuda129" {
 		t.Fatalf("image = %q, want pattern override", img)
 	}
@@ -1072,7 +1106,7 @@ func TestResolveJobImageSettings_ScriptImageBeatsPattern(t *testing.T) {
 		t.Fatalf("write script: %v", err)
 	}
 
-	img, _, _ := ResolveJobImageSettings(dir, "python train.py")
+	img, _, _ := ResolveJobImageSettings(dir, "python train.py", "", nil)
 	if img != "ghcr.io/example/script:cuda130" {
 		t.Fatalf("image = %q, want script image", img)
 	}
@@ -1092,7 +1126,7 @@ image = "ghcr.io/example/project:latest"
 		t.Fatalf("write script: %v", err)
 	}
 
-	img, _, _ := ResolveJobImageSettings(dir, "python eval.py")
+	img, _, _ := ResolveJobImageSettings(dir, "python eval.py", "", nil)
 	if img != "ghcr.io/example/project:latest" {
 		t.Fatalf("image = %q, want project image", img)
 	}
@@ -1113,7 +1147,7 @@ func TestResolveJobImageSettings_NestedPatternMatchesRelativeToProject(t *testin
 		t.Fatalf("write script: %v", err)
 	}
 
-	img, _, _ := ResolveJobImageSettings(subdir, "python infer.py")
+	img, _, _ := ResolveJobImageSettings(subdir, "python infer.py", "", nil)
 	if img != "ghcr.io/example/infer:cuda124" {
 		t.Fatalf("image = %q, want nested pattern image", img)
 	}
@@ -1131,7 +1165,7 @@ func TestResolveJobImageSettings_OverlappingPatternsChooseLongest(t *testing.T) 
 		t.Fatalf("write script: %v", err)
 	}
 
-	img, _, _ := ResolveJobImageSettings(dir, "python train_big.py")
+	img, _, _ := ResolveJobImageSettings(dir, "python train_big.py", "", nil)
 	if img != "ghcr.io/example/big:latest" {
 		t.Fatalf("image = %q, want longest pattern image", img)
 	}
@@ -1149,7 +1183,7 @@ func TestResolveJobImageSettings_OverlappingPatternsTieBreakLexically(t *testing
 		t.Fatalf("write script: %v", err)
 	}
 
-	img, _, _ := ResolveJobImageSettings(dir, "python train_a.py")
+	img, _, _ := ResolveJobImageSettings(dir, "python train_a.py", "", nil)
 	if img != "ghcr.io/example/first:latest" {
 		t.Fatalf("image = %q, want lexical tie-break image", img)
 	}
@@ -1161,7 +1195,7 @@ func TestResolveJobImageSettings_SGLangCommandUsesRuntimeImage(t *testing.T) {
 		t.Fatalf("write script: %v", err)
 	}
 
-	img, _, _ := ResolveJobImageSettings(dir, "python profile_inference_sglang.py")
+	img, _, _ := ResolveJobImageSettings(dir, "python profile_inference_sglang.py", "", nil)
 	if img != sglangRuntimeImage {
 		t.Fatalf("image = %q, want %q", img, sglangRuntimeImage)
 	}
@@ -1178,7 +1212,7 @@ def main():
 		t.Fatalf("write script: %v", err)
 	}
 
-	img, floor, _ := ResolveJobImageSettings(dir, "python profile_inference_sglang.py")
+	img, floor, _ := ResolveJobImageSettings(dir, "python profile_inference_sglang.py", "", nil)
 	if img != sglangDevCU13RuntimeImage {
 		t.Fatalf("image = %q, want %q", img, sglangDevCU13RuntimeImage)
 	}
@@ -1201,7 +1235,7 @@ print('ok')
 		t.Fatalf("write script: %v", err)
 	}
 
-	img, floor, _ := ResolveJobImageSettings(dir, "python infer.py")
+	img, floor, _ := ResolveJobImageSettings(dir, "python infer.py", "", nil)
 	if img != sglangDevCU13RuntimeImage {
 		t.Fatalf("image = %q, want %q", img, sglangDevCU13RuntimeImage)
 	}
@@ -1219,7 +1253,7 @@ func TestResolveJobImageSettings_ProjectImageBeatsSGLangInference(t *testing.T) 
 		t.Fatalf("write script: %v", err)
 	}
 
-	img, _, _ := ResolveJobImageSettings(dir, "python profile_inference_sglang.py")
+	img, _, _ := ResolveJobImageSettings(dir, "python profile_inference_sglang.py", "", nil)
 	if img != "ghcr.io/example/custom-sglang:latest" {
 		t.Fatalf("image = %q, want explicit project image", img)
 	}
@@ -1236,7 +1270,7 @@ print('ok')
 		t.Fatalf("write script: %v", err)
 	}
 
-	img, _, _ := ResolveJobImageSettings(dir, "python infer.py")
+	img, _, _ := ResolveJobImageSettings(dir, "python infer.py", "", nil)
 	if img != sglangRuntimeImage {
 		t.Fatalf("image = %q, want public SGLang runtime %q", img, sglangRuntimeImage)
 	}
@@ -1248,7 +1282,7 @@ func TestResolveJobImageSettings_SGLangPyprojectUsesRuntimeImage(t *testing.T) {
 		t.Fatalf("write pyproject.toml: %v", err)
 	}
 
-	img, _, _ := ResolveJobImageSettings(dir, "python infer.py")
+	img, _, _ := ResolveJobImageSettings(dir, "python infer.py", "", nil)
 	if img != sglangRuntimeImage {
 		t.Fatalf("image = %q, want %q", img, sglangRuntimeImage)
 	}
@@ -1804,6 +1838,72 @@ version = "12.4.5.8"
 	}
 }
 
+func TestSplitGroupsByImageSetupNoneRequalifiesAcceptedImageRuntime(t *testing.T) {
+	database := db.SetupTestDB(t)
+	dir := t.TempDir()
+	image := "lmsysorg/sglang@sha256:" + strings.Repeat("b", 64)
+	files := map[string]string{
+		"pyproject.toml": "[project]\ndependencies = [\"torch==2.6.0\"]\n",
+		"uv.lock":        "[[package]]\nname = \"torch\"\nversion = \"2.6.0\"\nsource = { registry = \"https://download.pytorch.org/whl/cu124\" }\n",
+		"infer.py":       "# /// script\n# dependencies = []\n# [tool.weft]\n# image = \"" + image + "\"\n# min-cuda = \"13.0\"\n# ///\n",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	command := `mkdir -p output && tar -xf "$WEFT_PAYLOAD_DIR/pinned-sources" -C output && python infer.py prepare && python infer.py canary`
+	id, err := db.RecordQueuedWithGPU(database, "", dir, command, "test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{
+		db.SetJobSetupPolicy(database, id, "none"),
+		db.SetJobGPUClass(database, id, "b200"),
+		db.SetJobMaxComputeCap(database, id, "9.0"),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	job, err := db.GetJobByID(database, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture := logging.NewCapturingHandler(slog.LevelWarn)
+	previous := slog.Default()
+	slog.SetDefault(slog.New(capture))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	groups := SplitGroupsByImage(database, []InstanceGroup{{GPUClass: "b200", Jobs: []*db.Job{job}}})
+	if len(groups) != 1 {
+		t.Fatalf("image groups = %d, want one accepted job", len(groups))
+	}
+	group := groups[0]
+	if group.Image != image || group.MinCUDAVersion != "13.0" || group.MinDriverVersion != 580 || group.MaxComputeCap != "" {
+		t.Fatalf("image runtime was replaced or constrained by the inspected project: %+v", group)
+	}
+	if warnings := capture.Messages(); len(warnings) != 0 {
+		t.Fatalf("image-owned runtime received project-environment warnings: %v", warnings)
+	}
+	stored, err := db.GetJobByID(database, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.MaxComputeCap != "" || stored.ID != id || stored.Command != command || stored.SetupPolicy != "none" || stored.GPUClass != "b200" || stored.Status != job.Status {
+		t.Fatalf("requalification failed to clear only the derived architecture bound: %+v", stored)
+	}
+	automatic := *stored
+	automatic.SetupPolicy = ""
+	automatic.MaxComputeCap = "9.0"
+	groups = SplitGroupsByImage(nil, []InstanceGroup{{GPUClass: "b200", Jobs: []*db.Job{&automatic}}})
+	if len(groups) != 1 || groups[0].MaxComputeCap != "9.0" {
+		t.Fatalf("automatic project setup lost its architecture bound: %+v", groups)
+	}
+	if warnings := capture.Messages(); len(warnings) != 1 {
+		t.Fatalf("automatic project setup must retain its runtime warning: %v", warnings)
+	}
+}
+
 func TestSplitGroupsByImage_TorchPinGovernsImageCUDA(t *testing.T) {
 	// Regression: a project pinned to torch cu124 must get a cuda12.4 image,
 	// even when the GPU family constraint (nvidia) admits Blackwell and would
@@ -1846,11 +1946,11 @@ wheels = [
 
 func TestSplitGroupsByImage_ScriptDepsOwnCUDAEnv(t *testing.T) {
 	// Regression: a PEP 723 script with its own torch/CUDA deps runs in an
-	// isolated environment (~/.cache/uv/environments-v2/), so the project's
-	// torch pin must NOT govern the image. Previously SplitGroupsByImage
-	// selected pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime from the project
-	// lockfile while the runtime floor was 12.8 from vllm, causing a driver
-	// mismatch on the rental.
+	// isolated environment inside the attempt's private uv cache, so the
+	// project's torch pin must NOT govern the image. Previously
+	// SplitGroupsByImage selected pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+	// from the project lockfile while the runtime floor was 12.8 from vllm,
+	// causing a driver mismatch on the rental.
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"),
 		[]byte("[project]\ndependencies = [\"torch>=2.6\"]\n"), 0o644); err != nil {
@@ -2053,8 +2153,8 @@ func TestSplitToParallel_MultiJobGroup(t *testing.T) {
 	if result[0].GPUMemGB != 20 {
 		t.Errorf("first group GPUMemGB = %d, want 20", result[0].GPUMemGB)
 	}
-	if result[0].MaxGPUMemGB != 0 {
-		t.Errorf("first group MaxGPUMemGB = %d, want 0", result[0].MaxGPUMemGB)
+	if result[0].MaxGPUMemGB != 24 {
+		t.Errorf("first group MaxGPUMemGB = %d, want 24", result[0].MaxGPUMemGB)
 	}
 	if result[0].MaxComputeCap != "9.0" {
 		t.Errorf("first group MaxComputeCap = %q, want 9.0", result[0].MaxComputeCap)
@@ -2110,7 +2210,10 @@ func TestPackSingleGPUJobsCreatesSlottedMultiGPUGroup(t *testing.T) {
 		},
 	}}
 
-	packed := PackSingleGPUJobs(groups, nil)
+	packed, err := PackSingleGPUJobs(groups, nil)
+	if err != nil {
+		t.Fatalf("PackSingleGPUJobs with nil estimator returned error: %v", err)
+	}
 	if len(packed) != 1 {
 		t.Fatalf("len(packed) = %d, want 1", len(packed))
 	}
@@ -2133,7 +2236,10 @@ func TestPackSingleGPUJobsSkipsBenchmarkJobs(t *testing.T) {
 		},
 	}}
 
-	packed := PackSingleGPUJobs(groups, nil)
+	packed, err := PackSingleGPUJobs(groups, nil)
+	if err != nil {
+		t.Fatalf("PackSingleGPUJobs with nil estimator returned error: %v", err)
+	}
 	if packed[0].SlotGPUs {
 		t.Fatal("benchmark jobs must not be packed into concurrent GPU slots")
 	}
@@ -2153,7 +2259,10 @@ func TestPackSingleGPUJobsSkipsIntraGroupNeedsProducer(t *testing.T) {
 		},
 	}}
 
-	packed := PackSingleGPUJobs(groups, nil)
+	packed, err := PackSingleGPUJobs(groups, nil)
+	if err != nil {
+		t.Fatalf("PackSingleGPUJobs with nil estimator returned error: %v", err)
+	}
 	if packed[0].SlotGPUs {
 		t.Fatal("same-instance producer/consumer jobs must stay on the sequential path")
 	}
@@ -2173,7 +2282,10 @@ func TestPackSingleGPUJobsAllowsNeedsProducerOutsideGroup(t *testing.T) {
 		},
 	}}
 
-	packed := PackSingleGPUJobs(groups, nil)
+	packed, err := PackSingleGPUJobs(groups, nil)
+	if err != nil {
+		t.Fatalf("PackSingleGPUJobs with nil estimator returned error: %v", err)
+	}
 	if !packed[0].SlotGPUs {
 		t.Fatal("needs edges outside the packed group should not block GPU slots")
 	}
@@ -2193,7 +2305,10 @@ func TestPackSingleGPUJobsAllowsNamedAssetNeeds(t *testing.T) {
 		},
 	}}
 
-	packed := PackSingleGPUJobs(groups, nil)
+	packed, err := PackSingleGPUJobs(groups, nil)
+	if err != nil {
+		t.Fatalf("PackSingleGPUJobs with nil estimator returned error: %v", err)
+	}
 	if !packed[0].SlotGPUs {
 		t.Fatal("named asset needs should not block GPU slots")
 	}
@@ -2313,6 +2428,9 @@ func TestMergeCompatibleGroups_KeepsArchCapAcrossMerge(t *testing.T) {
 
 func TestGroupMaxComputeCap_RefreshesStalePersistedTorchCap(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "uv.lock"), []byte(`
 [[package]]
 name = "torch"
@@ -2338,6 +2456,45 @@ version = "12.4.5.8"
 	got := groupMaxComputeCap(nil, jobs)
 	if got != "9.0" {
 		t.Errorf("groupMaxComputeCap = %q, want refreshed cap 9.0", got)
+	}
+}
+
+func TestGroupMaxComputeCapClearsUnimportableProjectCap(t *testing.T) {
+	for _, gpuClass := range []string{"", "nvidia"} {
+		t.Run("gpu_class_"+gpuClass, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "uv.lock"), []byte("[[package]]\nname = \"torch\"\nversion = \"2.6.0\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			id, err := db.RecordQueuedWithGPU(database, "", dir, "review-worker --serve", "test", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetJobGPUClass(database, id, gpuClass); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetJobSetupPolicy(database, id, "none"); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetJobMaxComputeCap(database, id, "9.0"); err != nil {
+				t.Fatal(err)
+			}
+			job, err := db.GetJobByID(database, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cap := groupMaxComputeCap(database, []*db.Job{job}); cap != "" {
+				t.Fatalf("group inherited inspected-project cap %q", cap)
+			}
+			stored, err := db.GetJobByID(database, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.MaxComputeCap != "" || job.MaxComputeCap != "" {
+				t.Fatalf("stale cap survived backfill: database=%q job=%q", stored.MaxComputeCap, job.MaxComputeCap)
+			}
+		})
 	}
 }
 

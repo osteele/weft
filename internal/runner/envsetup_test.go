@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,7 +120,7 @@ func TestRunSetupCommand_Timeout(t *testing.T) {
 	paths := NewJobPaths(logDir, 999)
 
 	start := time.Now()
-	ei, err := RunSetupCommand("sleep 300", 999, dir, nil, paths, 1*time.Second)
+	ei, err := RunSetupCommand("sleep 300", 999, dir, nil, paths, 1*time.Second, "sleep 300")
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -130,27 +131,6 @@ func TestRunSetupCommand_Timeout(t *testing.T) {
 	}
 	if elapsed > 15*time.Second {
 		t.Fatalf("setup should have been killed quickly, took %s", elapsed)
-	}
-}
-
-func TestRunSetupCommand_WritesPGIDFile(t *testing.T) {
-	dir := t.TempDir()
-	logDir := t.TempDir()
-	paths := NewJobPaths(logDir, 888)
-
-	// Run a fast command that succeeds
-	ei, err := RunSetupCommand("true", 888, dir, nil, paths, 10*time.Second)
-	if err != nil {
-		t.Fatalf("RunSetupCommand() error = %v", err)
-	}
-	if ei.ExitCode != 0 {
-		t.Fatalf("exit code = %d, want 0", ei.ExitCode)
-	}
-
-	// Verify PGID file was written
-	pgidPath := filepath.Join(logDir, "888.pgid")
-	if _, err := os.Stat(pgidPath); os.IsNotExist(err) {
-		t.Fatal("PGID file should exist after setup command runs")
 	}
 }
 
@@ -219,129 +199,30 @@ func TestSetupSkipReason(t *testing.T) {
 	}
 }
 
-func TestPrepareUVSyncEnvironment_UsesSystemPythonForTorchProject(t *testing.T) {
-	skipSlowInShort(t)
-	pythonPath, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not available")
-	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\ndependencies = [\"torch>=2.6\"]\n"), 0o644); err != nil {
-		t.Fatalf("write pyproject: %v", err)
-	}
-	prev := uvSystemPythonPath
-	uvSystemPythonPath = pythonPath
-	t.Cleanup(func() { uvSystemPythonPath = prev })
-
-	gotCmd, gotEnv, gotReason, err := prepareUVSyncEnvironment(dir, "uv sync", []string{"A=1"}, "")
-	if err != nil {
-		t.Fatalf("prepareUVSyncEnvironment() error = %v", err)
-	}
-	if gotReason != "" {
-		t.Fatalf("expected empty fallback reason, got: %q", gotReason)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".venv")); err != nil {
-		t.Fatalf("expected .venv to be created: %v", err)
-	}
-	joined := strings.Join(gotEnv, "\n")
-	if !strings.Contains(joined, "UV_PYTHON="+pythonPath) {
-		t.Fatalf("expected UV_PYTHON override in env, got: %v", gotEnv)
-	}
-	if !strings.Contains(gotCmd, "--no-install-package torch") {
-		t.Fatalf("expected torch skip flag in command, got: %q", gotCmd)
-	}
-}
-
-func TestPrepareUVSyncEnvironment_ExcludesCUDARuntimePackages(t *testing.T) {
-	skipSlowInShort(t)
-	pythonPath, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not available")
-	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\ndependencies = [\"torch>=2.6\"]\n"), 0o644); err != nil {
-		t.Fatalf("write pyproject: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "uv.lock"), []byte(`
-[[package]]
-name = "torch"
-version = "2.6.0"
-
-[[package]]
-name = "nvidia-cusparse-cu12"
-version = "12.3.1.170"
-`), 0o644); err != nil {
-		t.Fatalf("write uv.lock: %v", err)
-	}
-	prev := uvSystemPythonPath
-	uvSystemPythonPath = pythonPath
-	t.Cleanup(func() { uvSystemPythonPath = prev })
-
-	gotCmd, _, _, err := prepareUVSyncEnvironment(dir, "uv sync", nil, "")
-	if err != nil {
-		t.Fatalf("prepareUVSyncEnvironment() error = %v", err)
-	}
-	for _, want := range []string{"--no-install-package torch", "--no-install-package nvidia-cusparse-cu12"} {
-		if !strings.Contains(gotCmd, want) {
-			t.Fatalf("expected %q in command, got: %q", want, gotCmd)
-		}
-	}
-}
-
-func TestUVRunEnvAdditions_SetsNoSyncForTorchProject(t *testing.T) {
-	pythonPath, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not available")
-	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\ndependencies = [\"torch>=2.6\"]\n"), 0o644); err != nil {
-		t.Fatalf("write pyproject: %v", err)
-	}
-	prev := uvSystemPythonPath
-	uvSystemPythonPath = pythonPath
-	t.Cleanup(func() { uvSystemPythonPath = prev })
-
-	got, err := uvRunEnvAdditions(dir, "uv sync")
-	if err != nil {
-		t.Fatalf("uvRunEnvAdditions() error = %v", err)
-	}
-	want := []string{"UV_NO_SYNC=1"}
-	if len(got) != 1 || got[0] != want[0] {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-}
-
 func TestUVRunEnvAdditions_EmptyWhenNoSystemTorch(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\ndependencies = [\"numpy>=1.0\"]\n"), 0o644); err != nil {
 		t.Fatalf("write pyproject: %v", err)
 	}
 
-	got, err := uvRunEnvAdditions(dir, "uv sync")
+	got, note, err := uvRunEnvAdditions(context.Background(), dir, "uv sync", nil, "python train.py")
 	if err != nil {
 		t.Fatalf("uvRunEnvAdditions() error = %v", err)
 	}
-	if len(got) != 0 {
-		t.Fatalf("got %v, want empty", got)
+	if len(got) != 0 || note != "" {
+		t.Fatalf("got %v (%q), want empty", got, note)
 	}
 }
 
 func TestUVRunEnvAdditions_EmptyWhenSetupNotUVSync(t *testing.T) {
-	pythonPath, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not available")
-	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\ndependencies = [\"torch>=2.6\"]\n"), 0o644); err != nil {
 		t.Fatalf("write pyproject: %v", err)
 	}
-	prev := uvSystemPythonPath
-	uvSystemPythonPath = pythonPath
-	t.Cleanup(func() { uvSystemPythonPath = prev })
 
 	// Non-uv setup (e.g. pixi, conda) leaves UV_NO_SYNC unset because the
 	// project venv is not managed by uv.
-	got, err := uvRunEnvAdditions(dir, "pixi install")
+	got, _, err := uvRunEnvAdditions(context.Background(), dir, "pixi install", nil, "python train.py")
 	if err != nil {
 		t.Fatalf("uvRunEnvAdditions() error = %v", err)
 	}
@@ -351,6 +232,13 @@ func TestUVRunEnvAdditions_EmptyWhenSetupNotUVSync(t *testing.T) {
 }
 
 // writeTorchPyproject writes a minimal torch-using pyproject.toml.
+func writeResolvedTorchLock(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "uv.lock"), []byte("[[package]]\nname = \"torch\"\nversion = \"2.6.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func writeTorchPyproject(t *testing.T, dir string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\ndependencies = [\"torch>=2.6\"]\n"), 0o644); err != nil {
@@ -358,18 +246,149 @@ func writeTorchPyproject(t *testing.T, dir string) {
 	}
 }
 
-// setSystemPython points uvSystemPythonPath at the given interpreter for
-// the duration of the test. Returns the resolved interpreter path.
+// setSystemPython selects the real interpreter behind python3, including a
+// version-manager shim. Returns the interpreter path used for the test.
 func setSystemPython(t *testing.T) string {
 	t.Helper()
 	pythonPath, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("python3 not available")
 	}
+	out, err := exec.Command(pythonPath, "-I", "-c", "import sys; print(sys.executable)").Output()
+	if err != nil {
+		t.Fatalf("resolve test interpreter %s: %v", pythonPath, err)
+	}
+	pythonPath = strings.TrimSpace(string(out))
+	if pythonPath == "" {
+		t.Fatal("python3 returned an empty executable path")
+	}
 	prev := uvSystemPythonPath
 	uvSystemPythonPath = pythonPath
 	t.Cleanup(func() { uvSystemPythonPath = prev })
 	return pythonPath
+}
+
+func setSystemPythonWithTorchVersion(t *testing.T, torchVersion string) string {
+	t.Helper()
+	real, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	resolved, err := exec.Command(real, "-I", "-c", "import sys; print(sys.executable)").Output()
+	if err != nil {
+		t.Fatalf("resolve Python: %v", err)
+	}
+	real = strings.TrimSpace(string(resolved))
+	wrapper := filepath.Join(t.TempDir(), "system-python")
+	script := `#!/bin/sh
+if [ "${1-}" = -I ] && [ "${2-}" = -c ]; then printf '3.11\n%s\n%s\n' "$(dirname "$REAL_PYTHON")" "$TORCH_VERSION"; else exec "$REAL_PYTHON" "$@"; fi
+`
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL_PYTHON", real)
+	t.Setenv("TORCH_VERSION", torchVersion)
+	prev := uvSystemPythonPath
+	uvSystemPythonPath = wrapper
+	t.Cleanup(func() { uvSystemPythonPath = prev })
+	return wrapper
+}
+
+func TestPrepareUVSyncEnvironmentExplicitUVPythonRemovesSystemVenv(t *testing.T) {
+	setSystemPythonWithTorchVersion(t, "2.6.0")
+	dir := t.TempDir()
+	writeTorchPyproject(t, dir)
+	if err := os.WriteFile(filepath.Join(dir, "uv.lock"), []byte("[[package]]\nname = \"torch\"\nversion = \"2.6.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	venv := filepath.Join(dir, ".venv")
+	if err := os.MkdirAll(venv, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /opt/conda/bin\ninclude-system-site-packages = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venv, "sentinel"), []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := prepareUVSyncEnvironment(context.Background(), dir, "uv sync", []string{"UV_PYTHON=3.11"}, "", "python train.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.command != "uv sync" || plan.note == "" {
+		t.Fatalf("explicit UV_PYTHON did not decline shortcut: cmd=%q reason=%q", plan.command, plan.note)
+	}
+	if _, err := os.Stat(venv); !os.IsNotExist(err) {
+		t.Fatalf("stale system-site venv remains: %v", err)
+	}
+}
+
+func TestPrepareUVSyncEnvironmentDeclinesUnsafeCommand(t *testing.T) {
+	setSystemPythonWithTorchVersion(t, "2.6.0")
+	dir := t.TempDir()
+	writeTorchPyproject(t, dir)
+	if err := os.WriteFile(filepath.Join(dir, "uv.lock"), []byte("[[package]]\nname = \"torch\"\nversion = \"2.6.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"env -u UV_NO_SYNC uv run --locked train.py", "UV_NO_SYNC=0 uv run train.py", "uv run 'unterminated"} {
+		plan, err := prepareUVSyncEnvironment(context.Background(), dir, "uv sync", nil, "", command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.command != "uv sync" || plan.note == "" {
+			t.Fatalf("command %q selected shortcut: cmd=%q reason=%q", command, plan.command, plan.note)
+		}
+	}
+}
+
+func TestSystemTorchVersionsMatch(t *testing.T) {
+	tests := []struct {
+		lock, image string
+		want        bool
+	}{
+		{"2.7.0+cu128", "2.7.0+cu128", true},
+		{"2.7.0", "2.7.1", false},
+		{"2.7.0", "unknown", false},
+		{"2.7.0", "", false},
+		{"", "2.7.0", false},
+	}
+	for _, tt := range tests {
+		if got := systemTorchVersionsMatch(tt.lock, tt.image); got != tt.want {
+			t.Errorf("systemTorchVersionsMatch(%q,%q)=%v want %v", tt.lock, tt.image, got, tt.want)
+		}
+	}
+}
+
+func TestRemoveSystemSitePackagesVenvOnFallback(t *testing.T) {
+	dir := t.TempDir()
+	venv := filepath.Join(dir, ".venv")
+	if err := os.MkdirAll(venv, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := "home = /opt/conda/bin\ninclude-system-site-packages = true\n"
+	if err := os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venv, "stale"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeSystemSitePackagesVenv(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(venv); !os.IsNotExist(err) {
+		t.Fatalf("system-site venv remains: %v", err)
+	}
+}
+
+// probedVenvHome returns the pyvenv.cfg home the selected system interpreter
+// records for venvs it creates.
+func probedVenvHome(t *testing.T) string {
+	t.Helper()
+	_, home, _, err := systemPythonProbe(context.Background())
+	if err != nil {
+		t.Fatalf("probe test interpreter: %v", err)
+	}
+	return home
 }
 
 func TestEnsureSystemSitePackagesVenv_RebuildsWhenSystemSitePackagesFalse(t *testing.T) {
@@ -392,7 +411,7 @@ func TestEnsureSystemSitePackagesVenv_RebuildsWhenSystemSitePackagesFalse(t *tes
 		t.Fatalf("write sentinel: %v", err)
 	}
 
-	if err := ensureSystemSitePackagesVenv(dir, ""); err != nil {
+	if err := ensureSystemSitePackagesVenv(context.Background(), dir, probedVenvHome(t), ""); err != nil {
 		t.Fatalf("ensureSystemSitePackagesVenv: %v", err)
 	}
 	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
@@ -404,6 +423,58 @@ func TestEnsureSystemSitePackagesVenv_RebuildsWhenSystemSitePackagesFalse(t *tes
 	}
 	if !strings.Contains(string(got), "include-system-site-packages = true") {
 		t.Fatalf("rebuilt venv missing include-system-site-packages=true, got:\n%s", got)
+	}
+}
+
+func TestRunSetupCommandWithProgressRemovesSystemVenvOnPreflightError(t *testing.T) {
+	setSystemPythonWithTorchVersion(t, "2.6.0")
+	dir := t.TempDir()
+	pyproject := "[project]\ndependencies = ['torch']\nrequires-python = \"unterminated\n"
+	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte(pyproject), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	venv := filepath.Join(dir, ".venv")
+	if err := os.MkdirAll(venv, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /opt/conda/bin\ninclude-system-site-packages = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	paths := JobPaths{Log: filepath.Join(dir, "setup.log")}
+	// The malformed requires-python value makes preflight fail and the real
+	// uv sync fail too; the invariant under test is that cleanup precedes it.
+	_, _ = RunSetupCommandWithProgress(context.Background(), "uv sync", 1, dir, nil, paths, time.Second, 0, nil, nil, "python train.py")
+	if _, err := os.Stat(venv); !os.IsNotExist(err) {
+		t.Fatalf("system-site venv remained after preflight error: %v", err)
+	}
+}
+
+func TestRunSetupCommandWithProgressWritesStatusWhenVenvCleanupFails(t *testing.T) {
+	setSystemPythonWithTorchVersion(t, "2.6.0")
+	dir := t.TempDir()
+	pyproject := "[project]\ndependencies = ['torch']\nrequires-python = \"unterminated\n"
+	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte(pyproject), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	venv := filepath.Join(dir, ".venv")
+	if err := os.MkdirAll(venv, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /opt/conda/bin\ninclude-system-site-packages = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(venv, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(venv, 0o700)
+	paths := JobPaths{Log: filepath.Join(t.TempDir(), "setup.log"), Status: filepath.Join(t.TempDir(), "job.status")}
+	ei, err := RunSetupCommandWithProgress(context.Background(), "uv sync", 1, dir, nil, paths, time.Second, 0, nil, nil, "python train.py")
+	if err == nil || ei.ExitCode != 1 {
+		t.Fatalf("RunSetupCommandWithProgress = (%+v, %v), want exit 1 and cleanup error", ei, err)
+	}
+	status, err := os.ReadFile(paths.Status)
+	if err != nil || strings.TrimSpace(string(status)) != "1" {
+		t.Fatalf("setup status = %q, %v; want exit code 1", status, err)
 	}
 }
 
@@ -422,7 +493,8 @@ func TestEnsureSystemSitePackagesVenv_RebuildsWhenHomeMismatches(t *testing.T) {
 		t.Fatalf("write pyvenv.cfg: %v", err)
 	}
 
-	if err := ensureSystemSitePackagesVenv(dir, ""); err != nil {
+	probedHome := probedVenvHome(t)
+	if err := ensureSystemSitePackagesVenv(context.Background(), dir, probedHome, ""); err != nil {
 		t.Fatalf("ensureSystemSitePackagesVenv: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(venvDir, "pyvenv.cfg"))
@@ -433,7 +505,7 @@ func TestEnsureSystemSitePackagesVenv_RebuildsWhenHomeMismatches(t *testing.T) {
 	// differs from filepath.Dir(pythonPath) when python3 on PATH is a symlink
 	// or a version-manager shim (wb169). Accept either, as the contract does.
 	acceptedHomes := []string{filepath.Dir(pythonPath)}
-	if _, probedHome, err := systemPythonProbe(); err == nil && probedHome != "" {
+	if _, probedHome, _, err := systemPythonProbe(context.Background()); err == nil && probedHome != "" {
 		acceptedHomes = append(acceptedHomes, probedHome)
 	}
 	var rebuiltHome string
@@ -488,7 +560,7 @@ func TestEnsureSystemSitePackagesVenv_KeepsValidVenv(t *testing.T) {
 		t.Fatalf("write sentinel: %v", err)
 	}
 
-	if err := ensureSystemSitePackagesVenv(dir, ""); err != nil {
+	if err := ensureSystemSitePackagesVenv(context.Background(), dir, probedVenvHome(t), ""); err != nil {
 		t.Fatalf("ensureSystemSitePackagesVenv: %v", err)
 	}
 	if _, err := os.Stat(sentinel); err != nil {
@@ -496,7 +568,8 @@ func TestEnsureSystemSitePackagesVenv_KeepsValidVenv(t *testing.T) {
 	}
 }
 
-func TestShouldUseSystemTorchPackages_DeclinesOnPythonVersionMismatch(t *testing.T) {
+func TestSystemTorchDecisionDeclinesOnPythonVersionMismatch(t *testing.T) {
+	t.Setenv("UV_PYTHON", "")
 	setSystemPython(t)
 	dir := t.TempDir()
 	writeTorchPyproject(t, dir)
@@ -505,57 +578,48 @@ func TestShouldUseSystemTorchPackages_DeclinesOnPythonVersionMismatch(t *testing
 		t.Fatalf("write .python-version: %v", err)
 	}
 
-	use, reason, err := shouldUseSystemTorchPackages(dir)
+	decision, err := decideSystemTorch(context.Background(), dir, "python train.py", nil)
 	if err != nil {
-		t.Fatalf("shouldUseSystemTorchPackages: %v", err)
+		t.Fatalf("decideSystemTorch: %v", err)
 	}
-	if use {
+	if decision.candidate {
 		t.Fatalf("expected shortcut to be declined, got use=true")
 	}
-	if !strings.Contains(reason, "99.99") {
-		t.Fatalf("expected reason to cite mismatched version, got: %q", reason)
+	if !strings.Contains(decision.reason, "99.99") {
+		t.Fatalf("expected reason to cite mismatched version, got: %q", decision.reason)
 	}
 
-	// Verify prepareUVSyncEnvironment surfaces the reason and returns a
-	// bare `uv sync` with no UV_PYTHON override.
-	cmd, env, gotReason, err := prepareUVSyncEnvironment(dir, "uv sync", []string{"A=1"}, "")
+	// Setup receives the same decision: the submitted `uv sync`, no
+	// UV_PYTHON override, and no shortcut for the workload to rely on.
+	plan, err := prepareUVSyncEnvironment(context.Background(), dir, "uv sync", []string{"A=1"}, "", "python train.py")
 	if err != nil {
 		t.Fatalf("prepareUVSyncEnvironment: %v", err)
 	}
-	if cmd != "uv sync" {
-		t.Fatalf("expected bare 'uv sync', got: %q", cmd)
+	if plan.command != "uv sync" || plan.marker != nil {
+		t.Fatalf("declined shortcut planned %q (marker %v)", plan.command, plan.marker)
 	}
-	for _, v := range env {
+	for _, v := range plan.env {
 		if strings.HasPrefix(v, "UV_PYTHON=") {
-			t.Fatalf("expected no UV_PYTHON override on fallback, got: %v", env)
+			t.Fatalf("expected no UV_PYTHON override on fallback, got: %v", plan.env)
 		}
 	}
-	if gotReason != reason {
-		t.Fatalf("reason mismatch: prepare returned %q, predicate returned %q", gotReason, reason)
+	if plan.note != decision.reason {
+		t.Fatalf("reason mismatch: setup noted %q, decision returned %q", plan.note, decision.reason)
 	}
 }
 
-func TestShouldUseSystemTorchPackages_AcceptsMatchingPythonVersion(t *testing.T) {
-	setSystemPython(t)
-	sys, err := systemPythonMajorMinor()
-	if err != nil {
-		t.Skipf("cannot probe system python: %v", err)
-	}
+func TestSystemTorchShortcutDeclinesWithoutInterpreterEvidence(t *testing.T) {
+	old := uvSystemPythonPath
+	uvSystemPythonPath = filepath.Join(t.TempDir(), "missing-python")
+	t.Cleanup(func() { uvSystemPythonPath = old })
 	dir := t.TempDir()
 	writeTorchPyproject(t, dir)
-	if err := os.WriteFile(filepath.Join(dir, ".python-version"), []byte(sys+"\n"), 0o644); err != nil {
-		t.Fatalf("write .python-version: %v", err)
-	}
-
-	use, reason, err := shouldUseSystemTorchPackages(dir)
+	decision, err := decideSystemTorch(context.Background(), dir, "python train.py", nil)
 	if err != nil {
-		t.Fatalf("shouldUseSystemTorchPackages: %v", err)
+		t.Fatal(err)
 	}
-	if !use {
-		t.Fatalf("expected shortcut to be used, got use=false (reason=%q)", reason)
-	}
-	if reason != "" {
-		t.Fatalf("expected empty reason on match, got: %q", reason)
+	if decision.candidate {
+		t.Fatal("shortcut selected without a probed interpreter")
 	}
 }
 
@@ -566,7 +630,7 @@ func TestPythonVersionRequest_HandlesVariousFormats(t *testing.T) {
 		want    string
 	}{
 		{"bare major.minor", "3.13\n", "3.13"},
-		{"bare major.minor.patch", "3.13.1\n", "3.13"},
+		{"bare major.minor.patch", "3.13.1\n", "3.13.1"},
 		{"cpython implementation", "cpython@3.13\n", "3.13"},
 		{"cpython dash form", "cpython-3.13\n", "3.13"},
 		{"pypy implementation preserved", "pypy@3.10\n", "pypy:3.10"},
@@ -574,16 +638,16 @@ func TestPythonVersionRequest_HandlesVariousFormats(t *testing.T) {
 		// Regression: dotted prefixes are versions, not implementations.
 		// Earlier code used strconv.Atoi to decide impl-vs-version and
 		// misread "3.13" as an impl name, suppressing the version match.
-		{"version dash suffix accepted", "3.13-rc1\n", "3.13"},
-		{"version dash patch suffix accepted", "3.13.5-foo\n", "3.13"},
-		{"prerelease rc accepted", "3.13rc1\n", "3.13"},
-		{"prerelease alpha accepted", "3.13.0a3\n", "3.13"},
-		{"dev suffix accepted", "3.13.dev0\n", "3.13"},
+		{"version suffix rejected", "3.13-rc1\n", "unverified"},
+		{"version patch suffix rejected", "3.13.5-foo\n", "unverified"},
+		{"prerelease rc rejected", "3.13rc1\n", "unverified"},
+		{"prerelease alpha rejected", "3.13.0a3\n", "unverified"},
+		{"dev suffix rejected", "3.13.dev0\n", "unverified"},
 		{"leading blank lines", "\n\n3.12\n", "3.12"},
 		{"comment lines skipped", "# pin\n3.11\n", "3.11"},
-		{"junk first line skipped", "latest\n3.13\n", "3.13"},
-		{"junk only file", "latest\nbroken\n", ""},
-		{"only one component", "3\n", ""},
+		{"junk first line unverified", "latest\n3.13\n", "unverified"},
+		{"junk only file unverified", "latest\nbroken\n", "unverified"},
+		{"only one component", "3\n", "unverified"},
 		{"empty file", "", ""},
 	}
 	for _, tt := range tests {

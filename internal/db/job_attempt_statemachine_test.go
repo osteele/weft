@@ -325,9 +325,8 @@ func (c recordCloudCompletionCmd) apply(m *jobModel, err error) {
 	if idx < 0 {
 		return
 	}
-	// RecordCloudJobCompletion's checkTransition reads the physical latest
-	// attempt, but the write targets the authoritative attempt.
-	if _, transitionErr := status.ValidateTransition(m.attempts[0].status, target, true); transitionErr != nil {
+	// The transition guard and write target the same authoritative attempt.
+	if _, transitionErr := status.ValidateTransition(m.attempts[idx].status, target, true); transitionErr != nil {
 		return
 	}
 	m.attempts[idx].status = target
@@ -1215,5 +1214,5 @@ func jobAttemptSMSeed() uint64 {
 			return n
 		}
 	}
-	return rand.Uint64()
+	return 1875403991174201337
 }

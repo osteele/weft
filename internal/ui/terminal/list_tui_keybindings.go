@@ -185,7 +185,7 @@ var (
 	listKeyRefresh           = listKeyBinding{keys: "r", action: "refresh"}
 	listKeyProjectFilter     = listKeyBinding{keys: "/", action: "project filter"}
 	listKeyToggleStatusArea  = listKeyBinding{keys: "S", action: "status area"}
-	listKeyGroupedAuto       = listKeyBinding{keys: "A", action: "auto"}
+	listKeyGroupedAuto       = listKeyBinding{keys: "A", action: "autopilot"}
 	listKeyLaunchQueued      = listKeyBinding{keys: "n", action: "new instance"}
 	listKeyRebalance         = listKeyBinding{keys: "R", action: "rebalance"}
 	listKeyAutoErrorDetails  = listKeyBinding{keys: "e", action: "error details"}
@@ -193,6 +193,7 @@ var (
 	listKeyCopyID            = listKeyBinding{keys: "y", action: "copy id"}
 	listKeyCopyDetails       = listKeyBinding{keys: "Y", action: "copy details"}
 	listKeyToggleMouse       = listKeyBinding{keys: "M", action: "mouse"}
+	listKeyAcceptSurvival    = listKeyBinding{keys: "L", action: "accept survival"}
 )
 
 func listFlatKeyBindings() []listKeyBinding {
@@ -371,7 +372,7 @@ func (m listTUIModel) hasExpandableAutoBlockers() bool {
 // autopilot error details block.
 func (m listTUIModel) toggleAutoErrorDetails() (listTUIModel, tea.Cmd) {
 	if strings.TrimSpace(m.lastAutoPilotErrorRaw) == "" {
-		m.statusMessage = "No auto-pilot error details."
+		m.statusMessage = "No autopilot error details."
 		return m, nil
 	}
 	m.showAutoPilotErrorDetails = !m.showAutoPilotErrorDetails
@@ -469,7 +470,7 @@ func listGroupedKeyBindings() []listKeyBinding {
 		}},
 		listKeyBinding{keys: listKeyGroupedAuto.keys, action: listKeyGroupedAuto.action, handler: func(m listTUIModel) (tea.Model, tea.Cmd) {
 			if !m.isStatusGroupedView() {
-				m.statusMessage = "Auto-pilot is available in grouped-by-status view"
+				m.statusMessage = "Autopilot is available in grouped-by-status view"
 				return m, nil
 			}
 			return m.toggleAutopilot()
@@ -482,10 +483,6 @@ func listGroupedKeyBindings() []listKeyBinding {
 			return m.beginAutoRunRateInput()
 		}},
 		listKeyBinding{keys: "enter", action: "expand", handler: func(m listTUIModel) (tea.Model, tea.Cmd) {
-			if section := m.selectedCollapsibleSection(); section != "" {
-				m.toggleSectionCollapse(section)
-				return m, nil
-			}
 			return handleGroupedDisclosureKey(m, groupedDisclosureToggle)
 		}},
 		listKeyBinding{keys: "right", action: "expand", handler: func(m listTUIModel) (tea.Model, tea.Cmd) {
@@ -634,6 +631,9 @@ func listGroupedKeyBindings() []listKeyBinding {
 				return m, nil
 			}
 			return m.beginGroupedMove()
+		}},
+		listKeyBinding{keys: listKeyAcceptSurvival.keys, action: listKeyAcceptSurvival.action, handler: func(m listTUIModel) (tea.Model, tea.Cmd) {
+			return m.handleAcceptSurvivalKey()
 		}},
 	)
 	return bindings

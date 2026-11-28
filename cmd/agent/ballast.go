@@ -154,7 +154,7 @@ func handleDiskFull(r2Bucket string, instanceID int64, ballastDir, ballastPath, 
 
 	if jobID > 0 {
 		logPath := filepath.Join(logDir, fmt.Sprintf("%d.log", jobID))
-		uploadLiveLog(r2Bucket, jobID, 0, logPath, &liveLogUploadState{partHashes: make(map[int]uint64)})
+		uploadLiveLog(context.Background(), r2Bucket, jobID, 0, logPath, &liveLogUploadState{partHashes: make(map[int]uint64)})
 	}
 	uploadOpslog(r2Bucket, instanceID, logDir)
 
@@ -172,6 +172,7 @@ func currentJobIDFromPhase(phase string) int64 {
 	if !ok {
 		return 0
 	}
+	jobIDStr, _, _ = strings.Cut(jobIDStr, ":")
 	jobID, err := strconv.ParseInt(jobIDStr, 10, 64)
 	if err != nil {
 		return 0
@@ -256,7 +257,7 @@ func terminateInstanceWithReason(bucket string, instanceID int64, selfDestructCm
 }
 
 func newFailureTerminationIntent(phase string, jobID int64, reason, detail string, requestedAt time.Time) *instanceintent.Marker {
-	return &instanceintent.Marker{
+	marker := &instanceintent.Marker{
 		TerminalStatus:    db.LaunchStatusFailed,
 		TerminationReason: reason,
 		Phase:             phase,
@@ -266,6 +267,8 @@ func newFailureTerminationIntent(phase string, jobID int64, reason, detail strin
 		RequestedAtUnix:   requestedAt.Unix(),
 		LastError:         detail,
 	}
+	bindNativeTerminationIntent(marker)
+	return marker
 }
 
 func formatBytes(n int64) string {

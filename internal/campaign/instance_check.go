@@ -13,6 +13,7 @@ import (
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/instanceintent"
+	logutil "github.com/osteele/weft/internal/logging"
 	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/r2keys"
@@ -27,7 +28,11 @@ var signalLivePhaseJobKill = func(jobID, launchID int64) {
 		slog.Warn("cannot signal live-phase job stop without config", "component", "reconcile", "job_id", jobID, "instance", launchID, "error", err)
 		return
 	}
-	r2Cfg := cfg.Vastai.R2.ToCloudR2Config()
+	r2Cfg, err := cfg.R2Settings().ToCloudR2Config()
+	if err != nil {
+		slog.Warn("cannot signal live-phase job stop without credentials", "component", "reconcile", "job_id", jobID, "instance", launchID, "error", err)
+		return
+	}
 	r2Client, err := r2.New(r2.Config{
 		AccountID:       r2Cfg.AccountID,
 		AccessKeyID:     r2Cfg.AccessKeyID,
@@ -65,7 +70,7 @@ const (
 	ActionIdleAfterReadyTimeout                    // agent reached ready but never started a job -> fail
 	ActionPause                                    // provider stopped instance (preempted / account pause) -> launch=paused
 	ActionResume                                   // previously paused launch resumed by provider -> launch=running
-	ActionHedgeCull                                // hedge cohort sibling reached ready first -> destroy this loser
+	ActionHedgeRedundant                           // DB adjudication proved this launch has no retained useful work
 	ActionTerminalLivePhase                        // live phase reports running job that is already terminal in DB
 	ActionStaleHeartbeat                           // heartbeat stale + agent probe dead/unreachable -> fail (reconciler-only)
 	ActionSpendCapReached                          // observed spend reached the declared ceiling -> destroy
@@ -186,6 +191,10 @@ type CheckInstanceParams struct {
 	CI           *db.Launch
 	ProviderInst *cloud.Instance
 	ProviderErr  error
+	// Exact quoted-rate metering belongs to the primary provider create
+	// attempt. Zero reservation means this evidence is unavailable.
+	RentalBudgetReservationMicros int64
+	RentalBudgetMeteredMicros     int64
 	// ProviderStatusUnknownFor is how long provider status polling has been
 	// continuously failing for this launch — the unbroken stretch of passes
 	// where ProviderInst was nil with a non-nil ProviderErr, tracked by
@@ -200,7 +209,15 @@ type CheckInstanceParams struct {
 	JobState                 JobState
 	PauseTolerant            bool
 	InstancePhase            string // reconciled display/check phase
-	BootstrapStage           string // from R2
+	// RawInstancePhase is the phase marker exactly as read from R2, before
+	// reconciliation with DB job status. Empty with InstancePhaseUnknown
+	// false means the read succeeded and the agent has written no phase.
+	RawInstancePhase string
+	// PreCommandSince is the named job's .started time, or the latest started
+	// non-terminal job's time. Staging uses its own PhaseChangedAt instead:
+	// another job having started does not anchor the current job's prewarm.
+	PreCommandSince *time.Time
+	BootstrapStage  string // from R2
 	// OnStartStage is the last value of the OnStart shell's stage marker
 	// (e.g. apt-installing, rclone-failed, onstart-deps-ready) — the step
 	// the provider's OnStart script reached before bootstrap.sh took over.
@@ -251,11 +268,6 @@ type CheckInstanceParams struct {
 	// observed curve does not cross their cutoff. Nil uses package defaults.
 	SetupSurvival *db.SetupSurvival
 
-	// HedgeCohortHasReadySibling reports whether another launch in this
-	// launch's hedge cohort has reached agent_ready. Pre-computed by the
-	// caller because CheckInstance must stay pure (no DB handle).
-	HedgeCohortHasReadySibling bool
-
 	// OnStartProbePresent is true when the OnStart script's first-line
 	// probe (a curl PUT to the presigned URL) has landed in R2. The
 	// probe is the earliest evidence the container actually executed
@@ -283,6 +295,66 @@ type CheckInstanceParams struct {
 	RunningPhaseJobID            int64
 	RunningPhaseJobStatus        string
 	RunningPhaseJobTerminalSince *time.Time
+
+	// LaunchPublication carries the aggregated exact-attempt publication and
+	// drain verdict for the physical attempts that ran on this launch,
+	// collected from the canonical attempt_publication_state rows by
+	// SyncedState.CheckParams. The zero value is unsettled: rule 6's
+	// terminal-job cleanup shortcut runs only on positive evidence that
+	// every deciding attempt's required-artifact publication and drain
+	// terminally settled (or settled with an explicit terminal failure).
+	// Pending, absent-report, legacy-unknown, lookup-error, and
+	// identity-ambiguous evidence must defer the shortcut, never authorize
+	// it.
+	LaunchPublication LaunchPublicationEvidence
+}
+
+// setupStallThresholds returns the setup-phase warn and terminate thresholds
+// shared by rules 5b and 5c. Learned thresholds only: assigning the raw
+// survival fields adopted the survival *defaults* (15m/25m) whenever a struct
+// was present, which is nearly always, so the deliberately loosened constants
+// almost never took effect — and a zero-valued struct would have set a 0s
+// deadline that fires on sight.
+func (p CheckInstanceParams) setupStallThresholds() (warn, terminate time.Duration) {
+	warn = defaultSetupStallWarn
+	terminate = defaultSetupStallTerminate
+	if learned, ok := p.SetupSurvival.LearnedWarn(); ok {
+		warn = learned
+	}
+	if learned, ok := p.SetupSurvival.LearnedTerminate(); ok {
+		terminate = learned
+	}
+	return warn, terminate
+}
+
+// agentReportsPreCommand reports positive, fresh evidence that the agent has
+// not launched a command: a fresh heartbeat from a live agent whose phase is
+// pre-command, and a successful R2 phase read that does not contradict it.
+// An unknown or stale heartbeat, or an unknown phase read, is not evidence.
+func (p CheckInstanceParams) agentReportsPreCommand() bool {
+	hb := p.Heartbeat
+	if hb == nil || p.HeartbeatUnknown || p.InstancePhaseUnknown {
+		return false
+	}
+	if hb.AgentAlive != nil && !*hb.AgentAlive {
+		return false
+	}
+	if p.HeartbeatAge <= 0 || p.HeartbeatAge > effectiveHeartbeatStaleThreshold(p.CI.AgentReadyAtUnix, p.Now) {
+		return false
+	}
+	return isPreCommandPhase(hb.Phase) && isPreCommandPhase(p.RawInstancePhase)
+}
+
+// isPreCommandPhase reports phases before command launch: none, starting,
+// staging, setup or GPU warmup. Execution, finalizing, uploads, between-job,
+// grace and slotted phases are not pre-command.
+func isPreCommandPhase(phase string) bool {
+	phase = strings.TrimSpace(phase)
+	if phase == "" || phase == PhaseStarting {
+		return true
+	}
+	verb, _, ok := ParsePhaseJobID(phase)
+	return ok && (verb == PhaseStaging || verb == PhaseSetup || verb == PhaseGPUWarmup)
 }
 
 // providerObservedNotRunning reports a positive provider reading of a
@@ -369,8 +441,13 @@ func (p CheckInstanceParams) effectiveOnStartTotalActiveTimeout() time.Duration 
 // from "dead", so they defer instead of destroying a recoverable rental.
 // Past stalePauseTimeout — the same bound the pause-wait path uses — the
 // caller terminates as usual. Non-interruptible launches and passes where
-// the poll succeeded are never deferred. context describes the watchdog
-// condition that would have fired (e.g. "agent heartbeat stale for 5m").
+// the poll succeeded are never deferred. Two further exemptions: a fresh
+// heartbeat (read, not unknown, within the effective stale threshold) is
+// positive evidence the container is running, so unknown provider status
+// gives no reason to wait; and the spend-cap rule is never deferred at all
+// (a declared ceiling is not conditional on provider status). context
+// describes the watchdog condition that would have fired (e.g. "agent
+// heartbeat stale for 5m").
 func deferTerminationForUnknownStatus(p CheckInstanceParams, context string) (InstanceAction, bool) {
 	if p.CI == nil || p.CI.InstanceType != cloud.InstanceTypeInterruptible {
 		return InstanceAction{}, false
@@ -385,6 +462,13 @@ func deferTerminationForUnknownStatus(p CheckInstanceParams, context string) (In
 		return InstanceAction{}, false
 	}
 	if p.ProviderStatusUnknownFor >= stalePauseTimeout {
+		return InstanceAction{}, false
+	}
+	if p.Heartbeat != nil && !p.HeartbeatUnknown && p.HeartbeatAge > 0 &&
+		p.HeartbeatAge <= effectiveHeartbeatStaleThreshold(p.CI.AgentReadyAtUnix, p.Now) {
+		// A fresh heartbeat is positive evidence the container is running,
+		// not paused: the agent is ticking, so a failed provider status poll
+		// gives no reason to wait. (ProviderStatusUnknownDefersTermination.)
 		return InstanceAction{}, false
 	}
 	return InstanceAction{
@@ -403,6 +487,11 @@ func deferTerminationForUnknownStatus(p CheckInstanceParams, context string) (In
 func (r *Reconciler) CheckInstance(p CheckInstanceParams) InstanceAction {
 	action := r.checkInstance(p)
 	if !isDestructiveLivenessAction(action.Kind) {
+		return action
+	}
+	if action.Kind == ActionSpendCapReached {
+		// A ceiling the user declared is not conditional on provider status:
+		// unknown status never defers the spend cap.
 		return action
 	}
 	context := action.StallMessage
@@ -452,16 +541,23 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 	// treated as unknown spend and never as proof of staying under the
 	// ceiling. Terminating on unknown spend would destroy work on the strength
 	// of a missing rate.
+	if p.RentalBudgetReservationMicros > 0 && p.RentalBudgetMeteredMicros >= p.RentalBudgetReservationMicros && !db.IsTerminalLaunchStatus(ci.Status) {
+		return InstanceAction{
+			Kind:              ActionSpendCapReached,
+			TerminalStatus:    db.LaunchStatusFailed,
+			TerminationReason: db.TerminationReasonSpendCapReached,
+			StallMessage:      fmt.Sprintf("conservative metered exposure %dµUSD reached the create reservation %dµUSD — terminating instance", p.RentalBudgetMeteredMicros, p.RentalBudgetReservationMicros),
+			DestroyProvider:   true,
+			AttemptOutcome:    db.AttemptOutcomeFailed,
+		}
+	}
 	if ci.MaxSpendCents > 0 && !db.IsTerminalLaunchStatus(ci.Status) {
 		if _, spentCents := launchElapsedAndSpendCents(ci, p.Now); spentCents > 0 && spentCents >= ci.MaxSpendCents {
-			if action, ok := deferTerminationForUnknownStatus(p, fmt.Sprintf("spend $%.2f reached the $%.2f ceiling", float64(spentCents)/100, float64(ci.MaxSpendCents)/100)); ok {
-				return action
-			}
 			return InstanceAction{
 				Kind:              ActionSpendCapReached,
 				TerminalStatus:    db.LaunchStatusFailed,
 				TerminationReason: db.TerminationReasonSpendCapReached,
-				StallMessage:      fmt.Sprintf("spend $%.2f reached the declared $%.2f ceiling — terminating instance", float64(spentCents)/100, float64(ci.MaxSpendCents)/100),
+				StallMessage:      fmt.Sprintf("instance-total spend $%.2f reached the independent $%.2f ceiling — terminating instance", float64(spentCents)/100, float64(ci.MaxSpendCents)/100),
 				DestroyProvider:   true,
 				AttemptOutcome:    db.AttemptOutcomeFailed,
 			}
@@ -497,26 +593,6 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 				Kind:         ActionDisplayOnly,
 				StallMessage: "grace period expired — waiting for agent shutdown",
 			}
-		}
-	}
-
-	// 1a. Hedge-cohort cull: a non-survivor probe is terminated once a
-	// sibling reaches agent_ready. Gate on AgentReadyAtUnix == nil so
-	// the survivor itself is never the one culled. ResetJobs orphans
-	// any jobs the loser was holding so the next reuse pass migrates
-	// them onto the surviving probe.
-	// See campaign-lifecycle.allium § HedgeCohortCull.
-	if ci.HedgeCohortID != nil && ci.AgentReadyAtUnix == nil &&
-		(ci.Status == db.LaunchStatusLaunching || ci.Status == db.LaunchStatusRunning) &&
-		p.HedgeCohortHasReadySibling {
-		return InstanceAction{
-			Kind:              ActionHedgeCull,
-			TerminalStatus:    db.LaunchStatusCancelled,
-			TerminationReason: db.TerminationReasonCancelled,
-			StallMessage:      "hedge cohort sibling reached ready first — culling",
-			DestroyProvider:   true,
-			ResetJobs:         true,
-			AttemptOutcome:    db.AttemptOutcomeCancelled,
 		}
 	}
 
@@ -561,13 +637,19 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 		}
 	}
 
+	providerObserved := p.ProviderErr == nil && p.ProviderInst != nil
+	providerTerminal := providerObserved && isProviderTerminalWithPolicy(p.ProviderInst, p.PauseTolerant)
+	providerGone := p.ProviderInst == nil && errors.Is(p.ProviderErr, cloud.ErrInstanceNotFound)
+
 	// 3b. The phase marker and DB attempt can disagree during completion sync.
 	// A fresh running phase is positive process evidence, so a terminal attempt
 	// row alone is stale conflicting evidence, not authority to destroy the
 	// provider. Route through the shared kill signal: the agent stops the actual
 	// process and reports the outcome, after which normal completion sync makes
 	// the launch terminal. Destruction remains for confirmed dead evidence.
-	if ci.Status == db.LaunchStatusRunning && p.RunningPhaseJobTerminalSince != nil {
+	// Confirmed provider death outranks a retained running phase. Unknown
+	// provider status still requires the agent's stop acknowledgement.
+	if ci.Status == db.LaunchStatusRunning && p.RunningPhaseJobTerminalSince != nil && !providerTerminal && !providerGone {
 		age := p.Now.Sub(*p.RunningPhaseJobTerminalSince)
 		if age > 2*time.Minute {
 			status := strings.TrimSpace(p.RunningPhaseJobStatus)
@@ -575,6 +657,18 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 				status = "terminal"
 			}
 			signalLivePhaseJobKill(p.RunningPhaseJobID, ci.ID)
+			// This pass positively observed a live provider, so reset any
+			// in-flight dead-confirm timer exactly as rule 7's fall-through
+			// does. Without this, the display-only early return would leave
+			// an older dead observation armed and let the next dead pass
+			// confirm without a fresh stretch of dead evidence. Unknown
+			// provider evidence (no observed instance) is not a live signal
+			// and does not reset.
+			if providerObserved {
+				r.mu.Lock()
+				delete(r.firstDeadAt, ci.ID)
+				r.mu.Unlock()
+			}
 			return InstanceAction{
 				Kind:         ActionDisplayOnly,
 				StallMessage: fmt.Sprintf("live phase reports wj%d running, but its attempt is %s for %s — signaling job stop", p.RunningPhaseJobID, status, age.Truncate(time.Second)),
@@ -769,6 +863,12 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 	// carries. Gated pre-bootstrap (BootstrapStage empty), pre-ready, pre-job.
 	// See campaign-lifecycle.allium § OnStartChainWatchdog.
 	onStartActive := preBootstrap &&
+		!p.BootstrapActivitySeen &&
+		!p.HeartbeatUnknown &&
+		!p.InstancePhaseUnknown &&
+		!p.BootstrapStageUnknown &&
+		p.Heartbeat == nil &&
+		p.HeartbeatAge == 0 &&
 		p.InstancePhase == "" &&
 		p.BootstrapStage == ""
 	if onStartActive && p.OnStartStage != "" {
@@ -933,6 +1033,60 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 		}
 	}
 
+	// 5c. HF staging precedes .started and the job wall clock, but remains
+	// inside financial authorization. Its timing belongs to the exact job
+	// named by heartbeat, raw phase and reconciled phase. HasStartedJob is
+	// instance history, not evidence that this prewarm has a .started marker.
+	// Post-.started setup retains its marker-based anchor.
+	// See campaign-lifecycle.allium § PreCommandStall.
+	if ci.Status == db.LaunchStatusRunning && p.agentReportsPreCommand() {
+		anchorSince, eligible := p.PreCommandSince, p.JobState.HasStartedJob
+		rawVerb, phaseJobID, rawOK := ParsePhaseJobID(strings.TrimSpace(p.RawInstancePhase))
+		hbVerb, hbJobID, hbOK := ParsePhaseJobID(strings.TrimSpace(p.Heartbeat.Phase))
+		instanceVerb, instanceJobID, instanceOK := ParsePhaseJobID(strings.TrimSpace(p.InstancePhase))
+		staging := rawVerb == PhaseStaging || hbVerb == PhaseStaging || instanceVerb == PhaseStaging
+		if staging {
+			// Never fall back to a previous job's marker when current phase
+			// sources disagree or the staging clock is unknown.
+			anchorSince = p.PhaseChangedAt
+			eligible = rawOK && hbOK && instanceOK && rawVerb == PhaseStaging &&
+				hbVerb == PhaseStaging && instanceVerb == PhaseStaging &&
+				phaseJobID > 0 && hbJobID == phaseJobID && instanceJobID == phaseJobID &&
+				anchorSince != nil && anchorSince.Unix() > 0
+		}
+		if eligible && anchorSince != nil {
+			anchor := *anchorSince
+			progressAt := p.Heartbeat.ProgressAt
+			progressKnown := progressAt != nil && *progressAt > 0
+			if staging && progressKnown && *progressAt < anchor.Unix() {
+				// The shared sidecar clock can still describe an earlier job.
+				progressKnown = false
+			}
+			if progressKnown && *progressAt > anchor.Unix() {
+				anchor = time.Unix(*progressAt, 0)
+			}
+			age := p.Now.Sub(anchor)
+			warnTimeout, termTimeout := p.setupStallThresholds()
+			if progressKnown && age >= termTimeout {
+				return InstanceAction{
+					Kind:              ActionSetupStalled,
+					TerminalStatus:    db.LaunchStatusFailed,
+					TerminationReason: db.TerminationReasonPhaseStall,
+					StallMessage:      fmt.Sprintf("job command has not launched (agent phase %q); no byte progress for %s — terminating instance", strings.TrimSpace(p.Heartbeat.Phase), age.Truncate(time.Second)),
+					DestroyProvider:   true,
+					ResetJobs:         true,
+					AttemptOutcome:    db.AttemptOutcomeOrphaned,
+				}
+			}
+			if age >= warnTimeout {
+				return InstanceAction{
+					Kind:         ActionDisplayOnly,
+					StallMessage: fmt.Sprintf("command has not launched for %s (agent phase %q)", age.Truncate(time.Second), strings.TrimSpace(p.Heartbeat.Phase)),
+				}
+			}
+		}
+	}
+
 	// 5b. Setup phase stall: instance in setup/warmup phase for too long.
 	// Running is DB-authoritative via phase reconciliation, so setup checks
 	// only apply when reconciled phase is still setup/warmup.
@@ -945,21 +1099,7 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 			// destructive setup-stall decision.
 			if phaseStart != nil {
 				phaseAge := p.Now.Sub(*phaseStart)
-
-				// Learned thresholds only. Assigning the raw fields adopted
-				// the survival *defaults* (15m/25m) whenever a struct was
-				// present, which is nearly always, so the deliberately
-				// loosened constants below almost never took effect — and a
-				// zero-valued struct would have set a 0s deadline that fires
-				// on sight.
-				warnTimeout := defaultSetupStallWarn
-				termTimeout := defaultSetupStallTerminate
-				if learned, ok := p.SetupSurvival.LearnedWarn(); ok {
-					warnTimeout = learned
-				}
-				if learned, ok := p.SetupSurvival.LearnedTerminate(); ok {
-					termTimeout = learned
-				}
+				warnTimeout, termTimeout := p.setupStallThresholds()
 
 				if phaseAge >= termTimeout {
 					return InstanceAction{
@@ -992,43 +1132,59 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 	// See docs/decisions/0025-progress-parsing-never-terminates-an-instance.md.
 
 	// 6. Failed self-destruct: jobs reached a terminal state but the instance is lingering.
-	if ci.Status == db.LaunchStatusRunning && p.JobState.HasStartedJob && p.JobState.AllJobsTerminal {
+	// A retained running phase conflicts with the terminal attempt, so self-destruct
+	// must leave the launch to phase-stop or provider-death reconciliation.
+	//
+	// Publication can outlive execution. Linger cleanup requires both canonical
+	// facets to settle for every deciding physical attempt. Unsettled evidence
+	// surfaces as a diagnostic after the independent termination checks below.
+	// Terminal publication failures permit bounded cleanup and remain failed.
+	var selfDestructDeferred string
+	if ci.Status == db.LaunchStatusRunning && p.JobState.HasStartedJob && p.JobState.AllJobsTerminal &&
+		p.RunningPhaseJobTerminalSince == nil {
 		if terminalStatus, reason, ok := p.JobState.TerminalLaunchStatus(); ok {
-			var sinceEnd time.Duration
-			if p.JobState.LatestJobEnd > 0 {
-				sinceEnd = p.Now.Sub(time.Unix(p.JobState.LatestJobEnd, 0))
-			} else {
-				// end_time unknown (was 0) — use a conservative fallback
-				sinceEnd = 3 * time.Minute
-			}
-			if sinceEnd > 2*time.Minute {
-				return InstanceAction{
-					Kind:              ActionSelfDestructFailed,
-					TerminalStatus:    terminalStatus,
-					TerminationReason: reason,
-					StallMessage:      "jobs reached terminal state but self-destruct failed — cleaning up",
-					DestroyProvider:   true,
+			switch p.LaunchPublication.Verdict {
+			case LaunchPublicationReady, LaunchPublicationFailed:
+				var sinceEnd time.Duration
+				if p.JobState.LatestJobEnd > 0 {
+					sinceEnd = p.Now.Sub(time.Unix(p.JobState.LatestJobEnd, 0))
+				} else {
+					// end_time unknown (was 0) — use a conservative fallback.
+					// It only supplements an already-settled publication
+					// verdict; no elapsed fallback substitutes for the
+					// publication requirement.
+					sinceEnd = 3 * time.Minute
 				}
+				if sinceEnd > 2*time.Minute {
+					stallMessage := "jobs reached terminal state and attempt publication settled — cleaning up"
+					if p.LaunchPublication.Verdict == LaunchPublicationFailed {
+						stallMessage = fmt.Sprintf("jobs reached terminal state but attempt publication terminally failed (%s) — cleaning up; the failed publication stays recorded, not treated as success", p.LaunchPublication.Detail)
+					}
+					return InstanceAction{
+						Kind:              ActionSelfDestructFailed,
+						TerminalStatus:    terminalStatus,
+						TerminationReason: reason,
+						StallMessage:      stallMessage,
+						DestroyProvider:   true,
+					}
+				}
+			default:
+				selfDestructDeferred = fmt.Sprintf("jobs reached terminal state but exact-attempt publication is not settled (%s) — deferring self-destruct cleanup", p.LaunchPublication.Detail)
 			}
 		}
 	}
 
-	// 7. Provider dead detection (with hysteresis). Requires a positively
-	// observed terminal provider status — a non-nil instance reporting
-	// exited/destroyed/etc. A nil instance never qualifies: nil with a nil
-	// error means the launch was not polled this pass (create still in
-	// flight, or no client configured for its provider); nil with
-	// ErrInstanceNotFound is non-authoritative because vast.ai transiently
-	// reports not-found for still-booting instances, so confirmed-absence
-	// reaping is left to the heartbeat/bootstrap watchdogs above (which
-	// not-found does not defer — see deferTerminationForUnknownStatus);
-	// nil with any other error is a failed poll. See
-	// providerConfirmedTerminal for the confirmation-path counterpart.
+	// 7. Provider dead detection (with hysteresis). Requires positive provider
+	// evidence: either a terminal observed status or confirmed absence from an
+	// authoritative per-instance lookup. Bulk-list omission never supplies it.
+	// Nil with nil error means not polled; nil with any other error is unknown.
+	// See providerConfirmedTerminal for the expected-destroy counterpart.
 	// Skip grace-period instances — a transient API failure shouldn't kill the session.
-	providerObserved := p.ProviderErr == nil && p.ProviderInst != nil
-	providerTerminal := providerObserved && isProviderTerminalWithPolicy(p.ProviderInst, p.PauseTolerant)
-	if providerTerminal && !IsInstanceTerminal(ci.Status) && ci.Status != db.LaunchStatusGrace {
-		instDescr := fmt.Sprintf("status=%q intended=%q providerID=%q", p.ProviderInst.Status, p.ProviderInst.IntendedStatus, p.ProviderInst.ProviderID)
+	if (providerTerminal || providerGone) && !IsInstanceTerminal(ci.Status) && ci.Status != db.LaunchStatusGrace {
+		instDescr := "provider returned confirmed not-found"
+		if p.ProviderInst != nil {
+			instDescr = fmt.Sprintf("status=%q intended=%q providerID=%q", p.ProviderInst.Status, p.ProviderInst.IntendedStatus, p.ProviderInst.ProviderID)
+		}
 		slog.Debug("reconcile: entering provider_dead path", "component", "reconcile", "instance", ci.ID, "inst", instDescr, "ci_status", ci.Status)
 		return r.checkProviderDead(ci, p.ProviderInst, p.R2Client, p.JobState, p.Now, p.PauseTolerant)
 	}
@@ -1051,12 +1207,35 @@ func (r *Reconciler) checkInstance(p CheckInstanceParams) (action InstanceAction
 		}
 	}
 
+	// The publication-deferred terminal-job linger surfaces as a diagnostic
+	// only after every destructive adjudicator above had its chance: provider
+	// death, termination intent, and stall watchdogs outrank this deferral,
+	// so an instance whose rental died or whose budget ran out is still
+	// reaped without waiting for a publication that can no longer settle.
+	if selfDestructDeferred != "" {
+		return InstanceAction{
+			Kind:         ActionDisplayOnly,
+			StallMessage: selfDestructDeferred,
+		}
+	}
+
 	return InstanceAction{Kind: ActionNone}
 }
 
 func (r *Reconciler) checkTerminationIntent(ci *db.Launch, inst *cloud.Instance, intent *instanceintent.Marker, _ bool) InstanceAction {
 	if intent == nil {
 		return InstanceAction{Kind: ActionNone}
+	}
+	if ci != nil && ci.Provider != "" {
+		if providerID := ci.EffectiveProviderID(); providerID != "" {
+			observed := db.Launch{
+				Provider: ci.Provider, ProviderInstanceID: providerID, TerminationIntent: intent,
+			}
+			if !terminationEvidenceMatches(&observed, cloud.Provider(ci.Provider), providerID) {
+				slog.Warn("termination intent observation identity conflicts with launch; action deferred", "component", "reconcile", "instance", ci.ID)
+				return InstanceAction{Kind: ActionNone}
+			}
+		}
 	}
 
 	reason := intent.TerminationReason
@@ -1267,7 +1446,13 @@ func truncateProviderStatusMsg(msg string) string {
 // ExecuteAction performs the side effects described by an InstanceAction: destroying
 // the provider instance, updating DB status, and resetting/closing job attempts.
 // Returns (reconciled, terminated).
-func ExecuteAction(database *sql.DB, client cloud.Client, ci *db.Launch, action InstanceAction) (bool, bool) {
+func ExecuteAction(ctx context.Context, database *sql.DB, client cloud.Client, ci *db.Launch, action InstanceAction) (bool, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false, false
+	}
 	if action.Kind == ActionNone || action.Kind == ActionDisplayOnly {
 		return false, false
 	}
@@ -1298,12 +1483,27 @@ func ExecuteAction(database *sql.DB, client cloud.Client, ci *db.Launch, action 
 
 	providerID := ci.EffectiveProviderID()
 	var destroyIntent *instanceintent.Marker
+	var destroyAcknowledgedAt time.Time
 
-	if action.DestroyProvider {
-		if providerID == "" {
-			slog.Warn("cannot destroy instance without provider instance ID; deferring terminal status", "component", "reconcile", "instance", ci.ID, "provider", ci.Provider)
+	requireNoCreateAttempt := false
+	if action.DestroyProvider && providerID == "" {
+		// Without a provider ID nothing can be destroyed. Only positive
+		// evidence that the create was never dispatched lets the launch end;
+		// otherwise it waits, since an unrecorded instance may still bill.
+		detail, neverDispatched := neverDispatchedEvidence(ctx, database, client, ci, time.Now())
+		if !neverDispatched {
+			logutil.WarnDaemonCoalescedID(slog.Default(), logutil.SiteCampaignMissingProviderID, ci.ID, "cannot destroy instance without provider instance ID; deferring terminal status", "component", "reconcile", "instance", ci.ID, "provider", ci.Provider, "detail", detail)
 			return false, false
 		}
+		action.DestroyProvider = false
+		requireNoCreateAttempt = true
+		if action.StallMessage == "" {
+			action.StallMessage = detail
+		} else {
+			action.StallMessage += "; " + detail
+		}
+	}
+	if action.DestroyProvider {
 		if client == nil {
 			slog.Warn("cannot destroy instance without provider client; deferring terminal status", "component", "reconcile", "instance", ci.ID, "provider", ci.Provider)
 			return false, false
@@ -1314,14 +1514,23 @@ func ExecuteAction(database *sql.DB, client cloud.Client, ci *db.Launch, action 
 			slog.Warn("failed to record provider destroy intent; deferring destroy", "component", "reconcile", "instance", ci.ID, "error", err)
 			return false, false
 		}
-		if err := client.DestroyInstance(providerID); err != nil && !errors.Is(err, cloud.ErrInstanceNotFound) {
+		if destroyIntent.Provider != ci.Provider || destroyIntent.ProviderInstanceID != providerID || client.Provider() != cloud.Provider(ci.Provider) {
+			slog.Warn("recorded destroy identity differs from requested resource; deferring destroy", "component", "reconcile", "instance", ci.ID, "provider", ci.Provider, "provider_instance", providerID)
+			return false, false
+		}
+		if ctx.Err() != nil {
+			return false, false
+		}
+		if err := client.DestroyInstance(destroyIntent.ProviderInstanceID); err != nil && !errors.Is(err, cloud.ErrInstanceNotFound) {
 			// The retry loop re-runs this on the next reconcile pass, so the
 			// provider error must live where operators look: wi7795 recorded
 			// 52 failed destroy attempts while weft info showed completion
 			// unknown and nothing but the daemon log carried the cause.
+			failedIntent := *destroyIntent
 			destroyIntent.LastError = err.Error()
-			if updateErr := db.UpdateLaunchTerminationIntent(database, ci.ID, destroyIntent); updateErr != nil {
-				slog.Warn("failed to record destroy failure on termination intent", "component", "reconcile", "instance", ci.ID, "error", updateErr)
+			updated, updateErr := db.CompareAndSwapLaunchTerminationIntent(database, ci.ID, &failedIntent, destroyIntent, ci.Provider, providerID)
+			if updateErr != nil || !updated {
+				slog.Warn("failed to record destroy failure on current termination intent", "component", "reconcile", "instance", ci.ID, "error", updateErr)
 			}
 			_ = db.InsertLifecycleEvent(database, &db.LifecycleEvent{
 				EventKind: db.EventReconcileDestroyFailed,
@@ -1333,8 +1542,36 @@ func ExecuteAction(database *sql.DB, client cloud.Client, ci *db.Launch, action 
 			slog.Warn("failed to destroy instance, deferring terminal status to next reconcile pass", "component", "reconcile", "instance", ci.ID, "provider", providerID, "error", err)
 			return false, false
 		}
+		destroyAcknowledgedAt = time.Now().UTC()
+		expectedIntent := *destroyIntent
 		destroyIntent.State = instanceintent.StateSucceeded
-		destroyIntent.DestroySucceededAtUnix = time.Now().Unix()
+		destroyIntent.DestroySucceededAtUnix = destroyAcknowledgedAt.Unix()
+		updated, updateErr := db.CompareAndSwapLaunchTerminationIntent(database, ci.ID, &expectedIntent, destroyIntent, ci.Provider, providerID)
+		if updateErr != nil || !updated {
+			slog.Warn("destroy acknowledged but intent generation changed; deferring terminal transition", "component", "reconcile", "instance", ci.ID, "error", updateErr)
+			return false, false
+		}
+	} else if action.Kind == ActionTerminationIntent {
+		if ci.TerminationIntent == nil || !terminationEvidenceMatches(ci, cloud.Provider(ci.Provider), providerID) {
+			slog.Warn("terminal intent lacks bound receipt; transition deferred", "component", "reconcile", "instance", ci.ID)
+			return false, false
+		}
+		destroyIntent = ci.TerminationIntent
+		if destroyIntent.Provider == "" || destroyIntent.ProviderInstanceID == "" {
+			bound := *destroyIntent
+			bound.Provider = ci.Provider
+			bound.ProviderInstanceID = providerID
+			updated, err := db.CompareAndSwapLaunchTerminationIntent(database, ci.ID, destroyIntent, &bound, ci.Provider, providerID)
+			if err != nil || !updated {
+				slog.Warn("termination intent binding changed; transition deferred", "component", "reconcile", "instance", ci.ID, "error", err)
+				return false, false
+			}
+			destroyIntent = &bound
+			ci.TerminationIntent = destroyIntent
+		}
+		if destroyIntent.DestroySucceededAtUnix > 0 {
+			destroyAcknowledgedAt = time.Unix(destroyIntent.DestroySucceededAtUnix, 0)
+		}
 	}
 
 	if action.TerminalStatus != "" {
@@ -1346,10 +1583,18 @@ func ExecuteAction(database *sql.DB, client cloud.Client, ci *db.Launch, action 
 			ResetJobs:         action.ResetJobs,
 			AttemptOutcome:    action.AttemptOutcome,
 			TerminationIntent: destroyIntent,
+			// A never-dispatched settlement holds only while no create
+			// attempt exists; reservations refuse terminal launches.
+			RequireNoCreateAttempt: requireNoCreateAttempt,
 		})
 		if err != nil {
 			slog.Warn("failed to update instance status", "component", "reconcile", "instance", ci.ID, "status", action.TerminalStatus, "error", err)
 			return false, false
+		}
+		if action.DestroyProvider || IsInstanceTerminal(action.TerminalStatus) {
+			if err := settlePrimaryRentalTeardown(ctx, database, client, ci, destroyAcknowledgedAt); err != nil {
+				slog.Warn("primary rental reservation retained after teardown", "component", "reconcile", "instance", ci.ID, "error", err)
+			}
 		}
 		if resetCount > 0 {
 			slog.Debug("reset jobs from instance to unplaced", "component", "reconcile", "count", resetCount, "instance", ci.ID)
@@ -1406,8 +1651,8 @@ func (k InstanceActionKind) String() string {
 		return "pause"
 	case ActionResume:
 		return "resume"
-	case ActionHedgeCull:
-		return "hedge_cull"
+	case ActionHedgeRedundant:
+		return "hedge_redundant"
 	case ActionTerminalLivePhase:
 		return "terminal_live_phase"
 	case ActionStaleHeartbeat:
@@ -1477,7 +1722,7 @@ func actionEventKind(kind InstanceActionKind) string {
 		return db.EventReconcileProviderPaused
 	case ActionResume:
 		return db.EventReconcileProviderResumed
-	case ActionHedgeCull:
+	case ActionHedgeRedundant:
 		return db.EventReconcileHedgeCull
 	case ActionTerminalLivePhase:
 		return db.EventReconcileRunningStall

@@ -1,6 +1,10 @@
 package cmd
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -8,8 +12,82 @@ import (
 	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/r2"
+	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/r2upload"
 )
+
+func TestInstanceUploadFailuresStayWithTheirAttempt(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", t.TempDir(), "echo done", "upload diagnosis")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var instances, attempts [2]int64
+	for i := range instances {
+		instances[i], err = db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts[i], err = db.CreateAttempt(database, jobID, "", &instances[i], db.StatusRunning)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := r2upload.FailureMarker{JobID: jobID, RunID: attempts[0], Reason: "first instance"}
+	later := r2upload.FailureMarker{JobID: jobID, RunID: attempts[1], Reason: "later instance"}
+	for _, tc := range []struct {
+		name    string
+		markers map[string]r2upload.FailureMarker
+		want    bool
+	}{
+		{"both attempts", map[string]r2upload.FailureMarker{
+			r2keys.JobAttemptUploadFailure(jobID, attempts[0]): first,
+			r2keys.JobAttemptUploadFailure(jobID, attempts[1]): later,
+		}, true},
+		{"only later attempt", map[string]r2upload.FailureMarker{
+			r2keys.JobAttemptUploadFailure(jobID, attempts[1]): later,
+		}, false},
+		{"legacy marker from later attempt", map[string]r2upload.FailureMarker{
+			r2keys.JobAttemptUploadFailure(jobID, 0): later,
+		}, false},
+		{"attributed legacy marker", map[string]r2upload.FailureMarker{
+			r2keys.JobAttemptUploadFailure(jobID, 0): first,
+		}, true},
+		{"unattributed legacy marker", map[string]r2upload.FailureMarker{
+			r2keys.JobAttemptUploadFailure(jobID, 0): {Reason: "unknown attempt"},
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				marker, exists := tc.markers[strings.TrimPrefix(r.URL.Path, "/test/")]
+				if !exists {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method != http.MethodHead {
+					if err := json.NewEncoder(w).Encode(marker); err != nil {
+						t.Error(err)
+					}
+				}
+			}))
+			defer server.Close()
+			client, err := r2.New(r2.Config{Endpoint: server.URL, Bucket: "test", AccessKeyID: "test", SecretAccessKey: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			failures, err := fetchInstanceUploadFailures(context.Background(), database, client, instances[0], []*db.Job{{ID: jobID}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker, exists := failures[jobID]
+			if exists != tc.want || exists && (marker.RunID != first.RunID || marker.Reason != first.Reason) {
+				t.Fatalf("wrong instance's upload failure: %+v; expected first instance marker: %v", failures, tc.want)
+			}
+		})
+	}
+}
 
 func TestFormatTimelineOffset(t *testing.T) {
 	tests := []struct {
@@ -316,49 +394,28 @@ func TestJobDescription_UsesDescriptionWhenNoCommand(t *testing.T) {
 	}
 }
 
-// TestFormatBootstrapSection_NoProbeResolvesHedge: with no probe and no
-// stages, the R2 evidence alone cannot say whether the script never ran or
-// the container could not reach R2. The in-container verdict resolves it, and
-// an unknown verdict must leave the original hedge intact.
-func TestFormatBootstrapSection_NoProbeResolvesHedge(t *testing.T) {
-	tests := []struct {
-		name         string
-		verification cloud.OnStartVerification
-		wantContains string
+func TestFormatBootstrapSection_ObservedMarkersOverrideInspection(t *testing.T) {
+	for _, observed := range []struct {
+		name, stage, probe, onstart string
 	}{
-		{
-			name:         "confirmed missing names the provider",
-			verification: cloud.OnStartConfirmedMissing,
-			wantContains: "the provider never installed the OnStart script",
-		},
-		{
-			name:         "confirmed installed points at the network",
-			verification: cloud.OnStartConfirmedInstalled,
-			wantContains: "could not reach R2",
-		},
-		{
-			name:         "unknown keeps the hedge",
-			verification: cloud.OnStartVerificationUnknown,
-			wantContains: "probably never executed OnStart, or had no outbound network",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := formatBootstrapSection(bootstrapSectionReport("", "", tt.verification))
-			if !strings.Contains(got, tt.wantContains) {
-				t.Errorf("formatBootstrapSection() = %q, want it to contain %q", got, tt.wantContains)
+		{name: "bootstrap stage", stage: "agent_installing"},
+		{name: "probe", probe: "onstart-started 2026-08-18T15:00:00Z"},
+		{name: "onstart stage without probe", onstart: "onstart-deps-ready 2026-08-18T15:00:11Z"},
+	} {
+		t.Run(observed.name, func(t *testing.T) {
+			report := bootstrapSectionReport(observed.stage, observed.probe, cloud.OnStartVerificationUnknown)
+			report.OnStartStage = observed.onstart
+			got := formatBootstrapSection(report)
+			for _, marker := range []string{observed.stage, observed.probe, observed.onstart} {
+				if marker != "" && !strings.Contains(got, marker) {
+					t.Errorf("observed marker %q missing from diagnosis: %q", marker, got)
+				}
+			}
+			report.OnStartScriptVerification = cloud.OnStartConfirmedMissing
+			if inspected := formatBootstrapSection(report); inspected != got {
+				t.Errorf("container inspection overrode observed execution:\n%s\nwant:\n%s", inspected, got)
 			}
 		})
-	}
-}
-
-// TestFormatBootstrapSection_VerdictIgnoredWhenProbeLanded: once the probe is
-// present the ambiguity the verdict resolves does not exist, so the verdict
-// must not leak into a section describing a different failure mode.
-func TestFormatBootstrapSection_VerdictIgnoredWhenProbeLanded(t *testing.T) {
-	got := formatBootstrapSection(bootstrapSectionReport("", "2026-08-18T15:00:00Z", cloud.OnStartConfirmedMissing))
-	if strings.Contains(got, "never installed") {
-		t.Errorf("verdict leaked into the probe-present branch: %q", got)
 	}
 }
 
@@ -390,20 +447,22 @@ func TestShouldVerifyOnStartScript(t *testing.T) {
 		name                 string
 		inst                 *db.Launch
 		bootstrapStage       string
+		onStartStage         string
 		probeConfirmedAbsent bool
 		want                 bool
 	}{
-		{"confirmed absent on a live vast.ai instance", base(), "", true, true},
-		{"probe absence not confirmed", base(), "", false, false},
-		{"stage marker landed", base(), "downloading", true, false},
-		{"provider has no OnStart script", &db.Launch{Provider: "runpod", Status: db.LaunchStatusRunning, LaunchedAt: &old}, "", true, false},
-		{"terminal instance cannot answer", &db.Launch{Provider: "vastai", Status: db.LaunchStatusFailed, LaunchedAt: &old}, "", true, false},
-		{"never launched", &db.Launch{Provider: "vastai", Status: db.LaunchStatusRunning}, "", true, false},
-		{"inside the grace period", &db.Launch{Provider: "vastai", Status: db.LaunchStatusRunning, LaunchedAt: &fresh}, "", true, false},
+		{"confirmed absent on a live vast.ai instance", base(), "", "", true, true},
+		{"probe absence not confirmed", base(), "", "", false, false},
+		{"bootstrap stage marker landed", base(), "downloading", "", true, false},
+		{"OnStart stage marker landed", base(), "", "onstart-deps-ready", true, false},
+		{"provider has no OnStart script", &db.Launch{Provider: "runpod", Status: db.LaunchStatusRunning, LaunchedAt: &old}, "", "", true, false},
+		{"terminal instance cannot answer", &db.Launch{Provider: "vastai", Status: db.LaunchStatusFailed, LaunchedAt: &old}, "", "", true, false},
+		{"never launched", &db.Launch{Provider: "vastai", Status: db.LaunchStatusRunning}, "", "", true, false},
+		{"inside the grace period", &db.Launch{Provider: "vastai", Status: db.LaunchStatusRunning, LaunchedAt: &fresh}, "", "", true, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := shouldVerifyOnStartScript(tt.inst, tt.bootstrapStage, tt.probeConfirmedAbsent, time.Now()); got != tt.want {
+			if got := shouldVerifyOnStartScript(tt.inst, tt.bootstrapStage, tt.onStartStage, tt.probeConfirmedAbsent, time.Now()); got != tt.want {
 				t.Errorf("shouldVerifyOnStartScript() = %v, want %v", got, tt.want)
 			}
 		})

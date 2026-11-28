@@ -3,84 +3,167 @@ package campaign
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
-	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/cloudneeds"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/r2"
+	"github.com/osteele/weft/internal/r2keys"
 )
 
-func TestClassifyNeedsForLaunch_OnPremProducer(t *testing.T) {
-	database := db.SetupTestDB(t)
-	producerID, err := db.RecordQueued(database, "host-a", "/tmp/project", "echo p", "on-prem producer")
-	if err != nil {
-		t.Fatalf("RecordQueued producer: %v", err)
-	}
-	consumer := &db.Job{ID: 999, Needs: []string{fmt.Sprintf("out/x.pkl:%d", producerID)}}
-
-	prev := resolveCloudNeedsFunc
-	t.Cleanup(func() { resolveCloudNeedsFunc = prev })
-	resolveCloudNeedsFunc = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ []string) ([]cloud.CloudNeed, error) {
-		t.Fatal("resolver should not be called for on-prem producers")
-		return nil, nil
-	}
-
-	cloudNeeds, cloudAfter, _, err := ClassifyNeedsForLaunch(context.Background(), database, nil, consumer, 0)
-	if err != nil {
-		t.Fatalf("ClassifyNeedsForLaunch: %v", err)
-	}
-	if len(cloudNeeds) != 0 || len(cloudAfter) != 0 {
-		t.Fatalf("expected no refs, got cloudNeeds=%v cloudAfter=%v", cloudNeeds, cloudAfter)
-	}
-}
-
-func TestClassifyNeedsForLaunch_RentalSameLiveInstance(t *testing.T) {
-	database := db.SetupTestDB(t)
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
-		Status:   db.LaunchStatusRunning,
-		Provider: "vastai",
-	})
-	if err != nil {
-		t.Fatalf("CreateLaunch: %v", err)
-	}
-	producerID, err := db.RecordQueuedWithGPU(database, "", "/tmp/project", "echo p", "producer", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
-	if err := db.SetJobLaunchID(database, producerID, instanceID); err != nil {
-		t.Fatalf("SetJobLaunchID: %v", err)
-	}
-	consumer := &db.Job{ID: 999, Needs: []string{fmt.Sprintf("out/x.pkl:%d", producerID)}}
-
-	prev := resolveCloudNeedsFunc
-	t.Cleanup(func() { resolveCloudNeedsFunc = prev })
-	resolveCloudNeedsFunc = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ []string) ([]cloud.CloudNeed, error) {
-		t.Fatal("resolver should not be called when producer is co-located")
-		return nil, nil
-	}
-
-	cloudNeeds, cloudAfter, _, err := ClassifyNeedsForLaunch(context.Background(), database, nil, consumer, instanceID)
-	if err != nil {
-		t.Fatalf("ClassifyNeedsForLaunch: %v", err)
-	}
-	if len(cloudNeeds) != 0 {
-		t.Fatalf("expected no cloudNeeds, got %v", cloudNeeds)
-	}
-	if len(cloudAfter) != 1 || cloudAfter[0].JobID != producerID {
-		t.Fatalf("expected 1 cloudAfter pointing at %d, got %v", producerID, cloudAfter)
+func TestInventoryProducerNeedsReachRentalManifest(t *testing.T) {
+	for _, tc := range []struct {
+		state string
+		want  error
+	}{
+		{db.PublicationStateReady, nil},
+		{db.PublicationStatePending, cloudneeds.ErrArtifactPublicationPending},
+		{db.PublicationStateFailed, cloudneeds.ErrArtifactPublicationFailed},
+		{db.PublicationStateUnknown, cloudneeds.ErrArtifactPublicationUnknown},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			producerID, err := db.RecordQueued(database, "host-alpha", "/tmp/project", "produce", "producer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			exitCode := 0
+			if err := db.CloseAttempt(database, producerID, db.StatusCompleted, &exitCode, time.Now().Unix()); err != nil {
+				t.Fatal(err)
+			}
+			client, key, payload := publishedNeedsClient(t, database, producerID, tc.state)
+			consumerID, err := db.RecordQueued(database, "", "/tmp/project", "consume", "rental consumer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := fmt.Sprintf("out/x.pkl:%d", producerID)
+			if err := db.SetJobNeeds(database, consumerID, []string{spec}); err != nil {
+				t.Fatal(err)
+			}
+			consumer, err := db.GetJobByID(database, consumerID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			consumer.Tags = []string{db.TagRental}
+			needs, err := resolveCloudNeedsForJob(context.Background(), database, client, consumer)
+			if tc.want != nil {
+				if !errors.Is(err, tc.want) || len(needs) != 0 {
+					t.Fatalf("manifest = %+v, %v; want %v without inputs", needs, err, tc.want)
+				}
+				return
+			}
+			if err != nil || len(needs) != 1 {
+				t.Fatalf("manifest = %+v, %v; want one staged inventory artifact", needs, err)
+			}
+			need := needs[0]
+			if need.Spec != spec || need.Path != "out/x.pkl" || need.R2Key != key {
+				t.Fatalf("staged need = %+v; want %q backed by %q", need, spec, key)
+			}
+			body, err := client.GetObject(context.Background(), need.R2Key)
+			if err != nil || string(body) != payload {
+				t.Fatalf("staged artifact bytes = %q, %v; want %q", body, err, payload)
+			}
+		})
 	}
 }
 
-func TestClassifyNeedsForLaunch_RentalOtherLiveInstance_Fallback(t *testing.T) {
+func publishedNeedsClient(t *testing.T, database *sql.DB, producerID int64, state string) (*r2.Client, string, string) {
+	t.Helper()
+	producer, err := db.GetJobByID(database, producerID)
+	if err != nil || producer == nil || producer.LatestRunID == nil {
+		t.Fatalf("producer attempt = %+v, %v", producer, err)
+	}
+	runID := *producer.LatestRunID
+	key := r2keys.JobAttemptOutputsPrefix(producerID, runID) + "out/x.pkl"
+	if state != db.PublicationStateUnknown {
+		_, err := db.UpsertAttemptPublicationState(database, &db.AttemptPublicationState{
+			AttemptID: runID, JobID: producerID, Sequence: 1, ObservedAt: time.Now().Unix(),
+			ExecutionState: db.PublicationExecutionComplete, RequiredArtifactsState: state, DrainState: state,
+			Artifacts: []db.AttemptPublicationArtifact{{Name: "model", Path: "out/x.pkl", State: state, PayloadKey: key}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const payload = "published inventory model bytes\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if strings.TrimPrefix(request.URL.Path, "/fixture/") == key {
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			if request.Method == http.MethodGet {
+				_, _ = w.Write([]byte(payload))
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		if state == db.PublicationStateUnknown {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<Error><Code>AccessDenied</Code></Error>"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("<Error><Code>NoSuchKey</Code></Error>"))
+	}))
+	t.Cleanup(server.Close)
+	client, err := r2.New(r2.Config{Endpoint: server.URL, Bucket: "fixture", AccessKeyID: "test", SecretAccessKey: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client, key, payload
+}
+
+// A producer bound to the consumer's own rental is not a backing. While it
+// has not completed, admission is pending and no R2 lookup is attempted
+// (a nil client would otherwise surface "R2 is not configured").
+func TestClassifyNeedsForLaunch_SameRentalUnfinishedProducerIsPending(t *testing.T) {
+	for _, launchStatus := range []string{db.LaunchStatusRunning, db.LaunchStatusLaunching} {
+		for _, running := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/running=%t", launchStatus, running), func(t *testing.T) {
+				database := db.SetupTestDB(t)
+				instanceID, err := db.CreateLaunch(database, &db.Launch{Status: launchStatus, Provider: "vastai"})
+				if err != nil {
+					t.Fatalf("CreateLaunch: %v", err)
+				}
+				producerID, err := db.RecordQueuedWithGPU(database, "", "/tmp/project", "echo p", "producer", "")
+				if err != nil {
+					t.Fatalf("RecordQueuedWithGPU: %v", err)
+				}
+				if err := db.SetJobLaunchID(database, producerID, instanceID); err != nil {
+					t.Fatalf("SetJobLaunchID: %v", err)
+				}
+				if running {
+					if err := db.UpdateQueuedToRunning(database, producerID); err != nil {
+						t.Fatalf("UpdateQueuedToRunning: %v", err)
+					}
+				}
+				consumer := &db.Job{ID: 999, Needs: []string{fmt.Sprintf("out/x.pkl:%d", producerID)}}
+
+				cloudNeeds, err := ClassifyNeedsForLaunch(context.Background(), database, nil, consumer)
+				if !errors.Is(err, cloudneeds.ErrArtifactPublicationPending) {
+					t.Fatalf("ClassifyNeedsForLaunch error = %v, want pending publication", err)
+				}
+				if confirmedCloudDependencyFailure(err) {
+					t.Fatalf("unfinished producer classified as confirmed failure: %v", err)
+				}
+				if len(cloudNeeds) != 0 {
+					t.Fatalf("cloudNeeds = %+v, want none before publication", cloudNeeds)
+				}
+			})
+		}
+	}
+}
+
+func TestClassifyNeedsForLaunch_CompletedProducerResolvesExactAttempt(t *testing.T) {
 	database := db.SetupTestDB(t)
 	producerInstanceID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
 	if err != nil {
 		t.Fatalf("CreateLaunch producer: %v", err)
-	}
-	targetInstanceID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
-	if err != nil {
-		t.Fatalf("CreateLaunch target: %v", err)
 	}
 	producerID, err := db.RecordQueuedWithGPU(database, "", "/tmp/project", "echo p", "producer", "")
 	if err != nil {
@@ -91,29 +174,17 @@ func TestClassifyNeedsForLaunch_RentalOtherLiveInstance_Fallback(t *testing.T) {
 	}
 	consumer := &db.Job{ID: 999, Needs: []string{fmt.Sprintf("out/x.pkl:%d", producerID)}}
 
-	called := false
-	prev := resolveCloudNeedsFunc
-	t.Cleanup(func() { resolveCloudNeedsFunc = prev })
-	resolveCloudNeedsFunc = func(_ context.Context, _ *sql.DB, _ *r2.Client, specs []string) ([]cloud.CloudNeed, error) {
-		called = true
-		if len(specs) != 1 {
-			t.Fatalf("expected 1 spec, got %v", specs)
-		}
-		return []cloud.CloudNeed{{Spec: specs[0], Path: "out/x.pkl", R2Key: "mock"}}, nil
+	exitCode := 0
+	if err := db.CloseAttempt(database, producerID, db.StatusCompleted, &exitCode, time.Now().Unix()); err != nil {
+		t.Fatal(err)
 	}
-
-	cloudNeeds, cloudAfter, _, err := ClassifyNeedsForLaunch(context.Background(), database, nil, consumer, targetInstanceID)
+	client, key, _ := publishedNeedsClient(t, database, producerID, db.PublicationStateReady)
+	cloudNeeds, err := ClassifyNeedsForLaunch(context.Background(), database, client, consumer)
 	if err != nil {
 		t.Fatalf("ClassifyNeedsForLaunch: %v", err)
 	}
-	if !called {
-		t.Fatal("expected resolver to be called for cross-instance producer")
-	}
-	if len(cloudNeeds) != 1 {
-		t.Fatalf("expected 1 cloudNeed, got %v", cloudNeeds)
-	}
-	if len(cloudAfter) != 0 {
-		t.Fatalf("expected no cloudAfter for cross-instance producer, got %v", cloudAfter)
+	if len(cloudNeeds) != 1 || cloudNeeds[0].R2Key != key || cloudNeeds[0].Path != "out/x.pkl" {
+		t.Fatalf("published input = %+v; want exact attempt source %q", cloudNeeds, key)
 	}
 }
 
@@ -134,6 +205,7 @@ func TestClassifyNeedsForLaunch_MoveTargetAttemptHiddenBeforeAcceptance(t *testi
 	if err := db.SetJobLaunchID(database, producerID, sourceLaunchID); err != nil {
 		t.Fatalf("SetJobLaunchID producer source: %v", err)
 	}
+	client, key, _ := publishedNeedsClient(t, database, producerID, db.PublicationStateReady)
 	intent, err := db.CreateMoveIntent(database, db.CreateMoveIntentParams{
 		JobID:      producerID,
 		TargetKind: db.MoveTargetNew,
@@ -146,30 +218,20 @@ func TestClassifyNeedsForLaunch_MoveTargetAttemptHiddenBeforeAcceptance(t *testi
 	}
 	consumer := &db.Job{ID: 999, Needs: []string{fmt.Sprintf("out/x.pkl:%d", producerID)}}
 
-	called := false
-	prev := resolveCloudNeedsFunc
-	t.Cleanup(func() { resolveCloudNeedsFunc = prev })
-	resolveCloudNeedsFunc = func(_ context.Context, _ *sql.DB, _ *r2.Client, specs []string) ([]cloud.CloudNeed, error) {
-		called = true
-		return []cloud.CloudNeed{{Spec: specs[0], Path: "out/x.pkl", R2Key: "mock"}}, nil
+	exitCode := 0
+	if err := db.CloseAttempt(database, producerID, db.StatusCompleted, &exitCode, time.Now().Unix()); err != nil {
+		t.Fatal(err)
 	}
-
-	cloudNeeds, cloudAfter, _, err := ClassifyNeedsForLaunch(context.Background(), database, nil, consumer, targetLaunchID)
+	cloudNeeds, err := ClassifyNeedsForLaunch(context.Background(), database, client, consumer)
 	if err != nil {
 		t.Fatalf("ClassifyNeedsForLaunch: %v", err)
 	}
-	if !called {
-		t.Fatal("expected resolver to be called because open move target is hidden")
-	}
-	if len(cloudNeeds) != 1 {
-		t.Fatalf("cloudNeeds = %v, want one fallback need", cloudNeeds)
-	}
-	if len(cloudAfter) != 0 {
-		t.Fatalf("cloudAfter = %v, want none while target attempt is hidden", cloudAfter)
+	if len(cloudNeeds) != 1 || cloudNeeds[0].R2Key != key || cloudNeeds[0].Path != "out/x.pkl" {
+		t.Fatalf("move fallback = %+v; want the original published attempt %q", cloudNeeds, key)
 	}
 }
 
-func TestClassifyNeedsForLaunch_DeadProducerInstance_Fallback(t *testing.T) {
+func TestClassifyNeedsForLaunch_DeadProducerInstanceUsesPublication(t *testing.T) {
 	database := db.SetupTestDB(t)
 	deadInstance, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusCompleted, Provider: "vastai"})
 	if err != nil {
@@ -184,69 +246,16 @@ func TestClassifyNeedsForLaunch_DeadProducerInstance_Fallback(t *testing.T) {
 	}
 	consumer := &db.Job{ID: 999, Needs: []string{fmt.Sprintf("out/x.pkl:%d", producerID)}}
 
-	prev := resolveCloudNeedsFunc
-	t.Cleanup(func() { resolveCloudNeedsFunc = prev })
-	resolveCloudNeedsFunc = func(_ context.Context, _ *sql.DB, _ *r2.Client, specs []string) ([]cloud.CloudNeed, error) {
-		return []cloud.CloudNeed{{Spec: specs[0], Path: "out/x.pkl", R2Key: "mock"}}, nil
+	exitCode := 0
+	if err := db.CloseAttempt(database, producerID, db.StatusCompleted, &exitCode, time.Now().Unix()); err != nil {
+		t.Fatal(err)
 	}
-
-	cloudNeeds, cloudAfter, _, err := ClassifyNeedsForLaunch(context.Background(), database, nil, consumer, deadInstance)
+	client, key, _ := publishedNeedsClient(t, database, producerID, db.PublicationStateReady)
+	cloudNeeds, err := ClassifyNeedsForLaunch(context.Background(), database, client, consumer)
 	if err != nil {
 		t.Fatalf("ClassifyNeedsForLaunch: %v", err)
 	}
-	if len(cloudNeeds) != 1 {
-		t.Fatalf("expected 1 cloudNeed for dead-producer fallback, got %v", cloudNeeds)
-	}
-	if len(cloudAfter) != 0 {
-		t.Fatalf("expected no cloudAfter, got %v", cloudAfter)
-	}
-}
-
-func TestClassifyNeedsForLaunch_RentalSameBatch_Launching(t *testing.T) {
-	// Mid-batch co-location: both producer and consumer are being placed on
-	// the same instance in one instance launch. The instance hasn't yet
-	// reached "running" status but is pinned, so co-location must be
-	// recognized (shared LaunchID = shared filesystem).
-	database := db.SetupTestDB(t)
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
-		Status:   db.LaunchStatusLaunching,
-		Provider: "vastai",
-	})
-	if err != nil {
-		t.Fatalf("CreateLaunch: %v", err)
-	}
-	producerID, err := db.RecordQueuedWithGPU(database, "", "/tmp/project", "echo p", "producer", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
-	if err := db.SetJobLaunchID(database, producerID, instanceID); err != nil {
-		t.Fatalf("SetJobLaunchID: %v", err)
-	}
-	consumer := &db.Job{ID: 999, Needs: []string{fmt.Sprintf("out/x.pkl:%d", producerID)}}
-
-	prev := resolveCloudNeedsFunc
-	t.Cleanup(func() { resolveCloudNeedsFunc = prev })
-	resolveCloudNeedsFunc = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ []string) ([]cloud.CloudNeed, error) {
-		t.Fatal("resolver should not be called when producer is co-located in same launching batch")
-		return nil, nil
-	}
-
-	_, cloudAfter, _, err := ClassifyNeedsForLaunch(context.Background(), database, nil, consumer, instanceID)
-	if err != nil {
-		t.Fatalf("ClassifyNeedsForLaunch: %v", err)
-	}
-	if len(cloudAfter) != 1 || cloudAfter[0].JobID != producerID {
-		t.Fatalf("expected 1 cloudAfter for same-batch producer, got %v", cloudAfter)
-	}
-}
-
-func TestClassifyNeedsForLaunch_EmptyNeeds(t *testing.T) {
-	database := db.SetupTestDB(t)
-	cloudNeeds, cloudAfter, _, err := ClassifyNeedsForLaunch(context.Background(), database, nil, &db.Job{ID: 1}, 0)
-	if err != nil {
-		t.Fatalf("ClassifyNeedsForLaunch: %v", err)
-	}
-	if cloudNeeds != nil || cloudAfter != nil {
-		t.Fatalf("expected nils for empty needs, got cloudNeeds=%v cloudAfter=%v", cloudNeeds, cloudAfter)
+	if len(cloudNeeds) != 1 || cloudNeeds[0].R2Key != key || cloudNeeds[0].Path != "out/x.pkl" {
+		t.Fatalf("dead-instance input = %+v; want published source %q", cloudNeeds, key)
 	}
 }

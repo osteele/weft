@@ -28,6 +28,7 @@ import (
 )
 
 var verbose bool
+var timings bool
 
 // Version is set at build time via -ldflags
 var Version = "dev"
@@ -41,8 +42,105 @@ Jobs continue running even when you disconnect, close your laptop,
 or lose network connectivity.`,
 }
 
+func init() {
+	rootCmd.PersistentFlags().BoolVar(&timings, "timings", false, "Emit machine-readable CLI phase timings on stderr")
+}
+
+// timingOptIn recognizes explicit timing options before configuration loading.
+// The default-off path does not initialize Cobra's flag or command registries.
+func timingOptIn(args []string) bool {
+	hasCandidate := false
+	for _, arg := range args {
+		if arg == "--timings" || strings.HasPrefix(arg, "--timings=") {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return false
+	}
+	command, _, _ := rootCmd.Find(args)
+	if command == nil {
+		command = rootCmd
+	}
+	var enabled, seen bool
+	consumeNext := false
+	for _, arg := range args {
+		if consumeNext {
+			consumeNext = false
+			continue
+		}
+		if arg == "--" {
+			break
+		}
+		if arg == "--timings" {
+			enabled, seen = true, true
+			continue
+		}
+		if value, ok := strings.CutPrefix(arg, "--timings="); ok {
+			parsed, err := strconv.ParseBool(value)
+			enabled, seen = err != nil || parsed, true
+			continue
+		}
+		consumeNext = timingFlagConsumesValue(command, arg)
+	}
+	return seen && enabled
+}
+
+// timingFlagConsumesValue follows the selected command's pflag value boundaries.
+// A short option's attached value consumes its suffix, not the next argument.
+func timingFlagConsumesValue(command *cobra.Command, arg string) bool {
+	if len(arg) < 2 || arg[0] != '-' {
+		return false
+	}
+	if strings.HasPrefix(arg, "--") {
+		name := arg[2:]
+		if strings.ContainsRune(name, '=') {
+			return false
+		}
+		flag := timingFlag(command, name, false)
+		return flag != nil && flag.NoOptDefVal == ""
+	}
+	for i := 1; i < len(arg); i++ {
+		flag := timingFlag(command, arg[i:i+1], true)
+		if flag == nil {
+			return false
+		}
+		if flag.NoOptDefVal == "" {
+			return i == len(arg)-1
+		}
+	}
+	return false
+}
+
+func timingFlag(command *cobra.Command, name string, shorthand bool) *pflag.Flag {
+	lookup := func(flags *pflag.FlagSet) *pflag.Flag {
+		if shorthand {
+			return flags.ShorthandLookup(name)
+		}
+		return flags.Lookup(name)
+	}
+	if flag := lookup(command.Flags()); flag != nil {
+		return flag
+	}
+	for current := command; current != nil; current = current.Parent() {
+		if flag := lookup(current.PersistentFlags()); flag != nil {
+			return flag
+		}
+	}
+	return nil
+}
+
 // Execute runs the root command
 func Execute() error {
+	// The opt-in must be known before config loading, which itself can fail.
+	requestedTimings := timingOptIn(os.Args[1:])
+	var timing *db.CLITiming
+	if requestedTimings {
+		timing = db.StartCLITiming()
+		timing.SetCommand(rootCmd.CommandPath())
+		defer func() { timing.Emit(os.Stderr, "") }()
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -57,7 +155,15 @@ func Execute() error {
 	if keys := config.UnknownTOMLKeys; len(keys) > 0 {
 		fmt.Fprintf(os.Stderr, "warning: %s: unknown key(s): %s\n", config.ConfigPath(), strings.Join(keys, ", "))
 	}
+	for _, msg := range config.ConfigWarnings {
+		fmt.Fprintf(os.Stderr, "warning: %s: %s\n", config.ConfigPath(), msg)
+	}
 	os.Args = rewriteRootArgs(os.Args, cfg)
+	if timing != nil {
+		if command, _, _ := rootCmd.Find(os.Args[1:]); command != nil {
+			timing.SetCommand(command.CommandPath())
+		}
+	}
 
 	logging.Setup(os.Stderr, "text")
 	db.SetMigrationProgressReporter(func(event db.MigrationProgressEvent) {
@@ -70,6 +176,12 @@ func Execute() error {
 			fmt.Fprintf(os.Stderr, "Database backup written to %s\n", event.Path)
 		case "backup_failed":
 			fmt.Fprintf(os.Stderr, "Database backup failed; continuing with schema update: %s\n", event.Error)
+		case "backup_resumed":
+			if event.Path != "" {
+				fmt.Fprintf(os.Stderr, "Reusing pre-migration database backup at %s\n", event.Path)
+			} else {
+				fmt.Fprintln(os.Stderr, "Resuming interrupted schema update without a pre-migration backup.")
+			}
 		case "migration_done":
 			fmt.Fprintf(os.Stderr, "Database schema update complete.\n")
 		}
@@ -107,11 +219,16 @@ func Execute() error {
 	rootCmd.SilenceErrors = true
 	rootCmd.SilenceUsage = true
 
-	if err := applyEdgeGate(cfg, os.Args[1:]); err != nil {
+	prepareEdgeRuntime, err := applyEdgeGate(cfg, os.Args[1:])
+	if err != nil {
 		return err
 	}
+	rootCmd.PersistentPreRunE = prepareEdgeRuntime
 
 	executedCmd, err := rootCmd.ExecuteC()
+	if timing != nil && executedCmd != nil {
+		timing.SetCommand(executedCmd.CommandPath())
+	}
 	if err == nil {
 		return nil
 	}
@@ -205,14 +322,6 @@ func initOpLog() {
 		return
 	}
 	oplog.Init(oplog.DefaultLogPath(), cfg.GetOperationLogMaxSize())
-}
-
-var versionCmd = &cobra.Command{
-	Use:   "version",
-	Short: "Print version information",
-	Run: func(cmd *cobra.Command, args []string) {
-		fmt.Printf("weft %s\n", Version)
-	},
 }
 
 func startPprof() {
@@ -382,4 +491,12 @@ func usageArgs(fn cobra.PositionalArgs) cobra.PositionalArgs {
 
 func usageErrorf(format string, args ...interface{}) error {
 	return usageError{err: fmt.Errorf(format, args...)}
+}
+
+// exitCLI preserves command exit codes and emits opt-in diagnostics before exit.
+func exitCLI(code int) {
+	if timing := db.CurrentCLITiming(); timing != nil {
+		timing.Emit(os.Stderr, "")
+	}
+	os.Exit(code)
 }

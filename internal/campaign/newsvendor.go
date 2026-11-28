@@ -32,11 +32,13 @@ type campaignEffectCacheEntry struct {
 	at     time.Time
 }
 
+var campaignEffectNow = time.Now
+
 func cachedCampaignEffect(database *sql.DB) (*CampaignEffect, error) {
 	if database == nil {
 		return nil, nil
 	}
-	now := time.Now()
+	now := campaignEffectNow()
 	campaignEffectCache.Lock()
 	if entry, ok := campaignEffectCache.entries[database]; ok && now.Sub(entry.at) < 5*time.Minute {
 		campaignEffectCache.Unlock()
@@ -45,8 +47,9 @@ func cachedCampaignEffect(database *sql.DB) (*CampaignEffect, error) {
 	campaignEffectCache.Unlock()
 
 	effect, err := EstimateCampaignEffect(database)
+	// Freshness starts when the historical estimate finishes.
 	campaignEffectCache.Lock()
-	campaignEffectCache.entries[database] = campaignEffectCacheEntry{effect: effect, err: err, at: now}
+	campaignEffectCache.entries[database] = campaignEffectCacheEntry{effect: effect, err: err, at: campaignEffectNow()}
 	campaignEffectCache.Unlock()
 	return effect, err
 }
@@ -227,12 +230,17 @@ func EstimateCampaignEffect(database *sql.DB) (*CampaignEffect, error) {
 	if database == nil {
 		return nil, nil
 	}
+	// Every eligible attempt contributes, not just the latest attempt.
+	// Read duration facts without the training view's unrelated GPU aggregation.
 	rows, err := database.Query(`
-		SELECT launch_id, duration_s
-		FROM training_examples
-		WHERE launch_id IS NOT NULL
-		  AND duration_s > 0
-		  AND (exit_code IS NULL OR exit_code = 0)
+		SELECT ja.launch_id, ja.end_time - ja.start_time AS duration_s
+		FROM job_attempts ja
+		JOIN jobs j ON j.id = ja.job_id
+		WHERE ja.start_time IS NOT NULL
+		  AND ja.end_time IS NOT NULL
+		  AND ja.launch_id IS NOT NULL
+		  AND ja.end_time - ja.start_time > 0
+		  AND (ja.exit_code IS NULL OR ja.exit_code = 0)
 	`)
 	if err != nil {
 		return nil, err

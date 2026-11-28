@@ -13,6 +13,7 @@ import (
 	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/ops"
 	"github.com/osteele/weft/internal/placement"
+	"github.com/osteele/weft/internal/r2"
 )
 
 const (
@@ -32,6 +33,7 @@ func drainOverloadedInventoryHosts(ctx context.Context, database *sql.DB, cfg *c
 	if err != nil {
 		return 0, fmt.Errorf("load host names for overload drain: %w", err)
 	}
+	hostNames = placement.FilterUncordonedHostNames(ctx, database, hostNames)
 	if len(hostNames) == 0 {
 		return 0, nil
 	}
@@ -39,7 +41,7 @@ func drainOverloadedInventoryHosts(ctx context.Context, database *sql.DB, cfg *c
 	opts := placement.DefaultHostLoadOptions()
 	overloaded := make(map[string]placement.HostLoadAssessment)
 	for _, host := range hostNames {
-		assessment := placement.AssessHostLoad(database, host, metrics[host], opts)
+		assessment := placement.AssessHostLoad(ctx, database, host, metrics[host], opts)
 		if assessment.State != placement.HostLoadOverloaded {
 			continue
 		}
@@ -48,6 +50,7 @@ func drainOverloadedInventoryHosts(ctx context.Context, database *sql.DB, cfg *c
 	if len(overloaded) == 0 {
 		return 0, nil
 	}
+	r2Client, _ := autoPilotBuildR2Client(cfg)
 
 	statuses := []string{db.StatusQueued, db.StatusRunning, db.StatusStarting, db.StatusPaused}
 	jobs, err := db.ListJobsByStatuses(database, statuses, "", "", 0, nil, "unprocessed")
@@ -68,7 +71,7 @@ func drainOverloadedInventoryHosts(ctx context.Context, database *sql.DB, cfg *c
 		reason := overloadDrainReason(job.Host, assessment)
 		status := job.EffectiveStatus()
 		if status == db.StatusQueued {
-			n, err := drainQueuedOverloadedJob(database, cfg, job, reason, overloaded, metrics)
+			n, err := drainQueuedOverloadedJob(ctx, database, cfg, r2Client, job, reason, overloaded, metrics)
 			if err != nil {
 				return moved, err
 			}
@@ -130,7 +133,7 @@ func jobPinnedToCurrentHost(job *db.Job) bool {
 	if job == nil {
 		return true
 	}
-	if job.CLIResourceOverrides != nil && strings.TrimSpace(job.CLIResourceOverrides.Host) != "" {
+	if job.CLIResourceOverrides.PinsPlacement() {
 		return true
 	}
 	// Older queued host assignments did not persist whether --host was explicit.
@@ -138,8 +141,8 @@ func jobPinnedToCurrentHost(job *db.Job) bool {
 	return job.PlacementMeta == nil
 }
 
-func drainQueuedOverloadedJob(database *sql.DB, cfg *config.Config, job *db.Job, reason string, overloaded map[string]placement.HostLoadAssessment, metrics map[string]*placement.HostMetrics) (int, error) {
-	if host := alternateOnPremHost(database, cfg, job, overloaded, metrics); host != "" {
+func drainQueuedOverloadedJob(ctx context.Context, database *sql.DB, cfg *config.Config, r2Client *r2.Client, job *db.Job, reason string, overloaded map[string]placement.HostLoadAssessment, metrics map[string]*placement.HostMetrics) (int, error) {
+	if host := alternateOnPremHost(ctx, database, cfg, r2Client, job, overloaded, metrics); host != "" {
 		n, err := MoveJobsToHost(database, []*db.Job{job}, host, JobMoveCallbacks{})
 		if err != nil {
 			return 0, fmt.Errorf("move %s from overloaded host %s to %s: %w", ids.FormatJobID(job.ID), job.Host, host, err)
@@ -156,18 +159,19 @@ func drainQueuedOverloadedJob(database *sql.DB, cfg *config.Config, job *db.Job,
 	}
 	recordOverloadMove(database, job, reason, "unplaced")
 	return 1, nil
+
 }
 
-func alternateOnPremHost(database *sql.DB, cfg *config.Config, job *db.Job, overloaded map[string]placement.HostLoadAssessment, metrics map[string]*placement.HostMetrics) string {
+func alternateOnPremHost(ctx context.Context, database *sql.DB, cfg *config.Config, r2Client *r2.Client, job *db.Job, overloaded map[string]placement.HostLoadAssessment, metrics map[string]*placement.HostMetrics) string {
 	if job == nil {
 		return ""
 	}
 	constraints := placement.ConstraintsFromJob(job)
 	predict := placement.BuildJobPredictorFromConfig(cfg, constraints)
-	plan, err := placement.Evaluate(placement.EvaluateRequest{
+	plan, err := placement.Evaluate(ctx, placement.EvaluateRequest{
 		Constraints: constraints,
 		Predictor:   predict,
-		Sources:     []placement.CandidateSource{&placement.OnPremSource{Metrics: metrics}},
+		Sources:     []placement.CandidateSource{&placement.OnPremSource{Metrics: metrics, R2Client: r2Client}},
 		Database:    database,
 	})
 	if err != nil || plan == nil {
@@ -188,6 +192,7 @@ func alternateOnPremHost(database *sql.DB, cfg *config.Config, job *db.Job, over
 		return ""
 	}
 	return host
+
 }
 
 func overloadRunningEvacuationAllowed(job *db.Job, now time.Time) bool {

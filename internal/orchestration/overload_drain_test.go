@@ -1,10 +1,16 @@
 package orchestration
 
 import (
+	"context"
+	"database/sql"
 	"testing"
 	"time"
 
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/inventory"
+	"github.com/osteele/weft/internal/placement"
+	"github.com/osteele/weft/internal/r2"
 )
 
 func TestJobPinnedToCurrentHost(t *testing.T) {
@@ -78,5 +84,40 @@ func TestOverloadRunningEvacuationAllowed(t *testing.T) {
 				t.Fatalf("overloadRunningEvacuationAllowed = %t, want %t", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestOverloadDrainBuildsNeedSizeClientForInventoryPlacement(t *testing.T) {
+	inventory.UseTestHosts(t)
+	database := db.SetupTestDB(t)
+	origMetrics, origBuilder := autoPilotCollectOverloadMetrics, autoPilotBuildR2Client
+	t.Cleanup(func() { autoPilotCollectOverloadMetrics, autoPilotBuildR2Client = origMetrics, origBuilder })
+	if err := db.SetInventoryExecutionTargetCordoned(database, "host-gamma", true, "maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	probedEligibleHost := false
+	autoPilotCollectOverloadMetrics = func(_ *sql.DB, hosts []string, _ time.Duration) map[string]*placement.HostMetrics {
+		out := make(map[string]*placement.HostMetrics, len(hosts))
+		for _, host := range hosts {
+			if host == "host-gamma" {
+				t.Fatal("cordoned host reached overload metrics collector")
+			}
+			if host == "host-alpha" {
+				probedEligibleHost = true
+			}
+			out[host] = &placement.HostMetrics{CPUPercent: 99}
+		}
+		return out
+	}
+	built := 0
+	autoPilotBuildR2Client = func(*config.Config) (*r2.Client, error) { built++; return &r2.Client{}, nil }
+	if _, err := drainOverloadedInventoryHosts(context.Background(), database, &config.Config{}, nil, nil); err != nil {
+		t.Fatalf("drainOverloadedInventoryHosts: %v", err)
+	}
+	if built != 1 {
+		t.Fatalf("need-size R2 client builds = %d, want 1", built)
+	}
+	if !probedEligibleHost {
+		t.Fatal("non-cordoned host was not probed")
 	}
 }

@@ -16,12 +16,11 @@ mutable disk after previous jobs, caches, uploads, and cleanup.
 `internal/campaign.EstimateGroupDisk` computes a group-level disk request from:
 
 - declared and post-mortem observed inputs, with Hugging Face cache expansion;
-- cached `uv sync` manifests, or a lockfile package-count fallback when no
-  manifest exists;
+- cached `uv sync` manifests or lockfile-count estimates, with a full CUDA
+  environment floor for each physical attempt;
 - fixed base Docker/workspace overhead;
 - CUDA setup overhead when project dependencies include torch, vLLM, JAX,
   TensorFlow, SGLang, or NVIDIA CUDA runtime wheels;
-- reduced CUDA setup overhead when the selected image is `pytorch/pytorch:*`;
 - explicit `--runtime-disk` / `[tool.weft] runtime-disk`;
 - empirical historical peak disk, when all jobs in the group have usable
   history;
@@ -29,6 +28,10 @@ mutable disk after previous jobs, caches, uploads, and cleanup.
 - `DefaultMinDiskGB` as the final minimum;
 - explicit `--disk-max` / `[tool.weft] disk-max` as a hard ceiling, applied
   last.
+
+History is selected by exact project and command. A composite
+`(project, command)` jobs index supports these lookups without scanning the
+full jobs table.
 
 Historical telemetry above the plausibility bound is rejected and surfaced as
 an anomaly instead of being clamped silently.
@@ -65,10 +68,9 @@ accept a job. Its disk gate estimates only the incremental disk that the target
 instance still needs:
 
 - inputs not already provisioned on the instance;
-- cached `uv sync` manifest bytes when available;
-- otherwise a conservative setup fallback: full CUDA setup headroom for CUDA
-  projects on CUDA-only images, reduced headroom only when a PyTorch image can
-  plausibly use the system-torch shortcut;
+- cached `uv sync` manifest bytes when available, bounded below by the full CUDA
+  setup budget for CUDA projects;
+- otherwise a conservative full CUDA or non-CUDA setup fallback;
 - explicit runtime scratch headroom;
 - explicit total disk floors that exceed the target instance's recorded disk.
 
@@ -81,13 +83,50 @@ false acceptance can terminate a shared rental with `disk_full`.
 PyTorch images can avoid reinstalling torch and NVIDIA runtime wheels only when
 the runner can use the system-torch shortcut: create `.venv` with
 `--system-site-packages`, set `UV_PYTHON` to the image Python, and run
-`uv sync --no-install-package ...` for torch/CUDA packages. If the project
-forces an incompatible Python version, the runner falls back to plain `uv sync`
-and the disk estimator must budget for the full wheel install.
+`uv sync --no-install-package ...` for the image-provided packages the lock lists. The runtime uses one final eligibility predicate: the strict command allowlist plus compatible interpreter/environment selection, a current unambiguous lock from a supported canonical registry, matching image distributions/builds, and a conforming effective environment. Disk and reuse estimates call that same predicate, but offer metadata does not establish the image's installed distributions or effective workload environment. With that evidence unavailable, estimates reserve full CUDA setup headroom even when the command, image tag, and local lock look compatible. Runtime failures also fall back to ordinary locked `uv sync`, which needs full wheel-install headroom.
 
-CUDA-only images, including `nvidia/cuda:*devel*`, provide CUDA tooling but not
-the project torch wheel. Torch jobs on these images need enough free disk for
-the full wheel stack unless a cached manifest proves a smaller setup footprint.
+Sizing reserves the full CUDA install because image and workload conformance
+can only be verified at setup. An image tag or matching Python version does
+not establish that conformance. Small cached image-reuse footprints do not
+reduce the full-install floor; larger observed footprints remain charged.
+This can reserve more disk than an eligible shortcut actually uses, avoiding
+an undersized rental when locked synchronization installs the full stack.
+
+## The per-job breakdown view
+
+`weft job disk-estimate JOB` reruns the shared estimator for a singleton group
+holding only that job and reports the whole result, not just the requirement:
+
+- every applicable component (HF inputs with their unresolved-ref fallback,
+  uv environment sizing and its evidence source, source trees, payloads,
+  needs, base/image/CUDA overhead, heavy command dependencies, runtime
+  scratch), with the exact whole-GB terms the input sum uses;
+- the historical peak estimate and whether it outbid the input sum, the
+  default minimum, any explicit floor, and any explicit ceiling, plus which
+  bound finally determined the requirement;
+- provenance: scope, image, computation timestamp, evidence sources, and
+  telemetry anomalies.
+
+The calculator fills an optional `DiskEstimate` collector during the same
+computation that determines the placement requirement. Ordinary placement
+does not build diagnostic-only lists, notes, or formatted identifiers.
+The command reads job and placement records without changing them; existing
+HF metadata and uv-manifest caches may be populated. Only the inspected job's
+declared and signature-matched observed inputs are resolved. Caller
+cancellation reaches the HF and R2 requests, which also have finite lookup
+deadlines. Unavailable evidence is labeled as an omission or fallback.
+
+Two distinctions the view keeps explicit:
+
+- **Current versus recorded.** A `disk_space>=N` figure in a placement reason
+  is a previously recorded grouped/provider query with a different job set and
+  filter set. The view surfaces those reasons verbatim as recorded evidence
+  and does not recompute them or reconstruct their component values.
+- **Job versus group.** A singleton estimate sizes one job's own inputs with
+  the project/script-resolved image. Placement's grouped candidates can merge
+  input unions across jobs and upgrade the image variant for the target GPU
+  class, so their totals can legitimately differ; the view notes its image
+  provenance rather than implying group equality.
 
 ## Known Gaps
 

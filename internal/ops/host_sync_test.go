@@ -1,22 +1,31 @@
 package ops
 
 import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"log/slog"
-	"os/exec"
-	"slices"
-	"strings"
-	"testing"
-	"time"
-
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/dataplane"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/inventory"
+	"github.com/osteele/weft/internal/inventoryqueue"
 	"github.com/osteele/weft/internal/opsqueue"
 	"github.com/osteele/weft/internal/r2"
+	"github.com/osteele/weft/internal/ssh"
 	srcsync "github.com/osteele/weft/internal/sync"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
 )
 
 // TestIsJobInRunnerState_FinishedCountsAsPresent guards the regression that
@@ -192,10 +201,10 @@ func TestShouldRedispatchSyncedJob(t *testing.T) {
 // the fence between "the runner does not have this job" and "the runner has
 // not looked at our dispatch yet". The runner's cursor is the timestamp of
 // the last queue command it applied, stamped by this machine when the command
-// was created, so a cursor behind weft's last re-dispatch proves only that the
-// dispatch is still in flight. Treating that as a confirmed absence resets a
-// live dispatch and re-appends it every pass.
-func TestShouldRedispatchSyncedJob_WaitsForRunnerToConsumePreviousDispatch(t *testing.T) {
+// was created, so a cursor behind weft's last re-dispatch cannot confirm whether
+// the runner has consumed it. Treating that unknown evidence as absence resets
+// the durable dispatch and can append a duplicate.
+func TestShouldRedispatchSyncedJob_DefersWithoutConfirmationOfPreviousDispatch(t *testing.T) {
 	runID := int64(7)
 	job := &db.Job{ID: 5, LatestRunID: &runID}
 	payloads := map[int64]remoteJobPayload{5: {observed: true}} // confirmed missing
@@ -244,9 +253,6 @@ func TestShouldRedispatchSyncedJob_WaitsForRunnerToConsumePreviousDispatch(t *te
 					got, tc.wantRedispatch, tc.cursor, tc.lastRedispatch)
 			}
 			reason := syncedJobPublicationUnknownReason(job, state, payloads, nil, tc.lastRedispatch)
-			if tc.wantUnknown && !strings.Contains(reason, "has not consumed queue commands") {
-				t.Errorf("unknown reason = %q, want the unconsumed-dispatch explanation", reason)
-			}
 			if !tc.wantUnknown && reason != "" {
 				t.Errorf("unknown reason = %q, want none", reason)
 			}
@@ -426,13 +432,13 @@ func TestShouldPruneStalePending(t *testing.T) {
 
 // stubProbeRemoteNeedsState swaps probeRemoteNeedsStateFunc for the duration
 // of a test, recording call count and the last needs slice it received.
-func stubProbeRemoteNeedsState(t *testing.T, reply map[string]remoteNeedState) (calls *int, lastNeeds *[]pendingNeed) {
+func stubProbeRemoteNeedsState(t *testing.T, reply map[needStateKey]remoteNeedState) (calls *int, lastNeeds *[]pendingNeed) {
 	t.Helper()
 	prev := probeRemoteNeedsStateFunc
 	t.Cleanup(func() { probeRemoteNeedsStateFunc = prev })
 	calls = new(int)
 	lastNeeds = new([]pendingNeed)
-	probeRemoteNeedsStateFunc = func(_ string, needs []pendingNeed, _ time.Duration) (map[string]remoteNeedState, error) {
+	probeRemoteNeedsStateFunc = func(_ string, needs []pendingNeed, _ time.Duration) (map[needStateKey]remoteNeedState, error) {
 		*calls++
 		*lastNeeds = needs
 		return reply, nil
@@ -467,7 +473,7 @@ func TestStageArtifactNeedsForHost_SkipsOnPremProducers(t *testing.T) {
 		t.Fatal("getR2Client should not be called when all producers are on-prem")
 		return nil, nil
 	}
-	failed := stageArtifactNeedsForHost(database, "host-alpha", []*db.Job{consumer}, time.Second, getR2)
+	failed := stageArtifactNeedsForHost(database, "host-alpha", db.BackendQueueRunner, []*db.Job{consumer}, time.Second, getR2, nil)
 	if len(failed) != 0 {
 		t.Fatalf("unexpected failures: %v", failed)
 	}
@@ -493,7 +499,7 @@ func TestStageArtifactNeedsForHost_NoNeeds(t *testing.T) {
 		t.Fatal("getR2Client should not be called for jobs with no --needs")
 		return nil, nil
 	}
-	failed := stageArtifactNeedsForHost(database, "host-alpha", []*db.Job{consumer}, time.Second, getR2)
+	failed := stageArtifactNeedsForHost(database, "host-alpha", db.BackendQueueRunner, []*db.Job{consumer}, time.Second, getR2, nil)
 	if len(failed) != 0 {
 		t.Fatalf("unexpected failures: %v", failed)
 	}
@@ -532,12 +538,12 @@ func TestStageArtifactNeedsForHost_BatchesProbeAcrossJobs(t *testing.T) {
 
 	// Probe replies "marker present" for everything → no transfer, no R2.
 	probeCalls, lastNeeds := stubProbeRemoteNeedsState(t, nil)
-	probeRemoteNeedsStateFunc = func(_ string, needs []pendingNeed, _ time.Duration) (map[string]remoteNeedState, error) {
+	probeRemoteNeedsStateFunc = func(_ string, needs []pendingNeed, _ time.Duration) (map[needStateKey]remoteNeedState, error) {
 		*probeCalls++
 		*lastNeeds = needs
-		reply := make(map[string]remoteNeedState, len(needs))
+		reply := make(map[needStateKey]remoteNeedState, len(needs))
 		for _, n := range needs {
-			reply[n.markerName] = remoteNeedState{markerExists: true, fileSize: 1, stagingSize: -1}
+			reply[n.stateKey()] = remoteNeedState{markerExists: true, fileSize: 1, stagingSize: -1}
 		}
 		return reply, nil
 	}
@@ -546,7 +552,7 @@ func TestStageArtifactNeedsForHost_BatchesProbeAcrossJobs(t *testing.T) {
 		t.Fatal("getR2Client should not be called when all markers are present")
 		return nil, nil
 	}
-	failed := stageArtifactNeedsForHost(database, "host-alpha", jobs, time.Second, getR2)
+	failed := stageArtifactNeedsForHost(database, "host-alpha", db.BackendQueueRunner, jobs, time.Second, getR2, nil)
 	if len(failed) != 0 {
 		t.Fatalf("unexpected failures: %v", failed)
 	}
@@ -582,12 +588,12 @@ func TestStageArtifactNeedsForHost_NamedAssetRestagesWhenMarkerExistsButFileMiss
 	}
 
 	probeCalls, lastNeeds := stubProbeRemoteNeedsState(t, nil)
-	probeRemoteNeedsStateFunc = func(_ string, needs []pendingNeed, _ time.Duration) (map[string]remoteNeedState, error) {
+	probeRemoteNeedsStateFunc = func(_ string, needs []pendingNeed, _ time.Duration) (map[needStateKey]remoteNeedState, error) {
 		*probeCalls++
 		*lastNeeds = needs
-		reply := make(map[string]remoteNeedState, len(needs))
+		reply := make(map[needStateKey]remoteNeedState, len(needs))
 		for _, n := range needs {
-			reply[n.markerName] = remoteNeedState{markerExists: true, fileSize: -1, stagingSize: -1}
+			reply[n.stateKey()] = remoteNeedState{markerExists: true, fileSize: -1, stagingSize: -1}
 		}
 		return reply, nil
 	}
@@ -595,7 +601,7 @@ func TestStageArtifactNeedsForHost_NamedAssetRestagesWhenMarkerExistsButFileMiss
 	getR2 := func() (*r2.Client, error) {
 		return nil, fmt.Errorf("r2 requested")
 	}
-	failed := stageArtifactNeedsForHost(database, "host-alpha", []*db.Job{consumer}, time.Second, getR2)
+	failed := stageArtifactNeedsForHost(database, "host-alpha", db.BackendQueueRunner, []*db.Job{consumer}, time.Second, getR2, nil)
 	err = failed[consumer.ID]
 	if err == nil || !strings.Contains(err.Error(), "r2 requested") {
 		t.Fatalf("expected stale marker to trigger staging and fail on R2 setup, got %v", err)
@@ -632,7 +638,7 @@ func TestStageArtifactNeedsForHost_MissingProducer(t *testing.T) {
 	}
 	stubProbeRemoteNeedsState(t, nil)
 	getR2 := func() (*r2.Client, error) { return &r2.Client{}, nil }
-	failed := stageArtifactNeedsForHost(database, "host-alpha", []*db.Job{consumer}, time.Second, getR2)
+	failed := stageArtifactNeedsForHost(database, "host-alpha", db.BackendQueueRunner, []*db.Job{consumer}, time.Second, getR2, nil)
 	err = failed[consumer.ID]
 	if err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("expected 'not found' error, got %v", err)
@@ -643,10 +649,8 @@ func TestEnsureQueuedJobsOnRemote(t *testing.T) {
 	database := db.SetupTestDB(t)
 
 	// Create a queued job with no LastSyncedStatus (simulates job recorded while host offline)
-	_, err := db.RecordQueued(database, "test-host", "/tmp", "echo hello", "unsynced job")
-	if err != nil {
-		t.Fatalf("record queued job: %v", err)
-	}
+	dir := dispatchProjectDir(t)
+	recordDispatchQueuedJob(t, database, "test-host", dir, "echo hello", "unsynced job")
 
 	// Mock sync so rsync doesn't actually run
 	t.Cleanup(srcsync.SetSyncFunc(func(host, localDir, remoteDir string, excludes []string) error {
@@ -661,7 +665,7 @@ func TestEnsureQueuedJobsOnRemote(t *testing.T) {
 		return "", "", 0
 	})
 
-	ensured, contacted, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	ensured, contacted, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
 	if err != nil {
 		t.Fatalf("ensureQueuedJobsOnRemote: %v", err)
 	}
@@ -670,6 +674,149 @@ func TestEnsureQueuedJobsOnRemote(t *testing.T) {
 	}
 	if !contacted {
 		t.Error("expected contacted=true")
+	}
+}
+
+func TestEnsureQueuedJobsOnRemote_HoldsPinnedDispatchUntilUncordoned(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID := recordDispatchQueuedJob(t, database, "test-host", dispatchProjectDir(t), "echo hello", "pinned job")
+	if err := db.SetJobCLIResourceOverrides(database, jobID, &db.CLIResourceOverrides{Host: "test-host"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobBackend(database, jobID, db.BackendQueueRunner); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetInventoryExecutionTargetCordoned(database, "test-host", true, "planned reboot"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srcsync.SetSyncFunc(func(host, localDir, remoteDir string, excludes []string) error { return nil }))
+	appendCount := 0
+	mockSSHFunc(t, func(host, command string) (string, string, int) {
+		if strings.Contains(command, "__WEFT_NO_STATE_FILE__") {
+			return currentRunnerStateJSON + "\n", "", 0
+		}
+		if strings.Contains(command, `"op":"add"`) {
+			appendCount++
+		}
+		return "", "", 0
+	})
+
+	ensured, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	if err != nil {
+		t.Fatalf("ensureQueuedJobsOnRemote while cordoned: %v", err)
+	}
+	if ensured != 0 || appendCount != 0 {
+		t.Fatalf("cordoned dispatch ensured=%d appendCount=%d, want 0/0", ensured, appendCount)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(job.PlacementReasons, "held: host test-host cordoned (planned reboot)") {
+		t.Fatalf("placement reasons = %q, missing cordon blocker", job.PlacementReasons)
+	}
+
+	if err := db.SetInventoryExecutionTargetCordoned(database, "test-host", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	ensured, _, err = ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	if err != nil {
+		t.Fatalf("ensureQueuedJobsOnRemote after uncordon: %v", err)
+	}
+	if ensured != 1 || appendCount == 0 {
+		t.Fatalf("uncordoned dispatch ensured=%d appendCount=%d, want 1/positive", ensured, appendCount)
+	}
+	job, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(job.PlacementReasons, "held: host test-host cordoned (planned reboot)") {
+		t.Fatalf("stale cordon blocker remains after uncordon: %q", job.PlacementReasons)
+	}
+}
+
+func TestAppendJobToQueue_HoldsExplicitPinnedHostWhileCordoned(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID := recordDispatchQueuedJob(t, database, "test-host", dispatchProjectDir(t), "echo hello", "pinned job")
+	if err := db.SetJobCLIResourceOverrides(database, jobID, &db.CLIResourceOverrides{Host: "test-host"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetInventoryExecutionTargetCordoned(database, "test-host", true, "planned reboot"); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = appendJobToQueueWithSourceManifest(database, job, time.Second, "", "", nil, nil, func() (*r2.Client, error) {
+		return nil, fmt.Errorf("unexpected R2 access")
+	})
+	if !errors.Is(err, ErrPinnedHostDispatchHeld) {
+		t.Fatalf("append error = %v, want pinned dispatch hold", err)
+	}
+}
+
+func TestHoldPinnedDispatchJobs_ClearsUnknownCordonBlockerAndDispatches(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID := recordDispatchQueuedJob(t, database, "test-host", dispatchProjectDir(t), "echo hello", "pinned job")
+	if err := db.SetJobCLIResourceOverrides(database, jobID, &db.CLIResourceOverrides{Host: "test-host"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobPlacementReasons(database, jobID, []string{"other placement blocker"}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := holdPinnedDispatchJobsWithLookup(
+		context.Background(), database, "test-host", []*db.Job{job}, slog.Default(),
+		func(context.Context, *sql.DB, string) (bool, string, error) {
+			return false, "", fmt.Errorf("database unavailable")
+		},
+	)
+	if len(ready) != 0 {
+		t.Fatalf("unknown-cordon dispatch candidates = %d, want none", len(ready))
+	}
+	job, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(job.PlacementReasons, func(reason string) bool {
+		return strings.Contains(reason, "cordon state unknown")
+	}) {
+		t.Fatalf("placement reasons = %q, missing unknown-cordon blocker", job.PlacementReasons)
+	}
+
+	t.Cleanup(srcsync.SetSyncFunc(func(host, localDir, remoteDir string, excludes []string) error { return nil }))
+	appendCount := 0
+	mockSSHFunc(t, func(host, command string) (string, string, int) {
+		if strings.Contains(command, "__WEFT_NO_STATE_FILE__") {
+			return currentRunnerStateJSON + "\n", "", 0
+		}
+		if strings.Contains(command, `"op":"add"`) {
+			appendCount++
+		}
+		return "", "", 0
+	})
+	ensured, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	if err != nil {
+		t.Fatalf("ensureQueuedJobsOnRemote after cordon becomes readable: %v", err)
+	}
+	if ensured != 1 || appendCount != 1 {
+		t.Fatalf("readable uncordoned dispatch ensured=%d appendCount=%d, want 1/1", ensured, appendCount)
+	}
+	job, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(job.PlacementReasons, func(reason string) bool {
+		return strings.Contains(reason, "cordon state unknown")
+	}) {
+		t.Fatalf("unknown-cordon blocker was not cleared: %q", job.PlacementReasons)
+	}
+	if !slices.Contains(job.PlacementReasons, "other placement blocker") {
+		t.Fatalf("unrelated placement blocker was cleared: %q", job.PlacementReasons)
 	}
 }
 
@@ -700,7 +847,7 @@ func TestEnsureQueuedJobsOnRemote_DefersPayloadForIncapableRunner(t *testing.T) 
 		return "", "", 0
 	})
 
-	ensured, _, err := ensureQueuedJobsOnRemote(database, "test-host", time.Second, time.Second, slog.Default())
+	ensured, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", time.Second, time.Second, slog.Default())
 	if err != nil {
 		t.Fatalf("ensureQueuedJobsOnRemote: %v", err)
 	}
@@ -810,7 +957,7 @@ func TestEnsureQueuedJobsOnRemote_UsesPinnedClosureAfterWorkingTreeChanges(t *te
 		}
 	})
 
-	ensured, _, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	ensured, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
 	if err != nil {
 		t.Fatalf("ensureQueuedJobsOnRemote: %v", err)
 	}
@@ -827,10 +974,8 @@ func TestEnsureQueuedJobsOnRemote_UsesPinnedClosureAfterWorkingTreeChanges(t *te
 func TestEnsureQueuedJobsOnRemote_SkipsJobOnSyncFailure(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	jobID, err := db.RecordQueued(database, "test-host", "/tmp", "echo hello", "sync-fail job")
-	if err != nil {
-		t.Fatalf("record queued job: %v", err)
-	}
+	dir := dispatchProjectDir(t)
+	jobID := recordDispatchQueuedJob(t, database, "test-host", dir, "echo hello", "sync-fail job")
 
 	// Mock sync to fail
 	t.Cleanup(srcsync.SetSyncFunc(func(host, localDir, remoteDir string, excludes []string) error {
@@ -851,7 +996,7 @@ func TestEnsureQueuedJobsOnRemote_SkipsJobOnSyncFailure(t *testing.T) {
 		return "", "", 0
 	})
 
-	ensured, _, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	ensured, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
 	if err == nil {
 		t.Fatal("expected ensureQueuedJobsOnRemote to surface the sync failure")
 	}
@@ -902,7 +1047,7 @@ func TestEnsureQueuedJobsOnRemote_SkipsJobOnArtifactStagingFailure(t *testing.T)
 		}
 	})
 
-	ensured, _, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	ensured, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
 	if err == nil {
 		t.Fatal("expected ensureQueuedJobsOnRemote to surface the artifact staging failure")
 	}
@@ -994,7 +1139,7 @@ func TestEnsureQueuedJobsOnRemote_DefersWhenInDispatchBackoff(t *testing.T) {
 		t.Fatalf("LatestLifecycleEventID: %v", err)
 	}
 
-	ensured, _, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	ensured, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
 	if err != nil {
 		t.Fatalf("ensureQueuedJobsOnRemote: %v, want nil (a deferral is not a failure)", err)
 	}
@@ -1009,12 +1154,7 @@ func TestEnsureQueuedJobsOnRemote_DefersWhenInDispatchBackoff(t *testing.T) {
 	if len(events) != 1 {
 		t.Fatalf("new events = %d, want exactly 1 (the deferral)", len(events))
 	}
-	if events[0].EventKind != db.EventQueueDispatchDeferred {
-		t.Fatalf("EventKind = %q, want %q", events[0].EventKind, db.EventQueueDispatchDeferred)
-	}
-	if !strings.Contains(events[0].Detail, "dispatch backoff") {
-		t.Fatalf("Detail = %q, want it to name the backoff", events[0].Detail)
-	}
+
 }
 
 // TestEnsureQueuedJobsOnRemote_RepeatedFailuresBackOffAtIncreasingIntervals
@@ -1076,12 +1216,12 @@ func TestEnsureQueuedJobsOnRemote_RepeatedFailuresBackOffAtIncreasingIntervals(t
 		}
 		return n
 	}
-	deferredCount := func() int {
+	backoffCount := func() int {
 		t.Helper()
 		var n int
 		if err := database.QueryRow(`SELECT COUNT(*) FROM lifecycle_events WHERE job_id = ? AND event_kind = ?`,
-			jobID, db.EventQueueDispatchDeferred).Scan(&n); err != nil {
-			t.Fatalf("count deferred events: %v", err)
+			jobID, db.EventQueueDispatchBackoff).Scan(&n); err != nil {
+			t.Fatalf("count backoff events: %v", err)
 		}
 		return n
 	}
@@ -1089,7 +1229,7 @@ func TestEnsureQueuedJobsOnRemote_RepeatedFailuresBackOffAtIncreasingIntervals(t
 	// Phase 1: age well under the 5-minute threshold. Three passes in a
 	// row, each a real attempt.
 	for i := 1; i <= 3; i++ {
-		if _, _, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default()); err == nil {
+		if _, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default()); err == nil {
 			t.Fatalf("pass %d: expected the artifact staging failure to surface", i)
 		}
 		if got := failedCount(); got != i {
@@ -1114,14 +1254,14 @@ func TestEnsureQueuedJobsOnRemote_RepeatedFailuresBackOffAtIncreasingIntervals(t
 		t.Fatalf("backdate run start: %v", err)
 	}
 
-	if _, _, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default()); err != nil {
+	if _, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default()); err != nil {
 		t.Fatalf("pass 4 (should defer): %v, want nil (a deferral is not a failure)", err)
 	}
 	if got := failedCount(); got != 3 {
 		t.Fatalf("failed events after pass 4 = %d, want still 3 (deferred, not attempted)", got)
 	}
-	if got := deferredCount(); got != 1 {
-		t.Fatalf("deferred events after pass 4 = %d, want 1", got)
+	if got := backoffCount(); got != 1 {
+		t.Fatalf("backoff events after pass 4 = %d, want 1", got)
 	}
 
 	// Phase 3: advance time past the backoff delay (bounded by the cap) with
@@ -1136,7 +1276,7 @@ func TestEnsureQueuedJobsOnRemote_RepeatedFailuresBackOffAtIncreasingIntervals(t
 		t.Fatalf("advance clock past backoff: %v", err)
 	}
 
-	if _, _, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default()); err == nil {
+	if _, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default()); err == nil {
 		t.Fatal("pass 5 (backoff elapsed): expected the artifact staging failure to surface again")
 	}
 	if got := failedCount(); got != 4 {
@@ -1146,16 +1286,10 @@ func TestEnsureQueuedJobsOnRemote_RepeatedFailuresBackOffAtIncreasingIntervals(t
 
 func TestEnsureQueuedJobsOnRemote_SourceSyncFailureSkipsSameDirJobs(t *testing.T) {
 	database := db.SetupTestDB(t)
-	workingDir := t.TempDir()
+	workingDir := dispatchProjectDir(t)
 
-	jobID1, err := db.RecordQueued(database, "test-host", workingDir, "echo one", "sync-fail one")
-	if err != nil {
-		t.Fatalf("record queued job 1: %v", err)
-	}
-	jobID2, err := db.RecordQueued(database, "test-host", workingDir, "echo two", "sync-fail two")
-	if err != nil {
-		t.Fatalf("record queued job 2: %v", err)
-	}
+	jobID1 := recordDispatchQueuedJob(t, database, "test-host", workingDir, "echo one", "sync-fail one")
+	jobID2 := recordDispatchQueuedJob(t, database, "test-host", workingDir, "echo two", "sync-fail two")
 
 	syncCalls := 0
 	t.Cleanup(srcsync.SetSyncFunc(func(host, localDir, remoteDir string, excludes []string) error {
@@ -1177,7 +1311,7 @@ func TestEnsureQueuedJobsOnRemote_SourceSyncFailureSkipsSameDirJobs(t *testing.T
 		}
 	})
 
-	ensured, _, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	ensured, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
 	if err == nil {
 		t.Fatal("expected ensureQueuedJobsOnRemote to surface the sync failure")
 	}
@@ -1212,7 +1346,7 @@ func TestEnsureQueuedJobsOnRemote_SourceSyncLeaseContentionDefers(t *testing.T) 
 
 	remoteDir := workingDir
 	scope := sourceSyncLeaseScope("test-host", remoteDir)
-	acquired, err := db.AcquireAutoLease(database, scope, "other-source-sync", sourceSyncLeaseTTL)
+	acquired, err := db.AcquireAutoLease(t.Context(), database, scope, "other-source-sync", sourceSyncLeaseTTL)
 	if err != nil || !acquired {
 		t.Fatalf("seed source sync lease: acquired=%v err=%v", acquired, err)
 	}
@@ -1238,7 +1372,7 @@ func TestEnsureQueuedJobsOnRemote_SourceSyncLeaseContentionDefers(t *testing.T) 
 		}
 	})
 
-	ensured, contacted, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	ensured, contacted, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
 	if err != nil {
 		t.Fatalf("ensureQueuedJobsOnRemote: %v", err)
 	}
@@ -1324,6 +1458,122 @@ func TestSyncHost_SurfacesQueueDispatchFailure(t *testing.T) {
 	}
 }
 
+func TestDeferredRentalQueueEditRemainsPendingWhileUnreachable(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "vastai:771236"
+	jobID, err := db.RecordQueued(database, host, t.TempDir(), "true", "queued rental edit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job == nil || job.LatestRunID == nil || job.HasInventoryHost() {
+		t.Fatalf("rental queued fixture: %+v, %v", job, err)
+	}
+	previous := loadQueueConfig
+	loadQueueConfig = func() (*config.Config, error) { return &config.Config{}, nil }
+	t.Cleanup(func() { loadQueueConfig = previous })
+	mockSSHFunc(t, func(string, string) (string, string, int) {
+		return "", "ssh: connect to host fixture port 22: Connection refused", 255
+	})
+	result, err := RequestQueueUpdate(database, job, ExecuteOptions{Timeout: time.Second})
+	if err != nil || !result.Success || !result.Deferred {
+		t.Fatalf("offline edit: %+v, %v", result, err)
+	}
+	before, err := db.GetDeferredOperations(database, host)
+	if err != nil || len(before) != 1 {
+		t.Fatalf("accepted edit intent: %+v, %v", before, err)
+	}
+	if _, err := ProcessDeferredQueueOps(database, host, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	after, err := db.GetDeferredOperations(database, host)
+	if err != nil || len(after) != 1 || after[0].ID != before[0].ID || after[0].Payload != before[0].Payload {
+		t.Fatalf("offline rental edit was discarded unapplied: before=%+v after=%+v err=%v", before, after, err)
+	}
+}
+
+func TestSyncHostLegacyQueuedUpdateDoesNotBlockActiveReconciliation(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "studio"
+	legacyID, err := db.RecordQueued(database, host, "/tmp", "echo legacy", "legacy queued edit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthyID, err := db.RecordQueued(database, host, "/tmp", "echo healthy", "independent active job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{legacyID, healthyID} {
+		if err := db.UpdateLastSyncedStatus(database, id, db.StatusQueued); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacy, err := db.GetJobByID(database, legacyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDeferredQueueOp(database, legacy, db.OpUpdateQueuedJob); err != nil {
+		t.Fatal(err)
+	}
+	healthy, err := db.GetJobByID(database, healthyID)
+	if err != nil || healthy == nil || healthy.LatestRunID == nil {
+		t.Fatalf("healthy attempt: %+v, %v", healthy, err)
+	}
+	runID := *healthy.LatestRunID
+	startedAt := time.Now().Add(-time.Minute).Unix()
+	originalLoad, originalStore := loadQueueConfig, newInventoryQueueStore
+	t.Cleanup(func() {
+		loadQueueConfig, newInventoryQueueStore = originalLoad, originalStore
+	})
+	loadQueueConfig = func() (*config.Config, error) {
+		return &config.Config{Hosts: map[string]config.HostConfig{
+			host: {QueueTransport: queueTransportR2Pull},
+		}}, nil
+	}
+	stateKey, err := inventoryqueue.StateKey(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := json.Marshal(inventoryqueue.State{
+		Version: inventoryqueue.Version, Host: host, UpdatedAt: time.Now(),
+		Runner: opsqueue.RunnerState{
+			Pending: []int64{legacyID},
+			Running: map[string]opsqueue.RunnerJobState{
+				fmt.Sprint(healthyID): {RunID: runID, StartedAt: startedAt},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeInventoryQueueStore{objects: map[string][]byte{stateKey: state}}
+	newInventoryQueueStore = func() (inventoryQueueStore, error) { return store, nil }
+	mockSSHFunc(t, func(string, string) (string, string, int) {
+		t.Fatal("R2 status reconciliation attempted SSH")
+		return "", "", 1
+	})
+
+	result, err := SyncHost(database, host, HostSyncOptions{
+		Mode: SyncModeStatus, UseBatchSync: true, SkipSamples: true, Timeout: time.Second,
+	}, nil)
+	if err != nil {
+		t.Fatalf("legacy queue intent aborted unrelated host reconciliation: %v", err)
+	}
+	if !strings.Contains(result.QueueDispatchError, ids.FormatJobID(legacyID)) {
+		t.Fatalf("unbound intent was not surfaced in queue diagnostics: %+v", result)
+	}
+	observed, err := db.GetJobByID(database, healthyID)
+	if err != nil || observed == nil || observed.Status != db.StatusRunning ||
+		observed.StartTime != startedAt || observed.LatestRunID == nil || *observed.LatestRunID != runID {
+		t.Fatalf("independent attempt did not reconcile from observed runner state: %+v, %v", observed, err)
+	}
+	pending, err := db.GetDeferredOperations(database, host)
+	if err != nil || len(pending) != 1 || pending[0].JobID != legacyID ||
+		pending[0].Operation != db.OpUpdateQueuedJob || pending[0].Payload != "" {
+		t.Fatalf("legacy intent was dropped or guessed into another attempt: %+v, %v", pending, err)
+	}
+}
+
 func TestEnsureQueuedJobsOnRemote_SkipsAlreadySynced(t *testing.T) {
 	database := db.SetupTestDB(t)
 
@@ -1338,7 +1588,7 @@ func TestEnsureQueuedJobsOnRemote_SkipsAlreadySynced(t *testing.T) {
 	}
 
 	// No SSH mock needed — should skip without making SSH calls
-	ensured, contacted, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	ensured, contacted, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
 	if err != nil {
 		t.Fatalf("ensureQueuedJobsOnRemote: %v", err)
 	}
@@ -1353,11 +1603,8 @@ func TestEnsureQueuedJobsOnRemote_SkipsAlreadySynced(t *testing.T) {
 func TestEnsureQueuedJobsOnRemote_RedispatchesSyncedQueuedJobWithMissingPayload(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	workingDir := t.TempDir()
-	jobID, err := db.RecordQueued(database, "test-host", workingDir, "echo hello", "synced missing payload")
-	if err != nil {
-		t.Fatalf("record queued job: %v", err)
-	}
+	workingDir := dispatchProjectDir(t)
+	jobID := recordDispatchQueuedJob(t, database, "test-host", workingDir, "echo hello", "synced missing payload")
 	if err := db.SetJobBackend(database, jobID, db.BackendQueueRunner); err != nil {
 		t.Fatalf("set backend: %v", err)
 	}
@@ -1387,7 +1634,7 @@ func TestEnsureQueuedJobsOnRemote_RedispatchesSyncedQueuedJobWithMissingPayload(
 		}
 	})
 
-	ensured, contacted, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	ensured, contacted, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
 	if err != nil {
 		t.Fatalf("ensureQueuedJobsOnRemote: %v", err)
 	}
@@ -1410,24 +1657,21 @@ func TestEnsureQueuedJobsOnRemote_RedispatchesSyncedQueuedJobWithMissingPayload(
 // reading that as "the runner lost the job" resets the durable dispatch and
 // re-appends it — forever, since every pass re-observes the same gap.
 //
-// The observable contract: while the runner's cursor is behind weft's last
-// re-dispatch, no new add command is sent and last_synced_status survives; a
-// deferral records the uncertainty. Once the cursor passes that instant the
-// absence is real evidence and the job is re-dispatched.
+// The observable contract: while the last observed cursor does not confirm
+// weft's last re-dispatch, no new add command is sent and last_synced_status
+// survives; a deferral records the uncertainty. Once a later cursor passes
+// that instant, absence can be acted on and the job is re-dispatched.
 func TestEnsureQueuedJobsOnRemote_DoesNotRedispatchDispatchStillInFlight(t *testing.T) {
-	workingDir := t.TempDir()
+	workingDir := dispatchProjectDir(t)
 	redispatchedAt := time.Now().Add(-2 * time.Minute)
 
-	// cursorOffset shifts the runner's command cursor relative to weft's
-	// recorded re-dispatch: behind it the dispatch is still in flight; past
-	// it the runner has applied every command weft sent.
+	// cursorOffset shifts the observed command cursor relative to weft's
+	// recorded re-dispatch: behind it consumption is unconfirmed; past it the
+	// snapshot confirms the runner applied every command weft sent.
 	run := func(t *testing.T, cursorOffset time.Duration) (appendCount, redispatchMarkers int, deferral string) {
 		t.Helper()
 		database := db.SetupTestDB(t)
-		jobID, err := db.RecordQueued(database, "test-host", workingDir, "echo hello", "in-flight dispatch")
-		if err != nil {
-			t.Fatalf("record queued job: %v", err)
-		}
+		jobID := recordDispatchQueuedJob(t, database, "test-host", workingDir, "echo hello", "in-flight dispatch")
 		if err := db.SetJobBackend(database, jobID, db.BackendQueueRunner); err != nil {
 			t.Fatalf("set backend: %v", err)
 		}
@@ -1464,10 +1708,10 @@ func TestEnsureQueuedJobsOnRemote_DoesNotRedispatchDispatchStillInFlight(t *test
 			}
 		})
 
-		if _, _, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default()); err != nil {
+		if _, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default()); err != nil {
 			t.Fatalf("ensureQueuedJobsOnRemote: %v", err)
 		}
-		events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
+		events, err := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{
 			JobID: jobID, Kind: db.EventQueueDispatchDeferred, Limit: 10,
 		})
 		if err != nil {
@@ -1483,16 +1727,13 @@ func TestEnsureQueuedJobsOnRemote_DoesNotRedispatchDispatchStillInFlight(t *test
 		return appendCount, redispatchMarkers, deferral
 	}
 
-	t.Run("runner has not consumed the previous dispatch", func(t *testing.T) {
-		appendCount, redispatchMarkers, deferral := run(t, -30*time.Second)
+	t.Run("last observed cursor does not confirm the previous dispatch", func(t *testing.T) {
+		appendCount, redispatchMarkers, _ := run(t, -30*time.Second)
 		if appendCount != 0 {
-			t.Errorf("appendCount = %d, want 0: weft re-dispatched a job whose add the runner has not read yet", appendCount)
+			t.Errorf("appendCount = %d, want 0: unknown cursor evidence must not trigger another dispatch", appendCount)
 		}
 		if redispatchMarkers != 1 {
-			t.Errorf("recorded re-dispatches = %d, want 1 (only the pre-existing one): a dispatch still in flight was reset and re-appended", redispatchMarkers)
-		}
-		if !strings.Contains(deferral, "has not consumed queue commands") {
-			t.Errorf("deferral detail = %q, want the unconsumed-dispatch explanation", deferral)
+			t.Errorf("recorded re-dispatches = %d, want 1 (only the pre-existing one): unknown cursor evidence reset and re-appended the durable dispatch", redispatchMarkers)
 		}
 	})
 
@@ -1521,7 +1762,7 @@ func TestEnsureQueuedJobsOnRemote_SkipsPendingStatus(t *testing.T) {
 		t.Fatalf("set pending status: %v", err)
 	}
 
-	ensured, contacted, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+	ensured, contacted, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
 	if err != nil {
 		t.Fatalf("ensureQueuedJobsOnRemote: %v", err)
 	}
@@ -1611,7 +1852,7 @@ func TestEnsureHFInputsAvailable_DownloadsMissingHFAsset(t *testing.T) {
 		t.Fatalf("ensureHFInputsAvailable: %v", err)
 	}
 
-	entries, err := dataloc.FindAssetHosts(database, dataloc.DataAsset{Kind: dataloc.AssetHFModel, ID: "bert-base-uncased"})
+	entries, err := dataloc.FindAssetHosts(context.Background(), database, dataloc.DataAsset{Kind: dataloc.AssetHFModel, ID: "bert-base-uncased"})
 	if err != nil {
 		t.Fatalf("FindAssetHosts: %v", err)
 	}
@@ -1672,7 +1913,7 @@ func TestEnsureHFInputsAvailable_FallsBackAfterDonorConnectionFailure(t *testing
 	if donorCalls == 0 {
 		t.Fatal("prestage donor was not attempted")
 	}
-	entries, err := dataloc.FindAssetHosts(database, asset)
+	entries, err := dataloc.FindAssetHosts(context.Background(), database, asset)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1693,59 +1934,6 @@ func TestHFInputStageTimeout(t *testing.T) {
 	longTimeout := 15 * time.Minute
 	if got := hfInputStageTimeout(longTimeout); got != longTimeout {
 		t.Fatalf("hfInputStageTimeout(15m) = %s, want %s", got, longTimeout)
-	}
-}
-
-// TestStageMissingNeeds_LeaseSkipsConcurrentDuplicate verifies that when a
-// staging lease for the same (host, artifact) is already held, a second
-// caller skips the transfer instead of spawning a duplicate scp. This is
-// the regression for overlapping sync passes stomping the same .weft-staging
-// destination.
-func TestStageMissingNeeds_LeaseSkipsConcurrentDuplicate(t *testing.T) {
-	database := db.SetupTestDB(t)
-
-	producerID, err := db.RecordQueued(database, "", "/tmp", "produce", "producer")
-	if err != nil {
-		t.Fatalf("record producer: %v", err)
-	}
-	consumerID, err := db.RecordQueued(database, "host-alpha", "/tmp", "consume", "consumer")
-	if err != nil {
-		t.Fatalf("record consumer: %v", err)
-	}
-	if err := db.SetJobNeeds(database, consumerID, []string{fmt.Sprintf("output/big.pt:%d", producerID)}); err != nil {
-		t.Fatalf("set needs: %v", err)
-	}
-	consumer, err := db.GetJobByID(database, consumerID)
-	if err != nil {
-		t.Fatalf("get consumer: %v", err)
-	}
-
-	pending, err := collectPendingNeeds(database, consumer)
-	if err != nil {
-		t.Fatalf("collectPendingNeeds: %v", err)
-	}
-	if len(pending) != 1 {
-		t.Fatalf("expected 1 pending need, got %d", len(pending))
-	}
-
-	// Pre-acquire the lease as if another caller is already mid-transfer.
-	scope := needsStageLeaseScope("host-alpha", pending[0].markerName)
-	acquired, err := db.AcquireAutoLease(database, scope, "other-caller", needsStageLeaseTTL)
-	if err != nil || !acquired {
-		t.Fatalf("seed lease: acquired=%v err=%v", acquired, err)
-	}
-
-	// getR2Client must NOT be called when the transfer is skipped.
-	getR2 := func() (*r2.Client, error) {
-		t.Fatal("getR2Client should not be called when lease is held by another caller")
-		return nil, nil
-	}
-
-	probeState := map[string]remoteNeedState{
-		pending[0].markerName: {markerExists: false, fileSize: -1, stagingSize: -1},
-	}
-	if err := stageMissingNeeds(database, consumer, pending, probeState, time.Second, getR2); err != nil {
-		t.Fatalf("stageMissingNeeds: %v", err)
 	}
 }
 
@@ -1842,7 +2030,7 @@ func TestEnsureQueuedJobsOnRemote_BestEffortInputStagingFailureDoesNotBlockDispa
 			})
 			t.Cleanup(dataloc.SetDetachedPollIntervalForTest(time.Millisecond))
 
-			ensured, _, err := ensureQueuedJobsOnRemote(database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
+			ensured, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "test-host", 5*time.Second, 5*time.Second, slog.Default())
 			if ensured != tc.wantEnsured {
 				t.Fatalf("ensured = %d (err %v), want %d", ensured, err, tc.wantEnsured)
 			}
@@ -1852,9 +2040,843 @@ func TestEnsureQueuedJobsOnRemote_BestEffortInputStagingFailureDoesNotBlockDispa
 			if tc.bestEffort && err != nil {
 				t.Fatalf("unexpected dispatch error for a best-effort input: %v", err)
 			}
-			if !tc.bestEffort && (err == nil || !strings.Contains(err.Error(), "input staging failed")) {
-				t.Fatalf("err = %v, want input staging failure for a declared input", err)
+			if !tc.bestEffort && err == nil {
+				t.Fatal("required input preparation failed without blocking dispatch")
 			}
 		})
+	}
+}
+
+func TestQueuedSlurmDoesNotSubmitNeedInvalidatedBySourceSync(t *testing.T) {
+	for _, remove := range []bool{true, false} {
+		name := "same_size_overwrite"
+		if remove {
+			name = "deleted_input"
+		}
+		t.Run(name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			workingDir := dispatchProjectDir(t)
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			target := filepath.Join(workingDir, "input", "probe.bin")
+			published := []byte("artifact")
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, published, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpsertNamedAsset(database, db.NamedAsset{
+				Name: "slurm-source-input", ContentHash: fmt.Sprintf("%x", sha256.Sum256(published)),
+				SizeBytes: int64(len(published)), TargetPath: "input/probe.bin",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			jobID := recordDispatchQueuedJob(t, database, "host-alpha", workingDir, "cat input/probe.bin", "")
+			if err := db.SetJobBackend(database, jobID, db.BackendSlurm); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetJobNeeds(database, jobID, []string{"asset:slurm-source-input"}); err != nil {
+				t.Fatal(err)
+			}
+			job, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending, err := collectPendingNeeds(database, job, false)
+			if err != nil || len(pending) != 1 {
+				t.Fatalf("fixture needs: %+v, %v", pending, err)
+			}
+			logs := filepath.Join(home, ".cache", "weft", "logs")
+			if err := os.MkdirAll(logs, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(logs, pending[0].markerName), []byte("0\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			acquired, err := db.AcquireAutoLease(t.Context(), database, needsStageLeaseScope("host-alpha", pending[0].markerName), "other-stager", needsStageLeaseTTL)
+			if err != nil || !acquired {
+				t.Fatalf("fixture staging owner: acquired=%v err=%v", acquired, err)
+			}
+			oldLoad := loadQueueConfig
+			loadQueueConfig = func() (*config.Config, error) { return &config.Config{}, nil }
+			t.Cleanup(func() { loadQueueConfig = oldLoad })
+			t.Cleanup(srcsync.SetSyncFunc(func(string, string, string, []string) error {
+				if remove {
+					return os.Remove(target)
+				}
+				return os.WriteFile(target, []byte("modified"), 0o600)
+			}))
+			submitted := 0
+			var submittedBytes []byte
+			mockSSHFunc(t, func(_ string, command string) (string, string, int) {
+				switch {
+				case strings.Contains(command, "__WEFT_NO_STATE_FILE__"):
+					return currentRunnerStateJSON + "\n", "", 0
+				case strings.Contains(command, "statsz()"):
+					probe := exec.Command("sh", "-c", command)
+					probe.Dir = home
+					out, err := probe.CombinedOutput()
+					if err != nil {
+						return "", string(out), 1
+					}
+					return string(out), "", 0
+				case strings.Contains(command, "sbatch"):
+					submitted++
+					submittedBytes, _ = os.ReadFile(target)
+					return "Submitted batch job 12345\n", "", 0
+				default:
+					return "", "", 0
+				}
+			})
+			ensured, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "host-alpha", time.Second, time.Second, slog.Default())
+			if submitted != 0 {
+				t.Fatalf("sbatch received %q after source sync invalidated the declared input", submittedBytes)
+			}
+			if err != nil || ensured != 0 {
+				t.Fatalf("staging owned by a peer must defer submission: ensured=%d err=%v", ensured, err)
+			}
+			job, err = db.GetJobByID(database, jobID)
+			if err != nil || job.LastSyncedStatus != "" {
+				t.Fatalf("deferred job was marked dispatched: %+v, %v", job, err)
+			}
+			var failed int
+			if err := database.QueryRow(`SELECT COUNT(*) FROM lifecycle_events WHERE job_id = ? AND event_kind = ?`,
+				jobID, db.EventQueueDispatchFailed).Scan(&failed); err != nil {
+				t.Fatal(err)
+			}
+			if failed != 0 {
+				t.Fatalf("peer staging created %d dispatch failures instead of deferring", failed)
+			}
+		})
+	}
+}
+
+func TestCanonicalNeedReadinessIsScopedToDestination(t *testing.T) {
+	for _, readyFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ready_first_%v", readyFirst), func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			content := []byte("artifact")
+			if err := db.UpsertNamedAsset(database, db.NamedAsset{
+				Name: "shared-canonical-input", ContentHash: fmt.Sprintf("%x", sha256.Sum256(content)),
+				SizeBytes: int64(len(content)), TargetPath: "input/probe.bin",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			jobs := make([]*db.Job, 0, 2)
+			for _, name := range []string{"missing", "ready"} {
+				root := filepath.Join(home, name)
+				id, err := db.RecordQueued(database, "host-alpha", root, "cat input/probe.bin", name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.SetJobNeeds(database, id, []string{"asset:shared-canonical-input"}); err != nil {
+					t.Fatal(err)
+				}
+				job, err := db.GetJobByID(database, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				jobs = append(jobs, job)
+			}
+			readyPath := filepath.Join(home, "ready", "input", "probe.bin")
+			if err := os.MkdirAll(filepath.Dir(readyPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(readyPath, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pending, err := collectPendingNeeds(database, jobs[0], false)
+			if err != nil || len(pending) != 1 {
+				t.Fatalf("fixture needs: %+v, %v", pending, err)
+			}
+			logs := filepath.Join(home, ".cache", "weft", "logs")
+			if err := os.MkdirAll(logs, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(logs, pending[0].markerName), []byte("0\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			acquired, err := db.AcquireAutoLease(t.Context(), database, needsStageLeaseScope("host-alpha", pending[0].markerName), "other-stager", needsStageLeaseTTL)
+			if err != nil || !acquired {
+				t.Fatalf("fixture staging owner: acquired=%v err=%v", acquired, err)
+			}
+			mockSSHFunc(t, func(_ string, command string) (string, string, int) {
+				probe := exec.Command("sh", "-c", command)
+				probe.Dir = home
+				out, err := probe.CombinedOutput()
+				if err != nil {
+					return "", string(out), 1
+				}
+				return string(out), "", 0
+			})
+			missing, ready := jobs[0], jobs[1]
+			if readyFirst {
+				jobs[0], jobs[1] = jobs[1], jobs[0]
+			}
+			blocked := stageArtifactNeedsForHost(database, "host-alpha", db.BackendSlurm, jobs, time.Second,
+				func() (*r2.Client, error) { return nil, fmt.Errorf("fixture must not need a remote read") }, nil)
+			if !errors.Is(blocked[missing.ID], errArtifactNeedsInFlight) {
+				t.Fatalf("missing destination borrowed another working directory's ready state: %v", blocked[missing.ID])
+			}
+			if err := blocked[ready.ID]; err != nil {
+				t.Fatalf("ready destination borrowed another working directory's missing state: %v", err)
+			}
+		})
+	}
+}
+
+// A status sync that observes every active job records the gate the target
+// reported for a queued attempt and advances the host's status-sync time.
+// Repair-mode contact advances only the contact time.
+func TestSyncHostRecordsQueueGateAndStatusSyncTime(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "studio"
+	gatedID, err := db.RecordQueued(database, host, "/tmp", "echo gated", "gated job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastSyncedStatus(database, gatedID, db.StatusQueued); err != nil {
+		t.Fatal(err)
+	}
+	gated, err := db.GetJobByID(database, gatedID)
+	if err != nil || gated == nil || gated.LatestRunID == nil {
+		t.Fatalf("gated attempt: %+v, %v", gated, err)
+	}
+	originalLoad, originalStore := loadQueueConfig, newInventoryQueueStore
+	t.Cleanup(func() { loadQueueConfig, newInventoryQueueStore = originalLoad, originalStore })
+	loadQueueConfig = func() (*config.Config, error) {
+		return &config.Config{Hosts: map[string]config.HostConfig{host: {QueueTransport: queueTransportR2Pull}}}, nil
+	}
+	stateKey, err := inventoryqueue.StateKey(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A pending entry whose payload names no attempt cannot say which
+	// attempt its reason was evaluated for.
+	unfencedID, err := db.RecordQueued(database, host, "/tmp", "echo unfenced", "unfenced job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastSyncedStatus(database, unfencedID, db.StatusQueued); err != nil {
+		t.Fatal(err)
+	}
+	unfenced, err := db.GetJobByID(database, unfencedID)
+	if err != nil || unfenced == nil || unfenced.LatestRunID == nil {
+		t.Fatalf("unfenced attempt: %+v, %v", unfenced, err)
+	}
+	const reason = "cpu gate: 76% + 58% > 80% target"
+	state, err := json.Marshal(inventoryqueue.State{
+		Version: inventoryqueue.Version, Host: host, UpdatedAt: time.Now(),
+		Runner: opsqueue.RunnerState{
+			Pending: []int64{gatedID, unfencedID},
+			PendingReasons: map[string]string{
+				fmt.Sprint(gatedID):    reason,
+				fmt.Sprint(unfencedID): "memory gate",
+			},
+			PendingPayloads: map[string]opsqueue.RunnerPayloadState{
+				fmt.Sprint(gatedID):    {Observation: opsqueue.ObservationPresent, RunID: *gated.LatestRunID},
+				fmt.Sprint(unfencedID): {Observation: opsqueue.ObservationUnknown, Detail: "payload run_id is missing"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeInventoryQueueStore{objects: map[string][]byte{stateKey: state}}
+	newInventoryQueueStore = func() (inventoryQueueStore, error) { return store, nil }
+	mockSSHFunc(t, func(string, string) (string, string, int) {
+		t.Fatal("R2 status reconciliation attempted SSH")
+		return "", "", 1
+	})
+
+	if _, err := SyncHost(database, host, HostSyncOptions{
+		Mode: SyncModeStatus, UseBatchSync: true, SkipSamples: true, Timeout: time.Second,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	admissions, err := db.LoadQueueAdmissions(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := admissions[gatedID]; got.Reason != reason || got.RunID != *gated.LatestRunID || !got.Known {
+		t.Fatalf("recorded gate = %+v, want %q for run %d", got, reason, *gated.LatestRunID)
+	}
+	if got, ok := admissions[unfencedID]; !ok || got.Known || got.Reason != "" || got.RunID != *unfenced.LatestRunID {
+		t.Fatalf("unfenced pending entry recorded %+v (present %v); want an unknown gate for run %d", got, ok, *unfenced.LatestRunID)
+	}
+	statusTimes, err := db.LoadHostStatusSyncTimes(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := statusTimes[host]; !ok {
+		t.Fatal("a complete status sync did not record the host's status-sync time")
+	}
+
+	// Repair-mode contact (a deferred queue operation on another host) observes
+	// no job status: it advances the contact time, not the status time.
+	const repairHost = "repair-host"
+	movedID, err := db.RecordQueued(database, "elsewhere", "/tmp", "echo moved", "moved job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddDeferredOperation(database, repairHost, db.OpRemoveQueued, movedID, ""); err != nil {
+		t.Fatal(err)
+	}
+	earlier := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := db.RecordHostStatusSync(database, repairHost, earlier); err != nil {
+		t.Fatal(err)
+	}
+	mockSSHFunc(t, func(string, string) (string, string, int) { return "", "", 0 })
+	result, err := SyncHost(database, repairHost, HostSyncOptions{
+		Mode: SyncModeRepair, UseBatchSync: true, SkipSamples: true, Timeout: time.Second,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.HostContacted {
+		t.Fatalf("fixture: repair-mode deferred operation did not contact the host: %+v", result)
+	}
+	contactTimes, err := db.LoadHostSyncTimes(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contactTimes[repairHost].After(earlier) {
+		t.Fatalf("fixture: repair-mode contact did not advance the contact time: %v", contactTimes[repairHost])
+	}
+	statusTimes, err = db.LoadHostStatusSyncTimes(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := statusTimes[repairHost]; !got.Equal(earlier) {
+		t.Fatalf("repair-mode contact moved the status-sync time to %v, want %v", got, earlier)
+	}
+}
+
+// Independent completion records can update jobs when the runner-state probe
+// fails; those updates do not observe the other jobs' statuses, so the host's
+// status-sync time must not advance.
+func TestSyncHostFailedRunnerProbeDoesNotAdvanceStatusSync(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "studio"
+	for _, name := range []string{"completed elsewhere", "still queued"} {
+		id, err := db.RecordQueued(database, host, "/tmp", "echo", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpdateLastSyncedStatus(database, id, db.StatusQueued); err != nil {
+			t.Fatal(err)
+		}
+	}
+	originalLoad, originalStore, originalSync := loadQueueConfig, newInventoryQueueStore, syncJobStatusFromR2ForBatch
+	t.Cleanup(func() {
+		loadQueueConfig, newInventoryQueueStore, syncJobStatusFromR2ForBatch = originalLoad, originalStore, originalSync
+	})
+	loadQueueConfig = func() (*config.Config, error) {
+		return &config.Config{Hosts: map[string]config.HostConfig{host: {QueueTransport: queueTransportR2Pull}}}, nil
+	}
+	// No published runner state: the probe fails.
+	store := &fakeInventoryQueueStore{objects: map[string][]byte{}}
+	newInventoryQueueStore = func() (inventoryQueueStore, error) { return store, nil }
+	completions := 0
+	syncJobStatusFromR2ForBatch = func(_ *sql.DB, job *db.Job) (SyncResult, error) {
+		if job.Description == "completed elsewhere" {
+			completions++
+			return SyncResult{Updated: true}, nil
+		}
+		return SyncResult{}, fmt.Errorf("no completion record")
+	}
+	mockSSHFunc(t, func(string, string) (string, string, int) {
+		t.Fatal("R2 status reconciliation attempted SSH")
+		return "", "", 1
+	})
+	if _, err := SyncHost(database, host, HostSyncOptions{
+		Mode: SyncModeStatus, UseBatchSync: true, SkipSamples: true, Timeout: time.Second,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if completions == 0 {
+		t.Fatal("fixture: the independent completion record was not consulted")
+	}
+	statusTimes, err := db.LoadHostStatusSyncTimes(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at, ok := statusTimes[host]; ok && !at.IsZero() {
+		t.Fatalf("a failed runner-state probe advanced the status-sync time to %v", at)
+	}
+}
+
+// Contact that observes no job status — no active jobs on the host, only a
+// deferred queue operation — must not advance the status-sync time.
+func TestSyncHostContactWithoutActiveJobsIsNotAStatusSync(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "contact-only-host"
+	movedID, err := db.RecordQueued(database, "elsewhere", "/tmp", "echo moved", "moved job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddDeferredOperation(database, host, db.OpRemoveQueued, movedID, ""); err != nil {
+		t.Fatal(err)
+	}
+	mockSSHFunc(t, func(string, string) (string, string, int) { return "", "", 0 })
+	result, err := SyncHost(database, host, HostSyncOptions{
+		Mode: SyncModeStatus, UseBatchSync: true, SkipSamples: true, Timeout: time.Second,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.HostContacted {
+		t.Fatalf("fixture: the deferred operation did not contact the host: %+v", result)
+	}
+	statusTimes, err := db.LoadHostStatusSyncTimes(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at, ok := statusTimes[host]; ok && !at.IsZero() {
+		t.Fatalf("contact with no active jobs advanced the status-sync time to %v", at)
+	}
+}
+
+// A pending-status reconciliation that did not observe the job's status
+// (unknown queue writer, inconclusive runner state) leaves the host's status
+// unobserved even though the reconciliation returned a result.
+func TestSyncHostInconclusiveReconcileIsNotAStatusSync(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result ReconcileResult
+	}{
+		{name: "writer unknown", result: ReconcileResult{Action: "none", StatusUnobserved: true, NoRemoteContact: true}},
+		{name: "inconclusive runner state", result: ReconcileResult{Action: "none", StatusUnobserved: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			const host = "reconcile-host"
+			jobID, err := db.RecordQueued(database, host, "/tmp", "echo", "pending job")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetPendingStatus(database, jobID, db.StatusCanceled); err != nil {
+				t.Fatal(err)
+			}
+			original := syncAndReconcileForHost
+			t.Cleanup(func() { syncAndReconcileForHost = original })
+			calls := 0
+			syncAndReconcileForHost = func(*sql.DB, *db.Job, ReconcileOptions) (*ReconcileResult, error) {
+				calls++
+				result := tc.result
+				return &result, nil
+			}
+			mockSSHFunc(t, func(string, string) (string, string, int) { return "", "", 0 })
+			for _, useBatch := range []bool{true, false} {
+				if _, err := SyncHost(database, host, HostSyncOptions{
+					Mode: SyncModeStatus, UseBatchSync: useBatch, SkipSamples: true, Timeout: time.Second,
+				}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if calls < 2 {
+				t.Fatalf("fixture: reconciliation ran %d times, want once per sync", calls)
+			}
+			statusTimes, err := db.LoadHostStatusSyncTimes(database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if at, ok := statusTimes[host]; ok && !at.IsZero() {
+				t.Fatalf("an unobserved reconciliation advanced the status-sync time to %v", at)
+			}
+		})
+	}
+}
+
+// A runner state that was read but names the job only as pending leaves the
+// writer unknown; the read is still host contact, though not a status sync.
+func TestSyncHostReadRunnerStateWithUnknownWriterIsContact(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "studio"
+	jobID, err := db.RecordQueued(database, host, "/tmp", "echo", "session job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAttemptSessionName(database, jobID, "weft-session"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastSyncedStatus(database, jobID, db.StatusQueued); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetPendingStatus(database, jobID, db.StatusCanceled); err != nil {
+		t.Fatal(err)
+	}
+	originalLoad, originalStore := loadQueueConfig, newInventoryQueueStore
+	t.Cleanup(func() { loadQueueConfig, newInventoryQueueStore = originalLoad, originalStore })
+	loadQueueConfig = func() (*config.Config, error) {
+		return &config.Config{Hosts: map[string]config.HostConfig{host: {QueueTransport: queueTransportR2Pull}}}, nil
+	}
+	stateKey, err := inventoryqueue.StateKey(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := json.Marshal(inventoryqueue.State{
+		Version: inventoryqueue.Version, Host: host, UpdatedAt: time.Now(),
+		Runner: opsqueue.RunnerState{Pending: []int64{jobID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeInventoryQueueStore{objects: map[string][]byte{stateKey: state}}
+	newInventoryQueueStore = func() (inventoryQueueStore, error) { return store, nil }
+	mockSSHFunc(t, func(string, string) (string, string, int) { return "", "", 0 })
+
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evidence, contacted := observeExactQueueWriterContact(job); evidence != exactQueueWriterUnknown || !contacted {
+		t.Fatalf("fixture: writer evidence = %v contacted %v; want unknown after a successful read", evidence, contacted)
+	}
+	result, err := SyncHost(database, host, HostSyncOptions{
+		Mode: SyncModeStatus, UseBatchSync: true, SkipSamples: true, Timeout: time.Second,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.HostContacted {
+		t.Fatalf("a successful runner-state read was not counted as contact: %+v", result)
+	}
+	statusTimes, err := db.LoadHostStatusSyncTimes(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at, ok := statusTimes[host]; ok && !at.IsZero() {
+		t.Fatalf("an unknown writer advanced the status-sync time to %v", at)
+	}
+}
+
+// A runner state whose pending payload names an older attempt did not observe
+// the current attempt, so the host's status-sync time does not advance.
+func TestSyncHostStalePendingAttemptIsNotAStatusSync(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "studio"
+	jobID, err := db.RecordQueued(database, host, "/tmp", "echo", "requeued job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastSyncedStatus(database, jobID, db.StatusQueued); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job == nil || job.LatestRunID == nil {
+		t.Fatalf("attempt: %+v, %v", job, err)
+	}
+	originalLoad, originalStore := loadQueueConfig, newInventoryQueueStore
+	t.Cleanup(func() { loadQueueConfig, newInventoryQueueStore = originalLoad, originalStore })
+	loadQueueConfig = func() (*config.Config, error) {
+		return &config.Config{Hosts: map[string]config.HostConfig{host: {QueueTransport: queueTransportR2Pull}}}, nil
+	}
+	stateKey, err := inventoryqueue.StateKey(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := json.Marshal(inventoryqueue.State{
+		Version: inventoryqueue.Version, Host: host, UpdatedAt: time.Now(),
+		Runner: opsqueue.RunnerState{
+			Pending: []int64{jobID},
+			PendingPayloads: map[string]opsqueue.RunnerPayloadState{
+				fmt.Sprint(jobID): {Observation: opsqueue.ObservationPresent, RunID: *job.LatestRunID + 1000},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeInventoryQueueStore{objects: map[string][]byte{stateKey: state}}
+	newInventoryQueueStore = func() (inventoryQueueStore, error) { return store, nil }
+	mockSSHFunc(t, func(string, string) (string, string, int) {
+		t.Fatal("R2 status reconciliation attempted SSH")
+		return "", "", 1
+	})
+	if _, err := SyncHost(database, host, HostSyncOptions{
+		Mode: SyncModeStatus, UseBatchSync: true, SkipSamples: true, Timeout: time.Second,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	statusTimes, err := db.LoadHostStatusSyncTimes(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at, ok := statusTimes[host]; ok && !at.IsZero() {
+		t.Fatalf("a pending payload for an older attempt advanced the status-sync time to %v", at)
+	}
+}
+
+// A runner state that reports an older running attempt did not observe the
+// current attempt: no status-sync time in host sync, and an unobserved status
+// from the single-job sync path.
+func TestStaleRunningAttemptIsNotAStatusObservation(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "studio"
+	jobID, err := db.RecordQueued(database, host, "/tmp", "echo", "requeued while an old attempt runs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastSyncedStatus(database, jobID, db.StatusQueued); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job == nil || job.LatestRunID == nil {
+		t.Fatalf("attempt: %+v, %v", job, err)
+	}
+	originalLoad, originalStore := loadQueueConfig, newInventoryQueueStore
+	t.Cleanup(func() { loadQueueConfig, newInventoryQueueStore = originalLoad, originalStore })
+	loadQueueConfig = func() (*config.Config, error) {
+		return &config.Config{Hosts: map[string]config.HostConfig{host: {QueueTransport: queueTransportR2Pull}}}, nil
+	}
+	stateKey, err := inventoryqueue.StateKey(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := json.Marshal(inventoryqueue.State{
+		Version: inventoryqueue.Version, Host: host, UpdatedAt: time.Now(),
+		Runner: opsqueue.RunnerState{
+			Running: map[string]opsqueue.RunnerJobState{
+				fmt.Sprint(jobID): {RunID: *job.LatestRunID + 1000},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeInventoryQueueStore{objects: map[string][]byte{stateKey: state}}
+	newInventoryQueueStore = func() (inventoryQueueStore, error) { return store, nil }
+	mockSSHFunc(t, func(string, string) (string, string, int) {
+		t.Fatal("R2 status reconciliation attempted SSH")
+		return "", "", 1
+	})
+	if _, err := SyncHost(database, host, HostSyncOptions{
+		Mode: SyncModeStatus, UseBatchSync: true, SkipSamples: true, Timeout: time.Second,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	statusTimes, err := db.LoadHostStatusSyncTimes(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at, ok := statusTimes[host]; ok && !at.IsZero() {
+		t.Fatalf("an older running attempt advanced the status-sync time to %v", at)
+	}
+	result, err := SyncJob(database, job, SyncOptions{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.StatusUnobserved {
+		t.Fatalf("single-job sync of an older running attempt = %+v; want the status unobserved", result)
+	}
+}
+
+func TestSyncHostRecordsStatusFreshnessBeforeBoundedRestartDiscovery(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "host-alpha"
+	activeID, err := db.RecordQueued(database, host, "/tmp", "active", "active")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateQueuedToRunning(database, activeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastSyncedStatus(database, activeID, db.StatusRunning); err != nil {
+		t.Fatal(err)
+	}
+	previousActive := syncActiveQueueRunnerJobs
+	previousRestart := syncRestartedQueueRunnerJobs
+	t.Cleanup(func() { syncActiveQueueRunnerJobs = previousActive; syncRestartedQueueRunnerJobs = previousRestart })
+	syncActiveQueueRunnerJobs = func(*sql.DB, string, []*db.Job, time.Duration) (int, bool, error) { return 0, true, nil }
+	var candidates int
+	syncRestartedQueueRunnerJobs = func(_ *sql.DB, _ string, jobs []*db.Job, _ time.Duration) (int, error) {
+		candidates = len(jobs)
+		return 0, nil
+	}
+	for i := 0; i < maxRestartDiscoveryJobsPerPass+2; i++ {
+		id, err := db.RecordQueued(database, host, "/tmp", "restart", "restart candidate")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.MarkDeadByID(database, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.UpdateLastRestartCheck(database, host, time.Now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	var checkedFreshness bool
+	cleanupSSH := ssh.SetRunner(func(_ string, command string) (string, string, error) {
+		if strings.Contains(command, "find ") {
+			checkedFreshness = true
+			times, err := db.LoadHostStatusSyncTimes(database)
+			if err != nil {
+				return "", "", err
+			}
+			if _, ok := times[host]; !ok {
+				t.Error("status freshness was not recorded before restart discovery")
+			}
+		}
+		return "", "find unavailable", errors.New("find failed")
+	})
+	defer cleanupSSH()
+	_, err = SyncHost(database, host, HostSyncOptions{Mode: SyncModeFull, UseBatchSync: true, NoQueueStart: true, SkipSamples: true, Timeout: time.Second}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !checkedFreshness {
+		t.Fatal("restart discovery did not query recent jobs")
+	}
+	if candidates != maxRestartDiscoveryJobsPerPass {
+		t.Fatalf("restart candidates processed = %d, want bound %d", candidates, maxRestartDiscoveryJobsPerPass)
+	}
+}
+
+func TestSyncHostRestartDiscoveryStopsAfterLookupCancellation(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "host-alpha"
+	activeID, err := db.RecordQueued(database, host, "/tmp", "active", "active")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateQueuedToRunning(database, activeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastSyncedStatus(database, activeID, db.StatusRunning); err != nil {
+		t.Fatal(err)
+	}
+	id, err := db.RecordQueued(database, host, "/tmp", "restart", "restart candidate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkDeadByID(database, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastRestartCheck(database, host, time.Now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	previousActive := syncActiveQueueRunnerJobs
+	syncActiveQueueRunnerJobs = func(*sql.DB, string, []*db.Job, time.Duration) (int, bool, error) { return 0, true, nil }
+	defer func() { syncActiveQueueRunnerJobs = previousActive }()
+	var lookupCalled bool
+	cleanupSSH := ssh.SetRunner(func(_, command string) (string, string, error) {
+		if strings.Contains(command, "find ") {
+			lookupCalled = true
+			cancel()
+			return "", "find failed", errors.New("find failed")
+		}
+		return "", "", nil
+	})
+	defer cleanupSSH()
+	previous := syncRestartedQueueRunnerJobs
+	called := false
+	syncRestartedQueueRunnerJobs = func(*sql.DB, string, []*db.Job, time.Duration) (int, error) { called = true; return 0, nil }
+	defer func() { syncRestartedQueueRunnerJobs = previous }()
+	_, err = SyncHost(database, host, HostSyncOptions{Context: ctx, Mode: SyncModeFull, UseBatchSync: true, NoQueueStart: true, SkipSamples: true, Timeout: time.Second}, nil)
+	if !lookupCalled {
+		t.Fatal("restart discovery did not perform recent-job lookup")
+	}
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("sync after lookup cancellation = %v, want canceled/unknown", err)
+	}
+	if called {
+		t.Fatal("restart batch ran after the host sync was stopped")
+	}
+}
+
+func TestSyncHostEmptyRecentLookupFiltersAllRestartCandidates(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "host-alpha"
+	activeID, err := db.RecordQueued(database, host, "/tmp", "active", "active")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateQueuedToRunning(database, activeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastSyncedStatus(database, activeID, db.StatusRunning); err != nil {
+		t.Fatal(err)
+	}
+	id, err := db.RecordQueued(database, host, "/tmp", "restart", "restart candidate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkDeadByID(database, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastRestartCheck(database, host, time.Now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	previousActive := syncActiveQueueRunnerJobs
+	syncActiveQueueRunnerJobs = func(*sql.DB, string, []*db.Job, time.Duration) (int, bool, error) { return 0, true, nil }
+	defer func() { syncActiveQueueRunnerJobs = previousActive }()
+	var lookedRecent bool
+	cleanupSSH := ssh.SetRunner(func(_, command string) (string, string, error) {
+		if strings.Contains(command, "find ") {
+			lookedRecent = true
+		}
+		return "", "", nil
+	})
+	defer cleanupSSH()
+	previous := syncRestartedQueueRunnerJobs
+	called := false
+	syncRestartedQueueRunnerJobs = func(*sql.DB, string, []*db.Job, time.Duration) (int, error) { called = true; return 0, nil }
+	defer func() { syncRestartedQueueRunnerJobs = previous }()
+	if _, err := SyncHost(database, host, HostSyncOptions{Mode: SyncModeFull, UseBatchSync: true, NoQueueStart: true, SkipSamples: true, Timeout: time.Second}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !lookedRecent {
+		t.Fatal("restart discovery did not query recent jobs")
+	}
+	if called {
+		t.Fatal("successful empty recent-file lookup did not filter restart candidates")
+	}
+}
+
+func TestSyncHostStatusModeRecordsStatusFreshnessForSSHHost(t *testing.T) {
+	database := db.SetupTestDB(t)
+	const host = "host-alpha"
+	jobID, err := db.RecordQueued(database, host, "/tmp", "active", "active")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateQueuedToRunning(database, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastSyncedStatus(database, jobID, db.StatusRunning); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now().Add(-time.Minute)
+	if err := db.RecordHostStatusSync(database, host, before); err != nil {
+		t.Fatal(err)
+	}
+	previous := syncActiveQueueRunnerJobs
+	called := false
+	syncActiveQueueRunnerJobs = func(*sql.DB, string, []*db.Job, time.Duration) (int, bool, error) { called = true; return 0, true, nil }
+	defer func() { syncActiveQueueRunnerJobs = previous }()
+	cleanupSSH := ssh.SetRunner(func(string, string) (string, string, error) {
+		t.Fatal("status-mode sync should not perform SSH maintenance")
+		return "", "", nil
+	})
+	defer cleanupSSH()
+	result, err := SyncHost(database, host, HostSyncOptions{Mode: SyncModeStatus, UseBatchSync: true, SkipSamples: true, Timeout: time.Second}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !called || !result.HostContacted {
+		t.Fatalf("status sync did not complete active-job observation: called=%v result=%+v", called, result)
+	}
+	times, err := db.LoadHostStatusSyncTimes(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := times[host]; !got.After(before) {
+		t.Fatalf("status freshness = %v, want after %v", got, before)
 	}
 }

@@ -3,9 +3,9 @@
 The **autopilot** is the engine that drives auto-placement and auto-launch
 decisions. It is either globally enabled or disabled — a single state shared
 by every weft process; there is no per-window toggle. While enabled, whichever
-process is around drives the passes: any open TUI (`weft list`, `weft watch`,
-`weft project watch`) takes a turn, or an unattended process runs it directly
-with `weft autopilot run`. This guide covers the operator surfaces: how to see
+process is around drives the passes: the managed daemon, any open TUI
+(`weft list`, `weft watch`, `weft project watch`), or an unattended
+`weft autopilot run` process. This guide covers the operator surfaces: how to see
 what the autopilot is doing, how to interpret its blocked-state diagnostics,
 and how to clear stuck state.
 
@@ -21,15 +21,167 @@ weft autopilot status --quiet      # exit 0=idle, 10=running, 11=stale, 12=pause
 commands without racing. `running` means a TUI or `autopilot run` loop is
 currently driving a pass — wait or pause before issuing manual launches.
 `stale` means a runner claimed the slot but its heartbeat has aged out
-(usually a crashed TUI); the next runner will reclaim. `paused` is sticky
+(usually a crashed TUI); the next runner reclaims it once the old runner's
+process is confirmed gone. A runner that is still alive keeps its claim however
+late its heartbeat is, up to ten times the stale bound; past that the claim is
+reclaimed even from a living process, so a wedged runner cannot block the slot.
+Under heavy load the slot can read `stale` while the pass is still running; the
+staleness bound itself stretches with load. `paused` is sticky
 across restarts and means the autopilot is disabled — every runner is skipping
 its pass — see "Enabling and disabling" below.
+
+**Pass timing.** `pass_age_seconds` measures an unfinished pass, not a configured
+delay. The heartbeat runs independently: a fresh heartbeat confirms the runner
+still owns the slot, not that planning is making progress. Use the operations log
+and daemon diagnostics to identify an unusually long pass before intervening.
+
+**Last pass error.** `last_pass_error` is the error the most recent pass
+returned; the pass itself finished. `last_pass_error_kind` classifies it:
+`provider_unavailable` (no cloud provider was usable — unreachable, or a
+check timed out with status unknown), `canceled` (the pass was canceled or
+ran out of time), or `error` (anything else). A runner that crashed records no
+error at all: its slot goes `stale`. The daemon activity snapshot carries the
+same pair as `autopilot.last_error` / `autopilot.last_error_kind`, and
+`autopilot.consecutive_failed_passes` counts the passes in a row that returned
+an error of any kind (0 after a pass that returned none), so a surface can tell
+one failed pass from a pass that keeps failing.
+
+Offer-snapshot preparation, initial final-plan disk estimates, and each merged
+or packed candidate's disk estimate use two-minute cancellation budgets for
+local database reads. The offer snapshot's budget starts after the queue is
+read and grouped, so a slow queue read cannot spend it. A snapshot that fails
+while the pass is live is not fatal: the pass plans with live offers, and
+inventory placement proceeds. In the final plan, an expired or canceled
+estimate aborts the placement plan; an earlier split candidate is not used as
+a fallback. Caller cancellation takes precedence. These are preparation
+budgets, not an overall pass deadline: provider quote requests retain their
+own contexts and timeouts.
+Preparation cancellation also aborts planning when an earlier derived estimate
+has already failed for another reason.
+Instance-launch TUI disk preparation inherits the caller's context.
+
+Rental launches inside a pass are bounded by phase rather than by a total pass
+limit. Each small startup object (campaign manifest, agent version, bootstrap
+script, startup admission) must publish within two minutes; asset staging and
+provider calls keep their own existing bounds. A launch that cannot publish its
+startup objects fails before any provider create, so no rental exists and its
+jobs return to placement for the next pass. When the pass's context ends
+(daemon shutdown), launches that have not reached provider create stop and the
+pass starts no further launches; the slot is released only after launches
+already in progress have returned. Once a provider instance exists, ending the
+pass no longer interrupts it: if its startup admission cannot be confirmed
+within the bound, the outcome is reported as unknown, the launch keeps its
+provider identity and jobs, nothing is destroyed, and no replacement is
+launched for those jobs; its bootstrap deadline and the reconciler settle it.
+A batch with only unknown-admission launches stays running. Reporting those
+errors does not cancel its rentals or release their jobs back to placement.
+The same bounds apply to every pass owner, including manual `weft job place`.
+
+Preparation shares historical disk readings, observed inputs and admission-payload
+sizes across the initial groups, per-job estimates and regrouped candidates in
+one pass. Each new pass reads fresh facts. Group-specific input unions, image
+overhead and explicit disk floors and ceilings are still evaluated separately.
+Failed or incomplete database reads abort preparation rather than admitting an
+underestimated candidate.
+
+An active pass reserves a database connection for its heartbeat and release.
+Ordinary queue and activity reads cannot consume that connection. Claim and
+release writes have five-second cancellation budgets; shutdown cancels the
+heartbeat and waits up to five seconds for it to stop. If it does not stop,
+the caller receives an unconfirmed-release error instead of waiting indefinitely.
+This capacity reservation does not eliminate SQLite writer contention or
+operating-system I/O stalls.
 
 Paused autopilot is not paused sync. While autopilot is paused, weft does not
 make new placement decisions, launch new rental instances, or auto-relaunch
 orphaned jobs. Host sync still runs: explicit `weft sync`, daemon sync, and TUI
 background sync can dispatch queued jobs whose host or live rental-instance
 target is already known.
+
+The managed daemon synchronizes inventory hosts on a worker independent of
+placement and cloud reconciliation. Assigned inventory jobs can dispatch while
+provider discovery or placement is still running. The worker waits five seconds
+between refreshes while work is active; relevant database changes can wake it
+sooner. Quiet systems use a five-minute interval, with backoff for incomplete
+idle-host refreshes. These waits are separate from each refresh's timeout.
+The cadence-only wake-state lookup after a refresh has a five-second
+cancellation budget. Unreadable wake state keeps the short cadence, allowing
+another dispatch attempt without treating unknown counts as an idle system.
+Each refresh requests cancellation after ten minutes, including its deployment
+retry-state lookup and lease acquisition. Cancellable database reads stop at
+that deadline; the host keeps its worker slot until the refresh actually
+returns. Owned-lease cleanup has a separate five-second budget.
+Unreachable or slow hosts produce independent warnings with status unknown.
+Shutdown cancels the worker and waits for its refresh to stop before closing
+the database.
+
+## Read-only activity HTTP view
+
+The daemon can expose the same activity snapshot used by Weft Status as a
+read-only JSON endpoint and server-sent event stream. It is disabled by
+default. Enable it in `~/.config/weft/config.toml`:
+
+```toml
+[daemon]
+activity_http_listen = "127.0.0.1:7477"
+```
+
+Only loopback IP literal addresses (`127.0.0.1` or `::1`) are accepted. The
+HTTP listener itself is never exposed to the LAN or tailnet; publish it through
+Tailscale Serve when desired:
+
+```bash
+tailscale serve --bg --https=7477 http://127.0.0.1:7477
+```
+
+Device restriction belongs in tailnet ACLs. Tailscale Serve adds
+`Tailscale-User-*` identity headers only for requests from user-owned devices,
+not tagged devices such as Studio, so those headers are not a reliable
+authorization mechanism for the wall display.
+
+`GET /api/activity` returns schema `weft.activity.v1`; `GET
+/api/activity?jobs=1` adds the current activity jobs list. `GET
+/api/activity/stream` emits the same JSON snapshots as SSE `data:` events and
+comment heartbeats while idle. Other methods are rejected. A request made
+before the first activity snapshot receives `503`, not placeholder zeroes.
+The HTTP view is demand-driven: a request or connected stream starts refreshes,
+which continue only while a reader has been seen within the last two activity
+heartbeat intervals. With no recent HTTP readers it performs no snapshot work.
+Refreshes use the same daemon caches as Weft Status subscriptions and run no
+more often than the activity subscription cadence, so concurrent readers share
+an in-flight load. The first request starts the initial refresh and receives
+`503` until a snapshot is ready. `snapshot_at` advances after every successful
+refresh, even when activity content is unchanged. A slow refresh adds
+`refreshing_since` after one cadence interval; the field is omitted when idle.
+SSE sends content changes plus heartbeats rather than an event for every
+freshness-only update.
+
+Counts, autopilot state, run rate, and unprocessed-result details come from
+the daemon's existing activity/status-line computation:
+
+```json
+{
+  "schema": "weft.activity.v1",
+  "snapshot_at": "2026-11-21T12:34:56Z",
+  "running_jobs": 2,
+  "queued_jobs": 1,
+  "starting_jobs": 0,
+  "pending_placement": 1,
+  "active_instances": 1,
+  "grace_instances": 0,
+  "launching_instances": 0,
+  "run_rate_usd_per_hour": 0.42,
+  "budget_usd_per_hour": 2.5,
+  "projects": ["example"],
+  "autopilot_state": "running",
+  "unprocessed_scope": {"state": "unscoped"},
+  "unprocessed_completed": 0,
+  "unprocessed_failed": 0
+}
+```
+
+Job entries include `id`, `project`, `status`, `host`, and `started_at` when
+known; unavailable values such as ETA are omitted.
 
 If a launch is stopped by the spend gate, `weft autopilot status` includes a
 `blocked_on_price_authorization` section listing the affected jobs, GPU bucket,
@@ -63,6 +215,10 @@ status loss, bootstrap timeouts, and stale agent heartbeats. While the
 breaker is tripped, any job in the affected scope reports
 
     paused: repeated launch failures without progress
+
+Trip, reset, and probe chronology follows event insertion IDs, not event
+timestamps. Global auto-resume checks exclude project- and instance-scoped
+trip/reset events without limiting how much scoped history can precede them.
 
 Infrastructure-only trips may instead report `paused: repeated infrastructure
 failures without progress`. The focused diagnostic is:
@@ -216,13 +372,15 @@ A blocked pass depends on what blocked it:
 - A blocker weft does not recognize is retried on the cooldown, so an
   unclassified reason is never a reason a job sits still.
 
-Every runner also replans at least once every 10 minutes regardless. This
-backstop is not only there in case a wake-up is missed: some of what a pass
-does is driven by a clock rather than by a change. Auto-cordons placed on hosts
-whose source sync wedged are lifted once their retest window elapses, and
-deferred checkpoint publishes become eligible again after their cooldown —
-neither writes anything when its deadline passes. Host definitions also live in
-YAML outside the database. The backstop bounds how late any of that can be.
+An unpaused runner carries a 10-minute planning deadline across sync-only
+refreshes. Planning attempts re-arm it; pause disables it until the next
+planning attempt. Wake-state reads and quiet cloud probes receive cancellation
+at the earlier scheduling deadline. Failed observations preserve the previous
+baseline. An executing pass retains its own cancellation budget.
+
+The backstop covers clock-driven work: source-sync auto-cordons become eligible
+for retesting, and deferred checkpoint publishes pass their cooldown without
+a database write. Host definitions also live in YAML outside the database.
 
 ## What the autopilot costs while it waits
 
@@ -252,6 +410,10 @@ done), `idle` (nothing to do), `blocked` (work waiting, with the reasons in
 slot). The outcome describes the autopilot pass only; sync results appear in
 the daemon's own `sync=`, `hosts=`, and `offline=` fields rather than being
 folded into it.
+
+## Host health and relocation
+
+Each pass also looks after inventory hosts that cannot take work. It cordons a host whose runner has gone unobserved for 30 minutes while another host is being observed, and lifts that cordon after 15 minutes of continuous observation. Whether the cordon returns a job that may already be running there to the pool is set by the job's own `--duplicate-run-risk` (or `[tool.weft] duplicate-run-risk`) when it has one, otherwise by `[autopilot] duplicate_run_risk` (see [Duplicate-run risk](placement.md#duplicate-run-risk)). It relocates pool-bound jobs (those submitted with a host-pool intent) off hosts whose cordon the runner has acknowledged, at most two jobs per pass, and does not retry a refused job for 30 minutes. Relocation never stops running work. Automatic replan of stuck dispatch skips pool-bound jobs. The cordons, their reasons and the relocation rules are in the [Placement guide](placement.md#automatic-cordons).
 
 ## Rebalancing queued work
 

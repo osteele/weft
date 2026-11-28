@@ -89,7 +89,32 @@ Delivery is tracked independently for each `(event_id, hook ID)`. A hook failure
 does not block another hook or change job state. Pending delivery is durable and
 at least once: a crashed or retrying hook can receive the same `event_id` again,
 so consumers must commit idempotently before returning `handled`.
-The resident Weft daemon retries due deliveries on each reconciliation pass.
+
+Weft kills a hook command after 10 seconds on an idle machine. When this
+machine's 1-minute load average exceeds its CPU count, the limit stretches in
+proportion, up to 60 seconds, so a hook slowed only by load can still
+acknowledge. An invocation that exits nonzero, is killed at that limit, or
+prints no valid acknowledgement counts as a failure. Failures back off
+exponentially to about 17 minutes between attempts. Weft abandons a delivery
+once its hook has failed 32 consecutive times and the event is more than 24
+hours old: the delivery becomes `rejected`, and its recorded error begins
+`weft abandoned delivery after`. Any acknowledgement, including `retry`,
+resets the failure count.
+
+A `retry` acknowledgement's `retry_after_seconds` is honored up to 5 minutes
+and acts as a minimum: repeated retries of one delivery back off to about 2
+minutes apart however short the requested delay, and a request above 5 minutes
+is shortened to 5. A delivery still unresolved 7 days after its event is
+abandoned whatever the hook answers, recorded as `rejected` with an error
+beginning `weft abandoned delivery still pending`.
+
+The resident Weft daemon retries due deliveries on each reconciliation pass,
+spending at most about 30 seconds per pass on them, with each hook limited to
+an equal share.
+Its pass log reports `hooks=` (deliveries attempted), `hookdur=`, and
+`hooks-deferred` when due deliveries were left for the next pass. A job's own
+events are delivered as soon as its transition is recorded; other jobs'
+pending deliveries wait for the daemon.
 CLI completion does not drain the hook backlog or wait for hook acknowledgements.
 Keep the daemon running to deliver pending retries.
 
@@ -100,6 +125,12 @@ terminal status, with job context in environment variables: `WEFT_JOB_ID`,
 `WEFT_JOB_STATUS`, `WEFT_JOB_EXIT_CODE`, `WEFT_JOB_DIR`,
 `WEFT_JOB_DESCRIPTION`, `WEFT_JOB_HOST`, `WEFT_JOB_SUMMARY`, and
 `WEFT_JOB_SESSION_NOTE`, and `WEFT_JOB_SUBMITTER_SESSION`.
+
+The command runs only when the job's terminal transition dispatches it, and
+the daemon never runs it later. If that dispatch fails or never happens, the
+daemon closes the delivery an hour after the event: a failure is recorded as
+`rejected` with the command's error, and a delivery that was never dispatched
+as `ignored`.
 
 `WEFT_JOB_SUMMARY` is only the job-completion fact and is safe to broadcast to
 the project. `WEFT_JOB_SESSION_NOTE` is the project-scoped unprocessed count for
@@ -118,6 +149,30 @@ plain shell, or one recorded by a process that is not the submitter. A harness
 that exports none of those variables can pass `weft run --submitter-session ID`
 to record an explicit routing identity. Do not infer an owner from the
 sessions present when a job finishes.
+
+### Repairing a missing routing identity with `weft edit --submitter-session`
+
+The database owner can attach an approved opaque session to a job with a NULL
+or empty `submitter_session`:
+
+```bash
+weft edit wj42 --submitter-session "$CLAUDE_SESSION_ID"
+```
+
+The supplied ID is trimmed. An exact existing identity succeeds without
+changing the row; a different nonempty identity or nonexistent job is an
+explicit error. Weft does not infer ownership from source, project, or ancestry.
+
+This local routing operation refuses other edit flags and edge job controls;
+inherited global flags such as `--verbose` remain allowed. Status, source,
+inputs, resources, budgets, attempts, placement, processed tags and timestamps
+are unchanged. It performs no source capture or sync, retry, launch or AP reset.
+
+The current `weft session unprocessed` inbox and future terminal events use
+the attached identity. Historical lifecycle events retain their original
+sessions and are not rewritten, backfilled or replayed; past legacy
+notifications are not re-dispatched. The attachment records routing intent,
+not proof of who submitted the job.
 
 Submitter sessions beginning with `agent-review-daemon/` are reserved for
 review-worker jobs. Weft records their lifecycle events for structured hooks
@@ -157,13 +212,22 @@ CLI polling, or repeated retries.
 Use `weft run --if-online --json` when another scheduler owns the assignment
 and Weft is only the preferred immediate path. Weft either dispatches to a
 currently reachable inventory worker and returns a
-`weft.run.receipt.v1` receipt, or exits unsuccessfully after returning a
-`not_accepted` receipt and removes the local job record. The caller can then
-use its fallback without leaving work that Weft might execute later.
+`weft.run.receipt.v1` receipt, or exits unsuccessfully with a `not_accepted`
+receipt for a confirmed refusal before admission (including a source-pin
+failure, when no job was recorded) or a refusal whose provisional job was
+successfully removed. The caller can use its fallback only when that receipt
+confirms `not_accepted`; an error, missing receipt, or uncertain/post-admission
+outcome alone is not permission to fall back. Receipts are not promised for
+every command error.
 
 Pass a stable external assignment ID with `--idempotency-key`; retrying that ID
-returns the existing job instead of submitting a duplicate. Agent workers can
-be selected with `--agent codex` (equivalent to
+returns the existing job instead of submitting a duplicate. If an outcome is
+unknown and no further submission under that key should be accepted, use
+`weft job fence --idempotency-key KEY`; it returns an existing job or
+permanently fences the key. Run the fence on the host whose database admits the
+job (for edge submissions, this is the hub). `weft job lookup` reports
+`fenced: true` when a missing job is now final. Agent workers can be selected
+with `--agent codex` (equivalent to
 `--require-capability agent:codex`). Weft does not validate the name — `--agent`
 accepts any string and prefixes `agent:`. Required capabilities are a hard
 eligibility filter, so a name no host declares makes every target ineligible and

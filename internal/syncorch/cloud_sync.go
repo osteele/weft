@@ -57,6 +57,10 @@ const (
 	DefaultCloudSyncLeaseTTL   = 180 * time.Second
 )
 
+// cloudSyncLeaseMu prevents this process from reacquiring its own live lease
+// while a timed-out worker is still draining in-flight provider calls.
+var cloudSyncLeaseMu sync.Mutex
+
 func SyncCloud(cfg *config.Config, database *sql.DB, opts CloudSyncOptions) CloudSyncResult {
 	parent := opts.Context
 	if parent == nil {
@@ -88,6 +92,20 @@ func SyncCloud(cfg *config.Config, database *sql.DB, opts CloudSyncOptions) Clou
 }
 
 func syncCloud(ctx context.Context, cfg *config.Config, database *sql.DB, opts CloudSyncOptions) CloudSyncResult {
+	leaseScope := opts.LeaseScope
+	if leaseScope == "" && !opts.DisableLease && database != nil {
+		leaseScope = DefaultCloudSyncLeaseScope
+	}
+	if leaseScope != "" {
+		if !cloudSyncLeaseMu.TryLock() {
+			return CloudSyncResult{
+				Completed: true,
+				Warnings:  []string{"cloud sync skipped while a previous lease-owning pass is draining"},
+			}
+		}
+		defer cloudSyncLeaseMu.Unlock()
+	}
+
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
@@ -101,25 +119,40 @@ func syncCloud(ctx context.Context, cfg *config.Config, database *sql.DB, opts C
 	if len(clients) == 0 {
 		discovery := cloudproviders.Discover(cfg)
 		clients = discovery.Clients
+		// Discovery builds fresh clients each pass; the reconciler's last-good
+		// listings are keyed by account identity, and only providers the
+		// configuration no longer attempts are retired. Unreachable ones stay
+		// unknown with their original observation age.
+		reconciler.ForgetUnconfiguredProviderListings(discovery.ConfiguredProviders())
 	}
-	if r2Client == nil && cfg.Vastai.R2.Bucket != "" && cfg.Vastai.R2.AccessKeyID != "" {
-		c, err := r2.New(r2.Config{
-			AccountID:       cfg.Vastai.R2.AccountID,
-			AccessKeyID:     cfg.Vastai.R2.AccessKeyID,
-			SecretAccessKey: cfg.Vastai.R2.SecretAccessKey,
-			Bucket:          cfg.Vastai.R2.Bucket,
-		})
-		if err == nil {
-			r2Client = c
-		} else if opts.Verbose {
-			fmt.Fprintf(os.Stderr, "Warning: R2 client: %v\n", err)
+	// r2Warnings carry an explicit broken-reference or unreadable-credential
+	// failure out of this function: silent nilR2Client fallback hid a
+	// configured-but-broken R2 source from every nonverbose daemon/status
+	// caller, while unrelated providers kept syncing as though nothing
+	// referenced R2 evidence.
+	var r2Warnings []string
+	if r2Client == nil && cfg.R2Settings().Bucket != "" && cfg.R2Settings().AccessKeyID != "" {
+		r2Cfg, err := R2Config(cfg)
+		if err != nil {
+			if opts.Verbose {
+				fmt.Fprintf(os.Stderr, "Warning: %v\n", err)
+			}
+			r2Warnings = append(r2Warnings, fmt.Sprintf("R2 credentials: %v", err))
+			slog.Warn("R2 credential resolution failed; results sync disabled this round", "component", "sync", "error", err)
+		} else {
+			c, err := r2.New(r2Cfg)
+			if err == nil {
+				r2Client = c
+			} else {
+				if opts.Verbose {
+					fmt.Fprintf(os.Stderr, "Warning: R2 client: %v\n", err)
+				}
+				r2Warnings = append(r2Warnings, fmt.Sprintf("R2 client: %v", err))
+				slog.Warn("R2 client build failed; results sync disabled this round", "component", "sync", "error", err)
+			}
 		}
 	}
 
-	leaseScope := opts.LeaseScope
-	if leaseScope == "" && !opts.DisableLease && database != nil {
-		leaseScope = DefaultCloudSyncLeaseScope
-	}
 	if leaseScope != "" {
 		owner := opts.LeaseOwner
 		if owner == "" {
@@ -129,12 +162,13 @@ func syncCloud(ctx context.Context, cfg *config.Config, database *sql.DB, opts C
 		if ttl <= 0 {
 			ttl = DefaultCloudSyncLeaseTTL
 		}
-		ok, err := db.AcquireAutoLease(database, leaseScope, owner, ttl)
+		ok, err := db.AcquireAutoLease(ctx, database, leaseScope, owner, ttl)
 		if err != nil {
 			slog.Warn("cloud sync lease error; running database-only fallback", "component", "sync", "scope", leaseScope, "error", err)
 			warnings := []string{fmt.Sprintf("cloud sync lease error: %v", err)}
 			res := syncCloudWithClients(ctx, database, reconciler, nil, nil, opts, cfg)
 			res.Warnings = append(res.Warnings, warnings...)
+			res.Warnings = append(res.Warnings, r2Warnings...)
 			return res
 		}
 		if !ok {
@@ -142,15 +176,35 @@ func syncCloud(ctx context.Context, cfg *config.Config, database *sql.DB, opts C
 			// whenever the daemon is up, and this runs once per sync tick, so
 			// it belongs below the level that reaches a foreground terminal.
 			slog.Debug("cloud sync lease held; running database-only fallback", "component", "sync", "scope", leaseScope)
-			return syncCloudWithClients(ctx, database, reconciler, nil, nil, opts, cfg)
+			res := syncCloudWithClients(ctx, database, reconciler, nil, nil, opts, cfg)
+			res.Warnings = append(res.Warnings, r2Warnings...)
+			return res
 		}
+		// Calls already in flight cannot be interrupted: cloud.Client has no
+		// context parameter. Each subsequent provider operation checks passCtx.
+		// Renewal is detached from the pass deadline and remains active until
+		// the worker joins; only then is the lease released.
+		passCtx, cancelPass := context.WithCancel(ctx)
+		renewCtx, cancelRenewal := context.WithCancel(context.WithoutCancel(ctx))
+		stopRenewal := db.KeepAutoLease(renewCtx, database, leaseScope, owner, ttl, func() {
+			slog.Warn("cloud sync lease lost; stopping the pass", "component", "sync", "scope", leaseScope)
+			cancelPass()
+		})
 		defer func() {
+			stopRenewal()
+			cancelRenewal()
+			cancelPass()
 			_ = db.ReleaseAutoLease(database, leaseScope, owner)
 		}()
+		ctx = passCtx
 	}
 
 	res := syncCloudWithClients(ctx, database, reconciler, clients, r2Client, opts, cfg)
-	if res.Completed && database != nil {
+	res.Warnings = append(res.Warnings, r2Warnings...)
+	// A reconcile canceled by its deadline returns too, having skipped the
+	// instance checks it had not reached. Recording it would make the last
+	// cloud sync look fresh while no watchdog ran.
+	if res.Completed && ctx.Err() == nil && database != nil {
 		if err := db.RecordCloudSync(database, time.Now()); err != nil {
 			slog.Debug("failed to record cloud sync time", "component", "sync", "error", err)
 		}

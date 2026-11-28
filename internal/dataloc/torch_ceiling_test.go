@@ -194,9 +194,41 @@ func TestResolveJobTorchMaxComputeCapForPersistence_ScriptTorchBound(t *testing.
 					t.Fatal(err)
 				}
 			}
-			if got := ResolveJobTorchMaxComputeCapForPersistence(dir, c.command); got != c.want {
+			if got := ResolveJobTorchMaxComputeCapForPersistence(dir, c.command, nil); got != c.want {
 				t.Fatalf("cap = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// ResolveScriptTorchMaxComputeCapForPersistence is the wb233 derivation for a
+// job that declared it owns its environment: only the command's own declared
+// torch environments (script gpu-arch-max and PEP 723 requirements) contribute;
+// the project pin never does, even when a step would conservatively count as
+// project Python without the declaration.
+func TestResolveScriptTorchMaxComputeCapForPersistence(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\ndependencies = [\"torch>=2.0\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	WriteTestTorchPin(t, dir, "2.6.0", "cu124")
+	if err := os.WriteFile(filepath.Join(dir, "entry.py"), []byte("# /// script\n# dependencies = [\"torch==2.9.1\"]\n# ///\nimport torch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The script environment's own bound survives; the project 9.0 pin does not.
+	if got, err := ResolveScriptTorchMaxComputeCapForPersistence(dir, "uv run entry.py"); err != nil || got != "12.0" {
+		t.Fatalf("script-owned cap = %q, err %v, want 12.0", got, err)
+	}
+	// A command with no declared torch environment of its own carries no cap.
+	if got, err := ResolveScriptTorchMaxComputeCapForPersistence(dir, "review-worker --serve"); err != nil || got != "" {
+		t.Fatalf("self-owned worker cap = %q, err %v, want empty", got, err)
+	}
+	// An explicit script gpu-arch-max still binds.
+	if err := os.WriteFile(filepath.Join(dir, "meta.py"), []byte("# /// script\n# [tool.weft]\n# gpu-arch-max = \"9.0\"\n# ///\nprint(\"x\")\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ResolveScriptTorchMaxComputeCapForPersistence(dir, "uv run meta.py"); err != nil || got != "9.0" {
+		t.Fatalf("gpu-arch-max cap = %q, err %v, want 9.0", got, err)
 	}
 }

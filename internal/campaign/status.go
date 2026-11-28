@@ -114,6 +114,7 @@ type HeartbeatSample struct {
 	observationUnknown bool
 	Ts                 int64   `json:"ts"`
 	Phase              string  `json:"phase"`
+	ProgressAt         *int64  `json:"progress_at,omitempty"`
 	GPUUtilPct         int     `json:"gpu_util_pct"`
 	GPUMemUsedMiB      int     `json:"gpu_mem_used_mib"`
 	GPUMemTotalMiB     int     `json:"gpu_mem_total_mib"`
@@ -293,6 +294,7 @@ func inferInitialPhaseChangedAt(phase string, ci *db.Launch, jobs []*db.Job, tim
 // Phase verb constants for R2 instance phase strings (format "verb:jobID").
 const (
 	PhaseSetup            = "setup"
+	PhaseStaging          = "staging"
 	PhaseGPUWarmup        = "gpu_warmup"
 	PhaseRunning          = "running"
 	PhaseFinalizing       = "finalizing"
@@ -304,6 +306,9 @@ const (
 	PhaseDestroying       = "destroying"
 	PhasePostJobCleanup   = "post_job_cleanup"
 	PhasePostJobDrained   = "post_job_uploads_drained"
+	// PhaseStarting is the agent's heartbeat phase from process start until
+	// it records a job phase. The agent never writes it to the R2 phase key.
+	PhaseStarting = "starting"
 
 	InstanceActivityFinalizing      = "finalizing"
 	InstanceActivityHandoff         = "handoff"
@@ -321,17 +326,94 @@ func findJobInSlice(jobs []*db.Job, id int64) *db.Job {
 }
 
 func ParsePhaseJobID(phase string) (string, int64, bool) {
-	verb, jobIDText, ok := strings.Cut(phase, ":")
-	if !ok || jobIDText == "" {
+	verb, rest, ok := strings.Cut(phase, ":")
+	if !ok {
 		return "", 0, false
 	}
-	jobID, err := strconv.ParseInt(jobIDText, 10, 64)
+	// A trailing ":detail" segment carries live gate evidence (see
+	// ParsePhaseGateWait). Attribution ignores it: everything between the
+	// first and second colon is still the job ID, so every existing
+	// consumer keeps attributing setup/gpu_warmup/running phases to the
+	// same job while the detail travels with the marker.
+	if jobIDText, _, hasDetail := strings.Cut(rest, ":"); hasDetail {
+		rest = jobIDText
+	}
+	if rest == "" {
+		return "", 0, false
+	}
+	jobID, err := strconv.ParseInt(rest, 10, 64)
 	if err != nil {
 		return "", 0, false
 	}
 	return verb, jobID, true
 }
 
+// PhaseGateBenchmarkGPUIdle identifies the single-job benchmark
+// idle-admission gate in a phase detail segment (wb310).
+const PhaseGateBenchmarkGPUIdle = "benchmark_gpu_idle"
+
+// PhaseGateWait is physical-attempt gate evidence carried by a setup phase:
+// "setup:<jobID>:<gate>|<runID>|<deadline-unix>|<observation>".
+// Readers must match RunID to the current attempt before diagnosing a wait.
+type PhaseGateWait struct {
+	// Gate is the identity token of the blocking gate.
+	Gate string
+	// RunID binds the observation to one physical execution attempt.
+	RunID int64
+	// DeadlineUnix is the unix-seconds deadline of that gate's bounded
+	// admission budget. Evidence past it is stale, never a live blocker.
+	DeadlineUnix int64
+	// Observation is the most recent blocker observation in gate wording;
+	// empty before the first fresh sample.
+	Observation string
+}
+
+// FormatPhaseGateWait renders the detail segment for one gate observation.
+// The observation is flattened to a single line and the segment delimiter is
+// stripped so the phase marker stays one unambiguous, three-segment line.
+func FormatPhaseGateWait(gate string, runID int64, deadline time.Time, observation string) string {
+	obs := strings.ReplaceAll(strings.Join(strings.Fields(observation), " "), "|", "/")
+	return fmt.Sprintf("%s|%d|%d|%s", gate, runID, deadline.Unix(), obs)
+}
+
+// ParsePhaseGateWait extracts gate evidence from a phase marker. It fails
+// closed: any marker that is not exactly
+// "verb:jobID:<gate>|<positive-runID>|<positive-deadline>|<observation>" reports no evidence, so
+// a consumer never treats malformed or partial text as a live blocker.
+func ParsePhaseGateWait(phase string) (PhaseGateWait, bool) {
+	segments := strings.SplitN(phase, ":", 3)
+	if len(segments) < 3 {
+		return PhaseGateWait{}, false
+	}
+	parts := strings.SplitN(segments[2], "|", 4)
+	if len(parts) != 4 {
+		return PhaseGateWait{}, false
+	}
+	runID, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+	if err != nil || runID <= 0 {
+		return PhaseGateWait{}, false
+	}
+	deadline, err := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+	if err != nil || deadline <= 0 {
+		return PhaseGateWait{}, false
+	}
+	gate := strings.TrimSpace(parts[0])
+	if gate == "" {
+		return PhaseGateWait{}, false
+	}
+	return PhaseGateWait{
+		Gate:         gate,
+		RunID:        runID,
+		DeadlineUnix: deadline,
+		Observation:  strings.TrimSpace(parts[3]),
+	}, true
+}
+
+// Staging (staging:<job>) is deliberately not active. It precedes the job's
+// .started marker, so for a rental's first job the reconciler's idle-after-ready
+// rule (5a, 15 minutes) is the laptop-side bound on it; making staging active
+// would blank that rule with nothing laptop-side in its place. Later jobs'
+// staging is bounded by the on-instance supervisor (StagingSeconds).
 func isActiveInstancePhase(phase string) bool {
 	phase = strings.TrimSpace(phase)
 	switch phase {
@@ -572,15 +654,18 @@ func WatchInstance(ctx context.Context, client cloud.Client, database *sql.DB, c
 			// client is available (e.g. config has no client for this
 			// provider) — DB-only updates still flow.
 			providerInstID := ci.EffectiveProviderID()
-			if client != nil && providerInstID != "" && time.Since(lastProviderPoll) >= providerPollInterval(providerInterval, notFoundStreak) {
+			if ctx.Err() == nil && client != nil && providerInstID != "" && time.Since(lastProviderPoll) >= providerPollInterval(providerInterval, notFoundStreak) {
 				inst, showErr := client.ShowInstance(providerInstID)
 				if showErr == nil {
 					cachedInstance = inst
 					lastProviderErr = nil
 					notFoundStreak = 0
 					if inst.Status != lastProviderStatus {
-						_ = db.RecordProviderStatus(database, cloudInstanceID, time.Now(), lastProviderStatus, inst.Status)
-						lastProviderStatus = inst.Status
+						if err := db.RecordProviderStatus(ctx, database, cloudInstanceID, time.Now(), lastProviderStatus, inst.Status); err != nil {
+							slog.Warn("failed to record provider status observation", "component", "instance-watch", "instance", cloudInstanceID, "status", inst.Status, "error", err)
+						} else {
+							lastProviderStatus = inst.Status
+						}
 					}
 				} else {
 					// The latest provider observation is unknown. Keep no
@@ -627,7 +712,7 @@ func WatchInstance(ctx context.Context, client cloud.Client, database *sql.DB, c
 			var stallMessage string
 			if action.Kind != ActionNone && action.Kind != ActionDisplayOnly {
 				slog.Info("watch action triggered", "component", "watch", "instance", cloudInstanceID, "action", action.Kind, "message", action.StallMessage)
-				ExecuteAction(database, client, ci, action)
+				executeReconcileAction(ctx, database, client, r2c, ci, action)
 				// Refresh state after action
 				ci, _ = db.GetLaunch(database, cloudInstanceID)
 				if ci == nil {
@@ -900,28 +985,36 @@ func InstancePhaseLabel(phase string) string {
 	case PhaseDiskFull:
 		return "disk full"
 	}
-	if colon := strings.IndexByte(phase, ':'); colon >= 0 {
-		verb := phase[:colon]
-		jobID := phase[colon+1:]
+	if verb, jobID, ok := ParsePhaseJobID(phase); ok {
+		// A live gate wait is the one detail worth naming on its own; every
+		// other phase keeps its plain label and never leaks raw evidence
+		// into compact surfaces.
+		if verb == PhaseSetup {
+			if gate, hasGate := ParsePhaseGateWait(phase); hasGate && gate.Gate == PhaseGateBenchmarkGPUIdle {
+				return fmt.Sprintf("benchmark idle admission wait (job %d)", jobID)
+			}
+		}
 		switch verb {
+		case PhaseStaging:
+			return fmt.Sprintf("staging inputs (job %d)", jobID)
 		case PhaseSetup:
-			return fmt.Sprintf("setup (job %s)", jobID)
+			return fmt.Sprintf("setup (job %d)", jobID)
 		case PhaseGPUWarmup:
-			return fmt.Sprintf("gpu warmup (job %s)", jobID)
+			return fmt.Sprintf("gpu warmup (job %d)", jobID)
 		case PhaseRunning:
-			return fmt.Sprintf("running job %s", jobID)
+			return fmt.Sprintf("running job %d", jobID)
 		case PhaseFinalizing:
-			return fmt.Sprintf("finalizing job %s", jobID)
+			return fmt.Sprintf("finalizing job %d", jobID)
 		case PhaseUploading:
-			return fmt.Sprintf("uploading outputs (job %s)", jobID)
+			return fmt.Sprintf("uploading outputs (job %d)", jobID)
 		case PhaseUploadingResults:
-			return fmt.Sprintf("uploading logs/results (job %s)", jobID)
+			return fmt.Sprintf("uploading logs/results (job %d)", jobID)
 		case PhasePostJobCleanup:
-			return fmt.Sprintf("cleaning up after job %s", jobID)
+			return fmt.Sprintf("cleaning up after job %d", jobID)
 		case PhasePostJobDrained:
-			return fmt.Sprintf("finalizing job %s", jobID)
+			return fmt.Sprintf("finalizing job %d", jobID)
 		case PhaseDiskFull:
-			return fmt.Sprintf("disk full (job %s)", jobID)
+			return fmt.Sprintf("disk full (job %d)", jobID)
 		}
 	}
 	return phase
@@ -981,16 +1074,17 @@ func truncateText(s string, maxLen int) string {
 	return util.Truncate(s, maxLen)
 }
 
-// onStartFailureStages are the OnStart shell's terminal install-failure
-// markers. They MUST stay in sync with the `*-failed` / `*-missing-exit`
-// stages written by DefaultOnStartCmd in internal/cloud/types.go. Observing
-// any of these as the current OnStart stage means a dependency install
-// definitively failed, so the instance can never reach bootstrap.
+// onStartFailureStages are terminal prerequisite-install or bootstrap-fetch
+// failures. Keep this set in sync with the generated OnStart shells in
+// internal/cloud/types.go; these markers prove the chain cannot reach bootstrap.
 var onStartFailureStages = map[string]bool{
-	"apt-failed":          true,
-	"uv-failed":           true,
-	"rclone-failed":       true,
-	"rclone-missing-exit": true,
+	"apt-failed":              true,
+	"uv-failed":               true,
+	"rclone-failed":           true,
+	"rclone-missing-exit":     true,
+	"bootstrap-config-failed": true,
+	"bootstrap-fetch-failed":  true,
+	"bootstrap-missing-exit":  true,
 }
 
 // isOnStartFailureStage reports whether stage is a terminal OnStart failure

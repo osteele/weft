@@ -32,7 +32,10 @@ func TestRefreshLaunchableJobs_ReloadsAfterUnplace(t *testing.T) {
 	}
 
 	// This is the stale-struct behavior that caused `job move ... new` to fail.
-	staleGroups := campaign.PrepareGroups([]*db.Job{staleJob}, database, "", nil)
+	staleGroups, err := campaign.PrepareGroups(t.Context(), []*db.Job{staleJob}, database, "", nil)
+	if err != nil {
+		t.Fatalf("PrepareGroups stale job: %v", err)
+	}
 	if len(staleGroups) != 0 {
 		t.Fatalf("stale groups = %d, want 0", len(staleGroups))
 	}
@@ -48,7 +51,10 @@ func TestRefreshLaunchableJobs_ReloadsAfterUnplace(t *testing.T) {
 		t.Fatalf("reloaded job still appears assigned: host=%q target=%s", launchable[0].Host, launchable[0].TargetKind())
 	}
 
-	freshGroups := campaign.PrepareGroups(launchable, database, "", nil)
+	freshGroups, err := campaign.PrepareGroups(t.Context(), launchable, database, "", nil)
+	if err != nil {
+		t.Fatalf("PrepareGroups launchable: %v", err)
+	}
 	if len(freshGroups) != 1 {
 		t.Fatalf("fresh groups = %d, want 1", len(freshGroups))
 	}

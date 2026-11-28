@@ -21,8 +21,18 @@ import (
 // a single warning to the user without coupling config loading to stderr.
 var UnknownTOMLKeys []string
 
+// ConfigWarnings is set by Load when the config file decodes but contains a
+// conflict worth surfacing once at startup — today, R2 settings present under
+// both the canonical [r2] table and the legacy [vastai.r2] location. Callers
+// (the CLI bootstrap) can read this to surface a single warning to the user
+// without coupling config loading to stderr.
+var ConfigWarnings []string
+
 // Config holds application configuration
 type Config struct {
+	// Daemon configures optional services hosted by the long-lived daemon.
+	Daemon DaemonConfig `yaml:"daemon" toml:"daemon"`
+
 	// Edge configures edge/hub submission. Absent means hub with edge
 	// submission disabled, which is the behavior of every existing install.
 	Edge EdgeConfig `yaml:"edge" toml:"edge"`
@@ -32,6 +42,12 @@ type Config struct {
 	// Aliases maps shorthand command names to command fragments.
 	// Example: aliases.uj = "job list --unprocessed --watch"
 	Aliases map[string]string `yaml:"aliases" toml:"aliases"`
+
+	// ProjectShortNames maps a project name to a short display name used in
+	// job list views, e.g. "llm-performance-models" → "augur". Display only:
+	// JSON/TSV output, the database, and job submission keep the real name.
+	// Takes precedence over a project's own [project] short_name.
+	ProjectShortNames map[string]string `yaml:"project_short_names" toml:"project_short_names"`
 
 	// CLITimezone selects human-readable CLI time: UTC (default), local, or an
 	// IANA timezone name. Interactive TUI displays always use local time.
@@ -105,7 +121,12 @@ type Config struct {
 	// Predictor holds job-estimator configuration for duration/resource estimation
 	Predictor PredictorConfig `yaml:"predictor" toml:"predictor"`
 
-	// Vastai holds Vast.ai cloud GPU and R2 result storage configuration
+	// R2 holds Cloudflare R2 settings: the launcher's own key plus optional
+	// rental and inventory overrides. Canonical location; [vastai.r2] remains
+	// read as a legacy alternative (see R2Settings).
+	R2 R2Config `yaml:"r2" toml:"r2"`
+
+	// Vastai holds Vast.ai cloud GPU configuration
 	Vastai VastaiConfig `yaml:"vastai" toml:"vastai"`
 
 	// Runpod holds Runpod cloud GPU configuration
@@ -116,6 +137,8 @@ type Config struct {
 
 	// Campaign holds cloud campaign defaults
 	Campaign CampaignConfig `yaml:"campaign" toml:"campaign"`
+	// Runner configures local queue-runner process wrapping.
+	Runner RunnerConfig `yaml:"runner" toml:"runner"`
 
 	// Sync holds source-sync defaults.
 	Sync SyncConfig `yaml:"sync" toml:"sync"`
@@ -128,6 +151,8 @@ type Config struct {
 
 	// Notifications configures a local command run when a job reaches a terminal status.
 	Notifications NotificationsConfig `yaml:"notifications" toml:"notifications"`
+	// Hooks run locally before a command is submitted as a new job.
+	Submit SubmitConfig `yaml:"submit" toml:"submit"`
 	// Events configures durable, independently acknowledged lifecycle hooks.
 	Events EventsConfig `yaml:"events" toml:"events"`
 
@@ -150,6 +175,13 @@ type Config struct {
 	// AutomapDirs lists local prefixes that should reuse the same relative path
 	// on remote hosts; defaults to ["~"].
 	AutomapDirs []string `yaml:"automap_dirs" toml:"automap_dirs"`
+}
+
+// DaemonConfig controls optional services hosted by the long-lived daemon.
+type DaemonConfig struct {
+	// ActivityHTTPListen enables the read-only activity HTTP view when set to
+	// a loopback IP literal address, for example "127.0.0.1:7477".
+	ActivityHTTPListen string `yaml:"activity_http_listen" toml:"activity_http_listen"`
 }
 
 // Defaults for [diagnosis_shadow].
@@ -246,7 +278,7 @@ func (c *Config) CLILocation() (*time.Location, error) {
 const (
 	BugTrackerGitHub = "github"
 	BugTrackerLocal  = "local"
-	// BugTrackerIssues forwards `weft bug` to the shared agent-issues ledger,
+	// BugTrackerIssues forwards `weft bug` to the shared issue-ledger,
 	// which owns weft's issue history after the 2026-09-17 migration. It is
 	// the default; "local" remains available to read the pre-migration ledger.
 	BugTrackerIssues = "issues"
@@ -258,7 +290,7 @@ type BugConfig struct {
 	// "github" and "local"; empty defaults to "issues".
 	Tracker string `yaml:"tracker" toml:"tracker"`
 
-	// Component is the agent-issues component to file against when Tracker is
+	// Component is the issue-ledger component to file against when Tracker is
 	// "issues". Empty defaults to "weft".
 	Component string `yaml:"component" toml:"component"`
 
@@ -302,6 +334,17 @@ type AutopilotConfig struct {
 	// OfferSnapshotTTL controls how long successful provider offer snapshots
 	// can be reused between autopilot passes.
 	OfferSnapshotTTL string `yaml:"offer_snapshot_ttl" toml:"offer_snapshot_ttl"`
+
+	// DuplicateRunRisk sets how automatic re-placement treats a queued job that
+	// may already have been dispatched to a host Weft cannot observe: "accept"
+	// (the default) returns it to the pool so it runs somewhere, at the risk of
+	// running twice; "avoid" leaves it where it is, so it never runs twice but
+	// may wait on a host that is gone. It governs the source-sync wedge drain
+	// and the unreachable-host cordon. A pool-bound job is never re-placed by
+	// either, whatever the setting. An unrecognized value behaves as "avoid".
+	// A job's own duplicate-run-risk (`weft run --duplicate-run-risk`, or
+	// [tool.weft] duplicate-run-risk) overrides this for that job only.
+	DuplicateRunRisk string `yaml:"duplicate_run_risk" toml:"duplicate_run_risk"`
 }
 
 // AgentBuildConfig configures remote builders used to compile agent binaries.
@@ -309,6 +352,26 @@ type AgentBuildConfig struct {
 	// LinuxAMD64Builders is an ordered list of builders tried for linux/amd64.
 	// Valid builder types are "ssh" and "fly".
 	LinuxAMD64Builders []AgentBuilder `yaml:"linux_amd64_builders" toml:"linux_amd64_builders"`
+
+	// CodeSign signs macOS agent binaries on this machine before they are copied
+	// to a host. Unset (the default), nothing is signed and the binary keeps the
+	// linker's ad-hoc signature.
+	CodeSign AgentCodeSignConfig `yaml:"codesign" toml:"codesign"`
+}
+
+// AgentCodeSignConfig selects the code-signing identity for darwin agent
+// binaries. Setting Identity makes signing required: a deployment that cannot
+// sign fails instead of installing an unsigned binary.
+type AgentCodeSignConfig struct {
+	// Identity is a code-signing identity in the local keychain: a certificate
+	// name such as "Developer ID Application: Example (TEAMID)" or its SHA-1
+	// hash, as listed by `security find-identity -v -p codesigning`.
+	Identity string `yaml:"identity" toml:"identity"`
+
+	// Identifier is the code-signing identifier, which macOS keys App Data
+	// (TCC) permissions on. It stays the same across builds so a grant on the
+	// host survives reinstalls. Empty uses "weft-agent".
+	Identifier string `yaml:"identifier" toml:"identifier"`
 }
 
 // AgentBuilder defines one remote builder candidate.
@@ -335,6 +398,15 @@ type AgentBuilder struct {
 	ZigVersion string `yaml:"zig_version" toml:"zig_version"`
 }
 
+// RunnerConfig configures optional host-local queue-runner behavior.
+type RunnerConfig struct {
+	// WithLimits is an optional path to the with-limits executable. Empty
+	// searches PATH and then ~/.cargo/bin/with-limits.
+	WithLimits string `yaml:"with_limits" toml:"with_limits"`
+	// WithLimitsEnabled defaults to true; false disables process wrapping.
+	WithLimitsEnabled *bool `yaml:"with_limits_enabled" toml:"with_limits_enabled"`
+}
+
 // SyncConfig holds source sync and packaging defaults.
 type SyncConfig struct {
 	// ExcludeDirs are additional path-component patterns excluded from source sync
@@ -350,6 +422,18 @@ type DataConfig struct {
 	// CacheReuseWindow is the lookback window for reuse_per_gb recent-use counts.
 	// Empty defaults to 30d.
 	CacheReuseWindow string `yaml:"cache_reuse_window" toml:"cache_reuse_window"`
+	// ArtifactCacheMaxBytes bounds automatic local job-output retention.
+	// Empty defaults to 10GiB; zero disables automatic budget eviction.
+	ArtifactCacheMaxBytes *int64 `yaml:"artifact_cache_max_bytes" toml:"artifact_cache_max_bytes"`
+	// ArtifactCacheMaxEntryBytes bounds automatic cache admission: entries at
+	// or below this size are cached by sync and explicit retrieval; larger or
+	// size-unknown R2-backed outputs are registered metadata-first and stay
+	// available on demand. Nil defaults to 100MiB; zero disables automatic
+	// byte admission.
+	ArtifactCacheMaxEntryBytes *int64 `yaml:"artifact_cache_max_entry_bytes" toml:"artifact_cache_max_entry_bytes"`
+	// ArtifactCacheMinFreeBytes is the free-space reserve required for optional cache writes.
+	// Nil defaults to 20GiB; zero opts out.
+	ArtifactCacheMinFreeBytes *int64 `yaml:"artifact_cache_min_free_bytes" toml:"artifact_cache_min_free_bytes"`
 }
 
 var defaultSourceExcludeDirs = []string{"runs", "wand", "wandb"}
@@ -381,6 +465,20 @@ type EventsConfig struct {
 type EventHookConfig struct {
 	ID      string   `yaml:"id" toml:"id"`
 	Command []string `yaml:"command" toml:"command"`
+}
+
+// SubmitConfig configures local pre-submit hooks.
+type SubmitConfig struct {
+	Hooks []SubmitHookConfig `yaml:"hooks" toml:"hooks"`
+}
+
+// SubmitHookConfig describes a local command run before creating a job.
+type SubmitHookConfig struct {
+	ID      string   `yaml:"id" toml:"id"`
+	Command []string `yaml:"command" toml:"command"`
+	Match   []string `yaml:"match" toml:"match"`
+	Mode    string   `yaml:"mode" toml:"mode"`
+	Timeout int      `yaml:"timeout" toml:"timeout"`
 }
 
 // NotificationsConfig configures local job-completion notifications.
@@ -429,6 +527,10 @@ type CampaignConfig struct {
 	// Default: "5m"
 	GracePeriod string `yaml:"grace_period" toml:"grace_period"`
 
+	// BillingSlop is the shared USD allowance for provider billing corrections
+	// within a cumulative rental budget. Nil uses $0.25; zero is strict.
+	BillingSlop *float64 `yaml:"billing_slop" toml:"billing_slop"`
+
 	// GPUWarmup enables a lightweight CUDA warmup before the first GPU benchmark
 	// job on a cloud instance. Default: false (disabled).
 	GPUWarmup bool `yaml:"gpu_warmup" toml:"gpu_warmup"`
@@ -472,25 +574,69 @@ type CampaignConfig struct {
 	// dollars per hour. 0 disables the target.
 	AutoRunRateSoftTarget float64 `yaml:"auto_run_rate_soft_target" toml:"auto_run_rate_soft_target"`
 
-	// Hedge configures hedged launches: launching multiple instances on
-	// distinct offers in parallel and culling losers once one survives the
-	// early-mortality window. See campaign-lifecycle.allium § HedgeCohort.
+	// Hedge bounds speculative rentals for explicitly duplicate-safe jobs.
+	// Survival is established by user-command execution, not agent readiness.
 	Hedge HedgeConfig `yaml:"hedge" toml:"hedge"`
 }
 
-// HedgeConfig controls hedged-launch behavior. Hedging trades a small
-// extra spend on probe instances for far higher launch survival on
-// flaky provider classes.
+// HedgeConfig limits duplicate-safe speculative rentals. Zero limits use
+// bounded defaults; disabling hedging requires Enabled=false.
 type HedgeConfig struct {
-	// Enabled turns on hedged launches. Default: false.
 	Enabled bool `yaml:"enabled" toml:"enabled"`
-	// Count is the total number of instances launched per group when
-	// hedging applies (primary + probes). Must be >= 2 to have effect.
+	// Count includes the primary rental. Valid counts are two and three.
 	Count int `yaml:"count" toml:"count"`
-	// MaxCostPerHour gates hedging on offer cost: hedge only when each
-	// offer's hourly cost is at or below this dollar value. 0 disables
-	// the gate (hedge any offer).
+	// MaxCostPerHour is the whole-instance hourly ceiling for every offer.
 	MaxCostPerHour float64 `yaml:"max_cost_per_hour" toml:"max_cost_per_hour"`
+	// MaxSpeculativeCost caps the cohort's authorized speculative rental cost.
+	MaxSpeculativeCost float64 `yaml:"max_speculative_cost" toml:"max_speculative_cost"`
+	// MaxStartupMinutes bounds the speculative phase even without a controller.
+	MaxStartupMinutes int `yaml:"max_startup_minutes" toml:"max_startup_minutes"`
+	// ExcludedGPUClasses lists GPU families excluded regardless of offer price.
+	// Nil uses A100 and H200; an explicitly empty list uses the price gate alone.
+	ExcludedGPUClasses []string `yaml:"excluded_gpu_classes" toml:"excluded_gpu_classes"`
+}
+
+// WithDefaults supplies finite bounds for both loaded and programmatic configs.
+func (h HedgeConfig) WithDefaults() HedgeConfig {
+	if h.Count == 0 {
+		h.Count = 2
+	}
+	if h.MaxCostPerHour == 0 {
+		h.MaxCostPerHour = 0.25
+	}
+	if h.MaxSpeculativeCost == 0 {
+		h.MaxSpeculativeCost = 0.25
+	}
+	if h.MaxStartupMinutes == 0 {
+		h.MaxStartupMinutes = 20
+	}
+	if h.ExcludedGPUClasses == nil {
+		h.ExcludedGPUClasses = []string{"a100", "h200"}
+	}
+	return h
+}
+
+// Validate rejects settings that would remove the speculative spending bound.
+func (h HedgeConfig) Validate() error {
+	h = h.WithDefaults()
+	if h.Count < 2 || h.Count > 3 {
+		return fmt.Errorf("campaign.hedge.count must be 2 or 3")
+	}
+	if h.MaxCostPerHour <= 0 || math.IsNaN(h.MaxCostPerHour) || math.IsInf(h.MaxCostPerHour, 0) {
+		return fmt.Errorf("campaign.hedge.max_cost_per_hour must be finite and positive")
+	}
+	if h.MaxSpeculativeCost <= 0 || math.IsNaN(h.MaxSpeculativeCost) || math.IsInf(h.MaxSpeculativeCost, 0) {
+		return fmt.Errorf("campaign.hedge.max_speculative_cost must be finite and positive")
+	}
+	if h.MaxStartupMinutes < 1 || h.MaxStartupMinutes > int((1<<63-1)/int64(time.Minute)) {
+		return fmt.Errorf("campaign.hedge.max_startup_minutes must be positive and fit a duration")
+	}
+	for _, class := range h.ExcludedGPUClasses {
+		if strings.TrimSpace(class) == "" {
+			return fmt.Errorf("campaign.hedge.excluded_gpu_classes must not contain an empty class")
+		}
+	}
+	return nil
 }
 
 // VastaiConfig holds Vast.ai cloud GPU settings.
@@ -504,7 +650,8 @@ type VastaiConfig struct {
 	DefaultImage string `yaml:"default_image" toml:"default_image"`
 	// MaxRuntime is the auto-kill threshold (e.g., "4h")
 	MaxRuntime string `yaml:"max_runtime" toml:"max_runtime"`
-	// R2 holds Cloudflare R2 result storage configuration
+	// R2 holds Cloudflare R2 result storage configuration. Legacy location;
+	// [r2] on Config is canonical. Read only when [r2] has no fields set.
 	R2 R2Config `yaml:"r2" toml:"r2"`
 	// SyncTimeout is the timeout in seconds for R2 sync checks (default: 5)
 	SyncTimeout int `yaml:"sync_timeout" toml:"sync_timeout"`
@@ -749,16 +896,56 @@ type R2Config struct {
 	SecretAccessKey string `yaml:"secret_access_key" toml:"secret_access_key"`
 	// Bucket is the R2 bucket name for storing results
 	Bucket string `yaml:"bucket" toml:"bucket"`
+	// DeletablePrefixes limits keys eligible for the explicit R2 removal workflow.
+	DeletablePrefixes []string `yaml:"deletable_prefixes" toml:"deletable_prefixes"`
+	// Rental is the key rental instances receive in place of the key above.
+	// Unset, rentals receive the launcher's key.
+	Rental R2Credentials `yaml:"rental" toml:"rental"`
+	// Inventory is the key inventory hosts receive in place of the key
+	// above. Unset, inventory hosts receive the launcher's key.
+	Inventory R2Credentials `yaml:"inventory" toml:"inventory"`
 }
 
-// ToCloudR2Config converts to the cloud package R2Config type.
-func (r R2Config) ToCloudR2Config() cloud.R2Config {
-	return cloud.R2Config{
-		AccountID:       r.AccountID,
-		AccessKeyID:     r.AccessKeyID,
-		SecretAccessKey: r.SecretAccessKey,
-		Bucket:          r.Bucket,
+// R2Credentials is an R2 access key pair.
+type R2Credentials struct {
+	AccessKeyID     string `yaml:"access_key_id" toml:"access_key_id"`
+	SecretAccessKey string `yaml:"secret_access_key" toml:"secret_access_key"`
+}
+
+// ToCloudR2Config converts to the cloud package R2Config type and resolves
+// secret:NAME references at the provider-consumption boundary. Missing or
+// inaccessible references return a named error; they are never treated as unset.
+func (r R2Config) ToCloudR2Config() (cloud.R2Config, error) {
+	resolved, err := r.Resolved()
+	if err != nil {
+		return cloud.R2Config{}, err
 	}
+	return cloud.R2Config{
+		AccountID: resolved.AccountID, AccessKeyID: resolved.AccessKeyID,
+		SecretAccessKey: resolved.SecretAccessKey, Bucket: resolved.Bucket,
+		RentalAccessKeyID: resolved.Rental.AccessKeyID, RentalSecretAccessKey: resolved.Rental.SecretAccessKey,
+		InventoryAccessKeyID: resolved.Inventory.AccessKeyID, InventorySecretAccessKey: resolved.Inventory.SecretAccessKey,
+	}, nil
+}
+
+// R2Settings returns the effective R2 settings: the [r2] table when it has
+// any field set, otherwise the legacy [vastai.r2] location. When both are
+// set, [r2] wins and Load records the conflict in ConfigWarnings.
+func (c *Config) R2Settings() R2Config {
+	if c == nil {
+		return R2Config{}
+	}
+	if c.R2.hasAnyField() {
+		return c.R2
+	}
+	return c.Vastai.R2
+}
+
+// hasAnyField reports whether any R2 setting is present, including the
+// rental and inventory overrides.
+func (r R2Config) hasAnyField() bool {
+	return r.AccountID != "" || r.AccessKeyID != "" || r.SecretAccessKey != "" ||
+		r.Bucket != "" || r.Rental != (R2Credentials{}) || r.Inventory != (R2Credentials{})
 }
 
 // RunpodConfig holds Runpod cloud GPU settings.
@@ -1124,6 +1311,7 @@ type PredictorConfig struct {
 func DefaultConfig() *Config {
 	return &Config{
 		DefaultCommand:      "help",
+		R2:                  R2Config{DeletablePrefixes: []string{"scratch/"}},
 		CLITimezone:         "UTC",
 		SyncInterval:        15,
 		SyncActiveInterval:  15,
@@ -1197,6 +1385,31 @@ func (c *Config) CloudCreateOpts(provider cloud.Provider) (cloud.CreateOpts, err
 		opts.SSHPublicKeyFile = sshPublicKey
 		return opts, nil
 	}
+}
+
+// ProviderMaxRuntime parses the provider's max_runtime auto-kill threshold
+// (e.g. "4h"). An empty setting returns 0 (no bound). A malformed value is a
+// config error, not a silent ignore.
+func (c *Config) ProviderMaxRuntime(provider cloud.Provider) (time.Duration, error) {
+	if c == nil {
+		return 0, nil
+	}
+	raw := ""
+	switch provider {
+	case cloud.ProviderVastai:
+		raw = c.Vastai.MaxRuntime
+	case cloud.ProviderRunpod:
+		raw = c.Runpod.MaxRuntime
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s.max_runtime %q: %w", provider, raw, err)
+	}
+	return d, nil
 }
 
 // RunpodCloudType returns the normalized RunPod cloud type for searches and
@@ -1446,6 +1659,35 @@ func (c *Config) AutoReplanStuckInventoryDispatchEnabled() bool {
 	return c.Autopilot.AutoReplanStuckInventoryDispatch
 }
 
+// DuplicateRunRisk is the policy for automatic re-placement of a queued job
+// that may already be running on a host Weft cannot observe.
+type DuplicateRunRisk string
+
+const (
+	// DuplicateRunRiskAccept prefers running over waiting: the job is
+	// re-placed and may run twice.
+	DuplicateRunRiskAccept DuplicateRunRisk = "accept"
+	// DuplicateRunRiskAvoid prefers waiting over a duplicate: a job that may
+	// already be running stays where it is.
+	DuplicateRunRiskAvoid DuplicateRunRisk = "avoid"
+)
+
+// DuplicateRunRiskPolicy returns the configured policy. An unset value is
+// accept, the behavior of the existing automatic re-placement paths. A missing
+// configuration or an unrecognized value is avoid: when the setting cannot be
+// read, Weft does not take the action that can run a job twice.
+func (c *Config) DuplicateRunRiskPolicy() DuplicateRunRisk {
+	if c == nil {
+		return DuplicateRunRiskAvoid
+	}
+	switch DuplicateRunRisk(strings.ToLower(strings.TrimSpace(c.Autopilot.DuplicateRunRisk))) {
+	case "", DuplicateRunRiskAccept:
+		return DuplicateRunRiskAccept
+	default:
+		return DuplicateRunRiskAvoid
+	}
+}
+
 // AutoPublishCheckpointsEnabled reports whether autopilot may publish
 // registered checkpoints to R2 to unblock rental placement. Default false.
 func (c *Config) AutoPublishCheckpointsEnabled() bool {
@@ -1473,7 +1715,7 @@ func (c *Config) AutopilotOfferSnapshotTTL() time.Duration {
 }
 
 // BugTracker returns the configured bug tracker backend. Empty configuration
-// defaults to the shared agent-issues ledger.
+// defaults to the shared issue-ledger.
 func (c *Config) BugTracker() (string, error) {
 	if c == nil {
 		return BugTrackerIssues, nil
@@ -1491,7 +1733,7 @@ func (c *Config) BugTracker() (string, error) {
 	}
 }
 
-// BugComponent is the agent-issues component weft files against.
+// BugComponent is the issue-ledger component weft files against.
 func (c *Config) BugComponent() string {
 	if c == nil {
 		return "weft"
@@ -1560,6 +1802,13 @@ func ConfigPath() string {
 	return configPath
 }
 
+// LegacyConfigPath returns the path of the legacy YAML config file. Load
+// reads it when the TOML config is absent, so credential scanning and
+// migration must cover it too; empty when config loading is disabled.
+func LegacyConfigPath() string {
+	return legacyConfigPath
+}
+
 // ConfigDir returns the directory that contains global weft config files.
 func ConfigDir() string {
 	if configPath == "" {
@@ -1596,6 +1845,7 @@ func Load() (*Config, error) {
 	}
 
 	UnknownTOMLKeys = nil
+	ConfigWarnings = nil
 	switch filepath.Ext(path) {
 	case ".toml":
 		// Decode in strict mode so unknown keys are reported. The decoder still
@@ -1619,7 +1869,27 @@ func Load() (*Config, error) {
 		}
 	}
 
+	if cfg.R2.hasAnyField() && cfg.Vastai.R2.hasAnyField() {
+		ConfigWarnings = append(ConfigWarnings,
+			"R2 settings are set under both [r2] and [vastai.r2]; using [r2] ([vastai.r2] remains read as a legacy location)")
+	}
+
 	if err := cfg.Edge.Validate(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.Campaign.Hedge.Validate(); err != nil {
+		return cfg, err
+	}
+	if _, err := cfg.RentalBillingSlopMicros(); err != nil {
+		return cfg, err
+	}
+	if _, err := cfg.ArtifactCacheMaxBytes(); err != nil {
+		return cfg, err
+	}
+	if _, err := cfg.ArtifactCacheMaxEntryBytes(); err != nil {
+		return cfg, err
+	}
+	if _, err := cfg.ArtifactCacheMinFreeBytes(); err != nil {
 		return cfg, err
 	}
 
@@ -1768,6 +2038,19 @@ func (c *Config) DefaultGracePeriod() string {
 		return c.Campaign.GracePeriod
 	}
 	return "5m"
+}
+
+// RentalBillingSlopMicros returns the shared billing-correction allowance.
+func (c *Config) RentalBillingSlopMicros() (int64, error) {
+	usd := 0.25
+	if c != nil && c.Campaign.BillingSlop != nil {
+		usd = *c.Campaign.BillingSlop
+	}
+	micros := math.Round(usd * 1_000_000)
+	if usd < 0 || math.IsNaN(usd) || math.IsInf(usd, 0) || micros >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("campaign.billing_slop must be finite, nonnegative, and representable in USD micros")
+	}
+	return int64(micros), nil
 }
 
 // CampaignReliability returns the configured provider-offer reliability floor.
@@ -2086,7 +2369,56 @@ const (
 	CacheEvictionPolicyLRU        = "lru"
 	CacheEvictionPolicyReusePerGB = "reuse_per_gb"
 	defaultCacheReuseWindow       = 30 * 24 * time.Hour
+
+	// DefaultArtifactCacheMaxBytes is the automatic central job-output cache
+	// target. Cached bodies are disposable (outputs are durable only once
+	// published to R2); over-budget bytes whose local layout cannot be removed
+	// safely are retained and reported.
+	DefaultArtifactCacheMaxBytes int64 = 10 << 30
+	// DefaultArtifactCacheMaxEntryBytes is the automatic admission limit: R2
+	// entries at or below this size are cached; larger or size-unknown bodies
+	// are registered metadata-first and fetched on demand.
+	DefaultArtifactCacheMaxEntryBytes int64 = 100 << 20
+	DefaultArtifactCacheMinFreeBytes  int64 = 20 << 30
 )
+
+// ArtifactCacheMaxBytes returns the automatic output-cache retention target.
+// Zero disables automatic budget eviction; manual `artifact cache prune
+// --max-bytes` still works.
+func (c *Config) ArtifactCacheMaxBytes() (int64, error) {
+	if c == nil || c.Data.ArtifactCacheMaxBytes == nil {
+		return DefaultArtifactCacheMaxBytes, nil
+	}
+	if *c.Data.ArtifactCacheMaxBytes < 0 {
+		return 0, fmt.Errorf("data.artifact_cache_max_bytes must not be negative")
+	}
+	return *c.Data.ArtifactCacheMaxBytes, nil
+}
+
+// ArtifactCacheMaxEntryBytes returns the automatic cache admission limit.
+// Zero disables automatic byte admission; explicit retrieval still delivers
+// the requested file without caching it.
+func (c *Config) ArtifactCacheMaxEntryBytes() (int64, error) {
+	if c == nil || c.Data.ArtifactCacheMaxEntryBytes == nil {
+		return DefaultArtifactCacheMaxEntryBytes, nil
+	}
+	if *c.Data.ArtifactCacheMaxEntryBytes < 0 {
+		return 0, fmt.Errorf("data.artifact_cache_max_entry_bytes must not be negative")
+	}
+	return *c.Data.ArtifactCacheMaxEntryBytes, nil
+}
+
+// ArtifactCacheMinFreeBytes returns the minimum free bytes to preserve on the
+// filesystem containing the central client-artifacts cache. Zero opts out.
+func (c *Config) ArtifactCacheMinFreeBytes() (int64, error) {
+	if c == nil || c.Data.ArtifactCacheMinFreeBytes == nil {
+		return DefaultArtifactCacheMinFreeBytes, nil
+	}
+	if *c.Data.ArtifactCacheMinFreeBytes < 0 {
+		return 0, fmt.Errorf("data.artifact_cache_min_free_bytes must not be negative")
+	}
+	return *c.Data.ArtifactCacheMinFreeBytes, nil
+}
 
 func (c *Config) CacheEvictionPolicy() string {
 	if c == nil {

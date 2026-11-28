@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,32 +14,69 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/artifacts"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/opsqueue"
+	"github.com/osteele/weft/internal/placement"
 	"github.com/osteele/weft/internal/remediation"
+	"github.com/osteele/weft/internal/vastai"
 )
 
 // SingleJobConfig configures a single-shot job execution.
 type SingleJobConfig struct {
-	JobID                    int64
-	Job                      opsqueue.CommandJob
+	JobID    int64
+	GPUProbe *compat.GPUProbe // nil for on-prem/older agents
+	Job      opsqueue.CommandJob
+	// EnvironmentOverrides confines execution state without declaring user
+	// environment ownership; setup, probes and the workload still receive it.
+	EnvironmentOverrides     []string
 	LogDir                   string
-	WorkingDir               string             // Override job.Dir if non-empty
-	SampleInterval           time.Duration      // Default 1s
-	MaxTime                  time.Duration      // If >0, kill the job after this duration
-	WallStartedAt            time.Time          // Optional earlier start for pre-run staging included in WallTime
-	WallTime                 time.Duration      // If >0, kill the job after this total duration, including setup
-	SetupTimeout             time.Duration      // If >0, kill the setup command after this duration (default 20m)
-	SetupPrewarmed           bool               // If true, skip the detected setup command
-	SetupPrewarmLog          string             // Optional setup prewarm log to append to this job log
-	HFPrewarmDownloadedBytes int64              // Bytes added to the HF cache before runner setup
-	HFPrewarmDuration        time.Duration      // Wall time spent successfully staging HF inputs
-	SkipProbes               bool               // Skip cache size probes (useful in tests)
-	OnPhase                  func(phase string) // Called at phase transitions: "setup", "running"
-
+	WorkingDir               string                   // Override job.Dir if non-empty
+	SourceExecution          *SourceExecutionMetadata // Positively admitted source receipt; nil for legacy/no source
+	SampleInterval           time.Duration            // Default 1s
+	MaxTime                  time.Duration            // If >0, kill the job after this duration
+	RentalLifetimeBudget     bool                     // MaxTime is the agent's verified remaining rental lifetime
+	SpendDeadline            func() time.Time         // live funded deadline; zero means no monetary cap
+	WallStartedAt            time.Time                // Wall-time anchor; zero starts when RunSingleJob starts
+	WallTime                 time.Duration            // If >0, bound setup and command, excluding input staging
+	SetupTimeout             time.Duration            // If >0, kill the setup command after this duration (default 20m)
+	SetupPrewarmed           bool                     // If true, skip the detected setup command
+	SetupPrewarmLog          string                   // Optional setup prewarm log to append to this job log
+	HFPrewarmDownloadedBytes int64                    // Bytes added to the HF cache before runner setup
+	HFPrewarmDuration        time.Duration            // Wall time spent successfully staging HF inputs
+	SkipProbes               bool                     // Skip cache size probes (useful in tests)
+	OnPhase                  func(phase string)       // Called at phase transitions: "setup", "running"
+	// BenchmarkAdmitBudget bounds one benchmark idle-admission wait (the
+	// check before device assignment and the re-check before command start).
+	// Zero preserves the existing setup/wall bounds. Rental agents opt in
+	// to RentalBenchmarkAdmitBudget; an explicit positive value is capped
+	// at that ceiling and cannot extend an earlier execution bound.
+	BenchmarkAdmitBudget time.Duration
+	// OnBenchmarkGate, when non-nil, receives the live sub-state of the
+	// benchmark idle-admission gate while it blocks: waiting with the most
+	// recent observation and the effective deadline, and one final
+	// Waiting=false publication when the gate stops waiting. Production
+	// implementations publish it through the phase path; nil keeps the
+	// gate log-only.
+	OnBenchmarkGate func(BenchmarkGateStatus)
+	// BeforeGPUCommandStart checks the final assigned devices after setup and
+	// benchmark admission. An error prevents the user command from starting.
+	BeforeGPUCommandStart func(devices []string) error
+	// OnSetupFailure runs at a positively classified setup/preflight failure,
+	// before terminal evidence is published. An error is joined to the failure.
+	OnSetupFailure func(failureReason string) error
+	// BeforeCommandStart runs after all setup/preflight work and immediately
+	// before StartProcess. Returning an error prevents user code from running.
+	BeforeCommandStart func() error
+	// OnCommandStarted runs only after StartProcess succeeds.
+	OnCommandStarted func()
+	// OnCommandObservedLive reports periodic positive liveness while the
+	// user process remains alive.
+	OnCommandObservedLive func()
+	CommandLiveInterval   time.Duration // Zero uses the 10s evidence interval.
 	// Hang-detection watchdogs. Zero disables. See specs/job-lifecycle.allium
 	// rules GPUIdleKillsJob and StdoutSilenceKillsJob.
 	GPUIdleTimeout       time.Duration // Kill if all assigned GPUs report 0% for this long (after arming)
@@ -111,14 +150,30 @@ func (t *watchdogActivityTracker) newProbe() func() bool {
 	}
 }
 
+// ErrPhysicalStopUnknown forbids monetary finality while descendants may run.
+var ErrPhysicalStopUnknown = errors.New("owned process group physical stop unverified")
+
 // RunSingleJob executes a single job synchronously with full telemetry.
 // It handles GPU discovery, process management, sampling, failure detection,
 // completion records, and output discovery — the same as the queue runner
 // but without queue/scheduling logic.
-func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
+func RunSingleJob(ctx context.Context, cfg SingleJobConfig) (ExitInfo, error) {
+	ctx, finishExecution := WithPhaseLimits(ctx, 0, cfg.SpendDeadline)
+	defer finishExecution()
 	wallStartedAt := cfg.WallStartedAt
 	if wallStartedAt.IsZero() {
 		wallStartedAt = time.Now()
+	}
+	wallFailureReason := FailureReasonWallTimeout
+	spendExpired := func() bool {
+		return errors.Is(context.Cause(ctx), ErrJobSpendAllowanceExpired) || fundedDeadlineExpired(cfg.SpendDeadline)
+	}
+	spendFailure := func() (ExitInfo, error) {
+		return ExitInfo{ExitCode: 124}, fmt.Errorf("job attributed rental spend reached its funded deadline")
+	}
+	var rentalAdmissionDeadline time.Time
+	if cfg.RentalLifetimeBudget && cfg.MaxTime > 0 && HasTag(&cfg.Job, db.TagBenchmark) {
+		rentalAdmissionDeadline = time.Now().Add(cfg.MaxTime)
 	}
 	if cfg.SampleInterval == 0 {
 		cfg.SampleInterval = time.Second
@@ -138,6 +193,7 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 	if workingDir == "" {
 		workingDir = job.Dir
 	}
+	expandedDir := ExpandTilde(workingDir)
 
 	// Phase timing
 	phases := PhaseTiming{
@@ -160,17 +216,33 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 
 	paths := NewJobPaths(cfg.LogDir, cfg.JobID)
 
+	physicalStopUnknown := false
 	finishSetupFailure := func(ei ExitInfo, failure error, reason string) (ExitInfo, error) {
+		if errors.Is(failure, ErrPhysicalStopUnknown) {
+			physicalStopUnknown = true
+			return ei, failure
+		}
 		now := time.Now().Unix()
 		phases.SetupEnd = now
-		WriteStatusFile(paths, ei)
 		if reason == "" {
 			reason = DetectFailureReasonFromExitInfoAndLog(ei, paths.Log)
 		}
+		if cfg.OnSetupFailure != nil {
+			failure = errors.Join(failure, cfg.OnSetupFailure(reason))
+		}
+		WriteStatusFile(paths, ei)
 		WriteFailureReasonFile(paths, reason)
-		WriteCompletionRecord(paths, ei, RunningJobState{}, "", reason, phases.SetupStart, now, nil)
+		WriteCompletionRecord(paths, ei, RunningJobState{RunID: job.RunID, DiskPath: expandedDir}, "", reason, phases.SetupStart, now, nil, nil)
 		WritePhasesFile(paths, phases)
 		return ei, failure
+	}
+	if ctx.Err() != nil {
+		ei, err := phaseExit(ctx)
+		reason := FailureReasonError
+		if spendExpired() {
+			reason = db.FailureReasonJobSpendCap
+		}
+		return finishSetupFailure(ei, err, reason)
 	}
 
 	// Archive existing files
@@ -178,12 +250,22 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 		fmt.Fprintf(os.Stderr, "warning: archive prior artifacts for job %d: %v\n", cfg.JobID, err)
 	}
 
-	// Expand ~ in working directory
-	expandedDir := ExpandTilde(workingDir)
-
 	// Write metadata
-	WriteMetaFile(paths, cfg.JobID, workingDir, command, job.Desc, phases.WrapperStart, "", nil)
+	WriteMetaFile(paths, cfg.JobID, job.RunID, workingDir, command, job.Desc, phases.WrapperStart, "", cfg.SourceExecution)
 	WriteLogHeader(paths, cfg.JobID, workingDir, command, "")
+	if spendExpired() {
+		ei, failure := spendFailure()
+		return finishSetupFailure(ei, failure, db.FailureReasonJobSpendCap)
+	}
+
+	// Hold the native idle-sleep assertion through setup and command completion.
+	// Initialize this attempt's log first so its protection diagnostic survives
+	// archival and header creation.
+	sleepAssertions := newSleepAssertionManager()
+	sleepAssertion := sleepAssertions.acquire(cfg.JobID, paths.Log)
+	if sleepAssertion != nil {
+		defer sleepAssertion.release()
+	}
 	if cfg.SetupPrewarmLog != "" {
 		appendPrewarmLog(paths.Log, cfg.SetupPrewarmLog)
 	}
@@ -206,16 +288,28 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 		}
 	}
 	if setupCmd == direnvSetupCommand {
+		if spendExpired() {
+			ei, failure := spendFailure()
+			return finishSetupFailure(ei, failure, db.FailureReasonJobSpendCap)
+		}
 		timeout, wallLimited, expired := boundedPhaseTimeout(cfg.SetupTimeout, inventory.DefaultSetupTimeout, wallStartedAt, cfg.WallTime)
 		if expired {
 			ei := ExitInfo{ExitCode: 124}
-			return finishSetupFailure(ei, fmt.Errorf("job wall time exceeded before direnv setup"), FailureReasonWallTimeout)
+			return finishSetupFailure(ei, fmt.Errorf("job wall time exceeded before direnv setup"), wallFailureReason)
 		}
-		resolvedEnv, ei, resolveErr := resolveDirenvEnv(expandedDir, envVars, paths.Log, timeout)
+		if spendExpired() {
+			ei, failure := spendFailure()
+			return finishSetupFailure(ei, failure, db.FailureReasonJobSpendCap)
+		}
+		resolvedEnv, ei, resolveErr := resolveDirenvEnv(ctx, expandedDir, envVars, paths.Log, timeout, nil)
 		if resolveErr != nil {
 			reason := ""
-			if wallLimited && ei.ExitCode == 124 {
-				reason = FailureReasonWallTimeout
+			if spendExpired() {
+				ei.ExitCode = 124
+				reason = db.FailureReasonJobSpendCap
+			}
+			if wallLimited && ei.ExitCode == 124 && reason == "" {
+				reason = wallFailureReason
 			}
 			return finishSetupFailure(ei, resolveErr, reason)
 		}
@@ -225,8 +319,23 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 	if setupCmd == "" {
 		WarnIfWorkdirMissingEnv(expandedDir, cfg.JobID, paths.Log)
 	}
-	envVars = ensureWritableTMPDIR(envVars, expandedDir, cfg.LogDir, cfg.JobID)
+	// job.Env is appended before the scratch decision so an explicit TMPDIR
+	// there is honored and no Weft-owned scratch is created behind it.
 	envVars = append(envVars, job.Env...)
+	// Classification sees declarations, not agent-generated attempt paths.
+	// Subsequent execution additions append beyond this immutable prefix.
+	environmentIntent := envVars
+	envVars = append(envVars, cfg.EnvironmentOverrides...)
+	envVars, releaseJobScratch, err := ensureWritableTMPDIR(envVars, cfg.JobID)
+	if err != nil {
+		return finishSetupFailure(ExitInfo{ExitCode: 1}, err, FailureReasonError)
+	}
+	// Wait for the leader alone cannot authorize release behind descendants.
+	defer func() {
+		if !physicalStopUnknown {
+			releaseJobScratch()
+		}
+	}()
 	envVars = artifacts.MergeEnvVars(envVars, cfg.JobID)
 
 	// Pre-register filesystem artifact declarations in the manifest before
@@ -252,39 +361,178 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 		phases.CachePre = &cachePre
 	}
 
-	// Resolve GPU devices
-	var gpuDevices []string
-	if explicit := GetJobGPUDevices(job); len(explicit) > 0 {
-		gpuDevices = explicit
-	} else if job.GPUClass != "" {
-		canStart, devices, reason := gpuInv.CanStartGPUJobWithReason(NewState(), &RunnerJob{Data: job, ID: cfg.JobID})
-		if !canStart {
-			if requestedGPUCount(job) > 1 {
-				appendSetupLog(paths.Log, []byte("weft: GPU preflight failed: "+reason+"\n"))
-				return ExitInfo{ExitCode: 1}, fmt.Errorf("GPU preflight failed: %s", reason)
-			}
-		} else {
-			gpuDevices = devices
+	// Take a real occupancy snapshot before selecting constrained devices.
+	// A rejected one-GPU request must not fall through to auto-assignment.
+	gpuInv.RefreshDeviceMemSnapshot()
+
+	// Benchmark admission (specs/job-lifecycle.allium BenchmarkIsolationDispatch):
+	// the user command may start only after configured consecutive fresh idle
+	// samples confirm the host-idle policy. Transient utilization left by a
+	// just-finished job, the CUDA warmup, or this job's own torch preflight
+	// defers admission instead of failing the rental (wb276). The wait is
+	// bounded by the setup/wall deadlines every other pre-command phase uses,
+	// further capped by a distinct conservative admission budget (wb310), and
+	// responds to attempt cancellation without starting user code. While it
+	// blocks, the gate identity, the observed cause, and its effective
+	// deadline are published through cfg.OnBenchmarkGate so diagnose names
+	// the actual blocker instead of a generic starting state.
+	var benchGate *benchmarkIdleGate
+	var gateDeadline time.Time
+	publishGate := func(status BenchmarkGateStatus) {
+		if cfg.OnBenchmarkGate != nil {
+			cfg.OnBenchmarkGate(status)
 		}
+	}
+	if HasTag(job, db.TagBenchmark) {
+		benchCfg := DefaultBenchmarkConfig()
+		benchGate = newBenchmarkIdleGate(benchCfg,
+			func() benchmarkGPUSample {
+				// Memory refresh cannot populate a missing device list.
+				if gpuInv.hasNvidiaSmi && len(gpuInv.Devices) == 0 {
+					// A vanished probe must not turn a known NVIDIA host into CPU-only.
+					if recovered := DiscoverGPUs(); len(recovered.Devices) > 0 {
+						gpuInv = recovered
+					}
+				}
+				gpuInv.RefreshDeviceMemSnapshot()
+				reason, occupied := benchCfg.GPUIdleCheck(gpuInv)
+				return benchmarkGPUSample{
+					reason:   reason,
+					occupied: occupied,
+					// CPU-only and Apple/MPS hosts report no NVIDIA telemetry;
+					// GPUIdleCheck passes them explicitly and they must not
+					// wait for samples that cannot exist.
+					nvidiaTelemetry: len(gpuInv.Devices) > 0 || gpuInv.hasNvidiaSmi,
+				}
+			},
+			func() bool { return ctx.Err() != nil },
+			func(reason string) {
+				appendSetupLog(paths.Log, []byte("weft: benchmark gate: waiting: "+reason+"\n"))
+				publishGate(BenchmarkGateStatus{Waiting: true, Observation: reason, Deadline: gateDeadline})
+			},
+			func(samples int) {
+				appendSetupLog(paths.Log, []byte(fmt.Sprintf("weft: benchmark gate: idle confirmed (%d consecutive samples)\n", samples)))
+			})
+		if cfg.SpendDeadline != nil {
+			benchGate.fundedPoll = 25 * time.Millisecond
+		}
+	}
+	runBenchmarkGate := func(stage string) (ExitInfo, error) {
+		if benchGate == nil {
+			return ExitInfo{}, nil
+		}
+		if spendExpired() {
+			ei, failure := spendFailure()
+			return finishSetupFailure(ei, failure, db.FailureReasonJobSpendCap)
+		}
+		timeout, _, expired := boundedPhaseTimeout(cfg.SetupTimeout, inventory.DefaultSetupTimeout, wallStartedAt, cfg.WallTime)
+		if expired {
+			ei := ExitInfo{ExitCode: 124}
+			return finishSetupFailure(ei, fmt.Errorf("job wall time exceeded before benchmark gate"), wallFailureReason)
+		}
+		if !rentalAdmissionDeadline.IsZero() {
+			remaining := time.Until(rentalAdmissionDeadline)
+			if remaining <= 0 {
+				return finishSetupFailure(ExitInfo{ExitCode: 124}, fmt.Errorf("rental lifetime exceeded before benchmark admission"), FailureReasonRentalLifetimeTimeout)
+			}
+			if remaining < timeout {
+				timeout = remaining
+			}
+		}
+		// The admission budget is a ceiling, never an extension: the
+		// remaining setup/wall allowance wins whenever it is shorter.
+		if budget := benchmarkAdmitBudgetFor(cfg); budget > 0 && budget < timeout {
+			timeout = budget
+		}
+		appendSetupLog(paths.Log, []byte("weft: benchmark gate: "+stage+"\n"))
+		gateDeadline = time.Now().Add(timeout)
+		publishGate(BenchmarkGateStatus{Waiting: true, Deadline: gateDeadline})
+		outcome := benchGate.admit(gateDeadline)
+		publishGate(BenchmarkGateStatus{})
+		if spendExpired() {
+			ei, failure := spendFailure()
+			return finishSetupFailure(ei, failure, db.FailureReasonJobSpendCap)
+		}
+		if outcome.deadline {
+			_, _, wallExpired := boundedPhaseTimeout(cfg.SetupTimeout, inventory.DefaultSetupTimeout, wallStartedAt, cfg.WallTime)
+			if wallExpired {
+				return finishSetupFailure(ExitInfo{ExitCode: 124}, fmt.Errorf("job wall time exceeded while waiting for benchmark admission"), wallFailureReason)
+			}
+			if !rentalAdmissionDeadline.IsZero() && !time.Now().Before(rentalAdmissionDeadline) {
+				return finishSetupFailure(ExitInfo{ExitCode: 124}, fmt.Errorf("rental lifetime exceeded while waiting for benchmark admission"), FailureReasonRentalLifetimeTimeout)
+			}
+		}
+		switch {
+		case outcome.admitted:
+			return ExitInfo{}, nil
+		case outcome.canceled:
+			// Same terminal shape as a BeforeCommandStart cancellation: the
+			// attempt was withdrawn, so no user command may start.
+			return finishSetupFailure(ExitInfo{ExitCode: 125},
+				fmt.Errorf("benchmark gate: canceled while waiting for an idle GPU"), FailureReasonError)
+		default:
+			appendSetupLog(paths.Log, []byte("weft: benchmark gate: "+outcome.reason+"\n"))
+			failureReason := db.FailureReasonBenchmarkNotIdle
+			if outcome.occupied {
+				failureReason = db.FailureReasonInfraGPUOccupied
+			}
+			return finishSetupFailure(ExitInfo{ExitCode: 1}, fmt.Errorf("benchmark gate: %s", outcome.reason), failureReason)
+		}
+	}
+	if ei, err := runBenchmarkGate("waiting for consecutive idle GPU samples"); err != nil {
+		return ei, err
+	}
+	// An explicit empty visibility setting selects CPU execution even on a
+	// GPU rental. Inspect the job environment before scheduler GPU assignment,
+	// honoring the same last-writer-wins precedence as the subprocess env.
+	cudaHidden := false
+	for i := len(envVars) - 1; i >= 0; i-- {
+		if value, ok := strings.CutPrefix(envVars[i], "CUDA_VISIBLE_DEVICES="); ok {
+			cudaHidden = value == ""
+			break
+		}
+	}
+	var gpuDevices []string
+	if len(GetJobGPUDevices(job)) > 0 || job.GPUClass != "" {
+		// Rental placement already chose the capacity floor. Preserve its
+		// historical hardware-ceiling normalization; an assigned device without
+		// a memory floor must not acquire the inventory queue's 20GB default.
+		memPerDevice := vastai.StoredMemFloorGB(job.GPUClass, GetJobGPUMem(job, 0))
+		gpuState := NewState()
+		canStart, devices, reason := gpuInv.canStartGPUJobWithMemory(gpuState, &RunnerJob{Data: job, ID: cfg.JobID}, memPerDevice)
+		if !canStart {
+			appendSetupLog(paths.Log, []byte("weft: GPU preflight failed: "+reason+"\n"))
+			// Positive foreign memory use on a rental is a machine-local
+			// admission fault. Unknown observations, capacity shortfalls, and
+			// ordinary inventory-host contention retain the generic reason.
+			failureReason := gpuPreflightFailureReason(gpuInv, gpuState, job, memPerDevice)
+			return finishSetupFailure(ExitInfo{ExitCode: 1}, fmt.Errorf("GPU preflight failed: %s", reason), failureReason)
+		}
+		gpuDevices = devices
 	}
 	if requested := requestedGPUCount(job); requested > 1 && len(gpuDevices) < requested {
 		msg := fmt.Sprintf("requested=%d visible=%d", requested, len(gpuDevices))
 		appendSetupLog(paths.Log, []byte("weft: GPU count preflight failed: "+msg+"\n"))
-		return ExitInfo{ExitCode: 1}, fmt.Errorf("GPU count preflight failed: %s", msg)
+		return finishSetupFailure(ExitInfo{ExitCode: 1}, fmt.Errorf("GPU count preflight failed: %s", msg), db.FailureReasonGPUCountPreflightFailed)
 	}
+	// Opportunistic host assignment does not turn CPU work into a CUDA job.
+	requiresCUDA := JobHasExplicitGPUIntent(job) || len(gpuDevices) > 0
 	// Auto-assign GPU on GPU hosts when no explicit constraint was given.
-	if len(gpuDevices) == 0 && len(gpuInv.Devices) > 0 {
+	if !cudaHidden && len(gpuDevices) == 0 && len(gpuInv.Devices) > 0 {
 		gpuInv.RefreshDeviceMemSnapshot()
 		emptyState := NewState()
 		if device := gpuInv.PickLeastLoadedGPU(emptyState); device != "" {
 			gpuDevices = []string{device}
 		}
 	}
-	if len(gpuDevices) > 0 {
+	if !cudaHidden && len(gpuDevices) > 0 {
 		cudaEnv := FormatGPUDeviceEnv(gpuDevices)
 		envVars = append(envVars, cudaEnv)
 	}
 	envVars = append(envVars, WeftGPUShapeEnv(job, gpuDevices)...)
+	if job.GPUCapacityGB != nil && *job.GPUCapacityGB > 0 && len(gpuDevices) > 0 {
+		envVars = append(envVars, "WEFT_GPU_CAPACITY_ADMITTED=1")
+	}
 
 	// Write gpu_devices to meta file
 	if len(gpuDevices) > 0 {
@@ -300,21 +548,36 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 			slog.Info("skipping setup command: setup already prewarmed",
 				"component", "runner", "job_id", cfg.JobID, "cmd", setupCmd)
 		} else {
+			if spendExpired() {
+				ei, failure := spendFailure()
+				return finishSetupFailure(ei, failure, db.FailureReasonJobSpendCap)
+			}
 			timeout, wallLimited, expired := boundedPhaseTimeout(cfg.SetupTimeout, inventory.DefaultSetupTimeout, wallStartedAt, cfg.WallTime)
 			if expired {
 				ei := ExitInfo{ExitCode: 124}
-				return finishSetupFailure(ei, fmt.Errorf("job wall time exceeded before setup"), FailureReasonWallTimeout)
+				return finishSetupFailure(ei, fmt.Errorf("job wall time exceeded before setup"), wallFailureReason)
 			}
-			ei, setupErr := RunSetupCommand(setupCmd, cfg.JobID, expandedDir, envVars, paths, timeout)
+			if spendExpired() {
+				ei, failure := spendFailure()
+				return finishSetupFailure(ei, failure, db.FailureReasonJobSpendCap)
+			}
+			ei, setupErr := RunSetupCommandWithProgress(ctx, setupCmd, cfg.JobID, expandedDir, envVars, paths, timeout, 0, nil, nil, command)
+			if errors.Is(setupErr, ErrPhysicalStopUnknown) {
+				return finishSetupFailure(ei, setupErr, "")
+			}
 			if setupErr != nil {
 				reason := ""
-				if wallLimited && ei.ExitCode == 124 {
-					reason = FailureReasonWallTimeout
+				if spendExpired() {
+					ei.ExitCode = 124
+					reason = db.FailureReasonJobSpendCap
+				}
+				if wallLimited && ei.ExitCode == 124 && reason == "" {
+					reason = wallFailureReason
 				}
 				return finishSetupFailure(ei, setupErr, reason)
 			}
 			if setupCmd == "uv sync" {
-				collectAndWriteUVManifest(cfg.JobID, expandedDir, cfg.LogDir)
+				collectAndWriteUVManifest(cfg.JobID, expandedDir, cfg.LogDir, envVars)
 			}
 		}
 	}
@@ -323,39 +586,106 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 	setupSecs := phases.SetupEnd - phases.SetupStart
 	phases.SetupSeconds = &setupSecs
 
-	// Torch CUDA preflight: when the project pins torch and a CUDA device was
-	// assigned, run a 3-second `python -c "import torch; torch.cuda.init()"`
-	// before the user command. This catches driver-too-old / CUDA library
-	// mismatches in setup phase rather than after the user script has spent
-	// minutes loading weights. The remediator's existing pattern registry
-	// will classify the log on a hit; the gain here is wall-clock and a
-	// clearer phase attribution.
-	if len(gpuDevices) > 0 && shouldRunTorchPreflight(expandedDir, command, scriptMeta) {
+	// Keep CUDA preflight in the same prepared uv environment as the workload.
+	timeout, wallLimited, expired := boundedPhaseTimeout(cfg.SetupTimeout, inventory.DefaultSetupTimeout, wallStartedAt, cfg.WallTime)
+	if expired {
+		return finishSetupFailure(ExitInfo{ExitCode: 124}, context.DeadlineExceeded, wallFailureReason)
+	}
+	envCtx, finishEnv := WithPhaseLimits(ctx, timeout, nil)
+	preparedEnv, envErr := applyUVRunEnvAdditions(envCtx, expandedDir, setupCmd, envVars, cfg.JobID, paths.Log, command)
+	var envExit ExitInfo
+	if envCtx.Err() != nil {
+		envExit, _ = phaseExit(envCtx)
+	} else {
+		envExit.ExitCode = 1
+	}
+	finishEnv()
+	if envErr != nil {
+		reason := FailureReasonError
+		if spendExpired() {
+			reason = db.FailureReasonJobSpendCap
+		} else if wallLimited && envExit.ExitCode == 124 {
+			reason = wallFailureReason
+		}
+		return finishSetupFailure(envExit, envErr, reason)
+	}
+	envVars = preparedEnv
+
+	// Preflight CUDA only for job-declared GPU use. An opportunistically
+	// assigned host device must not make CPU work depend on its CUDA stack.
+	if requiresCUDA && !cudaHidden && len(gpuDevices) > 0 && ShouldRunTorchPreflight(expandedDir, command, scriptMeta, job.SetupPolicy, environmentIntent) {
+		if spendExpired() {
+			ei, failure := spendFailure()
+			return finishSetupFailure(ei, failure, db.FailureReasonJobSpendCap)
+		}
 		timeout, wallLimited, expired := boundedPhaseTimeout(cfg.SetupTimeout, inventory.DefaultSetupTimeout, wallStartedAt, cfg.WallTime)
 		if expired {
 			ei := ExitInfo{ExitCode: 124}
-			return finishSetupFailure(ei, fmt.Errorf("job wall time exceeded before torch preflight"), FailureReasonWallTimeout)
+			return finishSetupFailure(ei, fmt.Errorf("job wall time exceeded before torch preflight"), wallFailureReason)
 		}
-		ei, failureStage, preflightErr := runTorchPreflight(cfg.JobID, expandedDir, command, envVars, paths, timeout)
+		if spendExpired() {
+			ei, failure := spendFailure()
+			return finishSetupFailure(ei, failure, db.FailureReasonJobSpendCap)
+		}
+		ei, failureStage, preflightErr := runTorchPreflightLive(ctx, cfg.JobID, expandedDir, command, envVars, paths, timeout, nil)
+		if errors.Is(preflightErr, ErrPhysicalStopUnknown) {
+			return finishSetupFailure(ei, preflightErr, "")
+		}
 		if preflightErr != nil {
-			reason, _ := db.ClassifyInfraFailure(torchPreflightFailurePhase(failureStage), ei.ExitCode, "")
-			if wallLimited && ei.ExitCode == 124 {
-				reason = FailureReasonWallTimeout
+			reason, _ := classifyTorchPreflightFailure(failureStage, ei.ExitCode, preflightErr)
+			if spendExpired() {
+				ei.ExitCode = 124
+				reason = db.FailureReasonJobSpendCap
+			}
+			if failureStage == TorchPreflightFailureCUDA && reason != db.FailureReasonJobSpendCap {
+				runtime, _ := placement.ResolveEffectiveRuntime(expandedDir, command, placement.EffectiveRuntimeOptions{FloorMode: placement.RuntimeFloorExact, JobSetupPolicy: job.SetupPolicy, EnvVars: environmentIntent})
+				var detail string
+				reason, detail = classifyTorchCUDAProbe(cfg.GPUProbe, runtime.Floor.Req.MinDriverVersion, expandedDir, command, job.SetupPolicy, environmentIntent, gpuDevices...)
+				preflightErr = fmt.Errorf("%w; %s", preflightErr, detail)
+				appendSetupLog(paths.Log, []byte("weft: "+detail+"\n"))
+			}
+			if wallLimited && ei.ExitCode == 124 && reason != db.FailureReasonJobSpendCap {
+				reason = wallFailureReason
 			}
 			return finishSetupFailure(ei, preflightErr, reason)
 		}
 	}
 
-	// Start the process
+	// Setup and CUDA preflight can change GPU activity. This boundary needs a
+	// new consecutive-idle interval immediately before command entry. Unknown
+	// samples block admission without condemning hardware; setup/wall budgets
+	// bound the wait.
+	if ei, err := runBenchmarkGate("re-checking GPU idle after preflight"); err != nil {
+		return ei, err
+	}
+
+	if cfg.BeforeGPUCommandStart != nil {
+		if err := cfg.BeforeGPUCommandStart(gpuDevices); err != nil {
+			return finishSetupFailure(ExitInfo{ExitCode: 125}, err, FailureReasonError)
+		}
+	}
+	// Start the process only after the agent's final cancellation/grant check.
+	if cfg.BeforeCommandStart != nil {
+		if err := cfg.BeforeCommandStart(); err != nil {
+			return finishSetupFailure(ExitInfo{ExitCode: 125}, err, FailureReasonError)
+		}
+	}
 	if cfg.OnPhase != nil {
 		cfg.OnPhase("running")
 	}
 	phases.RunStart = time.Now().Unix()
 
-	envVars = applyUVRunEnvAdditions(expandedDir, setupCmd, envVars, cfg.JobID, paths.Log)
 	if cfg.WallTime > 0 && time.Since(wallStartedAt) >= cfg.WallTime {
 		ei := ExitInfo{ExitCode: 124}
-		return finishSetupFailure(ei, fmt.Errorf("job wall time exceeded before command start"), FailureReasonWallTimeout)
+		return finishSetupFailure(ei, fmt.Errorf("job wall time exceeded before command start"), wallFailureReason)
+	}
+	if spendExpired() {
+		ei, failure := spendFailure()
+		return finishSetupFailure(ei, failure, db.FailureReasonJobSpendCap)
+	}
+	if ctx.Err() != nil {
+		ei, err := phaseExit(ctx)
+		return finishSetupFailure(ei, err, FailureReasonError)
 	}
 	appendSetupLog(paths.Log, []byte("weft: command starting\n"))
 
@@ -370,17 +700,26 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 		appendSetupLog(paths.Log, []byte(fmt.Sprintf("weft: start_process: %v\n", err)))
 		failureReason := FailureReasonError
 		WriteFailureReasonFile(paths, failureReason)
-		WriteCompletionRecord(paths, ei, RunningJobState{}, "", failureReason, phases.RunStart, now, nil)
+		WriteCompletionRecord(paths, ei, RunningJobState{RunID: job.RunID, DiskPath: expandedDir}, "", failureReason, phases.RunStart, now, nil, nil)
 		WritePhasesFile(paths, phases)
 		return ei, fmt.Errorf("start process: %w", err)
 	}
+	if cfg.OnCommandStarted != nil {
+		cfg.OnCommandStarted()
+	}
 
 	proc.WritePIDFiles(paths)
+	var stopHostTelemetry func()
+	if telemetryPolicy.CollectHost {
+		stopHostTelemetry = startHostSampler(paths, proc.PID, proc.PGID, time.Now(), cfg.JobID, cfg.Job.RunID)
+		defer stopHostTelemetry()
+	}
 
 	// Time budget enforcement: kill the process group when the first run or
 	// whole-job deadline is reached.
 	var timedOut atomic.Bool
 	var wallTimedOut atomic.Bool
+	var spendTimedOut atomic.Bool
 	var processExitMu sync.Mutex
 	processExited := false
 	runBudget := cfg.MaxTime
@@ -392,28 +731,79 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 			timeoutLabel = "wall-time"
 		}
 	}
-	if runBudget > 0 {
-		timer := time.AfterFunc(runBudget, func() {
-			processExitMu.Lock()
-			if processExited {
-				processExitMu.Unlock()
-				return
-			}
-			timedOut.Store(true)
-			wallTimedOut.Store(timeoutLabel == "wall-time")
+	timeoutCommand := func() {
+		processExitMu.Lock()
+		if processExited || !proc.waitOwned.Load() {
 			processExitMu.Unlock()
-			slog.Warn(timeoutLabel+" reached, sending SIGTERM", "component", "runner", "job_id", cfg.JobID, "timeout", runBudget, "pgid", proc.PGID)
-			KillProcessGroupWithGrace(proc.PGID, DefaultKillGrace, paths, "")
-		})
+			return
+		}
+		timedOut.Store(true)
+		wallTimedOut.Store(timeoutLabel == "wall-time")
+		processExitMu.Unlock()
+		slog.Warn(timeoutLabel+" reached, stopping owned tree", "component", "runner", "job_id", cfg.JobID, "timeout", runBudget, "pgid", proc.PGID)
+		stopOwnedProcess(proc)
+	}
+	if runBudget > 0 {
+		timer := time.AfterFunc(runBudget, timeoutCommand)
 		defer timer.Stop()
+	} else if cfg.WallTime > 0 {
+		// StartProcess may consume the last wall-time budget after the
+		// pre-launch check. An enabled wall deadline that expires here must
+		// follow the same timeout path as an armed timer.
+		timeoutCommand()
 	}
 
 	// Closed after Wait() so background goroutines can exit promptly.
 	processDone := make(chan struct{})
+	var cancellationDone chan struct{}
+	var stopCancellation func() bool
+	var canceled atomic.Bool
+	if ctx.Done() != nil {
+		cancellationDone = make(chan struct{})
+		stopCancellation = context.AfterFunc(ctx, func() {
+			defer close(cancellationDone)
+			processExitMu.Lock()
+			if processExited || !proc.waitOwned.Load() {
+				processExitMu.Unlock()
+				return
+			}
+			if errors.Is(context.Cause(ctx), ErrJobSpendAllowanceExpired) {
+				spendTimedOut.Store(true)
+			} else if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+				timedOut.Store(true)
+			} else {
+				canceled.Store(true)
+			}
+			processExitMu.Unlock()
+			stopOwnedProcess(proc)
+		})
+	}
+
+	if cfg.OnCommandObservedLive != nil {
+		interval := cfg.CommandLiveInterval
+		if interval <= 0 {
+			interval = 10 * time.Second
+		}
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-processDone:
+					return
+				case <-ticker.C:
+					if CheckPIDAlive(proc.PID) {
+						cfg.OnCommandObservedLive()
+					}
+				}
+			}
+		}()
+	}
 
 	// Sampling loop in background
 	samplingDone := make(chan struct{})
 	var rs RunningJobState
+	rs.RunID = job.RunID
 	rs.StartedAt = phases.RunStart
 	rs.GPUDevices = gpuDevices
 	rs.GPUMemGB = GetJobGPUMem(job, DefaultGPUMemGB)
@@ -441,9 +831,14 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 		ticker := time.NewTicker(cfg.SampleInterval)
 		defer ticker.Stop()
 
-		for range ticker.C {
-			if !takeSample() {
+		for {
+			select {
+			case <-processDone:
 				return
+			case <-ticker.C:
+				if !takeSample() {
+					return
+				}
 			}
 		}
 	}()
@@ -482,7 +877,8 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 					slog.Warn("fatal error detected in job logs, sending SIGTERM",
 						"component", "runner", "job_id", cfg.JobID,
 						"pattern", d.Pattern, "message", d.Message)
-					KillProcessGroupWithGrace(proc.PGID, DefaultKillGrace, paths, d.Pattern)
+					WriteKillReasonFile(paths, d.Pattern)
+					stopOwnedProcess(proc)
 					return
 				}
 			}
@@ -539,7 +935,8 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 					slog.Warn("watchdog firing, sending SIGTERM",
 						"component", "runner", "job_id", cfg.JobID,
 						"reason", reason, "pgid", proc.PGID)
-					KillProcessGroupWithGrace(proc.PGID, DefaultKillGrace, paths, reason)
+					WriteKillReasonFile(paths, reason)
+					stopOwnedProcess(proc)
 					return
 				}
 			}
@@ -570,12 +967,28 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 	})
 
 	// Wait for process
-	waitErr := proc.Cmd.Wait()
+	waitErr := proc.Wait()
+	if stopHostTelemetry != nil {
+		stopHostTelemetry()
+	}
+	ei := ExtractExitInfo(waitErr)
 	processExitMu.Lock()
 	processExited = true
 	processExitMu.Unlock()
 	close(processDone)
-	ei := ExtractExitInfo(waitErr)
+	if stopCancellation != nil && !stopCancellation() {
+		<-cancellationDone
+	}
+	if spendTimedOut.Load() {
+		ei.ExitCode = 124
+		ei.Signaled = true
+		ei.Signal = syscall.SIGTERM
+	}
+	if canceled.Load() {
+		ei.ExitCode = 130
+		ei.Signaled = true
+		ei.Signal = syscall.SIGTERM
+	}
 
 	// Override exit info if either execution budget expired (like GNU timeout
 	// exit code 124).
@@ -615,6 +1028,17 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 	<-silenceDone
 	<-gpuIdleDone
 
+	// A reaped leader alone is not physical finality. Keep all attempt
+	// resources and withhold terminal evidence while descendants may run.
+	if errors.Is(waitErr, ErrPhysicalStopUnknown) {
+		physicalStopUnknown = true
+		return ei, waitErr
+	}
+	if err := finishOwnedProcess(proc); err != nil {
+		physicalStopUnknown = true
+		return ei, err
+	}
+
 	// Write status and log footer
 	WriteStatusFile(paths, ei)
 	WriteLogFooter(paths, ei)
@@ -625,8 +1049,12 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 	var failureReason string
 	if ei.ExitCode != 0 {
 		switch {
+		case spendTimedOut.Load():
+			failureReason = db.FailureReasonJobSpendCap
 		case wallTimedOut.Load():
-			failureReason = FailureReasonWallTimeout
+			failureReason = wallFailureReason
+		case timedOut.Load() && cfg.RentalLifetimeBudget:
+			failureReason = FailureReasonRentalLifetimeTimeout
 		case timedOut.Load():
 			failureReason = FailureReasonRunTimeout
 		default:
@@ -641,14 +1069,18 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 		f.Close()
 	}
 
-	// Discover outputs
+	// Reconcile declarations after every command outcome. A failed command can
+	// still publish diagnostics, and scripts may replace the manifest during
+	// execution, so pre-registration alone cannot retain declared results.
+	if err := RecordDeclaredArtifacts(cfg.JobID, job.Produces, job.Outputs); err != nil {
+		slog.Warn("failed to write artifact manifest from declared artifacts",
+			"component", "runner", "job_id", cfg.JobID, "error", err)
+		WriteManifestErrorFile(paths, "post-exit: "+err.Error())
+	}
+
+	// Discover convention-based outputs only after success.
 	var outputFiles []OutputFile
 	if ei.ExitCode == 0 {
-		if err := RecordDeclaredArtifacts(cfg.JobID, job.Produces, job.Outputs); err != nil {
-			slog.Warn("failed to write artifact manifest from declared artifacts",
-				"component", "runner", "job_id", cfg.JobID, "error", err)
-			WriteManifestErrorFile(paths, "post-exit: "+err.Error())
-		}
 		dirs := job.OutputDirs
 		if len(dirs) == 0 {
 			dirs = config.DefaultOutputDirs
@@ -676,6 +1108,17 @@ func RunSingleJob(cfg SingleJobConfig) (ExitInfo, error) {
 
 	slog.Info("job completed", "component", "runner", "job_id", cfg.JobID, "exit_code", ei.ExitCode)
 	return ei, nil
+}
+
+func classifyTorchPreflightFailure(stage TorchPreflightFailureStage, exitCode int, err error) (string, bool) {
+	phase := torchPreflightFailurePhase(stage)
+	// Stage alone is insufficient: ordinary dependency/interpreter errors remain
+	// job-attributed. Only the runner's expired setup context is evidence for
+	// this bounded infrastructure recovery path.
+	if stage == TorchPreflightFailureEnvironment && errors.Is(err, context.DeadlineExceeded) {
+		phase = db.PhaseTorchPreflightEnvironmentTimeout
+	}
+	return db.ClassifyInfraFailure(phase, exitCode, "")
 }
 
 func torchPreflightFailurePhase(stage TorchPreflightFailureStage) db.FailurePhase {

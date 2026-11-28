@@ -1,6 +1,9 @@
 package db
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 func TestClassifyInfraFailure(t *testing.T) {
 	tests := []struct {
@@ -26,6 +29,53 @@ func TestClassifyInfraFailure(t *testing.T) {
 			wantInfra:  true,
 		},
 		{
+			// A gated/private/renamed HF repo fails identically on any
+			// rental: job-attributed, not infrastructure.
+			name:       "prewarm gated repo is job attributed",
+			phase:      PhasePrewarmDownload,
+			exitCode:   1,
+			logTail:    "\nprewarm log tail:\nhuggingface_hub.utils._errors.GatedRepoError: 401 Client Error: Unauthorized for url: https://huggingface.co/api/models/org/gated",
+			wantReason: FailureReasonInputUnavailable,
+		},
+		{
+			name:       "prewarm repository not found is job attributed",
+			phase:      PhasePrewarmDownload,
+			exitCode:   1,
+			logTail:    "\nprewarm log tail:\nhuggingface_hub.utils._errors.RepositoryNotFoundError: 404 Client Error: Not Found for url: https://huggingface.co/api/models/org/typo",
+			wantReason: FailureReasonInputUnavailable,
+		},
+		{
+			name:       "prewarm invalid credentials is job attributed",
+			phase:      PhasePrewarmDownload,
+			exitCode:   1,
+			logTail:    "\nprewarm log tail:\nrequests.exceptions.HTTPError: 403 Client Error: Forbidden for url: https://huggingface.co/api/models/org/private — Invalid username or password",
+			wantReason: FailureReasonInputUnavailable,
+		},
+		{
+			name:       "prewarm transport failure stays infra",
+			phase:      PhasePrewarmDownload,
+			exitCode:   1,
+			logTail:    "\nprewarm log tail:\nhuggingface_hub.errors.ConnectionError: Network error: Connection reset by peer",
+			wantReason: FailureReasonInfraPrewarmDownloadFailed,
+			wantInfra:  true,
+		},
+		{
+			name:       "prewarm hub 503 stays infra",
+			phase:      PhasePrewarmDownload,
+			exitCode:   1,
+			logTail:    "\nprewarm log tail:\nrequests.exceptions.HTTPError: 503 Client Error: Service Unavailable for url: https://huggingface.co/api/models/org/model",
+			wantReason: FailureReasonInfraPrewarmDownloadFailed,
+			wantInfra:  true,
+		},
+		{
+			name:       "prewarm download timeout log stays infra",
+			phase:      PhasePrewarmDownload,
+			exitCode:   ExitCodeSetupTimeout,
+			logTail:    "\nprewarm log tail:\nDownloading shards: 0%| | 0/8 [10:00<?, ?it/s]",
+			wantReason: FailureReasonInfraPrewarmDownloadFailed,
+			wantInfra:  true,
+		},
+		{
 			name:       "cloud artifact staging is infra",
 			phase:      PhaseCloudArtifactStaging,
 			exitCode:   1,
@@ -34,15 +84,29 @@ func TestClassifyInfraFailure(t *testing.T) {
 			wantInfra:  true,
 		},
 		{
-			name:      "gpu count shortfall is infra",
-			phase:     PhaseGPUCountPreflight,
-			wantInfra: true,
+			name:       "gpu count shortfall is infra",
+			phase:      PhaseGPUCountPreflight,
+			wantReason: FailureReasonGPUCountPreflightFailed,
+			wantInfra:  true,
 		},
 		{
 			name:       "torch preflight environment failure is user attributed",
 			phase:      PhaseTorchPreflightEnvironment,
 			exitCode:   1,
 			wantReason: FailureReasonTorchPreflightEnvironmentFailed,
+		},
+		{
+			name:       "environment exit 124 alone remains job attributed",
+			phase:      PhaseTorchPreflightEnvironment,
+			exitCode:   ExitCodeSetupTimeout,
+			wantReason: FailureReasonTorchPreflightEnvironmentFailed,
+		},
+		{
+			name:       "runner-owned environment deadline is infra not hardware diagnosis",
+			phase:      PhaseTorchPreflightEnvironmentTimeout,
+			exitCode:   ExitCodeSetupTimeout,
+			wantReason: FailureReasonInfraTorchEnvironmentTimeout,
+			wantInfra:  true,
 		},
 		{
 			name:       "torch import failure is user attributed",
@@ -134,12 +198,47 @@ func TestClassifyInfraFailure(t *testing.T) {
 	}
 }
 
+func TestHFInputUnavailableText(t *testing.T) {
+	jobAttributed := []string{
+		"401 Client Error: Unauthorized for url: https://huggingface.co/api/models/org/gated",
+		"403 Client Error: Forbidden for url: https://huggingface.co/api/models/org/private",
+		"404 Client Error: Not Found for url: https://huggingface.co/api/models/org/typo",
+		"Repository Not Found for url: https://huggingface.co/api/datasets/org/missing",
+		"huggingface_hub.utils._errors.RepositoryNotFoundError: 404 Client Error",
+		"huggingface_hub.utils._errors.GatedRepoError: 401 Client Error",
+		"Cannot access gated repo https://huggingface.co/org/gated",
+		"Invalid username or password.",
+	}
+	for _, text := range jobAttributed {
+		if !hfInputUnavailableText(text) {
+			t.Errorf("hfInputUnavailableText(%q) = false, want true", text)
+		}
+	}
+
+	infraSymptoms := []string{
+		"Connection reset by peer",
+		"503 Client Error: Service Unavailable",
+		"ReadTimeoutError: HTTPSConnectionPool(host='huggingface.co')",
+		"Network is unreachable",
+		"",
+	}
+	for _, text := range infraSymptoms {
+		if hfInputUnavailableText(text) {
+			t.Errorf("hfInputUnavailableText(%q) = true, want false", text)
+		}
+	}
+}
+
 func TestIsInfraFailureReason(t *testing.T) {
 	for reason, want := range map[string]bool{
+		FailureReasonGPUCountPreflightFailed:       true,
+		FailureReasonGPUPreflightFailed:            false,
 		FailureReasonInfraPrewarmDownloadFailed:    true,
 		FailureReasonInfraCloudArtifactStageFailed: true,
 		FailureReasonInfraCUDAHardwareFault:        true,
 		FailureReasonInfraTorchPreflightFailed:     true,
+		FailureReasonInputUnavailable:              false,
+		FailureReasonRentalLifetimeTimeout:         false,
 		"setup_timeout":                            false,
 		"error":                                    false,
 		"":                                         false,
@@ -222,7 +321,7 @@ func TestPredictFailureModesUsesSpecificScope(t *testing.T) {
 		t.Fatalf("update successful job: %v", err)
 	}
 
-	preds, err := PredictFailureModes(database, "python train.py", "host-a", "a100")
+	preds, err := PredictFailureModes(context.Background(), database, "python train.py", "host-a", "a100")
 	if err != nil {
 		t.Fatalf("PredictFailureModes: %v", err)
 	}
@@ -237,5 +336,80 @@ func TestPredictFailureModesUsesSpecificScope(t *testing.T) {
 	}
 	if preds[0].Failures != 3 || preds[0].Total != 4 {
 		t.Fatalf("counts = %d/%d, want 3/4", preds[0].Failures, preds[0].Total)
+	}
+}
+
+func TestFailureModeScopeFiltersPreserveHistory(t *testing.T) {
+	database := setupTestDB(t)
+	dir := t.TempDir()
+	for commandIndex, command := range []string{"python alpha.py", "python beta.py"} {
+		for hostIndex, host := range []string{"host-alpha", "host-beta"} {
+			for gpuIndex, gpu := range []string{"A100", "H100"} {
+				samples := commandIndex*4 + hostIndex*2 + gpuIndex + 1
+				for sample := range samples {
+					jobID, err := RecordQueuedWithGPU(database, host, dir, command, "scope history", gpu)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := database.Exec(`UPDATE jobs SET gpu_class = ? WHERE id = ?`, gpu, jobID); err != nil {
+						t.Fatal(err)
+					}
+					diagnosis, exitCode := "", 0
+					if sample > 0 {
+						diagnosis, exitCode = `{"pattern":"module_not_found"}`, 1
+					}
+					if _, err := database.Exec(`
+						UPDATE job_attempts SET error_diagnosis = ?, exit_code = ?, end_time = 2000
+						WHERE job_id = ? AND end_time IS NULL`, diagnosis, exitCode, jobID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+	}
+	openID, err := RecordQueuedWithGPU(database, "host-alpha", dir, "python alpha.py", "still open", "a100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET gpu_class = 'A100' WHERE id = ?`, openID); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name         string
+		scope        failureModeScope
+		wantTotal    int
+		wantFailures int
+	}{
+		{"global", failureModeScope{}, 36, 28},
+		{"command", failureModeScope{command: "python alpha.py"}, 10, 6},
+		{"host", failureModeScope{host: "host-alpha"}, 14, 10},
+		{"gpu", failureModeScope{gpuClass: "a100"}, 16, 12},
+		{"command-host", failureModeScope{command: "python alpha.py", host: "host-alpha"}, 3, 1},
+		{"command-gpu", failureModeScope{command: "python alpha.py", gpuClass: "a100"}, 4, 2},
+		{"host-gpu", failureModeScope{host: "host-alpha", gpuClass: "a100"}, 6, 4},
+		{"command-host-gpu", failureModeScope{command: "python alpha.py", host: "host-alpha", gpuClass: "a100"}, 1, 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			predictions, total, err := queryFailureModeScope(t.Context(), database, test.scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if total != test.wantTotal {
+				t.Fatalf("closed history total = %d, want %d", total, test.wantTotal)
+			}
+			if test.wantFailures == 0 {
+				if len(predictions) != 0 {
+					t.Fatalf("successful history produced failures: %+v", predictions)
+				}
+				return
+			}
+			if len(predictions) != 1 || predictions[0].Mode != "module_not_found" ||
+				predictions[0].Failures != test.wantFailures || predictions[0].Total != test.wantTotal {
+				t.Fatalf("failure history = %+v, want module_not_found %d/%d",
+					predictions, test.wantFailures, test.wantTotal)
+			}
+		})
 	}
 }

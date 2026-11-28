@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -135,7 +136,7 @@ func TestBuildSourceManifestAppliesExcludesToSiblingRoots(t *testing.T) {
 	mustWrite(t, filepath.Join(sibling, ".venv", "ignored.py"), "ignored\n")
 	mustWrite(t, filepath.Join(sibling, ".git", "config"), "ignored\n")
 
-	manifest, tmpPaths, err := BuildSourceManifest(project)
+	manifest, tmpPaths, err := BuildSourceManifest(context.Background(), publicationTestDB(t), project)
 	if err != nil {
 		t.Fatalf("BuildSourceManifest: %v", err)
 	}

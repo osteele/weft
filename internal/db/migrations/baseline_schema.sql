@@ -549,7 +549,8 @@ CREATE TRIGGER IF NOT EXISTS launch_live_state_orphan_open_queued_attempts_on_in
 				 WHERE launch_id = NEW.launch_id
 				   AND end_time IS NULL
 				   AND status IN ('queued', 'pending_placement')
-			 );
+			 )
+			   AND COALESCE(requested_status, '') NOT IN ('canceled', 'killed', 'draft');
 			UPDATE job_attempts
 			   SET status = 'canceled',
 			       end_time = strftime('%s','now'),
@@ -578,7 +579,8 @@ CREATE TRIGGER IF NOT EXISTS launch_live_state_orphan_open_queued_attempts_on_up
 				 WHERE launch_id = NEW.launch_id
 				   AND end_time IS NULL
 				   AND status IN ('queued', 'pending_placement')
-			 );
+			 )
+			   AND COALESCE(requested_status, '') NOT IN ('canceled', 'killed', 'draft');
 			UPDATE job_attempts
 			   SET status = 'canceled',
 			       end_time = strftime('%s','now'),

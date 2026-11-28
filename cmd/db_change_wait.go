@@ -33,6 +33,41 @@ func waitForDBChangeOrTimeout(ctx context.Context, source *dbwatch.Source, maxWa
 	return changed, false
 }
 
+// waitForDBChangeWakeOrTimeout is waitForDBChangeOrTimeout that also ends
+// when wake receives — the owning loop's campaign.NeedsObserver reporting a
+// completed observation — and reports that as a change. A nil wake behaves
+// exactly like waitForDBChangeOrTimeout. The watching goroutine is joined
+// before return.
+func waitForDBChangeWakeOrTimeout(ctx context.Context, source *dbwatch.Source, wake <-chan struct{}, maxWait time.Duration, label string) (changed bool, done bool) {
+	if wake == nil {
+		return waitForDBChangeOrTimeout(ctx, source, maxWait, label)
+	}
+	select {
+	case <-wake:
+		return true, false
+	default:
+	}
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := make(chan struct{})
+	watched := make(chan bool, 1)
+	go func() {
+		select {
+		case <-wake:
+			cancel()
+			watched <- true
+		case <-stop:
+			watched <- false
+		}
+	}()
+	changed, done = waitForDBChangeOrTimeout(waitCtx, source, maxWait, label)
+	close(stop)
+	if <-watched && ctx.Err() == nil {
+		return true, false
+	}
+	return changed, done
+}
+
 func waitForDurationOrDone(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {
 		<-ctx.Done()

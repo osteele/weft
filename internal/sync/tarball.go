@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -38,6 +38,37 @@ func CreateSourceTarball(localDir string) (tmpPath string, sha256hex string, err
 	return createSourceTarballWithOverlays(localDir, excludes, nil)
 }
 
+// ErrSourceRootTooBroad reports a source directory that is a shared system
+// root (/, the home directory, or the temp root). Packaging one sweeps up
+// other programs' files: tests whose jobs ran in "/tmp" left 214 tarballs of
+// the whole temp root, 17.6 GiB, on 2026-10-02.
+var ErrSourceRootTooBroad = errors.New("source directory is a shared system root")
+
+// checkSourceRoot refuses a source directory that is a shared system root.
+func checkSourceRoot(localDir string) error {
+	dir, err := filepath.Abs(localDir)
+	if err != nil {
+		return err
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	broad := []string{"/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", os.TempDir()}
+	if home, err := os.UserHomeDir(); err == nil {
+		broad = append(broad, home)
+	}
+	for _, root := range broad {
+		r := filepath.Clean(root)
+		if resolved, err := filepath.EvalSymlinks(r); err == nil {
+			r = resolved
+		}
+		if dir == r {
+			return fmt.Errorf("%w: %s; run weft from the project directory", ErrSourceRootTooBroad, localDir)
+		}
+	}
+	return nil
+}
+
 // ErrSourceTooLarge reports that the source tree (plus any staged local:
 // input overlays) exceeds MaxSourceTarballBytes. Deterministic: retrying the
 // same working tree fails the same way.
@@ -58,6 +89,13 @@ func createSourceTarball(localDir string, excludes, overlayInputs []string, omit
 }
 
 func createSourceTarballWithWorkers(localDir string, excludes, overlayInputs []string, omittedPaths map[string]struct{}, maxBytes int64, workers int) (tmpPath string, sha256hex string, err error) {
+	return createSourceTarballWithModes(localDir, excludes, overlayInputs, omittedPaths, maxBytes, workers, nil)
+}
+
+func createSourceTarballWithModes(localDir string, excludes, overlayInputs []string, omittedPaths map[string]struct{}, maxBytes int64, workers int, modes map[string]os.FileMode) (tmpPath string, sha256hex string, err error) {
+	if err := checkSourceRoot(localDir); err != nil {
+		return "", "", err
+	}
 	tmpFile, err := os.CreateTemp("", "weft-source-*.tar.gz")
 	if err != nil {
 		return "", "", fmt.Errorf("create temp file: %w", err)
@@ -66,7 +104,7 @@ func createSourceTarballWithWorkers(localDir string, excludes, overlayInputs []s
 	defer func() {
 		if err != nil {
 			tmpFile.Close()
-			os.Remove(tmpPath)
+			os.Remove(tmpFile.Name())
 		}
 	}()
 
@@ -83,91 +121,47 @@ func createSourceTarballWithWorkers(localDir string, excludes, overlayInputs []s
 	localDir = strings.TrimRight(localDir, "/")
 
 	var totalBytes int64
-	err = filepath.Walk(localDir, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			if os.IsPermission(walkErr) {
-				slog.Debug("skipping unreadable path in source tarball", "component", "sync", "path", path, "error", walkErr)
-				if info != nil && info.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			return walkErr
-		}
-
-		relPath, err := filepath.Rel(localDir, path)
+	err = walkSourceEntries(localDir, excludes, omittedPaths, func(entry sourceEntry) error {
+		header, err := newCanonicalTarHeader(entry.name, entry.info, entry.linkTarget)
 		if err != nil {
-			return err
+			return fmt.Errorf("file info header for %s: %w", entry.name, err)
 		}
-		slashRelPath := filepath.ToSlash(relPath)
-
-		// Check excludes against each path component and the basename
-		if shouldExclude(relPath, info, excludes) {
-			if info.IsDir() {
-				return filepath.SkipDir
+		if mode, ok := modes[entry.name]; ok {
+			header.Mode = int64(mode.Perm())
+			if mode&os.ModeSetuid != 0 {
+				header.Mode |= 04000
 			}
-			return nil
-		}
-		if _, omitted := omittedPaths[slashRelPath]; omitted {
-			return nil
-		}
-
-		// Only include regular files, directories, and symlinks
-		isSymlink := info.Mode()&os.ModeSymlink != 0
-		if !info.Mode().IsRegular() && !info.IsDir() && !isSymlink {
-			return nil
-		}
-
-		var linkTarget string
-		if isSymlink {
-			linkTarget, err = os.Readlink(path)
-			if err != nil {
-				return fmt.Errorf("read symlink %s: %w", relPath, err)
+			if mode&os.ModeSetgid != 0 {
+				header.Mode |= 02000
 			}
-			if !symlinkTargetWithinRoot(slashRelPath, filepath.ToSlash(linkTarget)) {
-				// Out-of-root link (absolute target, or a relative one
-				// leaving the tree): snapshot the target's content instead
-				// of the link. The extractor rejects escaping links, and a
-				// preserved link would dangle on the remote host anyway.
-				externalInfo, err := os.Stat(path)
-				if err != nil {
-					return fmt.Errorf("symlink %s -> %s: %w (out-of-tree symlink targets must exist to be snapshotted)", relPath, linkTarget, err)
-				}
-				return snapshotExternalTarget(tw, path, slashRelPath, externalInfo, map[string]struct{}{}, 1, &totalBytes, maxBytes, excludes)
+			if mode&os.ModeSticky != 0 {
+				header.Mode |= 01000
 			}
 		}
-
-		header, err := newCanonicalTarHeader(slashRelPath, info, linkTarget)
-		if err != nil {
-			return fmt.Errorf("file info header for %s: %w", relPath, err)
-		}
-
 		if err := tw.WriteHeader(header); err != nil {
-			return fmt.Errorf("write header for %s: %w", relPath, err)
+			return fmt.Errorf("write header for %s: %w", entry.name, err)
 		}
-
-		if info.IsDir() || isSymlink {
+		if !entry.info.Mode().IsRegular() {
 			return nil
 		}
-
-		totalBytes += info.Size()
+		totalBytes += entry.info.Size()
 		if maxBytes > 0 && totalBytes > maxBytes {
+			if entry.external {
+				return fmt.Errorf("%w: content behind external symlink at %s exceeds %s limit", ErrSourceTooLarge, entry.name, formatSize(maxBytes))
+			}
 			report := collectSizeReport(localDir, excludes, omittedPaths)
 			return fmt.Errorf("%w: source directory exceeds %s limit\n%s\n%s",
 				ErrSourceTooLarge, formatSize(maxBytes), report,
 				sizeLimitAdvice(overlayInputs, omittedPaths != nil))
 		}
-
-		f, err := os.Open(path)
+		f, err := os.Open(entry.path)
 		if err != nil {
-			return fmt.Errorf("open %s: %w", relPath, err)
+			return fmt.Errorf("open %s: %w", entry.name, err)
 		}
 		defer f.Close()
-
 		if _, err := io.Copy(tw, f); err != nil {
-			return fmt.Errorf("copy %s: %w", relPath, err)
+			return fmt.Errorf("copy %s: %w", entry.name, err)
 		}
-
 		return nil
 	})
 	if err != nil {
@@ -206,123 +200,25 @@ func newCanonicalTarHeader(name string, info os.FileInfo, linkTarget string) (*t
 	return header, nil
 }
 
-// maxExternalSnapshotDepth bounds how deep snapshotExternalTarget follows the
-// content behind out-of-root symlinks. The visited-realpath set catches true
-// cycles; this cap backstops pathological link chains.
+// maxExternalSnapshotDepth bounds traversal through out-of-root symlinks.
+// Active real-directory ancestry catches cycles; the depth limit also bounds
+// pathological link chains.
 const maxExternalSnapshotDepth = 32
 
-// snapshotExternalTarget writes the real content behind an out-of-root symlink
-// into tw as plain entries rooted at the link's archive name, keeping the
-// archive self-contained: an absolute link preserved verbatim would dangle on
-// the remote host, and the extractor rejects links escaping the extraction
-// root. With tw nil it only measures the bytes the entries would occupy, for
-// source size estimation.
-//
-// Symlinks encountered inside the external tree are followed rather than
-// preserved, so nothing behind an external link can trip extraction-time
-// symlink validation. Child entries are checked against excludes by their
-// archive-relative name, matching the main walk: an excluded directory skips
-// its whole subtree. totalBytes accumulates regular-file bytes; maxBytes > 0
-// enforces the same size cap as the main walk. active holds visited real
-// directories for cycle detection; depth is the link-follow budget.
-func snapshotExternalTarget(tw *tar.Writer, path, destName string, info os.FileInfo, active map[string]struct{}, depth int, totalBytes *int64, maxBytes int64, excludes []string) error {
-	switch {
-	case info.Mode().IsRegular():
-		if tw == nil {
-			*totalBytes += info.Size()
-			return nil
-		}
-		return writeExternalFileEntry(tw, path, destName, info, totalBytes, maxBytes)
-	case info.IsDir():
-		if depth > maxExternalSnapshotDepth {
-			return fmt.Errorf("symlink chain under %s exceeds %d levels; refusing to snapshot a probable cycle", path, maxExternalSnapshotDepth)
-		}
-		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			return fmt.Errorf("resolve %s: %w", path, err)
-		}
-		if _, cyclic := active[resolved]; cyclic {
-			return fmt.Errorf("symlink cycle through %s", resolved)
-		}
-		active[resolved] = struct{}{}
-		defer delete(active, resolved)
-		if tw != nil {
-			header, err := newCanonicalTarHeader(destName, info, "")
-			if err != nil {
-				return fmt.Errorf("file info header for %s: %w", destName, err)
-			}
-			if err := tw.WriteHeader(header); err != nil {
-				return fmt.Errorf("write header for %s: %w", destName, err)
-			}
-		}
-		// ReadDir returns entries sorted by name, keeping the archive
-		// deterministic.
-		entries, err := os.ReadDir(path)
-		if err != nil {
-			return fmt.Errorf("read directory %s: %w", path, err)
-		}
-		for _, entry := range entries {
-			childDest := destName + "/" + entry.Name()
-			childPath := filepath.Join(path, entry.Name())
-			// Stat follows links: everything behind the external tree is
-			// flattened, so no escaping link can reappear deeper down.
-			childInfo, err := os.Stat(childPath)
-			if err != nil {
-				// Vendored trees can carry stale links; skip rather than fail
-				// the whole snapshot, but say so in the log.
-				slog.Warn("skipping unreadable entry behind external symlink", "component", "sync", "path", childPath, "error", err)
-				continue
-			}
-			if shouldExclude(childDest, childInfo, excludes) {
-				slog.Debug("skipping excluded entry behind external symlink", "component", "sync", "path", childPath)
-				continue
-			}
-			if err := snapshotExternalTarget(tw, childPath, childDest, childInfo, active, depth+1, totalBytes, maxBytes, excludes); err != nil {
-				return err
-			}
-		}
-		return nil
-	default:
-		slog.Debug("skipping non-regular entry behind external symlink", "component", "sync", "path", path, "mode", info.Mode())
-		return nil
-	}
-}
-
-// writeExternalFileEntry writes one regular file's header and content into tw.
-func writeExternalFileEntry(tw *tar.Writer, path, name string, info os.FileInfo, totalBytes *int64, maxBytes int64) error {
-	header, err := newCanonicalTarHeader(name, info, "")
-	if err != nil {
-		return fmt.Errorf("file info header for %s: %w", name, err)
-	}
-	if err := tw.WriteHeader(header); err != nil {
-		return fmt.Errorf("write header for %s: %w", name, err)
-	}
-	*totalBytes += info.Size()
-	if maxBytes > 0 && *totalBytes > maxBytes {
-		return fmt.Errorf("%w: content behind external symlink at %s exceeds %s limit", ErrSourceTooLarge, name, formatSize(maxBytes))
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", name, err)
-	}
-	defer f.Close()
-	if _, err := io.Copy(tw, f); err != nil {
-		return fmt.Errorf("copy %s: %w", name, err)
-	}
-	return nil
-}
-
-// externalSymlinkBytes measures the bytes the snapshot carries behind an
-// out-of-root symlink, mirroring snapshotExternalTarget with tw nil. destName
-// is the link's slash-relative path in the snapshot, so child entries are
-// exclusion-checked by their archive-relative names.
+// externalSymlinkBytes measures selected regular-file bytes behind an
+// out-of-root symlink using the same traversal as archives and capture.
 func externalSymlinkBytes(path, destName string, excludes []string) (int64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return 0, err
 	}
 	var total int64
-	if err := snapshotExternalTarget(nil, path, destName, info, map[string]struct{}{}, 1, &total, 0, excludes); err != nil {
+	if err := walkExternalSourceEntries(path, destName, info, map[string]struct{}{}, 1, excludes, func(entry sourceEntry) error {
+		if entry.info.Mode().IsRegular() {
+			total += entry.info.Size()
+		}
+		return nil
+	}); err != nil {
 		return 0, err
 	}
 	return total, nil
@@ -335,7 +231,7 @@ func collectSizeReport(localDir string, excludes []string, omittedPaths map[stri
 	topLevelBytes := map[string]int64{}
 	var totalBytes int64
 
-	_ = filepath.Walk(localDir, func(path string, info os.FileInfo, walkErr error) error {
+	_ = walkSourceRoot(localDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			if os.IsPermission(walkErr) {
 				if info != nil && info.IsDir() {
@@ -435,6 +331,18 @@ func shouldExclude(relPath string, info os.FileInfo, excludes []string) bool {
 	}
 	name := info.Name()
 	for _, pattern := range excludes {
+		// A leading "/" anchors the pattern to the source root: it matches
+		// relPath or one of its ancestors, never a same-named entry deeper
+		// down (a root `/agent` binary, not `cmd/agent/`).
+		if anchored, ok := strings.CutPrefix(pattern, "/"); ok {
+			components := strings.Split(filepath.ToSlash(relPath), "/")
+			for i := range components {
+				if matched, _ := path.Match(anchored, strings.Join(components[:i+1], "/")); matched {
+					return true
+				}
+			}
+			continue
+		}
 		// Match against basename
 		if matched, _ := filepath.Match(pattern, name); matched {
 			return true
@@ -447,6 +355,20 @@ func shouldExclude(relPath string, info os.FileInfo, excludes []string) bool {
 		}
 	}
 	return false
+}
+
+// SourcePathExcluded reports whether a path relative to localDir is excluded
+// from the source snapshot. It uses the same patterns and matcher as capture.
+func SourcePathExcluded(localDir, relPath string) (bool, error) {
+	relPath = filepath.Clean(relPath)
+	if filepath.IsAbs(relPath) || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+		return false, fmt.Errorf("path %q is outside the source root", relPath)
+	}
+	info, err := os.Stat(filepath.Join(localDir, relPath))
+	if err != nil {
+		return false, err
+	}
+	return shouldExclude(relPath, info, sourceExcludes(localDir)), nil
 }
 
 // SourceSizeLimitError builds the ErrSourceTooLarge error for an estimated

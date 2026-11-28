@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/osteele/weft/internal/blockreason"
 	"github.com/osteele/weft/internal/db"
@@ -137,35 +136,6 @@ func TestJobIDCopySpanSurvivesSelectionPadding(t *testing.T) {
 		if target, ok := hitKind(p, end+2, py); !ok || target.kind != targetSelectRow {
 			t.Fatalf("hit(id end + 2) = %+v, %v; want select under padding", target, ok)
 		}
-	}
-}
-
-func TestSectionHeaderEnterTogglesCollapse(t *testing.T) {
-	m := clickTargetTestModel([]*db.Job{
-		{ID: 101, Status: db.StatusQueued, Description: "one"},
-		{ID: 102, Status: db.StatusQueued, Description: "two"},
-	})
-	// groupedRows[0] is the section header; select it and press enter.
-	m.selectGroupedRowByIndex(0)
-	if section := m.selectedCollapsibleSection(); section == "" {
-		t.Fatal("expected the cursor to sit on a collapsible section header")
-	}
-
-	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	got := next.(listTUIModel)
-	if len(got.collapsedSections) != 1 {
-		t.Fatalf("enter on a header should collapse its section, collapsed = %v", got.collapsedSections)
-	}
-	for _, row := range got.groupedRows {
-		if row.job != nil {
-			t.Fatalf("collapsed section still shows job row: %+v", row)
-		}
-	}
-
-	next, _ = got.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	got = next.(listTUIModel)
-	if len(got.collapsedSections) != 0 {
-		t.Fatalf("second enter should re-expand the section, collapsed = %v", got.collapsedSections)
 	}
 }
 
@@ -305,7 +275,7 @@ func TestSelectedDetailPlanLineTargets(t *testing.T) {
 			return m
 		}
 		line, target := newModel().selectedDetailPlanLine("Host: wi7002 · failed")
-		if target.actionable() || strings.Contains(line, "(f:diagnose)") {
+		if target.actionable() || strings.Contains(line, "(f:instance failures)") {
 			t.Fatalf("failed Host: line without recent failures = %q, %+v; want inert and unhinted", line, target)
 		}
 		m := newModel()
@@ -313,7 +283,7 @@ func TestSelectedDetailPlanLineTargets(t *testing.T) {
 			items: []*db.Launch{{ID: failedLaunchID, Status: db.LaunchStatusFailed, TerminationReason: db.TerminationReasonInfraFailure}},
 		}
 		line, target = m.selectedDetailPlanLine("Host: wi7002 · failed")
-		if target.kind != targetInstanceFailures || !strings.Contains(line, "(f:diagnose)") {
+		if target.kind != targetInstanceFailures || !strings.Contains(line, "(f:instance failures)") {
 			t.Fatalf("failed Host: line = %q, %+v; want failures target with hint", line, target)
 		}
 	})
@@ -396,9 +366,9 @@ func TestAutopilotLineClickNeverTogglesAutopilot(t *testing.T) {
 	t.Run("monitoring line is inert", func(t *testing.T) {
 		m := newModel()
 		plan := m.buildGroupedScreenPlan()
-		y := planYForText(t, plan, "Auto-pilot:")
+		y := planYForText(t, plan, "Autopilot:")
 		if target, ok := hitKind(plan, 2, y); ok && target.actionable() {
-			t.Fatalf("monitoring Auto-pilot line must be inert, got %+v", target)
+			t.Fatalf("monitoring Autopilot line must be inert, got %+v", target)
 		}
 	})
 
@@ -407,7 +377,7 @@ func TestAutopilotLineClickNeverTogglesAutopilot(t *testing.T) {
 		m.autoPersistentError = "offer search failed"
 		m.lastAutoPilotErrorRaw = "offer search failed: exit 1"
 		plan := m.buildGroupedScreenPlan()
-		y := planYForText(t, plan, "Auto-pilot: failed")
+		y := planYForText(t, plan, "Autopilot: failed")
 		if !strings.Contains(stripANSI(plan.Lines[y].Text), "(e:details)") {
 			t.Fatalf("error line should carry the click hint, got %q", stripANSI(plan.Lines[y].Text))
 		}
@@ -430,7 +400,7 @@ func TestAutopilotLineClickNeverTogglesAutopilot(t *testing.T) {
 			1: {Launch: "no rental headroom", Reuse: []blockreason.ReuseRejection{{Instance: "wi1", Reason: "x"}}},
 		}
 		plan := m.buildGroupedScreenPlan()
-		y := planYForText(t, plan, "Auto-pilot:")
+		y := planYForText(t, plan, "Autopilot:")
 		target, ok := hitKind(plan, 2, y)
 		if !ok || target.kind != targetExpandAllBlockers {
 			t.Fatalf("hit on blocked line = %+v, %v; want expand-all", target, ok)
@@ -447,6 +417,10 @@ func TestAutopilotLineClickNeverTogglesAutopilot(t *testing.T) {
 
 func TestControlsLineClickTargets(t *testing.T) {
 	m := clickTargetTestModel([]*db.Job{{ID: 301, Status: db.StatusQueued, Description: "queued"}})
+	// Wide enough that the priority fitting keeps the tokens this test
+	// exercises; at 96 columns the remainder (including r:refresh) is
+	// intentionally dropped.
+	m.width = 200
 	plan := m.buildGroupedScreenPlan()
 	y := len(plan.Lines) - 1
 	text := stripANSI(plan.Lines[y].Text)

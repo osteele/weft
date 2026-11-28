@@ -11,15 +11,20 @@ import (
 
 	"github.com/osteele/weft/internal/artifacts"
 	"github.com/osteele/weft/internal/artifactspec"
+	"github.com/osteele/weft/internal/commandintent"
 	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/dataplane"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
+	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/opsqueue"
 	"github.com/osteele/weft/internal/r2"
+	"github.com/osteele/weft/internal/secrets"
 	"github.com/osteele/weft/internal/ssh"
 )
+
+var ErrPinnedHostDispatchHeld = errors.New("pinned-host dispatch held")
 
 // AppendJobToQueue adds an existing job to the remote queue.
 func AppendJobToQueue(database *sql.DB, job *db.Job, timeout time.Duration) error {
@@ -47,12 +52,105 @@ func AppendJobToQueueWithSourceAndR2(database *sql.DB, job *db.Job, timeout time
 }
 
 func appendJobToQueueWithSourceManifest(database *sql.DB, job *db.Job, timeout time.Duration, sourceSHA256, sourceR2Key string, sourceManifest *opsqueue.SourceManifest, state *opsqueue.RunnerState, getR2Client func() (*r2.Client, error)) error {
-	if err := queueProtocolCompatibilityError(job.Host, state); err != nil {
+	entry, err := admittedQueueEntry(database, job, timeout, sourceSHA256, sourceR2Key, sourceManifest, state, getR2Client)
+	if err != nil {
 		return err
+	}
+	addCmd := opsqueue.NewAddCommand(entry)
+	opts := opsqueue.AppendCommandOptions{Timeout: timeout}
+	if err := appendQueueCommand(job.Host, addCmd, opts); err != nil {
+		return err
+	}
+	recordQueueDispatchOK(database, job.ID)
+	return nil
+}
+
+// QueueHeldMoveTargetToRemote dispatches the destination attempt of an
+// automatic-drain move to its inventory host as a protocol-7 held add bound
+// to moveIntentID: the receiver queue-accepts the exact run but never
+// prepares, sets up or executes it until the exact release_move_attempt is
+// applied. job must already describe the destination (Host is the target
+// host and LatestRunID the exact destination run). Source sync and artifact
+// staging follow the ordinary dispatch; the receiver must advertise queue
+// protocol 7, and an older or unobserved receiver is refused before any
+// command is appended. A nil return means published, never applied: only the
+// exact held MoveAdmissions receipt in fresh runner state proves acceptance.
+// Manual moves keep dispatching through QueueJobToRemote and NewAddCommand.
+func QueueHeldMoveTargetToRemote(database *sql.DB, job *db.Job, moveIntentID int64, timeout time.Duration) error {
+	if job == nil || moveIntentID <= 0 {
+		return fmt.Errorf("held move target dispatch requires a job and a positive move intent, got intent %d", moveIntentID)
+	}
+	if strings.TrimSpace(job.Host) == "" || job.UsesSlurm() || job.LatestRunID == nil || *job.LatestRunID <= 0 {
+		return fmt.Errorf("held move target dispatch for job %s requires an inventory queue-runner host and an exact destination run", ids.FormatJobID(job.ID))
+	}
+	sourceSHA256 := ""
+	if jobReusesRecordedSource(job) {
+		destination, err := resolveSourceReuseDestinationBackend(job.Host, timeout)
+		if err != nil {
+			return err
+		}
+		if err := sourceReuseAdmissionError(job, destination); err != nil {
+			return err
+		}
+	} else {
+		var err error
+		sourceSHA256, err = queueSourceSync(database, job, timeout)
+		if err != nil {
+			return err
+		}
+	}
+	if !hostUsesR2Queue(job.Host) {
+		if failures := stageArtifactNeedsForHost(database, job.Host, db.BackendQueueRunner, []*db.Job{job}, timeout, defaultR2Client, nil); len(failures) > 0 {
+			if err := failures[job.ID]; err != nil {
+				return fmt.Errorf("stage artifact needs: %w", err)
+			}
+			return fmt.Errorf("stage artifact needs: unknown failure")
+		}
+	}
+	state, err := fetchRemoteRunnerState(job.Host, timeout)
+	if err != nil {
+		return fmt.Errorf("read queue runner protocol: %w", err)
+	}
+	recordHostAgentRuntimeObservation(database, job.Host, state, time.Now())
+	return appendHeldMoveTargetToQueue(database, job, timeout, sourceSHA256, state, defaultR2Client, moveIntentID)
+}
+
+// appendHeldMoveTargetToQueue appends the held add for an already-synced
+// destination. It refuses a receiver below queue protocol 7 before building
+// or appending anything, so an older runner never sees a held add.
+func appendHeldMoveTargetToQueue(database *sql.DB, job *db.Job, timeout time.Duration, sourceSHA256 string, state *opsqueue.RunnerState, getR2Client func() (*r2.Client, error), moveIntentID int64) error {
+	if err := queueProtocolCompatibilityError(job.Host, state, opsqueue.QueueProtocolVersionMoveHandoff); err != nil {
+		return err
+	}
+	entry, err := admittedQueueEntry(database, job, timeout, sourceSHA256, "", nil, state, getR2Client)
+	if err != nil {
+		return err
+	}
+	heldCmd := opsqueue.NewHeldMoveTargetAddCommand(entry, moveIntentID)
+	if err := appendQueueCommand(job.Host, heldCmd, opsqueue.AppendCommandOptions{Timeout: timeout}); err != nil {
+		return err
+	}
+	recordQueueDispatchOK(database, job.ID)
+	return nil
+}
+
+// admittedQueueEntry applies every dispatch admission gate (pinned-host
+// cordon, receiver protocol and capabilities, HF input readiness) and builds
+// the exact queue entry an add publishes. It appends nothing.
+func admittedQueueEntry(database *sql.DB, job *db.Job, timeout time.Duration, sourceSHA256, sourceR2Key string, sourceManifest *opsqueue.SourceManifest, state *opsqueue.RunnerState, getR2Client func() (*r2.Client, error)) (opsqueue.QueueEntry, error) {
+	if err := pinnedDispatchCordonGate(context.Background(), database, job, slog.Default(), db.IsInventoryExecutionTargetCordoned); err != nil {
+		return opsqueue.QueueEntry{}, err
+	}
+	if err := queueProtocolCompatibilityError(job.Host, state, opsqueue.RequiredQueueProtocolVersion(job.RequestedGPUCapacityGB())); err != nil {
+		return opsqueue.QueueEntry{}, err
+	}
+	resolvedEnv, err := secrets.ResolveEnvVars(job.EnvVars)
+	if err != nil {
+		return opsqueue.QueueEntry{}, fmt.Errorf("resolve environment for job %s: %w", ids.FormatJobID(job.ID), err)
 	}
 	pinned, ok, err := pinnedQueueSourceManifest(job)
 	if err != nil {
-		return err
+		return opsqueue.QueueEntry{}, err
 	}
 	if ok {
 		sourceManifest = pinned
@@ -68,18 +166,20 @@ func appendJobToQueueWithSourceManifest(database *sql.DB, job *db.Job, timeout t
 	}
 	payloads, err := queuePayloadsForJob(database, job.ID)
 	if err != nil {
-		return fmt.Errorf("list job payloads: %w", err)
+		return opsqueue.QueueEntry{}, fmt.Errorf("list job payloads: %w", err)
 	}
+	// Every entry that executes from a source-isolated runtime — an R2-pull
+	// transport host, a submit-time-pinned source closure, or the legacy
+	// R2-isolated tarball fallback — resolves its full declared needs into
+	// structured ArtifactNeeds. The runner materializes those exact published
+	// objects into the per-job runtime root before setup, and no canonical
+	// shared-tree satisfied marker is visible to that runtime. Only genuinely
+	// shared-tree SSH execution keeps marker-based canonical staging.
 	artifactNeeds := []opsqueue.ArtifactNeed(nil)
-	if hostUsesR2Queue(job.Host) {
+	if hostUsesR2Queue(job.Host) || sourceManifest != nil || sourceR2Key != "" {
 		artifactNeeds, err = resolveR2QueueNeeds(database, job, getR2Client)
 		if err != nil {
-			return err
-		}
-	} else if sourceManifest != nil || sourceR2Key != "" {
-		artifactNeeds, err = resolveNamedAssetNeeds(database, job.Needs)
-		if err != nil {
-			return err
+			return opsqueue.QueueEntry{}, err
 		}
 	}
 	// state is non-nil here: queueProtocolCompatibilityError above refuses an
@@ -87,7 +187,7 @@ func appendJobToQueueWithSourceManifest(database *sql.DB, job *db.Job, timeout t
 	// host_sync.go reaches this function through that same guard. The
 	// unobserved-state case is reported there, not here.
 	if len(artifactNeeds) > 0 && !state.Supports(opsqueue.CapabilityArtifactNeedV1) {
-		return errors.New(opsqueue.MissingRunnerCapabilityBlockDetail(
+		return opsqueue.QueueEntry{}, errors.New(opsqueue.MissingRunnerCapabilityBlockDetail(
 			opsqueue.CapabilityArtifactNeedV1,
 			"agent update required before dispatch",
 		))
@@ -99,13 +199,35 @@ func appendJobToQueueWithSourceManifest(database *sql.DB, job *db.Job, timeout t
 	// job waits on a marker nothing will write.
 	if needsProducerArtifact(artifactNeeds) &&
 		!state.SupportsArtifactNeedVersion(opsqueue.ArtifactNeedVersionProducerArtifacts) {
-		return errors.New(opsqueue.MissingRunnerCapabilityBlockDetail(
+		return opsqueue.QueueEntry{}, errors.New(opsqueue.MissingRunnerCapabilityBlockDetail(
 			"artifact-need producer artifacts",
 			"redeploy the agent on this host: weft deploy-agent",
 		))
 	}
-	command := payloadGuardedCommand(job.Command, payloads)
+	// Every executable admission, including explicit moves and pending
+	// operations, requires HF readiness on the destination. A source pin
+	// identifies source bytes, not the host's model cache.
+	skipped, err := ensureHFInputsAvailable(database, job.Host, job.Inputs, job.BestEffortInputs, timeout)
+	for _, skip := range skipped {
+		slog.Warn("dispatching without best-effort input", "job_id", job.ID, "host", job.Host, "error", skip)
+		oplog.LogJob(oplog.OpJobSync, job.ID, job.Host,
+			oplog.WithDetail("best-effort input not staged; dispatching without it"),
+			oplog.WithError(skip),
+		)
+	}
+	if err != nil {
+		return opsqueue.QueueEntry{}, fmt.Errorf("prepare HF inputs on %s: %w", job.Host, err)
+	}
+	// Only a submitted source pin authorizes removing a redundant root cd.
+	// Normalize before adding guards; legacy shared-tree commands keep their
+	// execution semantics even when their host transports queue entries over R2.
+	command := job.Command
+	if job.Metadata != nil && job.Metadata.Source != nil && job.Metadata.Source.Pin != nil {
+		command = dataloc.StripRedundantSourceRootCd(command, job.WorkingDir)
+	}
+	command = payloadGuardedCommand(command, payloads)
 	command = artifactNeedsGuardedCommand(command, artifactNeeds)
+	command = gpuCapacityGuardedCommand(command, job.RequestedGPUCapacityGB())
 	entry := opsqueue.QueueEntry{
 		JobID:                       job.ID,
 		RunID:                       runID,
@@ -115,12 +237,13 @@ func appendJobToQueueWithSourceManifest(database *sql.DB, job *db.Job, timeout t
 		SourceSHA256:                sourceSHA256,
 		SourceR2Key:                 sourceR2Key,
 		SourceManifest:              sourceManifest,
-		EnvVars:                     job.EnvVars,
+		EnvVars:                     resolvedEnv,
 		DepSpec:                     job.DepSpec,
 		CPUAllotment:                job.CPUAllotment,
 		GPU:                         job.GPU,
 		GPUClass:                    job.GPUClass,
 		GPUCount:                    job.RequestedGPUCount(),
+		GPUCapacityGB:               job.RequestedGPUCapacityGB(),
 		GPUMemGB:                    job.GPUMemGB,
 		Interconnect:                job.RequestedInterconnect(),
 		Platform:                    job.RequestedPlatform(),
@@ -139,16 +262,10 @@ func appendJobToQueueWithSourceManifest(database *sql.DB, job *db.Job, timeout t
 		Payloads:                    payloads,
 		SetupPolicy:                 job.SetupPolicy,
 	}
-	addCmd := opsqueue.NewAddCommand(entry)
-	opts := opsqueue.AppendCommandOptions{Timeout: timeout}
-	if err := appendQueueCommand(job.Host, addCmd, opts); err != nil {
-		return err
-	}
-	recordQueueDispatchOK(database, job.ID)
-	return nil
+	return entry, nil
 }
 
-func queueProtocolCompatibilityError(host string, state *opsqueue.RunnerState) error {
+func queueProtocolCompatibilityError(host string, state *opsqueue.RunnerState, requiredVersion int) error {
 	if state == nil {
 		// Reaching here with a nil state (and no fetch error) means the
 		// runner has never published state — it may not be started, or it
@@ -156,21 +273,19 @@ func queueProtocolCompatibilityError(host string, state *opsqueue.RunnerState) e
 		// either (wb164).
 		return fmt.Errorf(
 			"queue runner on %s has not published state (required protocol=%d); start it with `weft queue start %s` — if it is already running, its state publication is failing (see `weft queue status %s`)",
-			host, opsqueue.QueueProtocolVersion, host, host)
+			host, requiredVersion, host, host)
 	}
-	if state.QueueProtocolVersion < opsqueue.QueueProtocolVersion {
+	if state.QueueProtocolVersion < requiredVersion {
 		return fmt.Errorf(
 			"queue runner protocol version on %s is %d, older than required version %d; run `weft queue update %s`",
-			host, state.QueueProtocolVersion, opsqueue.QueueProtocolVersion, host)
+			host, state.QueueProtocolVersion, requiredVersion, host)
 	}
 	return nil
 }
 
-// recordHostAgentRuntimeObservation caches the identity read from the
-// runner's state file. observedAt is when the caller read the state, never
-// the state's own updated_at: that timestamp records the runner's last queue
-// activity, so an idle runner's state can be hours old while its identity is
-// freshly re-observed on every sync.
+// recordHostAgentRuntimeObservation caches the identity and liveness timestamp
+// from the runner's state file. The caller's read time is used only when the
+// runner publishes no heartbeat timestamp.
 func recordHostAgentRuntimeObservation(database *sql.DB, host string, state *opsqueue.RunnerState, observedAt time.Time) {
 	if database == nil || state == nil {
 		return
@@ -189,6 +304,30 @@ func recordHostAgentRuntimeObservation(database *sql.DB, host string, state *ops
 	}
 }
 
+// observeR2RunnerRuntime records the liveness an R2-pull runner publishes in
+// its state envelope. Host sync calls it before reconciliation so the
+// persisted observation tracks the runner itself rather than how far a slow
+// local sync got. An unreadable, absent, or stale envelope records nothing:
+// a missing fresh observation leaves the runner's state unknown and is never
+// evidence that the runner or host is down.
+func observeR2RunnerRuntime(ctx context.Context, database *sql.DB, host string, syncLog *slog.Logger) {
+	state, err := fetchR2RunnerStateContext(ctx, host)
+	if err != nil {
+		syncLog.Debug("runner state unobserved", "host", host, "error", err)
+		return
+	}
+	recordHostAgentRuntimeObservation(database, host, state, time.Now())
+}
+
+// gpuCapacityGuardedCommand also protects SSH job-file dispatch, where an
+// older runner might ignore unknown JSON fields without reading a command log.
+func gpuCapacityGuardedCommand(command string, capacityGB int) string {
+	if capacityGB <= 0 {
+		return command
+	}
+	return commandintent.InventoryGPUCapacityGuard + command
+}
+
 // payloadGuardedCommand makes a payload-bearing queue entry fail closed on an
 // older inventory agent that ignores the payloads JSON field. Current agents
 // stage the files and set WEFT_PAYLOAD_DIR before invoking this command.
@@ -196,7 +335,7 @@ func payloadGuardedCommand(command string, payloads []opsqueue.Payload) string {
 	if len(payloads) == 0 {
 		return command
 	}
-	return `if [ -z "${WEFT_PAYLOAD_DIR:-}" ]; then echo "weft: payload staging unavailable; update the host agent" >&2; exit 78; fi; ` + command
+	return commandintent.InventoryPayloadGuard + command
 }
 
 // artifactNeedsGuardedCommand makes a structured-needs queue entry fail closed
@@ -206,11 +345,11 @@ func artifactNeedsGuardedCommand(command string, needs []opsqueue.ArtifactNeed) 
 	if len(needs) == 0 {
 		return command
 	}
-	return `if [ "${WEFT_ARTIFACT_NEEDS_STAGED:-}" != 1 ]; then echo "weft: artifact staging unavailable; update the host agent" >&2; exit 78; fi; ` + command
+	return commandintent.InventoryArtifactNeedsGuard + command
 }
 
 func queuePayloadsForJob(database *sql.DB, jobID int64) ([]opsqueue.Payload, error) {
-	rows, err := db.ListJobPayloads(database, jobID)
+	rows, err := db.ListJobPayloads(context.Background(), database, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +364,7 @@ func jobRAMReservationKB(job *db.Job) int64 {
 	if job == nil {
 		return 0
 	}
-	reservation := int64(job.RequestedCPUMemGB()) * 1024 * 1024
+	reservation := int64(job.RequestedCPUWorkloadMemGB()) * 1024 * 1024
 	if job.PlacementMeta != nil && job.PlacementMeta.PredictedRSSUpperKB != nil {
 		predicted := int64(*job.PlacementMeta.PredictedRSSUpperKB)
 		if predicted > reservation {
@@ -312,8 +451,23 @@ type QueueJobParams struct {
 	// the environment here, because this function also runs inside long-lived
 	// processes that may have inherited an unrelated session's environment.
 	SubmitterSession string
+	// Attributes is opaque client key/value metadata (`weft run --attr
+	// KEY=VALUE`, `weft queue add --attr KEY=VALUE`, or the daemon submit
+	// path). Weft stores, filters, and displays attributes and never reads
+	// them for behaviour; see db.JobMetadata.Attributes. Set at submission
+	// only.
+	Attributes map[string]string
 	// EdgeProvenance is set only by the authenticated hub inbox poller.
 	EdgeProvenance *db.EdgeSubmissionProvenance
+	// Publication is the submit-time original-origin admission evidence: the
+	// sealed capture references for every source origin this submission
+	// reads, including supplemental original-origin external captures. It is
+	// carried on the SubmissionIdentity written by the initial jobs INSERT so
+	// admission validates and binds the evidence in the same SQLite
+	// transaction, and is persisted with the job metadata. A nil value is a
+	// legacy/unknown-provenance submission; it is never treated as an empty
+	// (unrelated) proof.
+	Publication *db.PublicationAdmissionMetadata `json:"publication,omitempty"`
 	// Metadata is persisted to job_attempts.job_metadata as part of the same
 	// RecordQueuedJob call. Writing metadata inside RecordQueuedJob (rather
 	// than the caller doing a follow-up SetJobMetadata) avoids a race where a
@@ -404,8 +558,36 @@ func recordQueuedJob(ctx context.Context, database *sql.DB, explicitJobID int64,
 	if err != nil {
 		return 0, fmt.Errorf("resolve project: %w", err)
 	}
-	metadata := mergeJobMetadata(params.Metadata, params.Disk, params.BestEffortInputs)
+	// Attribute validation mirrors the CLI's usage errors so daemon
+	// submissions behave identically to `weft run`/`weft queue add`.
+	if err := db.ValidateJobAttributes(params.Attributes); err != nil {
+		return 0, fmt.Errorf("attributes: %w", err)
+	}
+	// The per-job duplicate-run-risk is validated the same way, so a daemon
+	// or edge submission cannot record a value `weft run` would refuse. A
+	// mirror re-records an existing job and keeps whatever it carries.
+	if !explicitID && params.Metadata != nil && params.Metadata.DuplicateRunRisk != "" {
+		policy, err := db.ParseJobDuplicateRunRisk(string(params.Metadata.DuplicateRunRisk))
+		if err != nil {
+			return 0, err
+		}
+		normalized := *params.Metadata
+		normalized.DuplicateRunRisk = policy
+		params.Metadata = &normalized
+	}
+	metadata := mergeJobMetadata(params.Metadata, params.Disk, params.BestEffortInputs, params.Attributes)
 	submitToken := strings.TrimSpace(params.SubmitToken)
+	// Repository discovery can wait on external VCS processes. Resolve it once
+	// before writer admission, and reuse the evidence across database retries.
+	// The publication admission evidence rides with the identity so the
+	// initial jobs INSERT carries it: a later UPDATE would leave the admission
+	// unbound to its sealed capture references.
+	ident := db.PrepareSubmissionIdentity(params.WorkingDir, db.SubmissionIdentity{
+		Project:          project,
+		SubmitterSession: params.SubmitterSession,
+		Edge:             params.EdgeProvenance,
+		Publication:      params.Publication,
+	})
 
 	return db.RetryOnDatabaseLockedValue(ctx, "record queued job", func() (int64, error) {
 		tx, err := database.BeginTx(ctx, nil)
@@ -419,7 +601,7 @@ func recordQueuedJob(ctx context.Context, database *sql.DB, explicitJobID int64,
 			}
 		}()
 
-		jobID, err := recordQueuedJobTx(tx, explicitJobID, params, explicitID, draft, gpu, gpuMemGB, project, metadata, submitToken)
+		jobID, err := recordQueuedJobTx(tx, explicitJobID, params, explicitID, draft, gpu, gpuMemGB, ident, metadata, submitToken)
 		if err != nil {
 			return 0, err
 		}
@@ -458,7 +640,7 @@ func validateNamedAssetRefs(database *sql.DB, inputs, needs []string) error {
 		}
 	}
 	for name, source := range sources {
-		if _, err := db.GetNamedAssetByName(database, name); err != nil {
+		if _, err := db.GetNamedAssetByName(context.Background(), database, name); err != nil {
 			if errors.Is(err, db.ErrNamedAssetNotFound) {
 				hint := fmt.Sprintf("publish it first with `weft data publish <path> --name %s`, or use an existing asset:NAME", name)
 				if strings.ContainsAny(name, `/\`) {
@@ -472,8 +654,15 @@ func validateNamedAssetRefs(database *sql.DB, inputs, needs []string) error {
 	return nil
 }
 
-func recordQueuedJobTx(tx *sql.Tx, explicitJobID int64, params QueueJobParams, explicitID, draft bool, gpu string, gpuMemGB *int, project string, metadata *db.JobMetadata, submitToken string) (int64, error) {
+func recordQueuedJobTx(tx *sql.Tx, explicitJobID int64, params QueueJobParams, explicitID, draft bool, gpu string, gpuMemGB *int, ident db.PreparedSubmissionIdentity, metadata *db.JobMetadata, submitToken string) (int64, error) {
 	if submitToken != "" {
+		fenced, err := db.IsSubmitTokenFenced(tx, submitToken)
+		if err != nil {
+			return 0, fmt.Errorf("check submit token fence: %w", err)
+		}
+		if fenced {
+			return 0, fmt.Errorf("refuse queued job: %w", db.ErrSubmitTokenFenced)
+		}
 		if jobID, ok, err := db.FindJobIDBySubmitToken(tx, submitToken); err != nil {
 			return 0, fmt.Errorf("lookup submit token: %w", err)
 		} else if ok {
@@ -489,7 +678,6 @@ func recordQueuedJobTx(tx *sql.Tx, explicitJobID int64, params QueueJobParams, e
 	// immediately afterwards fires a lifecycle trigger that snapshots those
 	// columns, so writing them later in this transaction would leave the
 	// queued event with empty routing metadata.
-	ident := db.SubmissionIdentity{Project: project, SubmitterSession: params.SubmitterSession, Edge: params.EdgeProvenance}
 	var jobID int64
 	if draft {
 		if explicitID {
@@ -594,6 +782,16 @@ func recordQueuedJobTx(tx *sql.Tx, explicitJobID int64, params QueueJobParams, e
 			return 0, fmt.Errorf("record needs: %w", err)
 		}
 	}
+	if params.Publication != nil {
+		// The job metadata snapshot carries the same admission evidence the
+		// identity INSERT bound, so every later reader of the job sees the
+		// sealed origin proofs it was admitted with. Writing it here keeps
+		// evidence and metadata in the same transaction.
+		if metadata == nil {
+			metadata = &db.JobMetadata{}
+		}
+		metadata.Publication = params.Publication
+	}
 	if metadata != nil {
 		if err := db.SetJobMetadata(tx, jobID, metadata); err != nil {
 			return 0, fmt.Errorf("record job metadata: %w", err)
@@ -627,7 +825,7 @@ func validateJobPayloads(payloads []db.JobPayload) error {
 }
 
 func requireMatchingPayloads(tx *sql.Tx, jobID int64, submitted []db.JobPayload) error {
-	existing, err := db.ListJobPayloads(tx, jobID)
+	existing, err := db.ListJobPayloads(context.Background(), tx, jobID)
 	if err != nil {
 		return fmt.Errorf("read payloads for idempotent job %d: %w", jobID, err)
 	}
@@ -647,8 +845,8 @@ func requireMatchingPayloads(tx *sql.Tx, jobID int64, submitted []db.JobPayload)
 	return nil
 }
 
-func mergeJobMetadata(meta *db.JobMetadata, disk *db.JobDiskMetadata, bestEffortInputs []string) *db.JobMetadata {
-	if meta == nil && disk == nil && len(bestEffortInputs) == 0 {
+func mergeJobMetadata(meta *db.JobMetadata, disk *db.JobDiskMetadata, bestEffortInputs []string, attributes map[string]string) *db.JobMetadata {
+	if meta == nil && disk == nil && len(bestEffortInputs) == 0 && len(attributes) == 0 {
 		return nil
 	}
 	if meta == nil {
@@ -659,6 +857,9 @@ func mergeJobMetadata(meta *db.JobMetadata, disk *db.JobDiskMetadata, bestEffort
 	}
 	if len(bestEffortInputs) > 0 {
 		meta.BestEffortInputs = append([]string(nil), bestEffortInputs...)
+	}
+	if len(attributes) > 0 {
+		meta.Attributes = db.CloneJobAttributes(attributes)
 	}
 	return meta
 }
@@ -686,7 +887,13 @@ func submitRecordedQueuedJob(database *sql.DB, job *db.Job, opts ExecuteOptions)
 	if job == nil {
 		return Result{}, fmt.Errorf("job is nil")
 	}
-	backend, err := ResolveBackend(job.Host, opts.Timeout)
+	resolveBackend := ResolveBackend
+	if jobReusesRecordedSource(job) {
+		// Source reuse needs positive destination evidence, not the
+		// ordinary queue-runner fallthrough.
+		resolveBackend = resolveSourceReuseDestinationBackend
+	}
+	backend, err := resolveBackend(job.Host, opts.Timeout)
 	if err != nil {
 		if ssh.IsConnectionError(err.Error()) {
 			return Result{
@@ -698,6 +905,10 @@ func submitRecordedQueuedJob(database *sql.DB, job *db.Job, opts ExecuteOptions)
 		}
 		return Result{}, err
 	}
+	// Refuse before the backend is recorded or any remote work begins.
+	if err := sourceReuseAdmissionError(job, backend); err != nil {
+		return Result{}, err
+	}
 	if err := db.SetJobBackend(database, job.ID, backend); err != nil {
 		return Result{}, fmt.Errorf("set job backend: %w", err)
 	}
@@ -706,6 +917,14 @@ func submitRecordedQueuedJob(database *sql.DB, job *db.Job, opts ExecuteOptions)
 		outcome, err := requestJobStatus(database, job, db.StatusQueued, opts)
 		if err != nil {
 			return Result{}, err
+		}
+		if outcome.deferredReason != "" {
+			return Result{
+				Success:  true,
+				Deferred: true,
+				JobID:    job.ID,
+				Message:  fmt.Sprintf("Job %s dispatch pending: %s", ids.FormatJobID(job.ID), strings.TrimPrefix(outcome.deferredReason, "deferred: ")),
+			}, nil
 		}
 		if !outcome.hostAvailable {
 			return Result{

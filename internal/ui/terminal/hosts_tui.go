@@ -55,6 +55,9 @@ type hostsRow struct {
 	gpuSpec  string // canonical GPU summary
 	jobs     int    // running jobs known on this row
 	launchID int64  // for rentals: the db.Launch ID
+
+	agentDeployError       string
+	agentDeployNextRetryAt int64
 }
 
 type hostsRowKind int
@@ -154,6 +157,12 @@ func buildHostsRows(database *sql.DB) ([]hostsRow, error) {
 			cachedByName[c.Name] = c
 		}
 	}
+	agentStateByHost := map[string]db.HostAgentState{}
+	if states, err := db.ListHostAgentStates(database); err == nil {
+		for _, state := range states {
+			agentStateByHost[state.Host] = state
+		}
+	}
 
 	names, err := db.ListHostsForTUI(database)
 	if err != nil {
@@ -167,12 +176,17 @@ func buildHostsRows(database *sql.DB) ([]hostsRow, error) {
 			continue
 		}
 		host := hostFromCache(name, cachedByName[name])
-		invRows = append(invRows, hostsRow{
+		row := hostsRow{
 			kind:    hostsRowInventory,
 			name:    name,
 			host:    host,
 			gpuSpec: hostGPUSpec(host),
-		})
+		}
+		if state, ok := agentStateByHost[name]; ok {
+			row.agentDeployError = state.DeployLastError
+			row.agentDeployNextRetryAt = state.DeployNextRetryAt
+		}
+		invRows = append(invRows, row)
 	}
 
 	sort.SliceStable(invRows, func(i, j int) bool {
@@ -414,10 +428,11 @@ func (m hostsTUIModel) View() string {
 	}
 
 	var b strings.Builder
-	header := fmt.Sprintf("%-6s  %-32s  %-7s  %s", "TYPE", "HOST", "JOBS", "GPUs")
+	header := fmt.Sprintf("%-6s  %-32s  %-7s  %-24s  %s", "TYPE", "HOST", "JOBS", "AGENT", "GPUs")
 	b.WriteString(headerStyle().Render(header))
 	b.WriteString("\n")
 
+	now := time.Now()
 	for i, row := range m.rows {
 		summary := dashboard.RenderHostSummarySegment(row.host, dashboard.HostSummaryFull)
 
@@ -436,7 +451,7 @@ func (m hostsTUIModel) View() string {
 			gpus = "—"
 		}
 
-		line := fmt.Sprintf("%-6s  %-32s  %-7s  %s", typeLabel, summary, jobsCol, gpus)
+		line := fmt.Sprintf("%-6s  %-32s  %-7s  %-24s  %s", typeLabel, summary, jobsCol, hostTUIAgentDeploySummary(row, now), gpus)
 		if i == m.cursor {
 			line = selectedRowStyle().Render(line)
 		}
@@ -447,6 +462,24 @@ func (m hostsTUIModel) View() string {
 	b.WriteString("\n")
 	b.WriteString(dimStyle().Render("↑/↓ navigate · J jobs list · i instances · r reload · q quit"))
 	return b.String()
+}
+
+func hostTUIAgentDeploySummary(row hostsRow, now time.Time) string {
+	if row.agentDeployError == "" {
+		return "-"
+	}
+	if row.agentDeployNextRetryAt == 0 || row.agentDeployNextRetryAt <= now.Unix() {
+		return "deploy failed; retry due"
+	}
+	return "deploy failed; retry in " + row.agentDeployRetryDuration(now)
+}
+
+func (row hostsRow) agentDeployRetryDuration(now time.Time) string {
+	remaining := time.Unix(row.agentDeployNextRetryAt, 0).Sub(now)
+	if remaining < 0 {
+		remaining = 0
+	}
+	return remaining.Round(time.Second).String()
 }
 
 // styles — small local wrappers (the dashboard's private styles aren't

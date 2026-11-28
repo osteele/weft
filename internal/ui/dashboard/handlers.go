@@ -7,7 +7,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/osteele/weft/internal/db"
-	"github.com/osteele/weft/internal/logcache"
 	"github.com/osteele/weft/internal/monitor"
 	"github.com/osteele/weft/internal/progress"
 	"github.com/osteele/weft/internal/queueblock"
@@ -272,7 +271,18 @@ func (m Model) handleMonitorEvent(msg monitorEventMsg) (Model, tea.Cmd) {
 
 func (m Model) handleMonitorJobLog(result *monitor.JobLogResult) (Model, tea.Cmd) {
 	m.logLoading = false
-
+	if m.selectedJob == nil || result.JobID != m.selectedJob.ID {
+		return m, nil
+	}
+	if result.RunID != jobRunID(m.selectedJob) {
+		return m, nil
+	}
+	if result.RunID == 0 {
+		hedged, err := db.IsHedgedJob(m.database, m.selectedJob.ID)
+		if err != nil || hedged {
+			return m, nil
+		}
+	}
 	// Extract progress info
 	if result.Err == nil {
 		prog := progress.FindLastProgressPreferExplicit(result.Content)
@@ -281,18 +291,14 @@ func (m Model) handleMonitorJobLog(result *monitor.JobLogResult) (Model, tea.Cmd
 		}
 	}
 
-	if m.selectedJob == nil || result.JobID != m.selectedJob.ID {
-		return m, nil
-	}
-
 	if result.Err != nil {
 		if result.ConnError {
 			// Try local cache on connection error
-			if cached, err := logcache.Read(result.JobID); err == nil {
+			if cached, err := readCachedJobLog(m.database, m.selectedJob); err == nil {
 				m.logContent = cached
 				m.logStale = true
-				m.logCache[result.JobID] = cached
-			} else if cached, ok := m.logCache[result.JobID]; ok {
+				m.rememberJobLog(result.JobID, result.RunID, cached)
+			} else if cached, ok := m.cachedJobLog(m.selectedJob); ok {
 				m.logContent = cached
 				m.logStale = true
 			} else {
@@ -322,7 +328,7 @@ func (m Model) handleMonitorJobLog(result *monitor.JobLogResult) (Model, tea.Cmd
 			m.logContent = msg
 			m.logStale = false
 		} else {
-			m.logCache[result.JobID] = result.Content
+			m.rememberJobLog(result.JobID, result.RunID, result.Content)
 			m.logContent = result.Content
 			m.logStale = false
 		}
@@ -386,7 +392,7 @@ func (m *Model) handleSelectionChanged() tea.Cmd {
 		m.selectedJob = job
 		m.logLoading = true
 		// Show cached content immediately while fetching fresh logs
-		if cached, ok := m.logCache[job.ID]; ok {
+		if cached, ok := m.cachedJobLog(job); ok {
 			m.logContent = cached
 			m.logStale = true
 			m.logViewport.SetContent(m.logContent)
@@ -412,7 +418,7 @@ func (m *Model) handleSelectionChanged() tea.Cmd {
 
 	// Pre-fetch log for non-Logs tab (background cache warming)
 	if m.monitor == nil {
-		if _, ok := m.logCache[job.ID]; !ok || job.EffectiveStatus() == db.StatusRunning {
+		if _, ok := m.cachedJobLog(job); !ok || job.EffectiveStatus() == db.StatusRunning {
 			if cmd := m.fetchJobLog(job); cmd != nil {
 				cmds = append(cmds, cmd)
 			}

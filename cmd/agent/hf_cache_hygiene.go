@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/dataloc"
@@ -27,9 +28,18 @@ func purgeUndeclaredHFAssets(declared []string) (purged int, freed int64) {
 
 	keep := make(map[string]bool, len(declared))
 	for _, ref := range declared {
-		keep[ref] = true
+		if !strings.HasPrefix(ref, string(dataloc.AssetHFFile)+":") {
+			keep[ref] = true
+			continue
+		}
+		fileRef, err := dataloc.ParseCanonicalHFFileRef(ref)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hf cache hygiene: invalid declared file input %q: %v; leaving HF cache untouched\n", ref, err)
+			return 0, 0
+		}
+		// Protect the containing directory; this does not certify repo readiness.
+		keep["hf:"+fileRef.RepoID] = true
 	}
-
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue

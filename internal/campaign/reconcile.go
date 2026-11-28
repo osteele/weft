@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/instanceintent"
+	"github.com/osteele/weft/internal/jobspend"
+	"github.com/osteele/weft/internal/logging"
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/runner"
@@ -58,6 +61,33 @@ type Reconciler struct {
 	// "command\x00workingDir", recomputed at most once per survivalCacheTTL.
 	setupSurvivalCache   map[string]*db.SetupSurvival
 	setupSurvivalCacheAt time.Time
+
+	// providerListings holds the last successful listing per provider
+	// account, keyed by cloud.AccountIdentifier rather than by client value:
+	// the daemon re-creates clients through discovery on every pass.
+	providerListings map[providerListingKey]providerListingCache
+}
+
+// providerListingKey separates last-good facts by provider and by the
+// client's non-secret account/configuration identity, so they survive client
+// re-creation and are never shared across accounts.
+type providerListingKey struct {
+	provider cloud.Provider
+	account  string
+}
+
+type providerListingCache struct {
+	instances  map[string]cloud.Instance
+	observedAt time.Time
+}
+
+// A non-nil instances map is a successful listing, including confirmed-empty.
+// A nil map with no error means unsupported. Errors never establish absence;
+// lastGood is retained only for explicitly aged advisory diagnostics.
+type providerListingObservation struct {
+	instances map[string]cloud.Instance
+	lastGood  providerListingCache
+	err       error
 }
 
 type probeFailureState struct {
@@ -77,8 +107,8 @@ func NewReconciler() *Reconciler {
 
 var (
 	fetchReconcileHeartbeat = fetchHeartbeat
-	probeCampaignAgent      = func(inst *cloud.Instance, timeout time.Duration) (bool, error) {
-		out, err := cloud.RunOnInstance(inst, "pgrep -af 'weft-agent .*(run-instance|run-campaign)'", timeout)
+	probeCampaignAgent      = func(ctx context.Context, inst *cloud.Instance, timeout time.Duration) (bool, error) {
+		out, err := cloud.RunOnInstanceOnce(ctx, inst, "pgrep -af 'weft-agent .*(run-instance|run-campaign)'", timeout)
 		if err != nil {
 			return false, err
 		}
@@ -172,7 +202,7 @@ func (r *Reconciler) ReconcileLaunches(ctx context.Context, database *sql.DB, cl
 	// Batch-fetch all provider instances once per reconciliation pass.
 	// This replaces N individual ShowInstance() calls with one ListAllInstances()
 	// per provider, eliminating transient-error-per-instance problems.
-	providerInstances := batchFetchProviderInstances(clients)
+	providerInstances := r.batchFetchProviderInstances(ctx, clients)
 
 	result := &ReconcileResult{}
 	var mu sync.Mutex
@@ -188,7 +218,7 @@ func (r *Reconciler) ReconcileLaunches(ctx context.Context, database *sql.DB, cl
 			if ctx.Err() != nil {
 				return
 			}
-			reconciled, terminated, jobsUpdated, bidRaised := r.reconcileOneInstance(database, clients, r2Client, ci, providerInstances)
+			reconciled, terminated, jobsUpdated, bidRaised := r.reconcileOneInstance(ctx, database, clients, r2Client, ci, providerInstances)
 			mu.Lock()
 			if reconciled {
 				result.Reconciled++
@@ -204,6 +234,13 @@ func (r *Reconciler) ReconcileLaunches(ctx context.Context, database *sql.DB, cl
 		}(ci)
 	}
 	wg.Wait()
+
+	// Settle ordinary reuse jobs requests whose receiver has decided.
+	// This also consumes late receiver decisions after a launch transitions
+	// to a terminal status; status alone never settles a request.
+	if r2Client != nil && ctx.Err() == nil {
+		ReconcilePendingReuseJobsRequests(ctx, database, r2Client)
+	}
 
 	// Requeue jobs stranded on dead cloud-instance host references. Intent
 	// drift (open MoveIntent / PlacementIntent rows whose placement has
@@ -241,8 +278,23 @@ func (r *Reconciler) ReconcileLaunches(ctx context.Context, database *sql.DB, cl
 	if ctx.Err() != nil {
 		return result, nil
 	}
+	// Launches this pass already moved terminal just ran the full execute
+	// pipeline (destroy-before-mark, receipt stamp, rental settle). Letting
+	// the safety net re-process them in the same pass repeats those provider
+	// effects against stale observations and double counts Reconciled; the
+	// next pass re-checks them inside the recent-terminal window.
+	justTerminated := make(map[int64]struct{}, len(result.TerminatedInstances))
+	for _, id := range result.TerminatedInstances {
+		justTerminated[id] = struct{}{}
+	}
 	var wg2 sync.WaitGroup
 	for _, ci := range recentlyTerminal {
+		if ctx.Err() != nil {
+			break
+		}
+		if _, dup := justTerminated[ci.ID]; dup {
+			continue
+		}
 		providerID := ci.EffectiveProviderID()
 		client := clientForProvider(clients, cloud.Provider(ci.Provider))
 		if client == nil {
@@ -255,52 +307,108 @@ func (r *Reconciler) ReconcileLaunches(ctx context.Context, database *sql.DB, cl
 			if ctx.Err() != nil {
 				return
 			}
+			if !terminationEvidenceMatches(ci, cloud.Provider(ci.Provider), providerID) {
+				slog.Warn("termination intent identity conflict; teardown deferred", "component", "reconcile", "instance", ci.ID, "provider", ci.Provider, "provider_instance", providerID)
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
 			inst, err := client.ShowInstance(providerID)
-			if errors.Is(err, cloud.ErrInstanceNotFound) {
-				if markTerminationIntentDestroyed(database, ci, time.Now()) {
+			switch {
+			case errors.Is(err, cloud.ErrInstanceNotFound):
+				if !terminationReceiptUnchanged(database, ci, cloud.Provider(ci.Provider), providerID) {
+					return
+				}
+				done := markTerminationIntentDestroyed(database, ci, cloud.Provider(ci.Provider), providerID, time.Now())
+				if HasActiveTerminationIntent(ci.TerminationIntent) && !done {
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				if err := settlePrimaryRentalTeardown(ctx, database, client, ci, time.Now().UTC()); err != nil {
+					slog.Warn("terminal rental reservation retained", "component", "reconcile", "instance", ci.ID, "error", err)
+				}
+				if done {
 					mu.Lock()
 					result.Reconciled++
 					mu.Unlock()
 				}
 				return
-			}
-			if err != nil {
-				return // can't check — skip
-			}
-			if isProviderTerminal(inst) {
-				// Provider-terminal but still billable (e.g. "exited" on Vast.ai) — destroy it
+			case err != nil || inst == nil:
+				return
+			case isProviderTerminal(inst):
+				destroyedAt := time.Time{}
+				destroyed := false
 				if needsProviderDestroy(inst) {
-					slog.Debug("safety-net destroying billable terminal instance", "component", "reconcile", "provider", providerID, "instance", ci.ID, "provider_status", inst.Status)
-					if err := client.DestroyInstance(providerID); err != nil {
-						slog.Warn("safety-net destroy of terminal instance failed", "component", "reconcile", "provider", providerID, "instance", ci.ID, "error", err)
+					if !terminationReceiptUnchanged(database, ci, cloud.Provider(ci.Provider), providerID) {
+						return
 					}
+					if ctx.Err() != nil {
+						return
+					}
+					if destroyErr := client.DestroyInstance(providerID); destroyErr != nil && !errors.Is(destroyErr, cloud.ErrInstanceNotFound) {
+						slog.Warn("safety-net destroy of terminal instance failed", "component", "reconcile", "provider", providerID, "instance", ci.ID, "error", destroyErr)
+						recordTerminationIntentDestroyFailure(database, ci, cloud.Provider(ci.Provider), providerID, destroyErr)
+						return
+					}
+					destroyed = true
+					destroyedAt = time.Now().UTC()
 				}
-				if markTerminationIntentDestroyed(database, ci, time.Now()) {
+				done := markTerminationIntentDestroyed(database, ci, cloud.Provider(ci.Provider), providerID, time.Now())
+				if HasActiveTerminationIntent(ci.TerminationIntent) && !done {
+					return
+				}
+				if err := settlePrimaryRentalTeardown(ctx, database, client, ci, destroyedAt); err != nil {
+					slog.Warn("terminal rental reservation retained", "component", "reconcile", "instance", ci.ID, "error", err)
+				}
+				if destroyed || done {
 					mu.Lock()
 					result.Reconciled++
 					mu.Unlock()
 				}
-				return
+			default:
+				if HasActiveTerminationIntent(ci.TerminationIntent) && !terminationEvidenceMatches(ci, cloud.Provider(ci.Provider), providerID) {
+					return
+				}
+				if !terminationReceiptUnchanged(database, ci, cloud.Provider(ci.Provider), providerID) {
+					return
+				}
+				slog.Warn("safety-net destroying leaked provider instance", "component", "reconcile", "provider", providerID, "instance", ci.ID, "status", ci.Status)
+				_ = db.InsertLifecycleEvent(database, &db.LifecycleEvent{EventKind: db.EventReconcileSafetyNetDestroy, LaunchID: ci.ID, Detail: fmt.Sprintf("leaked provider %s, db status %s", providerID, ci.Status)})
+				if ctx.Err() != nil {
+					return
+				}
+				if destroyErr := client.DestroyInstance(providerID); destroyErr != nil && !errors.Is(destroyErr, cloud.ErrInstanceNotFound) {
+					slog.Warn("safety-net destroy failed", "component", "reconcile", "provider", providerID, "error", destroyErr)
+					recordTerminationIntentDestroyFailure(database, ci, cloud.Provider(ci.Provider), providerID, destroyErr)
+					return
+				}
+				done := markTerminationIntentDestroyed(database, ci, cloud.Provider(ci.Provider), providerID, time.Now())
+				if HasActiveTerminationIntent(ci.TerminationIntent) && !done {
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				if err := settlePrimaryRentalTeardown(ctx, database, client, ci, time.Now().UTC()); err != nil {
+					slog.Warn("terminal rental reservation retained", "component", "reconcile", "instance", ci.ID, "error", err)
+				}
+				mu.Lock()
+				result.Reconciled++
+				mu.Unlock()
 			}
-			slog.Warn("safety-net destroying leaked provider instance", "component", "reconcile", "provider", providerID, "instance", ci.ID, "status", ci.Status)
-			_ = db.InsertLifecycleEvent(database, &db.LifecycleEvent{
-				EventKind: db.EventReconcileSafetyNetDestroy,
-				LaunchID:  ci.ID,
-				Detail:    fmt.Sprintf("leaked provider %s, db status %s", providerID, ci.Status),
-			})
-			if err := client.DestroyInstance(providerID); err != nil {
-				slog.Warn("safety-net destroy failed", "component", "reconcile", "provider", providerID, "error", err)
-			}
-			mu.Lock()
-			result.Reconciled++
-			mu.Unlock()
 		}(ci, providerID, client)
 	}
 	wg2.Wait()
+	if ctx.Err() != nil {
+		return result, nil
+	}
 
 	// Orphan sweep: destroy weft-labeled instances that belong to non-active campaigns.
 	// Rate-limited to avoid excessive provider API calls.
-	if swept, sweepErr := MaybeSweepOrphanedInstances(database, clients); sweepErr != nil {
+	if swept, sweepErr := MaybeSweepOrphanedInstances(ctx, database, clients); sweepErr != nil {
 		slog.Warn("orphan sweep error", "component", "reconcile", "error", sweepErr)
 	} else if swept > 0 {
 		slog.Debug("orphan sweep destroyed instances", "component", "reconcile", "count", swept)
@@ -332,7 +440,7 @@ func (r *Reconciler) ReconcileLaunches(ctx context.Context, database *sql.DB, cl
 // state changed, terminated means moved to a terminal state (failed/completed),
 // and jobsUpdated counts job status transitions (e.g. queued→running).
 // providerInstances is the batch-fetched map from batchFetchProviderInstances.
-func (r *Reconciler) reconcileOneInstance(database *sql.DB, clients []cloud.Client, r2Client *r2.Client, ci *db.Launch, providerInstances map[string]map[string]*cloud.Instance) (bool, bool, int, bool) {
+func (r *Reconciler) reconcileOneInstance(ctx context.Context, database *sql.DB, clients []cloud.Client, r2Client *r2.Client, ci *db.Launch, providerInstances map[string]providerListingObservation) (bool, bool, int, bool) {
 	jobs, _ := db.GetLaunchJobsIncludingAttempts(database, ci.ID)
 	attemptOutcomes, _ := db.GetAttemptOutcomesByLaunch(database, ci.ID)
 
@@ -360,44 +468,61 @@ func (r *Reconciler) reconcileOneInstance(database *sql.DB, clients []cloud.Clie
 		slog.Debug("reconcile: no client for provider", "component", "reconcile", "instance", ci.ID, "ci_provider", ci.Provider, "available_clients", providerList)
 	}
 	if providerID != "" && client != nil {
-		providerKey := ci.Provider
-		if batched, ok := providerInstances[providerKey]; ok {
-			inst = batched[providerID]
-		}
-		// Confirm batch misses via per-instance lookup. Vast.ai's list
-		// endpoint omits live instances during transient API gaps;
-		// trusting batch absence killed healthy rentals at the 25-min
-		// watchdog. ShowInstance is authoritative.
-		if inst == nil {
-			showInst, showErr := client.ShowInstance(providerID)
-			switch {
-			case showErr == nil && showInst != nil:
-				inst = showInst
-			case errors.Is(showErr, cloud.ErrInstanceNotFound):
-				providerErr = fmt.Errorf("provider instance %s: %w", providerID, cloud.ErrInstanceNotFound)
-			case showErr != nil:
-				// Transient ShowInstance failure. Keep providerErr non-nil so
-				// the dead-confirm path stays gated on hysteresis rather than
-				// firing on a single API blip.
-				providerErr = showErr
-				slog.Warn("ShowInstance failed; continuing with provider_err fallback",
-					"component", "reconcile", "provider", providerID, "instance", ci.ID, "error", showErr)
-			default:
-				// (nil, nil) — shouldn't happen with conforming providers.
-				providerErr = fmt.Errorf("provider instance %s lookup returned no data", providerID)
+		listing := providerInstances[ci.Provider]
+		if listing.err != nil {
+			// Even ErrInstanceNotFound from a provider-wide listing cannot
+			// corroborate the destruction of this particular instance.
+			providerErr = fmt.Errorf("provider-wide listing unavailable: %v", listing.err)
+			if listing.lastGood.observedAt.IsZero() {
+				slog.Warn("provider listing unavailable; no last-good observation",
+					"component", "reconcile", "provider", ci.Provider, "instance", ci.ID, "error", listing.err)
+			} else {
+				status := "unobserved"
+				if previous, ok := listing.lastGood.instances[providerID]; ok {
+					status = previous.Status
+				}
+				slog.Warn("provider listing unavailable; last-good facts are advisory",
+					"component", "reconcile", "provider", ci.Provider, "instance", ci.ID,
+					"last_observed_at", listing.lastGood.observedAt,
+					"observation_age", time.Since(listing.lastGood.observedAt),
+					"advisory_status", status, "error", listing.err)
+			}
+		} else {
+			if current, ok := listing.instances[providerID]; ok {
+				inst = &current
+			}
+			// Successful omissions and unsupported batch APIs retain their
+			// per-ID confirmation path. Failed listings never reach it.
+			if inst == nil {
+				if ctx.Err() != nil {
+					return false, false, 0, false
+				}
+				showInst, showErr := client.ShowInstance(providerID)
+				switch {
+				case showErr == nil && showInst != nil:
+					inst = showInst
+				case errors.Is(showErr, cloud.ErrInstanceNotFound):
+					providerErr = fmt.Errorf("provider instance %s: %w", providerID, cloud.ErrInstanceNotFound)
+				case showErr != nil:
+					providerErr = showErr
+					slog.Warn("ShowInstance failed; continuing with provider_err fallback",
+						"component", "reconcile", "provider", providerID, "instance", ci.ID, "error", showErr)
+				default:
+					providerErr = fmt.Errorf("provider instance %s lookup returned no data", providerID)
+				}
 			}
 		}
 	}
 
 	if inst != nil {
-		r.recordProviderStatusTransition(database, ci.ID, inst.Status)
+		r.recordProviderStatusTransition(ctx, database, ci.ID, inst.Status)
 	}
-	bidRaised := maybeRaiseInterruptibleBid(database, client, ci, inst)
+	bidRaised := maybeRaiseInterruptibleBid(ctx, database, client, ci, inst)
 
 	jobState := ComputeJobState(jobs, attemptOutcomes)
 
 	// Sync external state (R2 markers, termination intent) to launch_live_state.
-	synced := SyncInstanceState(context.Background(), database, ci, inst, r2Client, jobs, jobState, SyncInstanceStateOpts{})
+	synced := SyncInstanceState(ctx, database, ci, inst, r2Client, jobs, jobState, SyncInstanceStateOpts{})
 
 	// Proactively sync job completions from R2 every reconcile pass.
 	// Without this, jobs that completed on the instance stay "running" in the DB
@@ -411,33 +536,69 @@ func (r *Reconciler) reconcileOneInstance(database *sql.DB, clients []cloud.Clie
 	}
 
 	now := time.Now()
+	var hedgeDecision db.HedgeDecision
+	if ci.HedgeCohortID != nil && r2Client != nil {
+		var hedgeErr error
+		hedgeDecision, hedgeErr = reconcileHedgeCohort(database, r2Client, *ci.HedgeCohortID, now)
+		if hedgeErr != nil {
+			slog.Warn("reconcile hedge cohort", "component", "reconcile", "instance", ci.ID, "cohort", *ci.HedgeCohortID, "error", hedgeErr)
+		}
+	}
 
 	params := synced.CheckParams(database, ci, r2Client, jobs, attemptOutcomes, jobState,
 		NewProviderObservation(inst, providerErr, r.noteProviderStatusPoll(ci.ID, inst == nil && providerErr != nil, now)),
 		NewSurvivalThresholds(r.bootstrapSurvivalFor(ci.Provider), r.setupSurvivalForPhase(database, synced.InstancePhase, jobs)),
 		now)
-	if ci.HedgeCohortID != nil && ci.AgentReadyAtUnix == nil {
-		// Gated on AgentReadyAtUnix == nil so the survivor — which by
-		// definition has it set — never queries for its own cull.
-		hasWinner, err := db.HedgeCohortHasReadySibling(database, *ci.HedgeCohortID, ci.ID)
-		if err != nil {
-			slog.Debug("hedge cohort sibling check failed", "component", "reconcile", "instance", ci.ID, "cohort", *ci.HedgeCohortID, "error", err)
-		}
-		params.HedgeCohortHasReadySibling = hasWinner
-	}
 	action := r.CheckInstance(params)
-
-	// Handle termination intent post-processing (mark destroy succeeded).
-	// Requires positive evidence the provider instance is gone; a
-	// never-polled nil must not be recorded as a confirmed destroy.
-	if action.Kind == ActionTerminationIntent && providerConfirmedGone(inst, providerErr) {
-		if markTerminationIntentDestroyed(database, ci, now) {
-			action.DestroyProvider = false
+	if (action.Kind == ActionNone || action.Kind == ActionDisplayOnly) &&
+		(inst == nil || !isProviderTerminal(inst)) && (inst != nil || hedgeDecision.DeadlineExpired) &&
+		containsInt64(hedgeDecision.RedundantLaunchIDs, ci.ID) {
+		action = InstanceAction{
+			Kind:              ActionHedgeRedundant,
+			TerminalStatus:    db.LaunchStatusCancelled,
+			TerminationReason: db.TerminationReasonCancelled,
+			StallMessage:      "hedge cohort decision retained no useful work on this launch",
+			DestroyProvider:   true,
+			AttemptOutcome:    db.AttemptOutcomeCancelled,
 		}
+		if hedgeDecision.DeadlineExpired {
+			action.StallMessage = "unadopted work reached its reserved hedge cohort deadline"
+		}
+	}
+
+	// A terminal observation needs no destroy. Per-ID absence corroborates
+	// an existing termination intent, but can be transient during bootstrap.
+	if providerConfirmedGone(inst, providerErr) && (inst != nil || action.Kind == ActionTerminationIntent) {
+		if action.Kind == ActionTerminationIntent {
+			// Confirmed absence settles this launch only against the launch's
+			// own receipt: the provider-qualified identity must match, and an
+			// active receipt must persist its success stamp against the
+			// current generation. markTerminationIntentDestroyed refuses a
+			// receipt naming another provider's same-text ID, a replaced
+			// generation, or a failed write — defer the action so the
+			// launch, its jobs, and its rental budget stay authoritative
+			// instead of settling whichever receipt the text ID collides
+			// with. A settled, identity-matching receipt (destroy already
+			// acknowledged) still authorizes the pending terminal
+			// transition.
+			if !terminationEvidenceMatches(ci, cloud.Provider(ci.Provider), providerID) {
+				slog.Warn("termination intent identity conflict; teardown deferred", "component", "reconcile", "instance", ci.ID, "provider", ci.Provider, "provider_instance", providerID)
+				return bidRaised, false, synced.JobsUpdated, bidRaised
+			}
+			if HasActiveTerminationIntent(ci.TerminationIntent) && !markTerminationIntentDestroyed(database, ci, cloud.Provider(ci.Provider), providerID, now) {
+				slog.Warn("termination intent settlement refused; deferring terminal transition", "component", "reconcile", "instance", ci.ID, "provider", ci.Provider, "provider_instance", providerID)
+				return bidRaised, false, synced.JobsUpdated, bidRaised
+			}
+		}
+		action.DestroyProvider = false
 	}
 
 	if action.Kind != ActionNone && action.Kind != ActionDisplayOnly {
-		reconciled, terminated := executeReconcileAction(database, client, r2Client, ci, action)
+		if ctx.Err() != nil {
+			// The pass lost its lease or deadline; act on the next pass.
+			return bidRaised, false, synced.JobsUpdated, bidRaised
+		}
+		reconciled, terminated := executeReconcileAction(ctx, database, client, r2Client, ci, action)
 		return reconciled, terminated, synced.JobsUpdated, bidRaised
 	}
 
@@ -454,8 +615,11 @@ func (r *Reconciler) reconcileOneInstance(database *sql.DB, clients []cloud.Clie
 			params.ProviderStatusUnknownFor >= stalePauseTimeout
 	}
 	if client != nil && providerAllowsHeartbeatAdjudication && ci.Status == db.LaunchStatusRunning && r2Client != nil {
-		if hbAction := r.checkStaleHeartbeat(r2Client, ci, inst, now); hbAction.Kind != ActionNone {
-			reconciled, terminated := executeReconcileAction(database, client, r2Client, ci, hbAction)
+		if hbAction := r.checkStaleHeartbeat(ctx, r2Client, ci, inst, now); hbAction.Kind != ActionNone {
+			if ctx.Err() != nil {
+				return bidRaised, false, synced.JobsUpdated, bidRaised
+			}
+			reconciled, terminated := executeReconcileAction(ctx, database, client, r2Client, ci, hbAction)
 			if reconciled {
 				r.clearProbeFailure(ci.ID)
 				return true, terminated, synced.JobsUpdated, bidRaised
@@ -472,7 +636,23 @@ func (r *Reconciler) reconcileOneInstance(database *sql.DB, clients []cloud.Clie
 // verification and disk-failure report processing. Every path that
 // terminates a launch from a reconcile pass must go through here so no
 // watchdog silently skips these hooks.
-func executeReconcileAction(database *sql.DB, client cloud.Client, r2Client *r2.Client, ci *db.Launch, action InstanceAction) (bool, bool) {
+func executeReconcileAction(ctx context.Context, database *sql.DB, client cloud.Client, r2Client *r2.Client, ci *db.Launch, action InstanceAction) (bool, bool) {
+	if ctx.Err() != nil {
+		return false, false
+	}
+	if action.DestroyProvider {
+		if ci.EffectiveProviderID() == "" {
+			detail, neverDispatched := neverDispatchedEvidence(ctx, database, client, ci, time.Now())
+			if !neverDispatched {
+				logging.WarnDaemonCoalescedID(slog.Default(), logging.SiteCampaignMissingProviderID, ci.ID, "cannot prepare terminal action without provider instance ID; deferring", "component", "reconcile", "instance", ci.ID, "provider", ci.Provider, "reason", detail)
+				return false, false
+			}
+		}
+		if client == nil {
+			logging.WarnDaemonCoalescedID(slog.Default(), logging.SiteCampaignMissingProviderClient, ci.ID, "cannot prepare terminal action without provider client; deferring", "component", "reconcile", "instance", ci.ID, "provider", ci.Provider, "reason", "provider client unavailable; status unknown")
+			return false, false
+		}
+	}
 	slog.Debug("reconcile action triggered", "component", "reconcile", "instance", ci.ID, "action", action.Kind, "message", action.StallMessage)
 
 	// Before executing a terminal action, sync per-job completions from R2.
@@ -491,8 +671,8 @@ func executeReconcileAction(database *sql.DB, client cloud.Client, r2Client *r2.
 		}
 	}
 
-	reconciled, terminated := ExecuteAction(database, client, ci, action)
-	if terminated && r2Client != nil {
+	reconciled, terminated := ExecuteAction(ctx, database, client, ci, action)
+	if terminated && r2Client != nil && ctx.Err() == nil {
 		// Verify results for completed instances via the R2 completion manifest
 		if action.TerminalStatus == db.LaunchStatusCompleted {
 			verifyInstanceResults(database, r2Client, ci.ID)
@@ -505,7 +685,7 @@ func executeReconcileAction(database *sql.DB, client cloud.Client, r2Client *r2.
 	return reconciled, terminated
 }
 
-func maybeRaiseInterruptibleBid(database *sql.DB, client cloud.Client, ci *db.Launch, inst *cloud.Instance) bool {
+func maybeRaiseInterruptibleBid(ctx context.Context, database *sql.DB, client cloud.Client, ci *db.Launch, inst *cloud.Instance) bool {
 	if database == nil || client == nil || ci == nil || inst == nil {
 		return false
 	}
@@ -531,7 +711,27 @@ func maybeRaiseInterruptibleBid(database *sql.DB, client cloud.Client, ci *db.La
 	if !ok {
 		return false
 	}
+	if bidRaiseWithheldByJobGrants(database, ci.ID) {
+		slog.Warn("bid raise withheld by capped or unknown exact-attempt spend grant", "instance", ci.ID)
+		return false
+	}
 	targetPrice := float64(targetCents) / 100.0
+	if ci.RentalBudgetID > 0 {
+		if int64(targetCents) > math.MaxInt64/10_000 {
+			slog.Warn("refusing unrepresentable budgeted interruptible bid", "component", "reconcile", "instance", ci.ID, "to_cents", targetCents)
+			return false
+		}
+		rateMicros := int64(targetCents) * 10_000
+		if err := db.RaiseRentalAttemptHourlyRate(database, ci.RentalBudgetID, ci.ID, ci.Provider, providerID, rateMicros, time.Now().UTC()); err != nil {
+			slog.Warn("refusing budgeted interruptible bid without durable rate authorization",
+				"component", "reconcile", "instance", ci.ID, "provider_instance", providerID,
+				"to_cents", targetCents, "error", err)
+			return false
+		}
+	}
+	if ctx.Err() != nil {
+		return false
+	}
 	if err := bidder.ChangeBid(providerID, targetPrice); err != nil {
 		slog.Warn("failed to raise interruptible bid",
 			"component", "reconcile", "instance", ci.ID, "provider_instance", providerID,
@@ -548,6 +748,34 @@ func maybeRaiseInterruptibleBid(database *sql.DB, client cloud.Client, ci *db.La
 		"component", "reconcile", "instance", ci.ID, "provider_instance", providerID,
 		"from_cents", currentBidCents, "to_cents", targetCents)
 	return true
+}
+
+// An open accounting grant without a cap is a meter, not a restriction on
+// rental-wide bid recovery. Only validated uncapped grants can be ignored here.
+func bidRaiseWithheldByJobGrants(database *sql.DB, launchID int64) bool {
+	rows, err := database.Query(`SELECT c.attempt_id, c.job_id, c.grant_json
+  FROM job_rental_accounting c JOIN job_attempts a ON a.id=c.attempt_id
+  WHERE a.launch_id=? AND c.settled=0`, launchID)
+	if err != nil {
+		return true
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var attemptID, jobID int64
+		var raw sql.NullString
+		if err := rows.Scan(&attemptID, &jobID, &raw); err != nil || !raw.Valid {
+			return true
+		}
+		var grant jobspend.Grant
+		if err := json.Unmarshal([]byte(raw.String), &grant); err != nil || grant.Validate() != nil ||
+			grant.AttemptID != attemptID || grant.JobID != jobID {
+			return true
+		}
+		if grant.CapMicros != nil {
+			return true
+		}
+	}
+	return rows.Err() != nil
 }
 
 func populateRunningPhaseTerminalJob(params *CheckInstanceParams, jobs []*db.Job, outcomes map[int64]string) {
@@ -578,14 +806,60 @@ func populateRunningPhaseTerminalJob(params *CheckInstanceParams, jobs []*db.Job
 // any completions in the DB. This ensures that jobs which finished successfully
 // are in terminal status before ExecuteAction resets or closes attempts.
 func syncJobCompletionsFromR2(database *sql.DB, r2Client *r2.Client, instanceID int64) {
-	jobs, _ := db.GetLaunchJobsIncludingAttempts(database, instanceID)
-	attemptOutcomes, _ := db.GetAttemptOutcomesByLaunch(database, instanceID)
+	jobs, err := db.GetLaunchJobsIncludingAttempts(database, instanceID)
+	if err != nil {
+		slog.Warn("read launch jobs for completion sync", "instance", instanceID, "error", err)
+		return
+	}
+	attemptOutcomes, err := db.GetAttemptOutcomesByLaunch(database, instanceID)
+	if err != nil {
+		slog.Warn("read launch outcomes for completion sync", "instance", instanceID, "error", err)
+		return
+	}
 	ctx := context.Background()
 	var synced, remaining int
+	launch, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		slog.Warn("read launch for completion sync", "instance", instanceID, "error", err)
+		return
+	}
+	physicalHedges := map[int64]struct{}{}
+	if launch != nil && launch.HedgeCohortID != nil {
+		attempts, err := db.HedgeAttemptsForCohort(database, *launch.HedgeCohortID)
+		if err != nil {
+			slog.Warn("read physical hedge attempts for completion sync", "instance", instanceID, "error", err)
+			return
+		}
+		for _, attempt := range attempts {
+			if attempt.LaunchID != instanceID {
+				continue
+			}
+			physicalHedges[attempt.AttemptID] = struct{}{}
+			if attempt.AbandonedAt != nil || attempt.CancelRequestedAt != nil || (attempt.EndTime != nil && attempt.ExitCode != nil) {
+				continue
+			}
+			if recorded, err := reconcileCheckAndSyncJobCompleteRun(ctx, r2Client, database, attempt.JobID, attempt.AttemptID); err == nil && recorded {
+				synced++
+			} else {
+				remaining++
+			}
+		}
+	}
 	for _, j := range jobs {
+		if j.LatestRunID != nil {
+			if _, physical := physicalHedges[*j.LatestRunID]; physical {
+				continue
+			}
+		}
 		status := AttemptDisplayStatus(j, attemptOutcomes)
 		if !IsJobTerminal(status) {
-			if reconcileCheckAndSyncJobComplete(ctx, r2Client, database, j.ID) {
+			if j.LatestRunID != nil && *j.LatestRunID > 0 {
+				if recorded, err := reconcileCheckAndSyncJobCompleteRun(ctx, r2Client, database, j.ID, *j.LatestRunID); err == nil && recorded {
+					synced++
+				} else {
+					remaining++
+				}
+			} else if reconcileCheckAndSyncJobComplete(ctx, r2Client, database, j.ID) {
 				synced++
 			} else {
 				remaining++
@@ -593,7 +867,7 @@ func syncJobCompletionsFromR2(database *sql.DB, r2Client *r2.Client, instanceID 
 			continue
 		}
 		if j.LatestRunID != nil && (j.ExitCode == nil || j.StartTime == 0 || j.EndTime == nil || *j.EndTime == 0) {
-			if reconcileCheckAndSyncJobCompleteRun(ctx, r2Client, database, j.ID, *j.LatestRunID) {
+			if recorded, err := reconcileCheckAndSyncJobCompleteRun(ctx, r2Client, database, j.ID, *j.LatestRunID); err == nil && recorded {
 				synced++
 			}
 		}
@@ -775,11 +1049,31 @@ func completionManifestCoversLaunchJobs(database *sql.DB, instanceID int64, mani
 	return required > 0
 }
 
-func markTerminationIntentDestroyed(database *sql.DB, ci *db.Launch, confirmedAt time.Time) bool {
-	if ci == nil || !HasActiveTerminationIntent(ci.TerminationIntent) {
+func terminationEvidenceMatches(ci *db.Launch, provider cloud.Provider, providerID string) bool {
+	if ci == nil || string(provider) == "" || providerID == "" || ci.Provider != string(provider) || ci.EffectiveProviderID() != providerID {
 		return false
 	}
-	marker := *ci.TerminationIntent
+	marker := ci.TerminationIntent
+	return marker == nil || ((marker.Provider == "" || marker.Provider == string(provider)) && (marker.ProviderInstanceID == "" || marker.ProviderInstanceID == providerID))
+}
+
+func terminationReceiptUnchanged(database *sql.DB, observed *db.Launch, provider cloud.Provider, providerID string) bool {
+	current, err := db.GetLaunch(database, observed.ID)
+	if err != nil || !terminationEvidenceMatches(current, provider, providerID) {
+		return false
+	}
+	if observed.TerminationIntent == nil {
+		return current.TerminationIntent == nil
+	}
+	return current.TerminationIntent != nil && *current.TerminationIntent == *observed.TerminationIntent
+}
+
+func markTerminationIntentDestroyed(database *sql.DB, ci *db.Launch, provider cloud.Provider, providerID string, confirmedAt time.Time) bool {
+	if ci == nil || !HasActiveTerminationIntent(ci.TerminationIntent) || !terminationEvidenceMatches(ci, provider, providerID) {
+		return false
+	}
+	expected := *ci.TerminationIntent
+	marker := expected
 	if marker.RequestedAtUnix == 0 && ci.TerminationRequestedAt != nil {
 		marker.RequestedAtUnix = *ci.TerminationRequestedAt
 	}
@@ -788,8 +1082,33 @@ func markTerminationIntentDestroyed(database *sql.DB, ci *db.Launch, confirmedAt
 	}
 	marker.DestroySucceededAtUnix = confirmedAt.Unix()
 	marker.State = instanceintent.StateSucceeded
-	if err := db.UpdateLaunchTerminationIntent(database, ci.ID, &marker); err != nil {
+	marker.LastError = ""
+	updated, err := db.CompareAndSwapLaunchTerminationIntent(database, ci.ID, &expected, &marker, ci.Provider, providerID)
+	if err != nil {
 		slog.Warn("failed to persist destroy success", "component", "reconcile", "instance", ci.ID, "error", err)
+		return false
+	}
+	if !updated {
+		return false
+	}
+	ci.TerminationIntent = &marker
+	return true
+}
+
+func recordTerminationIntentDestroyFailure(database *sql.DB, ci *db.Launch, provider cloud.Provider, providerID string, destroyErr error) bool {
+	if ci == nil || destroyErr == nil || !HasActiveTerminationIntent(ci.TerminationIntent) || !terminationEvidenceMatches(ci, provider, providerID) {
+		return false
+	}
+	expected := *ci.TerminationIntent
+	marker := expected
+	marker.LastError = destroyErr.Error()
+	marker.LastAttemptAtUnix = time.Now().Unix()
+	updated, err := db.CompareAndSwapLaunchTerminationIntent(database, ci.ID, &expected, &marker, ci.Provider, providerID)
+	if err != nil {
+		slog.Warn("failed to record destroy failure on termination intent", "component", "reconcile", "instance", ci.ID, "error", err)
+		return false
+	}
+	if !updated {
 		return false
 	}
 	ci.TerminationIntent = &marker
@@ -858,8 +1177,11 @@ func (r *Reconciler) noteProbeFailure(id int64, now time.Time) probeFailureState
 // destroy-before-mark, oplog, and disk-report pipeline; the caller clears
 // the probe-failure state only once the action actually executes, so a
 // deferred destroy retries without restarting the hysteresis window.
-func (r *Reconciler) checkStaleHeartbeat(r2Client *r2.Client, ci *db.Launch, inst *cloud.Instance, now time.Time) InstanceAction {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (r *Reconciler) checkStaleHeartbeat(parent context.Context, r2Client *r2.Client, ci *db.Launch, inst *cloud.Instance, now time.Time) InstanceAction {
+	if parent.Err() != nil {
+		return InstanceAction{Kind: ActionNone}
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 
 	heartbeat, heartbeatAge := fetchReconcileHeartbeat(ctx, r2Client, ci.ID)
@@ -877,7 +1199,10 @@ func (r *Reconciler) checkStaleHeartbeat(r2Client *r2.Client, ci *db.Launch, ins
 	if inst == nil {
 		err = errors.New("provider status unknown; no current SSH endpoint")
 	} else {
-		agentAlive, err = probeCampaignAgent(inst, 15*time.Second)
+		agentAlive, err = probeCampaignAgent(parent, inst, 15*time.Second)
+	}
+	if parent.Err() != nil {
+		return InstanceAction{Kind: ActionNone}
 	}
 	if err == nil && agentAlive {
 		r.clearProbeFailure(ci.ID)
@@ -895,7 +1220,9 @@ func (r *Reconciler) checkStaleHeartbeat(r2Client *r2.Client, ci *db.Launch, ins
 		}
 	}
 
-	reason := failureTerminationReasonFromR2(ctx, r2Client, ci.ID, db.TerminationReasonUnknown)
+	reasonCtx, reasonCancel := context.WithTimeout(parent, 5*time.Second)
+	defer reasonCancel()
+	reason := failureTerminationReasonFromR2(reasonCtx, r2Client, ci.ID, db.TerminationReasonUnknown)
 
 	// Refine unknown failures using last heartbeat: low disk free → disk_full
 	if reason == db.TerminationReasonUnknown && heartbeat != nil && heartbeat.DiskFreeBytes > 0 && heartbeat.DiskTotalBytes > 0 {
@@ -1251,49 +1578,141 @@ const stalePauseTimeout = 6 * time.Hour
 // short.
 const idleAfterReadyTimeout = 15 * time.Minute
 
-// recordProviderStatusTransition detects when a provider instance's status
-// changes and records the transition in the DB. The DB write is performed
-// outside the lock to avoid holding it during I/O.
-func (r *Reconciler) recordProviderStatusTransition(database *sql.DB, instanceID int64, newStatus string) {
+// recordProviderStatusTransition records changed observations before caching
+// them. Failed writes remain retryable, and DB I/O stays outside the lock.
+func (r *Reconciler) recordProviderStatusTransition(ctx context.Context, database *sql.DB, instanceID int64, newStatus string) {
 	r.mu.Lock()
 	oldStatus := r.lastProviderStatus[instanceID]
-	changed := oldStatus != newStatus
-	if changed {
+	r.mu.Unlock()
+	if oldStatus == newStatus {
+		return
+	}
+	if err := db.RecordProviderStatus(ctx, database, instanceID, time.Now(), oldStatus, newStatus); err != nil {
+		slog.Warn("failed to record provider status observation", "component", "reconcile", "instance", instanceID, "status", newStatus, "error", err)
+		return
+	}
+	r.mu.Lock()
+	if r.lastProviderStatus[instanceID] == oldStatus {
 		r.lastProviderStatus[instanceID] = newStatus
 	}
 	r.mu.Unlock()
-
-	if changed {
-		_ = db.RecordProviderStatus(database, instanceID, time.Now(), oldStatus, newStatus)
-	}
 }
 
-// batchFetchProviderInstances calls ListAllInstances() once per provider and
-// returns a nested map: provider key → provider instance ID → *cloud.Instance.
-// If a provider's batch call fails, that provider is omitted from the map and
-// reconcileOneInstance falls back to individual ShowInstance() calls.
-func batchFetchProviderInstances(clients []cloud.Client) map[string]map[string]*cloud.Instance {
-	result := make(map[string]map[string]*cloud.Instance, len(clients))
+// batchFetchProviderInstances polls each configured client once. A last-good
+// listing is retained for diagnostics/advisory consumers only; reconciliation
+// decisions always use the current poll or an allowed per-ID confirmation.
+//
+// Last-good facts are keyed by provider account identity (see
+// cloud.AccountIdentifier), not by client value, so they survive the fresh
+// clients discovery builds each pass. A failed listing returns the facts with
+// their original observation time; nothing here refreshes their age. Absence
+// of a provider from a pass (discovery could not reach or authenticate it) is
+// unknown, not unconfigured, so its facts are kept. An entry is retired here
+// only when its provider is present with identified clients none of which is
+// that account, i.e. the configured account changed; providers the
+// configuration no longer enables are retired by
+// ForgetUnconfiguredProviderListings.
+// Once ctx ends (the pass lost its lease or deadline) no further listing is
+// started; providers not listed are unknown for this pass.
+func (r *Reconciler) batchFetchProviderInstances(ctx context.Context, clients []cloud.Client) map[string]providerListingObservation {
+	result := make(map[string]providerListingObservation, len(clients))
+	identified := make(map[cloud.Provider]map[string]struct{}, len(clients))
+	unidentified := make(map[cloud.Provider]bool, len(clients))
 	for _, client := range clients {
+		if ctx.Err() != nil {
+			break
+		}
 		if client == nil {
 			continue
 		}
+		key, cacheable := providerListingIdentity(client)
+		if cacheable {
+			if identified[key.provider] == nil {
+				identified[key.provider] = make(map[string]struct{}, 1)
+			}
+			identified[key.provider][key.account] = struct{}{}
+		} else {
+			unidentified[client.Provider()] = true
+		}
+		provider := string(client.Provider())
+		if ctx.Err() != nil {
+			break
+		}
 		instances, err := client.ListAllInstances()
-		if err != nil {
-			slog.Warn("batch ListAllInstances failed, falling back to per-instance calls", "component", "reconcile", "provider", client.Provider(), "error", err)
-			continue
+		if err == nil && instances != nil {
+			byID := make(map[string]cloud.Instance, len(instances))
+			for _, instance := range instances {
+				byID[instance.ProviderID] = instance
+			}
+			snapshot := providerListingCache{instances: byID, observedAt: time.Now()}
+			if cacheable {
+				r.mu.Lock()
+				if r.providerListings == nil {
+					r.providerListings = make(map[providerListingKey]providerListingCache)
+				}
+				r.providerListings[key] = snapshot
+				r.mu.Unlock()
+			}
+			result[provider] = providerListingObservation{instances: byID, lastGood: snapshot}
+		} else if err == nil {
+			result[provider] = providerListingObservation{}
+		} else {
+			var lastGood providerListingCache
+			if cacheable {
+				r.mu.Lock()
+				lastGood = r.providerListings[key]
+				r.mu.Unlock()
+			}
+			result[provider] = providerListingObservation{err: err, lastGood: lastGood}
 		}
-		if instances == nil {
-			// Provider doesn't support batch listing — fall back to per-instance calls
-			continue
-		}
-		byID := make(map[string]*cloud.Instance, len(instances))
-		for i := range instances {
-			byID[instances[i].ProviderID] = &instances[i]
-		}
-		result[string(client.Provider())] = byID
 	}
+	r.mu.Lock()
+	for key := range r.providerListings {
+		accounts, present := identified[key.provider]
+		if !present || unidentified[key.provider] {
+			// Unreachable, unidentifiable, or unconfigured: unknown here.
+			continue
+		}
+		if _, current := accounts[key.account]; !current {
+			delete(r.providerListings, key)
+		}
+	}
+	r.mu.Unlock()
 	return result
+}
+
+// providerListingIdentity returns the cache key for a client that can name its
+// account. Clients without a known identity are observed normally, but their
+// facts are never remembered or shared.
+func providerListingIdentity(client cloud.Client) (providerListingKey, bool) {
+	identifier, ok := client.(cloud.AccountIdentifier)
+	if !ok {
+		return providerListingKey{}, false
+	}
+	account, err := identifier.AccountIdentity()
+	if err != nil || account == "" {
+		return providerListingKey{}, false
+	}
+	return providerListingKey{provider: client.Provider(), account: account}, true
+}
+
+// ForgetUnconfiguredProviderListings retires last-good listings for providers
+// the configuration no longer enables. configured must name every provider
+// the caller's configuration attempted this pass, including providers whose
+// availability check failed: an unreachable provider is unknown, and its
+// facts keep their original age.
+func (r *Reconciler) ForgetUnconfiguredProviderListings(configured []cloud.Provider) {
+	enabled := make(map[cloud.Provider]struct{}, len(configured))
+	for _, provider := range configured {
+		enabled[provider] = struct{}{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key := range r.providerListings {
+		if _, ok := enabled[key.provider]; !ok {
+			delete(r.providerListings, key)
+		}
+	}
 }
 
 // isProviderTerminal returns true if the provider instance is in a terminal/dead state.
@@ -1331,7 +1750,7 @@ func isProviderTerminalWithPolicy(inst *cloud.Instance, pauseTolerant bool) bool
 		return true
 	}
 	switch inst.Status {
-	case cloud.ProviderStatusExited, cloud.ProviderStatusDestroyed, cloud.ProviderStatusError, cloud.ProviderStatusDead:
+	case cloud.ProviderStatusExited, cloud.ProviderStatusTerminated, cloud.ProviderStatusDestroyed, cloud.ProviderStatusError, cloud.ProviderStatusDead:
 		return true
 	}
 	if isPausedProviderStatus(inst.Status) {

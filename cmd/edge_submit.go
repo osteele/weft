@@ -68,7 +68,7 @@ func deploymentSourceDigest() (string, error) {
 	return "sha256:" + hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-func submitEdgeJob(ctx context.Context, out io.Writer, rt *edge.Runtime, cfg *config.Config, params ops.QueueJobParams, sourceDigest string, sourceClosure []byte) error {
+func submitEdgeJob(ctx context.Context, out io.Writer, rt *edge.Runtime, cfg *config.Config, params ops.QueueJobParams, sourceDigest string, sourceClosure []byte, sourceOrigins *edge.SourceOriginCapture) error {
 	queueParams, err := json.Marshal(params)
 	if err != nil {
 		return fmt.Errorf("encode job request: %w", err)
@@ -87,6 +87,7 @@ func submitEdgeJob(ctx context.Context, out io.Writer, rt *edge.Runtime, cfg *co
 		Project:           params.Project,
 		Description:       params.Description,
 		SourceDigest:      sourceDigest,
+		SourceOrigins:     sourceOrigins,
 		QueueParams:       queueParams,
 		SpendCeilingUSD:   spend,
 		TargetConstraints: edge.TargetConstraints{Hosts: hosts, GPU: params.GPUClass, Tags: params.Tags},

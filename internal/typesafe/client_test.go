@@ -173,17 +173,17 @@ func TestLookupAPIKeyEnvBeatsCredentialFile(t *testing.T) {
 	}
 
 	t.Setenv(APIKeyEnv, "env-key")
-	if got := LookupAPIKey(); got != "env-key" {
+	if got, err := LookupAPIKey(); err != nil || got != "env-key" {
 		t.Errorf("with env set: LookupAPIKey = %q, want env-key", got)
 	}
 	t.Setenv(APIKeyEnv, "")
-	if got := LookupAPIKey(); got != "file-key" {
+	if got, err := LookupAPIKey(); err != nil || got != "file-key" {
 		t.Errorf("with env unset: LookupAPIKey = %q, want file-key", got)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if got := LookupAPIKey(); got != "" {
+	if got, err := LookupAPIKey(); err != nil || got != "" {
 		t.Errorf("with neither: LookupAPIKey = %q, want empty", got)
 	}
 }

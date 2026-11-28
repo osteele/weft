@@ -165,6 +165,46 @@ func TestLoadGroupsPreservesSessionsNullBucketsAndFourDispositions(t *testing.T)
 	}
 }
 
+// TestLoadGroupsAggregatesRentalLifetimeTimeoutAsInfraSuspected is the
+// session-aggregation regression for rental-lifetime kills: when the rental
+// agent's armed remaining-lifetime timer fires, the attempt records
+// rental_lifetime_timeout (the reason that replaced run_timeout for these
+// kills), so the job must contribute to the infrastructure-suspected
+// aggregate and not to completed_error.
+func TestLoadGroupsAggregatesRentalLifetimeTimeoutAsInfraSuspected(t *testing.T) {
+	database := db.SetupTestDB(t)
+	now := time.Now()
+	exitOne := 1
+	jobID, err := db.RecordQueued(database, "cool30", "/tmp/rental-lifetime", "echo ok", "weft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET project_root = ? WHERE id = ?`, "/canonical/weft", jobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobSubmitterSession(database, jobID, "session-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CloseAttempt(database, jobID, db.StatusFailed, &exitOne, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET failure_reason = ? WHERE job_id = ?`, db.FailureReasonRentalLifetimeTimeout, jobID); err != nil {
+		t.Fatal(err)
+	}
+
+	query, err := LoadGroups(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(query.Groups) != 1 {
+		t.Fatalf("groups = %+v, want exactly one", query.Groups)
+	}
+	group := query.Groups[0]
+	if group.Total != 1 || group.Dispositions != (Dispositions{InfraSuspected: 1}) {
+		t.Fatalf("rental_lifetime_timeout group = %+v, want infra_suspected=1 and completed_error=0", group)
+	}
+}
+
 func TestAddDispositionFailedAttemptWithoutKnownReasonIsCompletedError(t *testing.T) {
 	exitOne := 1
 	job := &db.Job{
@@ -220,10 +260,13 @@ func TestAddDispositionKnownForensicReasonsAreInfraSuspected(t *testing.T) {
 		db.FailureReasonStdoutSilence,
 		db.FailureReasonSetupTimeout,
 		db.FailureReasonRunTimeout,
+		db.FailureReasonRentalLifetimeTimeout,
 		db.FailureReasonCUDADriverTooOld,
 		db.FailureReasonInfraPrewarmDownloadFailed,
 		db.FailureReasonInfraCloudArtifactStageFailed,
 		db.FailureReasonInfraTorchPreflightFailed,
+		db.FailureReasonTorchPreflightPlacementDefect,
+		db.FailureReasonInfraGPUOccupied,
 		db.FailureReasonInfraCUDAHardwareFault,
 		db.FailureReasonR2ResultsNotSynced,
 		db.FailureReasonPrewarmFailed,

@@ -34,8 +34,12 @@ func init() {
 	slackTestCmd.Flags().StringVar(&slackTestMessage, "message", "", "Message to send (default: generated test message)")
 }
 
-func runSlackTest(out io.Writer, message string, getWebhook func() string, post func(string) error) error {
-	if strings.TrimSpace(getWebhook()) == "" {
+func runSlackTest(out io.Writer, message string, getWebhook func() (string, error), post func(string) error) error {
+	webhook, err := getWebhook()
+	if err != nil {
+		return fmt.Errorf("read Slack webhook: %w", err)
+	}
+	if strings.TrimSpace(webhook) == "" {
 		return errors.New("Slack webhook is not configured; set WEFT_SLACK_WEBHOOK or SLACK_WEBHOOK in ~/.config/weft/config")
 	}
 	message = strings.TrimSpace(message)

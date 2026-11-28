@@ -121,14 +121,14 @@ var jobControlFlags = map[JobControlAction]map[string]bool{
 		"gpu": true, "gpu-class": true, "provider": true, "gpu-mem": true,
 		"platform": true,
 		"disk":     true, "runtime-disk": true, "disk-max": true, "min-survival": true,
-		"gpu-mem-strict": true, "from-scratch": true, "checkpointed": true,
+		"gpu-mem-strict": true, "from-scratch": true, "checkpointed": true, "refresh-source": true,
 		"wait": true, "no-wait": true,
 	},
 	ControlEdit: {
 		"message": true, "project": true, "directory": true, "command": true,
 		"env": true, "clear-env": true, "tag": true, "remove-tag": true,
 		"clear-tags": true, "depends-on": true, "depends-on-any": true,
-		"clear-depends": true, "status": true, "retry": true, "gpu-class": true,
+		"clear-depends": true, "status": true, "retry": true, "refresh-source": true, "gpu-class": true,
 		"platform": true,
 		"gpu-mem":  true, "min-survival": true, "max-hourly-rate": true,
 		"max-spend": true, "max-time": true, "grace-period": true,
@@ -247,14 +247,27 @@ func decodePayloadStrict(data []byte, value any) error {
 // never carries authority fields it must set to null, and the hub cannot read
 // authority out of an envelope whose kind has none.
 type WeftJobPayload struct {
-	Command           string            `json:"command"`
-	WorkingDir        string            `json:"working_dir,omitempty"`
-	Project           string            `json:"project,omitempty"`
-	Description       string            `json:"description,omitempty"`
-	SourceDigest      string            `json:"source_digest,omitempty"`
-	QueueParams       json.RawMessage   `json:"queue_params,omitempty"`
-	SpendCeilingUSD   float64           `json:"spend_ceiling_usd"`
-	TargetConstraints TargetConstraints `json:"target_constraints"`
+	Command           string               `json:"command"`
+	WorkingDir        string               `json:"working_dir,omitempty"`
+	Project           string               `json:"project,omitempty"`
+	Description       string               `json:"description,omitempty"`
+	SourceDigest      string               `json:"source_digest,omitempty"`
+	SourceOrigins     *SourceOriginCapture `json:"source_origins,omitempty"`
+	QueueParams       json.RawMessage      `json:"queue_params,omitempty"`
+	SpendCeilingUSD   float64              `json:"spend_ceiling_usd"`
+	TargetConstraints TargetConstraints    `json:"target_constraints"`
+}
+
+// SourceOriginCapture is signed provenance, not execution authorization.
+// Physical host identity comes only from the verified signing-key binding.
+type SourceOriginCapture struct {
+	SourceDigest string         `json:"source_digest"`
+	Origins      []SourceOrigin `json:"origins"`
+}
+
+type SourceOrigin struct {
+	Root  string   `json:"root"`
+	Paths []string `json:"paths,omitempty"`
 }
 
 // TargetConstraints is what the edge asks for. It is a request, not a grant:

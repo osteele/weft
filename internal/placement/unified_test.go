@@ -1,6 +1,7 @@
 package placement
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"testing"
@@ -15,12 +16,12 @@ type mockSource struct {
 	err        error
 }
 
-func (m *mockSource) Collect(_ *sql.DB, _ Constraints, _ JobPredictor) ([]Candidate, error) {
+func (m *mockSource) Collect(_ context.Context, _ *sql.DB, _ Constraints, _ JobPredictor) ([]Candidate, error) {
 	return m.candidates, m.err
 }
 
 func TestEvaluate_NoSources(t *testing.T) {
-	plan, err := Evaluate(EvaluateRequest{})
+	plan, err := Evaluate(context.Background(), EvaluateRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +34,7 @@ func TestEvaluate_NoSources(t *testing.T) {
 }
 
 func TestEvaluate_NilSourcesSkipped(t *testing.T) {
-	plan, err := Evaluate(EvaluateRequest{
+	plan, err := Evaluate(context.Background(), EvaluateRequest{
 		Sources: []CandidateSource{nil, nil},
 	})
 	if err != nil {
@@ -55,7 +56,7 @@ func TestEvaluate_SingleOnPremCandidate(t *testing.T) {
 		}},
 	}
 
-	plan, err := Evaluate(EvaluateRequest{Sources: []CandidateSource{src}})
+	plan, err := Evaluate(context.Background(), EvaluateRequest{Sources: []CandidateSource{src}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +94,7 @@ func TestEvaluate_CheapPrefersOnPrem(t *testing.T) {
 		},
 	}
 
-	plan, err := Evaluate(EvaluateRequest{Sources: []CandidateSource{src}})
+	plan, err := Evaluate(context.Background(), EvaluateRequest{Sources: []CandidateSource{src}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +126,7 @@ func TestEvaluate_FastAccountsForSurvival(t *testing.T) {
 		},
 	}
 
-	plan, err := Evaluate(EvaluateRequest{Sources: []CandidateSource{src}})
+	plan, err := Evaluate(context.Background(), EvaluateRequest{Sources: []CandidateSource{src}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +160,7 @@ func TestEvaluate_MultipleSources(t *testing.T) {
 		}},
 	}
 
-	plan, err := Evaluate(EvaluateRequest{Sources: []CandidateSource{onprem, reuse}})
+	plan, err := Evaluate(context.Background(), EvaluateRequest{Sources: []CandidateSource{onprem, reuse}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +189,7 @@ func TestEvaluate_FailingSourceSkipped(t *testing.T) {
 		}},
 	}
 
-	plan, err := Evaluate(EvaluateRequest{Sources: []CandidateSource{failing, good}})
+	plan, err := Evaluate(context.Background(), EvaluateRequest{Sources: []CandidateSource{failing, good}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +212,7 @@ func TestEvaluate_CandidatesSortedByTime(t *testing.T) {
 		},
 	}
 
-	plan, _ := Evaluate(EvaluateRequest{Sources: []CandidateSource{src}})
+	plan, _ := Evaluate(context.Background(), EvaluateRequest{Sources: []CandidateSource{src}})
 	if len(plan.Candidates) != 3 {
 		t.Fatalf("expected 3 candidates, got %d", len(plan.Candidates))
 	}
@@ -229,7 +230,7 @@ func TestEvaluate_ZeroSurvivalExcludedFromFast(t *testing.T) {
 		},
 	}
 
-	plan, _ := Evaluate(EvaluateRequest{Sources: []CandidateSource{src}})
+	plan, _ := Evaluate(context.Background(), EvaluateRequest{Sources: []CandidateSource{src}})
 	// Fast should not pick the zero-survival candidate (Inf adjusted time)
 	if plan.Fast == nil || plan.Fast.ID != "alive" {
 		t.Errorf("Fast should pick 'alive', got %v", plan.Fast)

@@ -120,7 +120,7 @@ func (m *listTUIModel) beginAIAssist(job *db.Job) tea.Cmd {
 			return ctx.Err() == nil
 		}
 
-		if !runSyncStep(aiAssistPhaseSyncingLog, func() string { return runLogSync(job) }) {
+		if !runSyncStep(aiAssistPhaseSyncingLog, func() string { return runLogSync(database, job) }) {
 			return
 		}
 		if !runSyncStep(aiAssistPhaseSyncingArtifacts, func() string { return runArtifactSync(database, job) }) {
@@ -148,10 +148,16 @@ func waitForSyncMsg(ch <-chan tea.Msg) tea.Cmd {
 	}
 }
 
-func runLogSync(job *db.Job) string {
+func runLogSync(database *sql.DB, job *db.Job) string {
 	ops.CacheCompletedJobLog(job, NormalSyncTimeout)
-	if logcache.Exists(job.ID) {
+	if job.LatestRunID != nil && *job.LatestRunID > 0 && logcache.ExistsForRun(job.ID, *job.LatestRunID) {
 		return "Log cached"
+	}
+	if job.LatestRunID == nil || *job.LatestRunID <= 0 {
+		hedged, err := db.IsHedgedJob(database, job.ID)
+		if err == nil && !hedged && logcache.Exists(job.ID) {
+			return "Log cached"
+		}
 	}
 	return "Log unavailable"
 }

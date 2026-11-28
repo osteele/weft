@@ -3,7 +3,6 @@ package ops
 import (
 	"database/sql"
 	"fmt"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -159,7 +158,7 @@ func snapshotRemoteJobOutput(database *sql.DB, job *db.Job, relPath string, time
 		}
 		runID = id
 	}
-	snapshotPath := path.Join(artifacts.RemoteArtifactsDir, fmt.Sprintf("%d", job.ID), fmt.Sprintf("%d", runID), "outputs", relPath)
+	snapshotPath := artifacts.RemoteOutputSnapshotPath(job.ID, runID, relPath)
 	sourcePath := remotePathJoin(job.WorkingDir, relPath)
 	upperUnix := *job.EndTime + int64(artifacts.AttemptOutputEndSlack/time.Second)
 	// The probe and copy share one remote invocation: the copy runs only when

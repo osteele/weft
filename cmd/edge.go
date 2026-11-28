@@ -66,6 +66,10 @@ func edgeRuntimeOpts(transportOverride string, allowMissingSigner bool) (*edge.R
 	if err != nil {
 		return nil, nil, err
 	}
+	return edgeRuntimeWithConfig(cfg, transportOverride, allowMissingSigner)
+}
+
+func edgeRuntimeWithConfig(cfg *config.Config, transportOverride string, allowMissingSigner bool) (*edge.Runtime, *config.Config, error) {
 	transport, err := edgeTransport(cfg, transportOverride)
 	if err != nil {
 		return nil, nil, err
@@ -125,12 +129,18 @@ func edgeStoreTransport(purpose string, cfg config.R2Config, override string) (e
 			purpose, purpose, purpose)
 	}
 	// Each channel's bucket is a separate store from results, so it gets its
-	// own client rather than reusing the results one.
+	// own client rather than reusing the results one. Credential references
+	// resolve here, at the transport boundary; the error names the config
+	// field and never the value.
+	resolved, err := cfg.Resolved()
+	if err != nil {
+		return nil, fmt.Errorf("edge %s credentials: %w", purpose, err)
+	}
 	client, err := r2.New(r2.Config{
-		AccountID:       cfg.AccountID,
-		AccessKeyID:     cfg.AccessKeyID,
-		SecretAccessKey: cfg.SecretAccessKey,
-		Bucket:          cfg.Bucket,
+		AccountID:       resolved.AccountID,
+		AccessKeyID:     resolved.AccessKeyID,
+		SecretAccessKey: resolved.SecretAccessKey,
+		Bucket:          resolved.Bucket,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build %s R2 client: %w", purpose, err)
@@ -172,6 +182,9 @@ func edgeFetchAck(ctx context.Context, rt *edge.Runtime, nonce string) (*edge.Ac
 	var ack edge.Ack
 	if err := json.Unmarshal(data, &ack); err != nil {
 		return nil, fmt.Errorf("decode acknowledgement for %s: %w", nonce, err)
+	}
+	if err := ack.IssuerError(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: acknowledgement for %s carries a malformed issuer; treating issuer scope as unknown: %s\n", nonce, err)
 	}
 	return &ack, nil
 }
@@ -317,9 +330,16 @@ func printEdgeInboxDoctor(cmd *cobra.Command, cfg *config.Config, role string) {
 	if state.LastSuccessfulPoll.IsZero() {
 		fmt.Fprintln(cmd.OutOrStdout(), "Inbox:     no successful poll recorded")
 	} else {
-		fmt.Fprintf(cmd.OutOrStdout(), "Inbox:     last polled %s ago (%s), %d pointer(s) pending\n",
+		pendingLabel := fmt.Sprintf("%d pointer(s) pending", state.PendingPointers)
+		if state.PendingStale {
+			pendingLabel += " (stale; latest poll failed)"
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Inbox:     last polled %s ago (%s), %s\n",
 			edgeview.FormatAge(time.Since(state.LastSuccessfulPoll)),
-			util.FormatCLITime(state.LastSuccessfulPoll, "2006-01-02 15:04:05"), state.PendingPointers)
+			util.FormatCLITime(state.LastSuccessfulPoll, "2006-01-02 15:04:05"), pendingLabel)
+	}
+	if state.DeferredReason != "" {
+		fmt.Fprintf(cmd.OutOrStdout(), "Inbox deferred: %s; retry after %s\n", state.DeferredReason, util.FormatCLITime(state.DeferredUntil, "2006-01-02 15:04:05"))
 	}
 	if state.PollError != "" {
 		fmt.Fprintf(cmd.OutOrStdout(), "Inbox error: %s\n", state.PollError)

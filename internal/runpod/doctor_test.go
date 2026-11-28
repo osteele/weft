@@ -2,7 +2,10 @@ package runpod
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,126 +15,22 @@ import (
 	"github.com/osteele/weft/internal/config"
 )
 
-type stubCLIResponse struct {
-	out []byte
-	err error
-}
-
-func newStubRunner(t *testing.T, combined map[string]stubCLIResponse, output map[string]stubCLIResponse) *cliRunner {
-	t.Helper()
-	path := "/opt/homebrew/bin/runpodctl"
-	return &cliRunner{
-		cliPath:  "runpodctl",
-		lookPath: func(string) (string, error) { return path, nil },
-		runCombined: func(_ context.Context, gotPath string, args ...string) ([]byte, error) {
-			if gotPath != path {
-				t.Fatalf("runCombined path = %q, want %q", gotPath, path)
-			}
-			key := strings.Join(args, " ")
-			if resp, ok := combined[key]; ok {
-				return resp.out, resp.err
-			}
-			t.Fatalf("unexpected combined command %q", key)
-			return nil, nil
-		},
-		runOutput: func(_ context.Context, gotPath string, args ...string) ([]byte, error) {
-			if gotPath != path {
-				t.Fatalf("runOutput path = %q, want %q", gotPath, path)
-			}
-			key := strings.Join(args, " ")
-			if resp, ok := output[key]; ok {
-				return resp.out, resp.err
-			}
-			for prefix, resp := range output {
-				if strings.HasSuffix(prefix, "*") && strings.HasPrefix(key, strings.TrimSuffix(prefix, "*")) {
-					return resp.out, resp.err
-				}
-			}
-			t.Fatalf("unexpected output command %q", key)
-			return nil, nil
-		},
-	}
-}
-
-func TestDetectCapabilitiesModernCommands(t *testing.T) {
-	runner := newStubRunner(t,
-		map[string]stubCLIResponse{
-			"version":         {out: []byte("runpodctl 2.1.6")},
-			"get --help":      {out: []byte("Available Commands:\n  cloud\n  pod\n")},
-			"gpu --help":      {out: []byte("Available Commands:\n  list\n")},
-			"pod --help":      {out: []byte("Available Commands:\n  create\n  delete\n  get\n  list\n")},
-			"template --help": {out: []byte("Available Commands:\n  create\n  get\n  list\n")},
-		},
-		nil,
-	)
-
-	caps, err := runner.detectCapabilities(context.Background())
-	if err != nil {
-		t.Fatalf("detectCapabilities: %v", err)
-	}
-	if got := joinCommand(caps.searchCommand); got != "gpu list" {
-		t.Fatalf("searchCommand = %q", got)
-	}
-	if got := joinCommand(caps.podDeleteCommand); got != "pod delete" {
-		t.Fatalf("podDeleteCommand = %q", got)
-	}
-	if got := joinCommand(caps.templateCreateCommand); got != "template create" {
-		t.Fatalf("templateCreateCommand = %q", got)
-	}
-}
-
-func TestDetectCapabilitiesFallsBackToLegacySearch(t *testing.T) {
-	runner := newStubRunner(t,
-		map[string]stubCLIResponse{
-			"version":         {out: []byte("runpodctl 1.2.3")},
-			"get --help":      {out: []byte("Available Commands:\n  gpu\n  pod\n")},
-			"gpu --help":      {out: []byte("Available Commands:\n")},
-			"pod --help":      {out: []byte("Available Commands:\n  get\n  list\n  delete\n")},
-			"template --help": {out: []byte("Available Commands:\n  create\n  get\n  list\n")},
-		},
-		nil,
-	)
-
-	caps, err := runner.detectCapabilities(context.Background())
-	if err != nil {
-		t.Fatalf("detectCapabilities: %v", err)
-	}
-	if got := joinCommand(caps.searchCommand); got != "get gpu" {
-		t.Fatalf("searchCommand = %q", got)
-	}
-}
-
-func TestCreateInstanceWrapsUnavailableOffer(t *testing.T) {
-	runner := newStubRunner(t,
-		map[string]stubCLIResponse{
-			"version":         {out: []byte("runpodctl 2.1.6")},
-			"get --help":      {out: []byte("Available Commands:\n  cloud\n  pod\n")},
-			"gpu --help":      {out: []byte("Available Commands:\n  list\n")},
-			"pod --help":      {out: []byte("Available Commands:\n  create\n  delete\n  get\n  list\n")},
-			"template --help": {out: []byte("Available Commands:\n  create\n  get\n  list\n")},
-		},
-		map[string]stubCLIResponse{
-			"pod create --gpu-id RTX4090 --gpu-count 1 --cloud-type COMMUNITY --template-id tpl-bootstrap": {err: errors.New("pod create: gpu RTX4090 no longer exists")},
-		},
-	)
-	client := newCloudClientForTests(runner)
-	_, err := client.CreateInstance("RTX4090", cloud.CreateOpts{TemplateID: "tpl-bootstrap"})
-	if !errors.Is(err, cloud.ErrOfferUnavailable) {
-		t.Fatalf("expected ErrOfferUnavailable, got %v", err)
-	}
-}
-
-func TestParseSearchOutputFiltersGPUClass(t *testing.T) {
-	input := []byte(`[
-		{"id":"offer-4090","displayName":"NVIDIA GeForce RTX 4090","memoryInGb":24,"communityPrice":0.44,"maxGpuCount":1},
-		{"id":"offer-2080","displayName":"NVIDIA GeForce RTX 2080 Ti","memoryInGb":11,"communityPrice":0.10,"maxGpuCount":1}
-	]`)
-	offers, err := parseSearchOutput(input, cloud.OfferConstraints{GPUClass: "ampere+", MinGPUMemGB: 24})
-	if err != nil {
-		t.Fatalf("parseSearchOutput: %v", err)
-	}
-	if len(offers) != 1 || offers[0].ProviderID != "offer-4090" {
-		t.Fatalf("offers = %+v", offers)
+func TestDoctorChecksV2KeyWithoutCLI(t *testing.T) {
+	t.Setenv("RUNPOD_API_KEY", "test-key")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/account/ssh-keys" || r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("request: %s %s", r.URL.Path, r.Header.Get("Authorization"))
+		}
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	old := v2EndpointURL
+	v2EndpointURL = server.URL
+	t.Cleanup(func() { v2EndpointURL = old; server.Close() })
+	cfg := config.DefaultConfig()
+	cfg.Runpod.Enabled = config.Bool(true)
+	diag, err := NewManager().Diagnose(cfg)
+	if err != nil || !diag.SearchReady {
+		t.Fatalf("diagnosis: %+v, %v", diag, err)
 	}
 }
 
@@ -154,6 +53,100 @@ func TestNormalizeStartCommand_RunpodCSV(t *testing.T) {
 	}
 }
 
+func serveTemplateSetup(t *testing.T, image string) {
+	t.Helper()
+	t.Setenv("RUNPOD_API_KEY", "test-key")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("auth: %q", r.Header.Get("Authorization"))
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /account/ssh-keys":
+			_, _ = w.Write([]byte(`{"keys":[]}`))
+		case "GET /templates":
+			_, _ = w.Write([]byte(`{"templates":[],"pagination":{"nextCursor":null,"hasNextPage":false}}`))
+		case "POST /templates":
+			var body struct {
+				Name         string   `json:"name"`
+				Image        string   `json:"image"`
+				Cmd          []string `json:"cmd"`
+				StartSSH     bool     `json:"startSsh"`
+				StartJupyter bool     `json:"startJupyter"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if body.Image != image || !strings.HasPrefix(body.Name, "weft-bootstrap-") || len(body.Cmd) != 3 || !body.StartSSH || body.StartJupyter {
+				t.Errorf("body: %+v", body)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "tpl-created", "name": body.Name, "image": body.Image, "cmd": body.Cmd, "args": ""})
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(500)
+		}
+	}))
+	old := v2EndpointURL
+	v2EndpointURL = server.URL
+	t.Cleanup(func() { v2EndpointURL = old; server.Close() })
+}
+
+func TestFindReusableTemplateRequiresExactNameAndConfig(t *testing.T) {
+	t.Setenv("RUNPOD_API_KEY", "test-key")
+	spec := DesiredBootstrapTemplate(config.DefaultConfig())
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/templates" {
+			t.Errorf("request: %s %s", r.Method, r.URL.Path)
+		}
+		calls++
+		if r.URL.Query().Get("cursor") == "next" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"templates": []any{map[string]any{"id": "owned", "name": spec.Name, "image": spec.Image, "cmd": []string{"bash", "-lc", strings.TrimPrefix(spec.StartCommand, "bash -lc ")}}}, "pagination": map[string]any{"hasNextPage": false}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"templates": []any{map[string]any{"id": "foreign", "name": "other", "image": spec.Image, "cmd": []string{"bash", "-lc", strings.TrimPrefix(spec.StartCommand, "bash -lc ")}}, map[string]any{"id": "lookalike", "name": spec.Name + "-extra", "image": spec.Image, "cmd": []string{"bash", "-lc", strings.TrimPrefix(spec.StartCommand, "bash -lc ")}}}, "pagination": map[string]any{"nextCursor": "next", "hasNextPage": true}})
+	}))
+	defer server.Close()
+	old := v2EndpointURL
+	v2EndpointURL = server.URL
+	t.Cleanup(func() { v2EndpointURL = old })
+	tmpl, err := NewManager().findReusableTemplate(context.Background(), spec)
+	if err != nil || tmpl == nil || tmpl.ID != "owned" || calls != 2 {
+		t.Fatalf("match = %+v, %v calls=%d", tmpl, err, calls)
+	}
+}
+
+func TestV2TemplateNotFoundAndPartialList(t *testing.T) {
+	t.Setenv("RUNPOD_API_KEY", "test-key")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/templates/missing":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"title":"Not Found"}`))
+		case "/templates":
+			if r.URL.Query().Get("cursor") == "next" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"title":"Unavailable"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"templates":[{"id":"first","name":"weft-bootstrap-a","image":"runpod/base","args":""}],"pagination":{"nextCursor":"next","hasNextPage":true}}`))
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	old := v2EndpointURL
+	v2EndpointURL = server.URL
+	t.Cleanup(func() { v2EndpointURL = old })
+	if _, err := NewCloudClient().getTemplate(context.Background(), "missing"); !errors.Is(err, ErrTemplateNotFound) {
+		t.Fatalf("404: %v", err)
+	}
+	templates, err := NewCloudClient().listTemplates(context.Background())
+	if err == nil || templates != nil {
+		t.Fatalf("partial list: %+v, %v", templates, err)
+	}
+}
+
 func TestSetupPersistsCompatibleDefaultImage(t *testing.T) {
 	dir := t.TempDir()
 	restore := config.SetConfigPathsForTesting(filepath.Join(dir, "config.toml"), filepath.Join(dir, "config.yaml"))
@@ -163,23 +156,8 @@ func TestSetupPersistsCompatibleDefaultImage(t *testing.T) {
 	cfg.Runpod.Enabled = config.Bool(true)
 	cfg.Runpod.DefaultImage = "runpod/pytorch:test"
 
-	runner := newStubRunner(t,
-		map[string]stubCLIResponse{
-			"version":         {out: []byte("runpodctl 2.1.6")},
-			"get --help":      {out: []byte("Available Commands:\n  cloud\n  pod\n")},
-			"gpu --help":      {out: []byte("Available Commands:\n  list\n")},
-			"pod --help":      {out: []byte("Available Commands:\n  create\n  delete\n  get\n  list\n")},
-			"template --help": {out: []byte("Available Commands:\n  create\n  get\n  list\n")},
-		},
-		map[string]stubCLIResponse{
-			"user":                      {out: []byte(`{"id":"me"}`)},
-			"template list --type user": {out: []byte(`[]`)},
-			"template create --name *":  {out: []byte(`{"id":"tpl-created"}`)},
-			"template get tpl-created":  {out: []byte(`{"id":"tpl-created","imageName":"runpod/pytorch:test","dockerStartCmd":"bash,-lc,placeholder"}`)},
-		},
-	)
-
-	result, err := newManagerWithClient(newCloudClientForTests(runner)).Setup(cfg)
+	serveTemplateSetup(t, "runpod/pytorch:test")
+	result, err := NewManager().Setup(cfg)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -213,23 +191,8 @@ func TestSetupNormalizesIncompatibleDefaultImage(t *testing.T) {
 	cfg.Runpod.Enabled = config.Bool(true)
 	cfg.Runpod.DefaultImage = "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime"
 
-	runner := newStubRunner(t,
-		map[string]stubCLIResponse{
-			"version":         {out: []byte("runpodctl 2.1.6")},
-			"get --help":      {out: []byte("Available Commands:\n  cloud\n  pod\n")},
-			"gpu --help":      {out: []byte("Available Commands:\n  list\n")},
-			"pod --help":      {out: []byte("Available Commands:\n  create\n  delete\n  get\n  list\n")},
-			"template --help": {out: []byte("Available Commands:\n  create\n  get\n  list\n")},
-		},
-		map[string]stubCLIResponse{
-			"user":                      {out: []byte(`{"id":"me"}`)},
-			"template list --type user": {out: []byte(`[]`)},
-			"template create --name *":  {out: []byte(`{"id":"tpl-created"}`)},
-			"template get tpl-created":  {out: []byte(`{"id":"tpl-created","imageName":"runpod/base:1.0.2-ubuntu2204","dockerStartCmd":"bash,-lc,placeholder"}`)},
-		},
-	)
-
-	result, err := newManagerWithClient(newCloudClientForTests(runner)).Setup(cfg)
+	serveTemplateSetup(t, cloud.DefaultRunpodImage)
+	result, err := NewManager().Setup(cfg)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}

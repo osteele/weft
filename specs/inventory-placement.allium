@@ -184,16 +184,28 @@ entity HostAgentObservation {
     running_version: String?
     queue_protocol_version: Integer?
     running_observed_at: Timestamp?
+    deploy_target_version: String?
+    deploy_attempts: Integer
+    deploy_last_attempt_at: Timestamp?
+    deploy_last_error: String?
+    deploy_failed_at: Timestamp?
+    deploy_next_retry_at: Timestamp?
 
     -- legacy annotation: @guidance
         -- A deployment observation is written only after the installed binary
         -- executes and reports the desired source fingerprint. A runtime
         -- observation comes from a parsed runner state file or a fresh R2
         -- state envelope. One observation must not overwrite the other.
+        -- Deployment failures are stored beside, but do not replace, those
+        -- positive observations. The row carries only the latest bounded
+        -- diagnostic, attempt count for the current target fingerprint, and
+        -- next automatic retry time; it is not an unbounded attempt log.
         --
         -- No row or timestamp means the controller did not observe the fact.
         -- An empty running_version with a runtime timestamp means a legacy
         -- runner was positively observed without identity support.
+        -- A successful deployment/runner recovery clears deploy_last_error and
+        -- retry timing only after the caller's recovery contract succeeds.
         --
         -- Implementation: internal/db/host_agent_state.go,
         -- internal/agentdeploy/deploy.go, internal/ops/host_sync.go.
@@ -208,18 +220,251 @@ rule InventoryQueueProtocolCompatibility {
     requires: runner_state(host).queue_protocol_version >= command.protocol_version
 
     -- legacy annotation: @guidance
-        -- New commands carry protocol_version 1. A missing runner state or a
+        -- New commands carry protocol_version 2 (including the independent GPU
+        -- capacity field). A missing runner state or a
         -- lower reported version defers dispatch and directs the operator to
         -- `weft queue update HOST`; the controller never appends a command it
         -- has not proven the runner can interpret.
         --
         -- A runner that reads a command above its supported version returns an
         -- error without advancing its cursor. Unknown operations do the same.
-        -- Version 0 remains the accepted legacy command schema so an upgraded
+        -- Versions 0 and 1 remain accepted legacy command schemas so an upgraded
         -- runner can finish an already-written command log.
         --
         -- Implementation: internal/ops/queue.go,
         -- internal/runner/commands.go, internal/opsqueue/commandqueue.go.
+}
+
+-- Protocol 7 adds host_admission {admission_generation, admission_cordoned}.
+-- The queue runner persists the generation and policy with the command cursor
+-- in one state commit (a failed commit applies neither) and publishes them in
+-- state.json. Older generations cannot lift a cordon. One generation names
+-- one policy: a conflicting value at the persisted generation fails closed
+-- (it may close admission, never reopen it) and the cursor advances. An
+-- unidentified host_admission (protocol < 7, non-positive generation, or job
+-- identity) is refused without being applied and does not hold the cursor in
+-- front of later add/cancel/stop commands. While cordoned, pending work is held
+-- before preparation and before ready -> running, with the visible reason
+-- "host admission gate: inventory host is cordoned". Running attempts and
+-- in-flight staging continue under normal supervision. This policy is
+-- independent of operator queue stop; an uncordon lifts only the admission
+-- gate and never restarts, stops, kills, or clears a stopped runner.
+
+-- The controller's durable admission policy for one inventory host and its
+-- evidence about the runner. Placement eligibility stays
+-- ExecutionTarget.cordoned; this record only describes whether the runner was
+-- observed enforcing the matching drain.
+entity InventoryHostAdmission {
+    host: String
+    generation: Integer             -- positive, strictly increasing per host
+    cordoned: Boolean
+    changed_at: Timestamp           -- when this generation was issued
+    published_generation: Integer
+    published_at: Timestamp?
+    acknowledged_generation: Integer
+    acknowledged_at: Timestamp?
+    observed_generation: Integer    -- latest well-formed runner read
+    observed_cordoned: Boolean?
+    observed_at: Timestamp?         -- latest runner read attempt, any outcome
+    observation: HostAdmissionObservation
+    observation_detail: String
+
+    -- @guidance
+    -- observation, observation_detail and observed_at describe the latest
+    -- attempt to read the runner. observed_generation and observed_cordoned
+    -- describe the runner at observed_at only while observation = observed.
+    -- Implementation: internal/db/host_admission.go,
+    -- internal/db/migrations/sql/00111_inventory_host_admission.sql.
+}
+
+enum HostAdmissionObservation { none | observed | unknown | unsupported }
+
+-- What a host's runner is known to enforce. Only acknowledged is enforcement;
+-- published, pending, unknown and not_enforced never prove a drain.
+enum HostAdmissionEnforcement { acknowledged | published | pending | unknown | not_enforced }
+
+config {
+    -- Bounds re-sending an unacknowledged generation and re-reading an idle
+    -- cordoned host's runner.
+    host_admission_republish_interval: Duration = 5.minutes
+}
+
+-- Every inventory cordon writer (operator command, watch TUI, scheduled
+-- window, source-sync health) goes through the native setter.
+rule InventoryCordonCommitsAdmissionPolicy {
+    when: InventoryCordonWritten(host, cordoned, reason)
+
+    let policy = InventoryHostAdmissionFor(host)
+
+    ensures: ExecutionTargetCordonAndAdmissionPolicyCommittedTogether(host, cordoned, reason)
+    if policy = null:
+        ensures: AdmissionPolicyIssuedOnlyIfCordonChanges(host, cordoned)
+    else if policy.cordoned = cordoned:
+        ensures: AdmissionGenerationUnchanged(host)
+    else:
+        ensures: AdmissionGenerationAdvancedAbove(host, policy.generation, policy.observed_generation)
+        ensures: InventoryHostAdmissionFor(host).changed_at = now
+
+    -- @guidance
+    -- execution_targets and inventory_host_admission change in one
+    -- transaction. The generation advances only when the policy flips, so
+    -- retries, repeated operator cordons and routine target refreshes keep
+    -- the identical generation. A flip's generation exceeds any generation a
+    -- receiver was observed holding. Cordons that existed before the ledger
+    -- migrated as generation 1. The database cordon flag and generation are
+    -- the source of truth; no delivery outcome changes or rolls them back.
+    -- Implementation: internal/db/execution_targets.go,
+    -- internal/db/host_admission.go.
+}
+
+rule InventoryHostAdmissionDelivery {
+    when: HostAdmissionDeliveryRequested(host)
+
+    let policy = InventoryHostAdmissionFor(host)
+    requires: policy != null
+    requires: policy.cordoned or policy.acknowledged_generation != policy.generation
+
+    ensures: AdmissionPolicyValueUnchanged(host)
+    ensures: not RunnerStoppedRestartedOrKilled(host)
+    ensures: OnlyConfiguredQueueTransportUsed(host)
+
+    let readable = FreshRunnerState(host) and not MalformedAdmissionState(runner_state(host))
+    let exact = (runner_state(host).admission_generation = policy.generation
+        and runner_state(host).admission_cordoned = policy.cordoned)
+
+    if not readable:
+        ensures: policy.observation = unknown
+        ensures: policy.observed_at = now
+        ensures: not HostAdmissionCommandPublished(host)
+    else if runner_state(host).queue_protocol_version < 7:
+        ensures: policy.observation = unsupported
+        ensures: policy.acknowledged_generation = 0
+        ensures: not HostAdmissionCommandPublished(host)
+    else if exact:
+        ensures: policy.observation = observed
+        ensures: HostAdmissionAcknowledged(host, policy.generation, policy.cordoned)
+    else:
+        let was_acknowledged = (policy.acknowledged_generation = policy.generation)
+        let resend_due = (was_acknowledged
+            or policy.published_generation != policy.generation
+            or policy.published_at <= now - config.host_admission_republish_interval)
+        ensures: policy.observation = observed
+        ensures: policy.acknowledged_generation = 0
+        if runner_state(host).admission_generation >= policy.generation:
+            ensures: AdmissionPolicyReissuedAbove(host, runner_state(host).admission_generation)
+        if resend_due:
+            ensures: HostAdmissionCommandPublished(host, policy.generation, policy.cordoned)
+            ensures: policy.published_generation = policy.generation
+
+    -- @guidance
+    -- Delivery uses the host's own queue transport (SSH command log or R2
+    -- inventory inbox) and runs in host sync before any queued dispatch of
+    -- the same pass, whether or not the host is cordoned. Appending is
+    -- recorded as published, never as applied: only a fresh runner state
+    -- reporting exactly the current generation and policy acknowledges it.
+    -- A fresh mismatch withdraws an earlier acknowledgment and re-sends at
+    -- once; otherwise an unacknowledged publication is re-sent at most once
+    -- per host_admission_republish_interval. Transport failure, absent,
+    -- stale or malformed runner state are unknown and keep the latest
+    -- acknowledgment as evidence without proving current enforcement. A
+    -- runner below protocol 7 is unsupported and is sent nothing. A failed
+    -- append records no publication. An acknowledged open policy is not
+    -- re-read: a runner that lost its state also defaults to open admission.
+    -- The policy value never changes here; the generation changes only when
+    -- a fresh runner holds a generation this ledger did not issue for the
+    -- current policy (a restored ledger), which re-issues the same value
+    -- above it.
+    -- Implementation: internal/ops/host_admission.go DeliverHostAdmission,
+    -- internal/ops/host_sync.go, internal/runner/commands.go,
+    -- internal/runner/runner.go.
+}
+
+-- `weft instance cordon` and `weft instance uncordon` deliver at once instead
+-- of waiting for the next host sync.
+rule OperatorCordonDeliversPromptly {
+    when: OperatorInventoryCordonCommand(host, cordoned, reason)
+
+    ensures: InventoryCordonWritten(host, cordoned, reason)
+    ensures: HostAdmissionDeliveryRequested(host)
+    ensures: HostAdmissionEnforcementReported(host, HostAdmissionEnforcementOf(host))
+    ensures: CommandSucceedsWhateverDeliveryOutcome(host)
+
+    -- @guidance
+    -- The cordon commits first. Exactly one delivery attempt follows, bounded
+    -- by the fast CLI operation timeout per remote call, and goes through
+    -- InventoryHostAdmissionDelivery, so its republish limit applies
+    -- unchanged. The command prints acknowledged, published, pending, unknown
+    -- (with its cause; host sync retries) or not enforced (runner older than
+    -- protocol 7). A failed or timed-out attempt is reported as unknown, never
+    -- as an error, and never rolls the cordon back.
+    -- Implementation: cmd/instance.go setInstanceCordon,
+    -- internal/ops/host_admission.go DeliverHostAdmissionPromptly.
+}
+
+rule HostAdmissionEnforcementClassification {
+    when: HostAdmissionEnforcementQueried(host)
+
+    let policy = InventoryHostAdmissionFor(host)
+    let placement_cordoned = InventoryExecutionTargetCordoned(host)
+
+    if policy = null:
+        if placement_cordoned:
+            ensures: HostAdmissionEnforcementOf(host) = unknown
+    else if policy.cordoned != placement_cordoned:
+        ensures: HostAdmissionEnforcementOf(host) = unknown
+    else if policy.acknowledged_generation = policy.generation and policy.observation = observed:
+        ensures: HostAdmissionEnforcementOf(host) = acknowledged
+    else if policy.observation = unsupported:
+        ensures: HostAdmissionEnforcementOf(host) = not_enforced
+    else if policy.observation = unknown:
+        ensures: HostAdmissionEnforcementOf(host) = unknown
+    else if policy.published_generation = policy.generation:
+        ensures: HostAdmissionEnforcementOf(host) = published
+    else:
+        ensures: HostAdmissionEnforcementOf(host) = pending
+
+    -- @guidance
+    -- An open host with no recorded policy has nothing to enforce and no
+    -- enforcement value. A persisted acknowledgment followed by an unknown
+    -- read is unknown: an acknowledgment is evidence with a time, not fresh
+    -- authority. Surfaces carry the evidence times (observed_at as the last
+    -- check, published_at and acknowledged_at for the current generation)
+    -- so a reader can judge its age.
+    -- Implementation: internal/db/host_admission.go
+    -- ClassifyHostAdmissionEnforcement.
+}
+
+rule CordonAwaitingDeliveryBringsSyncToIdleHost {
+    when: DefaultSyncHostsSelected()
+
+    for policy in InventoryHostAdmissions:
+        let published_at = PublishedAtForCurrentGeneration(policy)
+        let last_attempt = LatestOf(policy.observed_at, published_at)
+        let never_attempted = (last_attempt = null or last_attempt < policy.changed_at)
+        let resend_after_loss = (policy.observation = observed
+            and published_at != null
+            and published_at < policy.observed_at
+            and published_at <= now - config.host_admission_republish_interval)
+        let interval_elapsed = (last_attempt <= now - config.host_admission_republish_interval)
+        let awaiting = (policy.cordoned
+            and InventoryExecutionTargetCordoned(policy.host)
+            and policy.acknowledged_generation != policy.generation)
+        if awaiting and (never_attempted or resend_after_loss or interval_elapsed):
+            ensures: policy.host in DefaultSyncHosts()
+
+    -- @guidance
+    -- The default sync set otherwise holds only hosts with active work or
+    -- settling publication, so a cordoned host with nothing on it would not
+    -- receive its cordon. Any attempt at the current generation (a runner
+    -- read of any outcome, or a publication) defers the next selection by
+    -- the republish interval, so an unreachable host, a host without a queue
+    -- runner, or a runner below protocol 7 settles into unknown or
+    -- not_enforced at the cost of one read per interval. A runner freshly
+    -- read without a cordon it had been sent is selected as soon as a resend
+    -- is due. Hosts acknowledged at the current generation and open hosts
+    -- are never added; selection of every other host is unchanged.
+    -- Implementation: internal/syncorch/host_sync.go DefaultSyncHosts,
+    -- internal/ops/host_admission.go HostsAwaitingAdmissionDelivery.
 }
 
 rule HostAgentStatusSurface {
@@ -232,15 +477,27 @@ rule HostAgentStatusSurface {
         -- configured inventory host, and one target's resolution failure does
         -- not prevent other rows from being reported.
         --
-        -- current requires equal desired, deployed, and running fingerprints,
-        -- a compatible queue protocol, and a running observation at most two
-        -- minutes old. An older runtime observation is stale_observation,
-        -- never stale or current. Missing required evidence is unknown.
+        -- STATUS describes the host independent of the caller's checkout:
+        -- current requires the running identity to match the verified deployed
+        -- identity, a compatible queue protocol, and a running observation at
+        -- most ten minutes old. A known running/deployed mismatch is stale;
+        -- missing deployment evidence is unknown. An old or future running
+        -- observation is stale_observation, not evidence of which version is
+        -- running now.
         --
-        -- JSON output has schema_version 2. Each host row includes its
-        -- target-specific desired_version and may include desired_error, plus
-        -- both observation timestamps. Text and JSON expose the evidence
-        -- behind the status. Implementation: cmd/host_agent_status.go.
+        -- LOCAL SOURCE compares this checkout's desired fingerprint with the
+        -- verified deployed fingerprint, falling back to the running identity
+        -- when deployment is unverified. It is matches, differs, or unknown
+        -- and does not alter STATUS.
+        --
+        -- JSON output has schema_version 3. Each host row includes its
+        -- target-specific desired_version, optional desired_error, both
+        -- observation timestamps, and both verdicts. Stored deployment failures
+        -- add deploy_target_version, deploy_attempts, deploy_last_error,
+        -- deploy_failed_at, deploy_last_attempt_at, and deploy_next_retry_at.
+        -- These diagnostics do not override the identity verdicts.
+        -- Text and JSON expose their evidence. Implementation:
+        -- cmd/host_agent_status.go.
 }
 
 -- A group of identical GPUs on a host. Multiple GPUSpecs may appear on
@@ -264,23 +521,57 @@ rule HostListMachineSurface {
 
     -- legacy annotation: @guidance
         -- The JSON envelope carries kind "host_list" and an integer version.
-        -- Fields are added additively. The version is bumped only for a change
-        -- that would break a reader which refuses shapes it does not
-        -- recognize, and such a reader is the intended kind: a consumer that
-        -- parses optimistically turns an unrecognized document into a
-        -- plausible-looking undercount, which reads as good news.
+        -- Version 1 allows additive optional fields. Consumers check the
+        -- envelope identity and the types of fields they consume, while
+        -- ignoring unknown fields. Removing or renaming an existing field,
+        -- changing its type, or changing its meaning requires a version bump.
         --
         -- The surface publishes name, type, capabilities, ssh_target,
         -- ssh_identity_file, and capability_observations. Each observation
         -- carries label, observed, source, observed_at, and optional detail.
         -- capability_observations is absent when no observation is recorded;
-        -- adding it does not bump version 1 because fields are additive. The
+        -- adding it does not bump version 1 because fields are additive. Host
+        -- rows also expose cordon_status, cordon_schedule_owned,
+        -- next_cordon_transition, and optional cordon_schedule. The text table
+        -- renders the same schedule and current ownership/transition facts. The
         -- surface deliberately omits the OS, CPU, memory, and GPU columns of
         -- the text table. Those are display strings carrying placeholders such
         -- as "unknown" and an em dash; publishing them would promote a
         -- formatting choice into a contract that cannot be changed. Hardware
         -- belongs on this surface only as typed fields, never as the table's
         -- rendered text.
+        --
+        -- agent_deploy_failure is an optional version-1 row field, present
+        -- only when a deployment error is recorded. It carries error and
+        -- attempts, plus target_version, last_attempt_at, failed_at, and
+        -- next_retry_at when known. Timestamps are Unix seconds. This evidence
+        -- leaves the host's identity, SSH connection, and capabilities intact.
+        --
+        -- cordon_enforcement is an optional version-1 row object carrying the
+        -- HostAdmissionEnforcementClassification of the host: state (one of
+        -- acknowledged, published, pending, unknown, not_enforced), cordoned
+        -- and generation of the policy the runner must enforce, and when
+        -- known observed_generation (only when the latest runner read was a
+        -- fresh well-formed observation), checked_at (that read's time,
+        -- whatever its outcome), published_at and acknowledged_at for the
+        -- current generation, and reason for unknown, not_enforced and
+        -- pending. It is absent for rentals and for an open host that never
+        -- had a policy; an unknown state is always present, never omitted.
+        -- cordon_status keeps its meaning: placement eligibility only.
+        --
+        -- cordon_reason, cordoned_at, cordon_source and cordon_until are
+        -- additive version-1 row fields that describe the standing cordon and
+        -- are null when the host is not cordoned. cordon_source is manual,
+        -- schedule, connectivity or source_sync_wedge, taken from the reason
+        -- prefix the automatic detectors write and from the schedule state
+        -- for a window the evaluator applied. cordon_until is the end of the
+        -- current window for a schedule cordon and null, meaning open-ended,
+        -- for every other cordon. Times are RFC 3339 UTC. blackout_windows
+        -- lists the host's schedule as rules (days, start, end, timezone),
+        -- empty when it has none, and blackout_active reports whether now
+        -- falls inside a window by the rule and the clock alone, so it can be
+        -- true before the cordon is applied. Reading them never contacts the
+        -- host.
         --
         -- ssh_target is not sufficient to reach a host on its own, and must be
         -- published together with ssh_identity_file. Weft pins its key as a
@@ -505,7 +796,9 @@ rule ParseGPUConstraint {
     -- carried by sku_mem_gb and enforced by MatchSKUMemory, which reads
     -- memory from a separately reported field instead of out of a name. The
     -- `>=NGB` floor is a different thing again: it parses out of the class
-    -- string into Constraints.gpu_mem_gb and is enforced by
+    -- string into Constraints.gpu_mem_gb for a lone selector, or into
+    -- Constraints.gpu_capacity_gb when paired with an independent --gpu-mem
+    -- reservation, and is enforced by
     -- EvaluateEligibility clause 3.
 
     ensures: GPUConstraintParsed(result)
@@ -564,6 +857,15 @@ rule MatchGPU {
         -- satisfy "ampere+" and an A100 does not satisfy "m1+".
         -- Known generations live in placement/gpugen.go; additions are
         -- implementation detail. Implementation: MatchesGPU.
+        -- The runner and inventory placement also validate exact-model
+        -- constraints against observed nvidia-smi device names. A named
+        -- package variant requires positive evidence in that device name or
+        -- its catalogued part; missing variant evidence is unknown and fails
+        -- closed, while a different variant (including one inferred from the
+        -- catalogued part) contradicts the request. This does not broaden the
+        -- MatchGPU. Implementation: matchesExactFullName in
+        -- internal/placement/gpugen.go and VariantEvidence in
+        -- internal/gpucatalog/variant.go.
 }
 
 -- MatchSKUMemory enforces the identity role of memory carried inside a
@@ -815,13 +1117,21 @@ value Constraints {
                                 -- gpu-count, gpu_count). Persisted on
                                 -- CLIResourceOverrides.gpu_count and read
                                 -- back through Job.RequestedGPUCount().
-    gpu_mem_gb: Integer?        -- min GPU memory per device. The
+    gpu_capacity_gb: Integer?   -- gpu_capacity hard axis: physical per-device floor, independent of
+                                -- gpu_mem_gb. Stored on CLIResourceOverrides
+                                -- only for combined selector + reservation.
+                                -- Never consumes an additional reservation.
+    gpu_mem_gb: Integer?        -- effective workload reservation per device. The
                                 -- --gpu-mem-strict flag is NOT a placement
                                 -- constraint: strictness is resolved into
                                 -- this value (and the memory ceiling) at
                                 -- submit time (cmd/run.go
                                 -- resolveEffectiveGPUMemAndCeiling), before
                                 -- Constraints are built.
+    gpu_mem_max_gb: Integer?    -- max GPU memory per device. Rejects devices
+                                -- exceeding this memory ceiling. Resolved at
+                                -- submit time from --gpu-mem-max, exact SKU
+                                -- memory suffix, or strict mode.
     max_compute_cap: String?    -- upper bound on CUDA compute capability in
                                 -- canonical major.minor form (e.g. sm_90 is
                                 -- "9.0", sm_120 is "12.0"); inferred from the
@@ -867,10 +1177,26 @@ value Constraints {
 	    min_driver_version_derived: Boolean -- true only when min_driver_version
 	                                -- was back-filled from a CUDA
 	                                -- floor; provenance, not an enforced axis.
+	    cuda_floor_explicit: Boolean -- true when the CUDA or driver floor came
+	                                -- from an explicit source (min-driver or
+	                                -- cuda-driver-min in .weft.toml, script
+	                                -- metadata, or the CLI) rather than
+	                                -- dependency inference; provenance, not
+	                                -- an enforced axis. An explicit floor
+	                                -- states the job needs CUDA, so it binds
+	                                -- an Apple-requesting job even on a
+	                                -- target confirmed to have no CUDA-capable
+	                                -- GPU (clauses 5a/5b).
     provider: String?           -- rental provider name ("" = on-prem first)
     inputs: List<String>        -- asset refs (see Data locality below)
+    needs: List<String>         -- producer artifact refs staged from R2
     tags: Set<jobs/Tag>         -- rental/inventory/benchmark_isolation/compute_intensive
     required_capabilities: Set<String>
+    requires_pinned_source: Boolean -- source_closure hard axis: true only for
+                                -- explicit immutable-source reuse
+                                -- (`weft run --source-of`), recorded as
+                                -- job.source.reused_from. A freshly captured
+                                -- submit-time pin alone never sets it.
     preferred_instance_ids: List<Integer>   -- soft hint for instance reuse
     self_job: jobs/Job?         -- the persisted job these constraints were
                                 -- resolved from (null for submit-time
@@ -923,11 +1249,13 @@ contract ConstraintSystemCoverage {
 contract BindingPathsAreExhaustive {
     -- The binding paths and their implementations:
         --   submit: job-lifecycle PlaceJob calls SelectBestHost here
+        --   artifact_locality: cmd/run.go artifactLocalityTarget (must require
+        --     recent host metrics and dispatch-required runner-state evidence)
         --   cloud_spill: PlaceWithFallback's spill branch (control passes
         --     to campaign-lifecycle's launch workflow)
         --   fast_submit_reuse: FastSubmitOnPremReuse (cmd/run.go
         --     evaluateRecentOnPremPlacement)
-        --   autopilot_inventory: placeInventoryOnPrem
+        --   autopilot_onprem: placeOnPremBeforeRental
         --     (internal/orchestration/autopilot.go) via placement.Evaluate
         --   hostsync_unplaced_pool: checkUnplacedJobs
         --     (internal/app/hostsync/worker.go) via placement.Evaluate
@@ -941,6 +1269,13 @@ contract BindingPathsAreExhaustive {
         --   overload_drain / rental_onprem_rebalance: re-placement passes
         --     (internal/orchestration/overload_drain.go,
         --     rental_onprem_rebalance.go) that re-enter evaluation
+        --   cloud_queue_rebalance: campaign-lifecycle QueueRebalanceJob
+        --     reassigns queued jobs through ReassignJobToInstance after
+        --     InstanceSatisfiesJob and image/cost eligibility checks
+        --   autopilot_instance_reuse: campaign-lifecycle
+        --     AutoPilotReusePreferredFallback applies the evaluated
+        --     BuildAutoPlacementPlan reuse assignments through
+        --     orchestration.ApplyReuseAssignments
         --   job_move: job-move.allium — STATUS: NAMED GAP. The shipped
         --     mover (cmd/job.go moveJobsToHost ->
         --     orchestration.MoveJobsToHost -> db.UpdateJobHost) supersedes
@@ -1001,6 +1336,30 @@ rule BuildConstraintsFromJob {
     -- Torch-derived GPU-runtime constraints (arch caps, CUDA/driver floors) are
     -- populated for jobs that request a GPU OR live in a torch project. A
     -- non-torch CPU-only job carries none of them.
+    --
+    -- Explicit CPU intent (`--gpu cpu`, `--gpu-class cpu`, PEP 723
+    -- [tool.weft] gpu/gpu-class = "cpu") is input syntax for the canonical
+    -- no-GPU request, resolved at submission before GPU memory estimation,
+    -- runtime inference, persistence and placement: gpu_class empty, no
+    -- gpu_mem_gb floor or ceiling, no requested GPU count, no device pin, so
+    -- requests_gpu is false. "cpu" is never persisted as a GPU class; only the
+    -- raw submission selector (CLIResourceOverrides.gpu) records it so
+    -- retries, `--from` and dependent queue submissions keep CPU intent ahead
+    -- of script metadata. A CPU selector outranks GPU requirements from
+    -- lower-precedence sources (script metadata under a CLI selector, values
+    -- copied by --from). A GPU requirement from the same or a
+    -- higher-precedence source (gpus >= 1, gpu-mem > 0, gpu-mem-max > 0, a
+    -- `cpu>=NGB` selector, a GPU class in the other selector, or a nonempty
+    -- CUDA_VISIBLE_DEVICES) is a contradiction rejected at submit, never
+    -- silently cleared. Commands that edit an existing job's GPU fields
+    -- refuse the CPU selector. Torch-project bounds and explicit runtime
+    -- floors still apply as for any no-GPU job: waived on targets confirmed
+    -- to have no CUDA-capable GPU, binding on NVIDIA targets. The
+    -- cpu-intensive tag is independent of this selector.
+    -- Implementation: cmd/gpu_flag.go (cpuGPUSelection,
+    -- validateCPUOnlyRequest, scriptMetaCPUSelection) used by cmd/run.go,
+    -- cmd/job_executor.go queueJob, cmd/queue.go and cmd/restart.go
+    -- applyScriptGPUDefaults.
     -- ensures: Constraints.built(
     -- gpu_class: job.gpu_class,
     -- num_gpus: job.requested_gpu_count,
@@ -1012,8 +1371,10 @@ rule BuildConstraintsFromJob {
     -- legacy: min_driver_version_derived: uses_gpu_runtime ? RuntimeFloorForJob(job).min_driver_version_derived : false,
     -- provider: provider,
     -- inputs: job.inputs,
+    -- needs: job.needs,
     -- tags: tags,
     -- required_capabilities: job.required_capabilities,
+    -- requires_pinned_source: job.source.reused_from != null,
     -- self_job: job
     -- legacy: )
 
@@ -1022,17 +1383,46 @@ rule BuildConstraintsFromJob {
     -- placement.ConstraintsFromJob adapting persisted jobs into the
     -- shared resolver input. max_compute_cap comes from the persisted
     -- jobs.max_compute_cap ("any" disables the filter), but a fresh
-    -- concrete derivation from the current source tree wins over a stale
+    -- concrete derivation from readable, valid source wins over a stale
     -- concrete persisted value. min_compute_cap is re-derived from the
     -- torch pin; the CUDA/driver floors come from
     -- placement.MinRuntimeFloorForJob plus persisted CLI
     -- --cuda-driver-min overrides at highest precedence (replace /
     -- lower / clear semantics — see the Constraints field docs).
+    --
+    -- The project torch pin binds only to importable environments.
+    -- setup_policy "none" declares ownership of ambient Python and static
+    -- external executables. Qualified interpreters, uv project runs, Python
+    -- environment redirection (including persisted EnvVars and script
+    -- tool.weft.env), and shell or unresolved scope retain project bounds
+    -- (dataloc.ProjectEnvImportable). PEP 723 script environments and explicit
+    -- GPU/runtime declarations bind independently.
+    -- For self-owned commands that cannot import the project, confirmed
+    -- script-scoped derivation replaces cached concrete caps, including
+    -- with no cap. Missing, unreadable, malformed or incomplete script
+    -- metadata is unknown, not evidence that a bound is absent: retain the
+    -- recorded numeric cap in either environment mode and refuse a metadata
+    -- refresh that would overwrite it. "any" retains its override semantics.
 }
 
 -- =========================================================================
 -- Placement eligibility (hard constraints)
 -- =========================================================================
+
+rule ScheduledInventoryCordon {
+    when: EvaluateInventoryCordonSchedule(host, occurrence, now)
+
+    ensures: occurrence_state_is_durable(host, occurrence.start, occurrence.end, pre_window_cordon_state)
+    ensures: ScheduleCordonApplied(host, occurrence, applied: pre_window_cordon_state = uncordoned)
+    ensures: restore_cordon_only_when(pre_window_state = uncordoned and current_reason_is_schedule_owned)
+
+    -- The daemon evaluates this on planning passes. First observation inside a
+    -- window snapshots current state; a missed window is not inferred. Manual
+    -- cordons survive exit and manual uncordon ends the current occurrence.
+    -- Overnight windows end on the day after their configured start weekday.
+    -- Implementation: internal/orchestration/cordon_schedule.go and
+    -- db.inventory_cordon_schedule_state.
+}
 
 rule EvaluateEligibility {
     when: EligibilityEvaluated(target, c, metrics, host)
@@ -1048,7 +1438,8 @@ rule EvaluateEligibility {
     --       * OPERATOR cordons (set by hand, reason-tagged) may be
     --         overridden by an explicitly-named --host submission, with an
     --         audit event naming the override (see
-    --         ExplicitHostBypassesPolicyNotCompatibility).
+    --         ExplicitHostBypassesPolicyNotCompatibility). Until that event
+    --         exists, the dispatch boundary holds explicitly pinned jobs too.
     --       * AUTOMATIC health cordons (e.g. the source-sync wedge cordon
     --         in ops/source_sync_health.go, whose drain re-places queued
     --         jobs and depends on this gate holding) are NEVER overridable:
@@ -1057,19 +1448,23 @@ rule EvaluateEligibility {
     --     Auto-placed work (including campaign-lifecycle's placement pass,
     --     which states its own unconditional cordon rule) never receives
     --     either exception.
-    --     WRITE-BOUNDARY NOTE: db.AssignJobHost refuses cordoned targets
-    --     unconditionally today, and ExplicitlyNamed is not yet set by any
-    --     caller — the audited explicit-override branch at the write
-    --     boundary is part of this rule's open work: either the override
-    --     stays limited to submit-time host writes, or AssignJobHost gains
-    --     the audited branch with a recorded placement reason on refusal.
-    requires: (target.explicitly_named
+    --     Placement and overload paths must consult persisted cordon state
+    --     before collecting live SSH metrics: active cordons (including
+    --     schedule-owned cordons) and unknown state are skipped for that pass.
+    --     Ordinary synchronization of active jobs on the cordoned host
+    --     continues, but new pinned dispatches are held.
+    --     WRITE-BOUNDARY NOTE: db.AssignJobHost refuses cordoned targets,
+    --     but submissions explicitly naming a host can record their target
+    --     without calling AssignJobHost. internal/ops/host_sync.go therefore
+    --     holds their queued dispatch on active or unreadable cordon state.
+    --     The audited explicit-override branch remains open work.
+    requires: (target.kind = inventory_host and target.explicitly_named
         and PolicyOverrideAudited(job, target)) or not target.cordoned
 
     -- 0b. Overloaded hosts are ineligible; merely busy hosts stay eligible
     --     with a scoring penalty. Implementation: placement.AssessHostLoad —
     --     rejection reasons "host overloaded: <detail>".
-    requires: (target.explicitly_named
+    requires: (target.kind = inventory_host and target.explicitly_named
         and PolicyOverrideAudited(job, target)) or target.load.state != overloaded
 
     -- 1. Opt-in exclusion. Hosts marked opt-in-only in config are
@@ -1101,8 +1496,46 @@ rule EvaluateEligibility {
         requires: target.machine_key != null
             and c.machine_affinity.any(ref => MachineRefKey(ref) = target.machine_key)
 
-    -- 1c. Host-axis floors. Declared host RAM (--cpu-mem, effective) and CPU
-    --     cores (--cpu-cores) are hard floors against inventory facts; an
+    -- 1b''. Distinct group (--distinct-group KEY). A grouped job is eligible
+    --     only on a target with a provider machine identity: unknown is not
+    --     distinct, so every on-prem host and every unidentified rental is
+    --     refused. Which machines other members of the group hold is ledger
+    --     state outside this predicate; see campaign-lifecycle
+    --     DistinctGroupClaimExclusion. Implementation:
+    --     placement.distinctGroupIdentityViolation; the jobs.host writes
+    --     (db.AssignJobHost, db.AssignQueuedJobToInventoryHost, host move
+    --     targets) refuse grouped jobs as a backstop.
+    requires: c.distinct_group = null or target.machine_key != null
+
+    -- 1b'. Source closure. A job that explicitly reuses a recorded immutable
+    --     source closure is eligible only where the execution transport is
+    --     positively known to admit a complete pinned manifest. Rentals
+    --     (vastai, runpod) stage the manifest through the agent; inventory
+    --     hosts admit it only through the native queue runner, which runs
+    --     the manifest in a per-job runtime root. Slurm intentionally
+    --     submits from the shared live working tree, so it is refused rather
+    --     than silently fed current files. Unknown support fails closed.
+    --     target.execution_backend for an inventory host is normalized from
+    --     the host's configured backend (authoritative), else from a
+    --     recorded queue-runner state observation; otherwise it is unknown.
+    --     This is a compatibility axis: explicit --host does not bypass it,
+    --     and ordinary jobs (including fresh pins) are unaffected.
+    --     Implementation: placement.sourceClosureViolation, normalized by
+    --     placement.withInventoryExecutionBackend in scoreHost and the
+    --     CheckHostConstraints wrappers.
+    if c.requires_pinned_source:
+        -- Offers and rental instances both carry target.provider.
+        requires: target.provider in {vastai, runpod}
+            or (target.kind = inventory_host and target.execution_backend = queue_runner)
+
+    -- 1c. Host-axis floors. The effective host RAM floor in GiB is
+    --     max(--host-mem, --cpu-mem + workload headroom). Positive --cpu-mem
+    --     receives 2 GiB unless strict; --host-mem receives none and does not
+    --     create a workload reservation. Explicit zero overrides suppress
+    --     the corresponding script metadata on submit, edit, and retry.
+    --     Capacity intent is explicit, never inferred from powers of two;
+    --     reported RAM is not rounded up and has no OS allowance.
+    --     RAM and CPU cores (--cpu-cores) are hard floors against inventory facts; an
     --     inventory file omitting the fact (0) does not disqualify the host,
     --     matching the cloud paths' unknown-RAM policy. Interconnect is
     --     judged through the same measurement-first InterconnectSatisfied
@@ -1124,9 +1557,21 @@ rule EvaluateEligibility {
         let gc = ParseGPUConstraint(c.gpu_class)
         requires: target.devices.any(g => MatchGPU(gc, g))
 
-    -- 3. GPU memory.
+    -- 3. Per-device physical capacity and effective workload reservation.
+    --    The capacity floor is tested against known total VRAM, with the
+    --    driver/display allowance in the live gate. Reservation is tested
+    --    separately against observed free VRAM; unknown totals/free do not
+    --    prove fit. A capacity floor never inflates aggregate reservations.
+    --    Rejection diagnostics distinguish unknown observations, physical
+    --    capacity, aggregate reservations, and observed free VRAM. They name
+    --    each rejected device and retain the requested floor, observed MiB,
+    --    and driver allowance without substituting advertised capacity.
+    if c.gpu_capacity_gb != null:
+        requires: target.devices.any(g => g.memory_gb >= c.gpu_capacity_gb)
     if c.gpu_mem_gb != null:
         requires: target.devices.any(g => g.memory_gb >= c.gpu_mem_gb)
+    if c.gpu_mem_max_gb != null:
+        requires: target.devices.any(g => g.memory_gb <= c.gpu_mem_max_gb)
 
     -- 3a. GPU count. The host must physically hold at least the requested
     --     number of devices that INDIVIDUALLY satisfy the per-device
@@ -1164,22 +1609,38 @@ rule EvaluateEligibility {
     --    GPU on the target has a KNOWN cap at or below the bound. GPUs with
     --    unknown caps do not satisfy the bound: an all-unknown-cap target is
     --    ineligible. Non-CUDA GPU hosts do not need to satisfy this CUDA bound
-    --    for jobs that did not request a GPU.
+    --    for jobs that did not request a GPU. For a job that requests Apple
+    --    GPUs (RequestsAppleOnly(c.gpu_class)), an Apple device in known
+    --    inventory carries no compute capability and is neither satisfied nor
+    --    rejected by the bound (wb207). A job requesting any other GPU keeps
+    --    the bound on every device, so a CUDA-pinned project asking for "a
+    --    GPU" is not placed on an Apple device. Unknown GPU inventory keeps
+    --    the bound fail-closed.
     --    The bound is inferred from the architectures actually compiled into
     --    the pinned torch wheel. The wheel's CUDA toolkit variant is only a
     --    lookup key: cu128 does not itself imply support for sm_120. An
     --    explicit [tool.weft] gpu-arch-max overrides the inferred bound.
+    --    RequestsAppleOnly(class): every GPU satisfying the class is Apple —
+    --    the "apple" family, an Apple generation, or an Apple model.
+    --    GPUInventoryKnown(target): the target's device list is an observed
+    --    enumeration (an inventory host file, a rental offer), not a guess.
+    --    ConfirmedNoCUDACapableGPU(target): GPUInventoryKnown(target) and
+    --    every device is Apple-family (vacuously true for a GPU-less host).
     if c.max_compute_cap != null:
         requires: target.devices.any(g =>
-            ComputeCapForGPU(g.class) != null
-            and ComputeCapForGPU(g.class) <= c.max_compute_cap)
+            (g.family = "apple" and GPUInventoryKnown(target)
+                and RequestsAppleOnly(c.gpu_class))
+            or (ComputeCapForGPU(g.class) != null
+                and ComputeCapForGPU(g.class) <= c.max_compute_cap))
 
     -- 5. CUDA compute-capability lower bound (torch wheel compatibility).
     --    Applies to CUDA-capable hosts. Eligible if at least one CUDA GPU on
     --    the host has a known cap at or above the bound. The bound is inferred
     --    from the project's pinned torch + CUDA wheel variant
     --    (TorchMinComputeCap). Non-CUDA GPU hosts do not need to satisfy this
-    --    CUDA bound for jobs that did not request a GPU. The asymmetry with #4
+    --    CUDA bound for jobs that did not request a GPU, and an Apple device
+    --    is exempt for a job requesting Apple GPUs exactly as in #4 (wb207).
+    --    The asymmetry with #4
     --    is deliberate: for the LOWER bound, unknown-to-weft CUDA GPUs must be
     --    REJECTED, not passed. "Unknown" means weft's catalog has no
     --    compute-cap for the model — silently treating that as "probably fine"
@@ -1195,8 +1656,10 @@ rule EvaluateEligibility {
     --    cap data wherever Vast.ai can offer those cards.
     if c.min_compute_cap != null:
         requires: target.devices.any(g =>
-            ComputeCapForGPU(g.class) != null
-            and ComputeCapForGPU(g.class) >= c.min_compute_cap)
+            (g.family = "apple" and GPUInventoryKnown(target)
+                and RequestsAppleOnly(c.gpu_class))
+            or (ComputeCapForGPU(g.class) != null
+                and ComputeCapForGPU(g.class) >= c.min_compute_cap))
 
 	    -- 5a. NVIDIA driver floor. The host's recorded driver major must meet a
 	    --     direct driver-version floor (min-driver / min_driver). If the floor
@@ -1216,7 +1679,25 @@ rule EvaluateEligibility {
 	    --     are not a submit-time rejection solely because a user-pinned image
 	    --     tag reports an older CUDA toolkit than a bundled Python wheel
 	    --     dependency floor.
-	    if c.min_driver_version != null:
+	    --     A floor INFERRED from dependency pins (a torch pin's cuXXX wheel,
+	    --     library floors) describes the CUDA build those dependencies
+	    --     resolve to. On a target confirmed to have no CUDA-capable GPU
+	    --     (known inventory, every device Apple-family, or no GPUs at all)
+	    --     every floor is waived for a job that requests no GPU, since it
+	    --     will not run CUDA there. For a job requesting Apple GPUs the
+	    --     inferred floor is waived too (wb207), while an EXPLICIT floor
+	    --     (min-driver / cuda-driver-min in .weft.toml, script metadata, or
+	    --     the CLI; c.cuda_floor_explicit) still binds. A job requesting an
+	    --     unspecified or NVIDIA GPU keeps every floor, which keeps a
+	    --     CUDA-pinned project off Apple hosts. Any floor binds when the GPU
+	    --     inventory is unknown.
+	    --     CUDAFloorsWaived(c, target) =
+	    --         ConfirmedNoCUDACapableGPU(target)
+	    --         and (not requests_gpu
+	    --              or (RequestsAppleOnly(c.gpu_class)
+	    --                  and not c.cuda_floor_explicit))
+	    if c.min_driver_version != null
+	       and not CUDAFloorsWaived(c, target):
 	        requires:
 	            (target.nvidia_driver_major != null
 	                and target.nvidia_driver_major >= c.min_driver_version)
@@ -1230,13 +1711,50 @@ rule EvaluateEligibility {
 	    --     unrecorded, same rationale as 5a. When this fact is present but
 	    --     below the floor, a derived driver floor is reported as this CUDA-
 	    --     axis failure rather than as an independent missing-driver failure.
-	    if c.min_cuda_version != null:
+	    if c.min_cuda_version != null
+	       and not CUDAFloorsWaived(c, target):
 	        requires: target.cuda_version != null
 	            and target.cuda_version >= c.min_cuda_version
 
     -- 6. Benchmark jobs must land on an idle host.
     if benchmark_isolation in c.tags:
         requires: metrics.is_idle
+
+    -- Execution rechecks this constraint on rentals, including explicit device
+    -- pins and single-GPU jobs. The input spelling "benchmark" canonicalizes
+    -- to "benchmark-isolation" for persisted jobs and raw agent manifests.
+    -- Runner.RunSingleJob checks all visible GPUs before assignment and after
+    -- setup, immediately before the command. Active compute processes or
+    -- utilization/VRAM above BenchmarkConfig thresholds are positive occupancy
+    -- evidence. Missing/malformed telemetry blocks admission as unknown.
+    -- Rental admission checks GPU evidence, not host-wide /proc CPU/RAM
+    -- counters that can include unrelated tenants. Inventory queues retain
+    -- their host idle gate. Rentals wait for consecutive idle samples within
+    -- the remaining setup and job wall-time budgets, further capped by the
+    -- distinct conservative five-minute admission budget for each check
+    -- (wb310); earlier setup, wall-time, rental, and cancellation bounds win,
+    -- and environment setup and inventory queue waiting keep their own
+    -- allowances.
+    --
+    -- While a rental admission check blocks, the agent publishes the gate
+    -- identity, physical run ID, observation and deadline through the phase
+    -- marker: verb:jobID:<gate>|<runID>|<deadline>|<observation>.
+    -- Diagnosis identifies the R2 source and calls this the last report.
+    -- Another job/run, a non-setup phase, expired detail or a terminal launch
+    -- does not supply the current attempt's gate.
+    --
+    -- Positive GPU occupancy persisting until the admission budget expires,
+    -- with execution budgets remaining, writes infra_gpu_occupied, stops the sequence, and
+    -- retires the rental without grace (including grace resubmission).
+    -- Wall-time expiry writes wall_timeout without occupancy attribution.
+    -- Cached occupancy evidence excludes that instance from warm reuse.
+    -- Job-scoped provider/machine exclusion extends the existing torch CUDA
+    -- preflight exclusion to this reason, across fresh offers, provider
+    -- readback, and warm reuse. Ordinary OOM, unknown telemetry, and other
+    -- failure reasons do not add occupancy exclusions. Coverage anti-affinity
+    -- remains separate: failure alone never constitutes successful coverage.
+    -- benchmark_not_idle records unknown GPU telemetry without retirement
+    -- or physical-machine attribution.
 
     ensures: EligibilityResult(host, eligible: true)
 
@@ -1340,17 +1858,47 @@ rule ExplicitHostBypassesPolicyNotCompatibility {
     requires: CompatibilitySatisfied(host, job.constraints)
         -- compatibility axes: c.required_capabilities subset of
         --   host.capabilities; MatchGPU for class; per-device memory and
-        --   count clauses; compute-capability range; min CUDA/driver floors
+        --   count clauses; compute-capability range; min CUDA/driver floors;
+        --   source closure (clause 1b')
 
     if host.cordoned or host.load.state = overloaded or host.opt_in_only:
         ensures: PolicyOverrideAudited(job, host)
 
-    -- legacy annotation: @guidance
+    -- Audit prerequisite:
         -- PolicyOverrideAudited is produced by the CLI explicit-host path
         -- (cmd/run.go --host handling): the submission emits the audit
         -- event naming the job, host, and operator before the assignment is
         -- written. Until that emission exists in code, the explicitly_named
         -- exception must not be honored on cordoned or overloaded targets.
+}
+
+rule SourceReuseAdmission {
+    when: InventoryDispatchAttempted(job, host)
+    -- Execution-side backstop for clause 1b'. Placement can be stale: a
+    -- host's backend config may change after a job is queued, a job may be
+    -- bound by a path that skips evaluation (job_move), or a direct or
+    -- foreground queue request may target a Slurm host. Every common
+    -- inventory dispatch path (foreground QueueJob / SubmitRecordedQueuedJob,
+    -- background ensureQueuedJobsOnRemote, and applyQueueToRemote behind
+    -- reconcile, RequestStatus, and QueueJobToRemote) re-resolves the
+    -- DESTINATION backend from config or positive probe evidence — never the
+    -- queue row's stored or defaulted backend, and never the ordinary
+    -- queue-runner fallthrough.
+
+    if job.source.reused_from != null:
+        requires: CompleteSourceManifest(job.source.pin)
+        requires: DestinationBackend(host) = queue_runner
+        requires: not RoutedThroughStoredSlurmBackend(job)
+
+    -- A refusal happens before any source write, artifact staging, queue
+    -- append, sbatch, backend rewrite, or pending/execution-state mutation.
+    -- The job stays queued; the refusal (ops.ErrSourceReuseUnsupported) is
+    -- returned to a foreground caller and recorded as the job's
+    -- queue.dispatch.failed cause in the background, which engages the
+    -- ordinary per-job dispatch backoff. An unreachable destination is a
+    -- queue.dispatch.deferred instead. No terminal result is fabricated.
+    -- Slurm's shared-workdir architecture and source staging are unchanged;
+    -- ordinary jobs, including freshly pinned ones, dispatch as before.
 }
 
 -- =========================================================================
@@ -1373,7 +1921,7 @@ value ActiveReservation {
     count: Integer              -- requested device count; consulted only
                                 -- while devices is null
     gpu_class: String?          -- the reserving job's own class constraint
-    gpu_mem_gb: Integer?        -- the reserving job's per-device memory floor
+    gpu_mem_gb: Integer?        -- the reserving job's effective per-device workload memory, not its physical capacity floor
 
     -- legacy annotation: @guidance
         -- Implementation: placement.GPUReservationForJob derives the
@@ -1399,16 +1947,16 @@ rule ReservedOnAssignment {
              -- legacy: once the runner-reported device list is synced
 
     -- legacy annotation: @guidance
-        -- Device persistence path (no new column): the runner writes
-        -- "gpu_devices=<indices>" to the job's meta file
-        -- (internal/runner/runner.go startJob) and records them in its
-        -- state.json; status sync reads the meta file
-        -- (ops.applyGPUDevicesFromMetadata in internal/ops/sync_with_host.go,
-        -- batch path in internal/ops/queue_batch.go) and persists them to
-        -- jobs.metadata Resource.GPUDevices, read back via
-        -- db.Job.GPUDevice(). CPU-only jobs (no class, no gpu-mem floor,
-        -- count <= 1, no explicit device) hold no reservation — mirroring
-        -- the runner's gate, which starts them unconditionally.
+        -- Device persistence is bound to the physical run. The runner writes
+        -- run_id and gpu_devices in its metadata and records the run ID with
+        -- its state.json assignment. SSH active batch records carry a
+        -- versioned run-v1 suffix; R2 state carries the running entry's run ID.
+        -- Batch and single-job sync patch that exact job_attempts row's
+        -- resource.gpu_devices without replacing other metadata. Legacy
+        -- observations without a positive run ID do not supply assignments.
+        -- db.Job.GPUDevice() reads the persisted assignment. CPU-only jobs
+        -- (no class, no gpu-mem floor, count <= 1, no explicit device) hold no
+        -- reservation, matching the runner's unconditional CPU-only gate.
 }
 
 -- Release is derived, not an action: a reservation ends exactly when its
@@ -1525,6 +2073,18 @@ rule ScoreHost {
     -- below). Produces a "K/N inputs local" fragment and, when any
     -- are missing, a "~Xm transfer for K missing inputs
     -- (learned, n=<samples> | static)" fragment.
+    let need_size = EstimatePublishedNeedBytes(c.needs)
+    -- Sizes are resolved from the producer's ready publication and cached
+    -- by (need, producer run). Unknown sizes contribute nothing and remain
+    -- explicitly unknown; they are never a measured zero.
+    let need_transfer = estimate_transfer_bytes(host, need_size.known_bytes)
+    -- Add known need transfer time to the same completion estimate. A host is
+    -- excluded only when all need sizes are known, its learned R2->host speed
+    -- has at least transferbw.MinObservations successful samples, and the
+    -- estimated transfer exceeds inventory.DefaultStagingTimeout by 10%.
+    -- Unknown size or speed never excludes a host. Successful staging is a
+    -- true bandwidth observation; staging_timeout records a censored upper
+    -- bound separately and is not a true speed sample.
 
     let run = estimate_run_time(host, c, metrics)
     -- Base run time comes from the predictor when available, else the
@@ -1650,6 +2210,29 @@ rule FastSubmitOnPremReuse {
         -- constraints.Provider != ""). Regression tests:
         -- cmd/run_test.go TestEvaluateRecentOnPremPlacementSkipsRentalTaggedJobs,
         -- TestEvaluateRecentOnPremPlacementEnforcesGPUCount.
+        -- Artifact-need validation also preserves this precedence:
+        -- resolveArtifactNeedsPlacement validates exact producer/path/version
+        -- and publication evidence for every submission, but reports inventory
+        -- producer-host locality only when rental/provider intent permits
+        -- inventory placement. Explicit-host compatibility is still enforced
+        -- by the submission path. Regression: rental/provider consumer cases
+        -- in cmd/job_executor_test.go TestResolveArtifactNeedsPlacement.
+        -- Producer locality is a preference, never a hard target (wb300): an
+        -- automatic submission (no explicit, inherited or positional host)
+        -- reuses the single producer host only when that host passes the same
+        -- hard eligibility as every candidate and has recent host observations
+        -- (artifactLocalityTarget -> placement.CheckHostConstraints; an unknown
+        -- or stale inventory observation is not eligible). If dispatch would
+        -- require runner state, that observation must also be fresh. An
+        -- ineligible host, or producers on several hosts, leaves
+        -- the job to this rule's ordinary scoring: the first eligible candidate
+        -- or unplaced for rental selection. Tags are never added or removed.
+        -- Explicit hosts keep their gate and producer-host mismatch refusals.
+        -- Regression: cmd/run_artifact_locality_test.go.
+        -- Rental launch resolves inventory-producer artifacts through R2,
+        -- requiring producer completion and publication readiness before
+        -- allocating or claiming an instance; local host affinity is not
+        -- counted as an input backing on a rental.
 }
 
 -- =========================================================================
@@ -1929,12 +2512,16 @@ rule DiscoverHost {
     )
 
     -- legacy annotation: @guidance
-        -- The generated file goes to ~/.config/weft/hosts/<hostname>.yaml
-        -- and replaces any existing file. Operators may edit the file
-        -- after discovery; fields set non-zero in config.toml
-        -- [hosts.<name>] then override on subsequent loads.
+        -- The generated file goes to ~/.config/weft/hosts/<hostname>.yaml.
+        -- Operators may edit the file after discovery; fields set non-zero
+        -- in config.toml [hosts.<name>] then override on subsequent loads.
+        -- Rediscovering a host with an existing file refreshes the probed
+        -- fields but keeps that file's capabilities, agent_concurrency,
+        -- network_bw, setup_timeout and benchmark settings, and its
+        -- non-zero cpu_factor/gpu_factor. An unreadable or unparseable
+        -- existing file fails discovery and is left unchanged.
         -- Implementation: internal/inventory/discover.go,
-        --   internal/hostinfo/host.go.
+        --   internal/hostinfo/host.go, cmd/host_setup.go discoverHost.
         -- Network bandwidth is not probed; operators set it manually.
         -- On NVIDIA hosts, `nvidia_driver` and `cuda_version` are static
         -- compatibility gates. If a GPU job has a CUDA/driver floor and the
@@ -2073,23 +2660,39 @@ invariant PlacementDiagnosisExplainsAdmission {
 -- =========================================================================
 
 -- The cloud autopilot (specs/campaign-lifecycle.allium § AutoPilotPass)
--- keeps inventory-tagged jobs away from the cloud planner, but is itself
--- responsible for assigning them on-prem. Each autopilot pass:
+-- keeps inventory-tagged jobs away from the cloud planner, and considers
+-- eligible inventory hosts BEFORE rental reuse/new rentals, in the order
+-- documented in docs/guides/placement.md. Each autopilot pass:
 --   1. Partitions unplaced jobs by the "inventory" tag before invoking
 --      the cloud planner (BuildAutoPlacementPlan).
---   2. Assigns each inventory-tagged job to an eligible on-prem host
---      using the on-prem scorer (placeInventoryOnPrem in
---      internal/orchestration/autopilot.go). Inventory jobs never spill
---      to rental, so this is on-prem-only with no rental comparison.
---      Because the autopilot pass runs in the always-on daemon, this
---      assignment does not depend on an interactive TUI being open. The
---      interactive hostsync worker (internal/app/hostsync/worker.go
+--   2. Runs one on-prem pre-rental pass (placeOnPremBeforeRental in
+--      internal/orchestration/autopilot.go) over the awaiting jobs with a
+--      single bounded metrics collection (up to one minute, capped by the
+--      remaining pass deadline, one SSH round-trip per host). This allows cold
+--      SSH readiness; a failed or timed-out host yields no metrics and is not
+--      a candidate this pass. Unknown availability never counts as eligibility.
+--      Inventory-tagged jobs are on-prem-only: placed on an
+--      eligible host via the on-prem scorer (placement.Evaluate) or left
+--      waiting, never spilled to rental. Remaining hostless jobs —
+--      ordinary and cpu-intensive alike — take an eligible on-prem host
+--      unless the shared scorer expects a faster rental
+--      (placement.ShouldSpillToRental: cpu-intensive keeps the wider
+--      30-minute margin; an ordinary job defers to rental planning when a
+--      rental is estimated strictly faster). Rental-tagged and
+--      provider-pinned jobs pass through to the rental planner untouched.
+--      Because the pass runs in the always-on daemon, on-prem placement of
+--      ordinary jobs no longer depends on an interactive TUI being open.
+--      The interactive hostsync worker (internal/app/hostsync/worker.go
 --      checkUnplacedJobs) remains a secondary assigner for when a TUI is
---      running, but is no longer the sole path.
+--      running.
+--      A job the pass places is removed from the planner's input, so an
+--      inventory-placed job is never submitted to rental planning.
 --   3. Surfaces "inventory-tagged: waiting for on-prem host" as the
---      authoritative blocked reason ONLY on jobs no on-prem host could
---      take this pass, both in job.placement_reasons and in the pass's
---      BlockedReasons map.
+--      authoritative blocked reason ONLY on inventory-tagged jobs no
+--      on-prem host could take this pass, both in job.placement_reasons
+--      and in the pass's BlockedReasons map. Ordinary jobs no host could
+--      take keep the existing safe remainder path (rental planning), not
+--      the inventory-only blocker.
 --
 -- Letting the cloud planner see inventory-tagged jobs would build phantom
 -- launch groups (since rental_scope correctly rejects them at launch time),

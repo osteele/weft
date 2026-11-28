@@ -17,8 +17,8 @@ import (
 )
 
 var costCmd = &cobra.Command{
-	Use:   "cost <instances|jobs|campaigns>",
-	Short: "Show cost summaries for instances, jobs, or campaigns",
+	Use:   "cost <instances|jobs|campaigns|budgets>",
+	Short: "Show rental costs and cumulative budget exposure",
 }
 
 var costInstancesCmd = &cobra.Command{
@@ -32,6 +32,7 @@ var costJobsCmd = &cobra.Command{
 	Use:     "jobs",
 	Aliases: []string{"job"},
 	Short:   "Show cost per cloud job",
+	Args:    cobra.NoArgs,
 	RunE:    runCostJobs,
 }
 

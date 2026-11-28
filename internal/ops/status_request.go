@@ -3,6 +3,7 @@ package ops
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
@@ -27,6 +28,14 @@ func RequestStatus(database *sql.DB, job *db.Job, targetStatus string, mode Time
 	outcome, err := requestJobStatus(database, job, targetStatus, OptionsForMode(mode))
 	if err != nil {
 		return Result{}, err
+	}
+	if outcome.deferredReason != "" {
+		return Result{
+			Success:  true,
+			Deferred: true,
+			JobID:    job.ID,
+			Message:  fmt.Sprintf("Job %s dispatch pending: %s", ids.FormatJobID(job.ID), strings.TrimPrefix(outcome.deferredReason, "deferred: ")),
+		}, nil
 	}
 
 	if !outcome.hostAvailable {
@@ -56,11 +65,12 @@ func RequestStatus(database *sql.DB, job *db.Job, targetStatus string, mode Time
 
 // statusRequestOutcome captures the result of requesting a state transition.
 type statusRequestOutcome struct {
-	jobID         int64
-	targetStatus  string
-	hostAvailable bool
-	resolved      bool
-	currentStatus string
+	jobID          int64
+	targetStatus   string
+	hostAvailable  bool
+	resolved       bool
+	currentStatus  string
+	deferredReason string
 }
 
 // requestJobStatus records the desired status transition and immediately attempts
@@ -97,9 +107,16 @@ func requestJobStatus(database *sql.DB, job *db.Job, targetStatus string, opts E
 		if err := db.SetRequestedStatus(database, job.ID, targetStatus); err != nil {
 			return outcome, fmt.Errorf("set requested status: %w", err)
 		}
+		updated, err := db.GetJobByID(database, job.ID)
+		if err != nil {
+			return outcome, fmt.Errorf("reload job after status request: %w", err)
+		}
+		if updated == nil {
+			return outcome, fmt.Errorf("job %s not found after status request", ids.FormatJobID(job.ID))
+		}
 		outcome.hostAvailable = true
 		outcome.resolved = true
-		outcome.currentStatus = targetStatus
+		outcome.currentStatus = updated.Status
 		return outcome, nil
 	}
 
@@ -120,6 +137,9 @@ func requestJobStatus(database *sql.DB, job *db.Job, targetStatus string, opts E
 		if ssh.IsConnectionError(res.Error.Error()) {
 			return outcome, nil
 		}
+	}
+	if res != nil && strings.Contains(res.Resolution, ErrPinnedHostDispatchHeld.Error()) {
+		outcome.deferredReason = res.Resolution
 	}
 
 	outcome.hostAvailable = true

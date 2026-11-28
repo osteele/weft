@@ -50,7 +50,13 @@ func (e *ErrSchemaMismatch) Error() string {
 // (tracked by goose) against the highest version this binary knows about.
 // Returns ErrSchemaMismatch if they differ in either direction.
 func verifySchemaVersion(database *sql.DB) error {
-	dbVersion := int(migrations.Version(context.Background(), database))
+	verifyDone := BeginCLITiming("schema_version_verification", true)
+	defer verifyDone()
+	version, err := migrations.Version(context.Background(), database)
+	if err != nil {
+		return fmt.Errorf("read database schema version: %w", err)
+	}
+	dbVersion := int(version)
 	target := int(migrations.Target())
 	if dbVersion == target {
 		return nil
@@ -66,5 +72,6 @@ func verifySchemaVersion(database *sql.DB) error {
 // to the database). Used by schema-drift monitors to compare what the binary
 // expects against what the DB reports.
 func ObservedSchemaVersions(database *sql.DB) (current int, observed int, err error) {
-	return int(migrations.Target()), int(migrations.Version(context.Background(), database)), nil
+	version, err := migrations.Version(context.Background(), database)
+	return int(migrations.Target()), int(version), err
 }

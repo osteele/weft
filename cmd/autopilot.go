@@ -209,6 +209,7 @@ type autopilotStateView struct {
 	LastPassDurationMS int64                `json:"last_pass_duration_ms,omitempty"`
 	LastPassSummary    string               `json:"last_pass_summary,omitempty"`
 	LastPassError      string               `json:"last_pass_error,omitempty"`
+	LastPassErrorKind  string               `json:"last_pass_error_kind,omitempty"`
 	OrphanStreaks      []orphanStreakView   `json:"orphan_streaks,omitempty"`
 	PriceAuthBlocks    []priceAuthBlockView `json:"blocked_on_price_authorization,omitempty"`
 	// Incidents lists active placement incidents (fingerprints affecting ≥2
@@ -235,7 +236,7 @@ const orphanStreakThreshold = 5
 
 func buildAutopilotStateView(state *db.AutopilotState) autopilotStateView {
 	now := time.Now()
-	staleAfter := orchestration.AutopilotPassStaleAfter
+	staleAfter := orchestration.AutopilotPassStaleAfterNow()
 	view := autopilotStateView{
 		Kind:              autopilotStatusJSONKind,
 		Version:           autopilotStatusJSONVersion,
@@ -259,6 +260,7 @@ func buildAutopilotStateView(state *db.AutopilotState) autopilotStateView {
 	view.LastPassDurationMS = state.LastPassDurationMS
 	view.LastPassSummary = state.LastPassSummary
 	view.LastPassError = state.LastPassError
+	view.LastPassErrorKind = state.LastPassErrorKind
 	if !state.PausedAt.IsZero() {
 		s := state.PausedAt.UTC().Format(time.RFC3339)
 		view.PausedAt = &s
@@ -354,29 +356,38 @@ func runAutopilotStatus(cmd *cobra.Command, args []string) error {
 	if activeEdgeMirror != nil {
 		return runAutopilotStatusEdge(cmd, args, activeEdgeMirror)
 	}
+	db.MarkCLITiming("autopilot_status_query", "not_reached")
+	db.MarkCLITiming("autopilot_status_render", "not_reached")
 	database, err := db.OpenForReading()
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer database.Close()
 
+	queryDone := db.BeginCLITiming("autopilot_status_query", false)
 	view, err := buildAutopilotStatusModel(database)
+	queryDone()
 	if err != nil {
 		return err
 	}
 
 	if autopilotStatusQuiet {
+		db.MarkCLITiming("autopilot_status_render", "not_executed")
 		exitCode := autopilotStateExitCode(view)
 		database.Close()
-		os.Exit(exitCode)
+		exitCLI(exitCode)
 		return nil
 	}
 
+	renderDone := db.BeginCLITiming("autopilot_status_render", false)
 	if autopilotStatusJSON {
-		return writeAutopilotStatusJSON(os.Stdout, view)
+		err := writeAutopilotStatusJSON(os.Stdout, view)
+		renderDone()
+		return err
 	}
 
 	fmt.Println(formatAutopilotStatusText(view))
+	renderDone()
 	return nil
 }
 
@@ -499,7 +510,7 @@ func runAutopilotPause(cmd *cobra.Command, args []string) error {
 		oplog.WithDetailf("by=%s reason=%q", by, autopilotPauseReason))
 
 	fmt.Println("Autopilot paused.")
-	if state != nil && !state.PassStartedAt.IsZero() && state.IsActive(time.Now(), orchestration.AutopilotPassStaleAfter) {
+	if state != nil && !state.PassStartedAt.IsZero() && state.IsActive(time.Now(), orchestration.AutopilotPassStaleAfterNow()) {
 		fmt.Printf("Note: a pass is currently in flight (pid %d, %s). Pause takes effect for the *next* pass.\n",
 			state.ActiveRunnerPID, defaultStr(state.ActiveRunnerLabel, "unknown"))
 		fmt.Println("Use `weft autopilot status` to confirm the active pass has finished before launching manually.")
@@ -580,7 +591,7 @@ func runAutopilotBlocked(cmd *cobra.Command, args []string) error {
 	}
 	defer database.Close()
 
-	infos, err := campaign.LookupActiveRunawayBreakers(database)
+	infos, err := campaign.LookupActiveRunawayBreakers(cmd.Context(), database)
 	if err != nil {
 		return err
 	}

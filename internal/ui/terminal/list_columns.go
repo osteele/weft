@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -95,6 +96,66 @@ func allColumnDefs(cli bool) []columnDef {
 			jsonValue: func(job *db.Job) any { return ids.FormatJobID(job.ID) },
 		},
 		{
+			key: "attempt_id", title: "ATTEMPT_ID", width: 12,
+			value: func(job *db.Job) string {
+				if job.AttemptExecution == nil {
+					return ""
+				}
+				return fmt.Sprint(job.AttemptExecution.AttemptID)
+			},
+			jsonValue: func(job *db.Job) any {
+				if job.AttemptExecution == nil {
+					return nil
+				}
+				return job.AttemptExecution.AttemptID
+			},
+		},
+		{
+			key: "execution_host", title: "EXECUTION_HOST", width: 16,
+			value: func(job *db.Job) string {
+				if job.AttemptExecution == nil || job.AttemptExecution.ExecutionHost == nil {
+					return ""
+				}
+				return *job.AttemptExecution.ExecutionHost
+			},
+			jsonValue: func(job *db.Job) any {
+				if job.AttemptExecution == nil {
+					return nil
+				}
+				return job.AttemptExecution.ExecutionHost
+			},
+		},
+		{
+			key: "start_time", title: "START_TIME", width: 12,
+			value: func(job *db.Job) string {
+				if job.AttemptExecution == nil || job.AttemptExecution.StartTime == nil {
+					return ""
+				}
+				return fmt.Sprint(*job.AttemptExecution.StartTime)
+			},
+			jsonValue: func(job *db.Job) any {
+				if job.AttemptExecution == nil {
+					return nil
+				}
+				return job.AttemptExecution.StartTime
+			},
+		},
+		{
+			key: "end_time", title: "END_TIME", width: 12,
+			value: func(job *db.Job) string {
+				if job.AttemptExecution == nil || job.AttemptExecution.EndTime == nil {
+					return ""
+				}
+				return fmt.Sprint(*job.AttemptExecution.EndTime)
+			},
+			jsonValue: func(job *db.Job) any {
+				if job.AttemptExecution == nil {
+					return nil
+				}
+				return job.AttemptExecution.EndTime
+			},
+		},
+		{
 			key: "host", title: "HOST", width: 12,
 			value: func(job *db.Job) string { return formatJobListHost(job) },
 		},
@@ -179,6 +240,22 @@ func allColumnDefs(cli bool) []columnDef {
 			},
 		},
 		{
+			// Opaque client key/value attributes recorded at submission
+			// (--attr KEY=VALUE). Weft stores, filters, and displays them and
+			// never attaches behaviour to any key. JSON output always emits
+			// an object, {} when the job has none.
+			key: "attributes", title: "ATTRIBUTES", width: 20,
+			value: func(job *db.Job) string {
+				return formatJobAttributes(job)
+			},
+			jsonValue: func(job *db.Job) any {
+				if job == nil || job.Metadata == nil || len(job.Metadata.Attributes) == 0 {
+					return map[string]string{}
+				}
+				return job.Metadata.Attributes
+			},
+		},
+		{
 			key: "gpu", title: "GPU", width: 10,
 			value: func(job *db.Job) string {
 				if dev := job.GPUDevice(); dev != "" {
@@ -207,10 +284,30 @@ func allColumnDefs(cli bool) []columnDef {
 	}
 }
 
+// formatJobAttributes renders a job's attributes as sorted key=value pairs
+// for the text table/TSV column; JSON output uses the structured object.
+func formatJobAttributes(job *db.Job) string {
+	if job == nil || job.Metadata == nil || len(job.Metadata.Attributes) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(job.Metadata.Attributes))
+	for key := range job.Metadata.Attributes {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	pairs := make([]string, 0, len(keys))
+	for _, key := range keys {
+		pairs = append(pairs, key+"="+job.Metadata.Attributes[key])
+	}
+	return strings.Join(pairs, ",")
+}
+
 // cliJobListJSONTime renders the started JSON value as UTC RFC3339 with a
-// literal Z, independent of the configured CLI location.
+// literal Z, independent of the configured CLI location. It is the recorded
+// actual start, never the human TIME column's terminal time, and null when no
+// start was recorded.
 func cliJobListJSONTime(job *db.Job) any {
-	t := jobListDisplayTime(job)
+	t := jobListStartedTime(job)
 	if t <= 0 {
 		return nil
 	}
@@ -231,7 +328,7 @@ func columnDefMap(cli bool) map[string]columnDef {
 var defaultTableColumnKeys = []string{"check", "id", "priority", "host", "status", "started", "project", "description"}
 
 // defaultJSONColumnKeys returns the column keys used in JSON output by default.
-var defaultJSONColumnKeys = []string{"id", "job_id", "host", "status", "status_code", "started", "project", "dir", "description", "command", "exit_code", "duration", "tags", "gpu", "submitter_session", "kill_actor", "kill_reason", "killed_at"}
+var defaultJSONColumnKeys = []string{"id", "job_id", "host", "status", "status_code", "started", "project", "dir", "description", "command", "exit_code", "duration", "tags", "attributes", "gpu", "submitter_session", "kill_actor", "kill_reason", "killed_at", "attempt_id", "execution_host", "start_time", "end_time"}
 
 // defaultTSVColumnKeys returns the column keys used in TSV output by default
 // (same as the wide table but without the checkmark column).

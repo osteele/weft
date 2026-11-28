@@ -102,6 +102,10 @@ type watchRouterModel struct {
 	listTitle     string        // list title
 	listSync      bool          // list sync mode
 	attemptsPrev  tea.Model     // caller to restore when leaving attempts drill-down
+	// ctx is the owning CLI request context. Launch planning started here
+	// feeds it into the campaign disk estimator so a canceled request
+	// cannot keep estimating against the operational database.
+	ctx context.Context
 
 	// Banner subsystem: surfaces schema drift, autopilot pause, and cloud
 	// health across whichever child model is active. Set up in start() and
@@ -117,6 +121,14 @@ type watchRouterModel struct {
 	// after p.Run() returns and performs the exec there, so bubbletea has
 	// fully restored the terminal first.
 	pendingExec func() error
+
+	// needs observes rental --needs readiness for the autopilot passes of
+	// every list view this program shows. The router outlives the list
+	// models it swaps in and out, so it owns the observer; the program
+	// runner closes it (cancel and join) after the program exits and before
+	// its caller closes the database.
+	needs            *campaign.NeedsObserver
+	needsWakePending bool
 }
 
 type routerLoadingModel struct {
@@ -145,7 +157,7 @@ func (m routerLoadingModel) View() string {
 	return watchDimStyle.Render(truncateDisplayWidth(message, width)) + "\n"
 }
 
-func newWatchRouterModel(database *sql.DB, cfg *config.Config, flash string) watchRouterModel {
+func newWatchRouterModel(ctx context.Context, database *sql.DB, cfg *config.Config, flash string) watchRouterModel {
 	watch := newSystemWatchModel(database, cfg, flash)
 	r := watchRouterModel{
 		active:    watch,
@@ -155,6 +167,7 @@ func newWatchRouterModel(database *sql.DB, cfg *config.Config, flash string) wat
 		listArgs:  nil,
 		listTitle: "Jobs",
 		listSync:  true,
+		ctx:       ctx,
 	}
 	return r.startBanners()
 }
@@ -165,6 +178,15 @@ func newWatchRouterModel(database *sql.DB, cfg *config.Config, flash string) wat
 func (m watchRouterModel) startBanners() watchRouterModel {
 	if m.bannerBus != nil {
 		return m
+	}
+	if m.needs == nil {
+		parent := m.ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		// No goroutine runs until a list view's autopilot pass asks for an
+		// observation.
+		m.needs = campaign.NewNeedsObserver(parent, campaign.NeedsObserverOptions{})
 	}
 	m.bannerBus = banner.NewBus()
 	m.bannerView = banner.NewView(nil)
@@ -191,7 +213,7 @@ func (m watchRouterModel) startBanners() watchRouterModel {
 	// configured. R2 needs bucket+credentials; Vast.ai needs the CLI
 	// installed. Probing without configuration would just generate noise.
 	cloudCfg := monitor.CloudHealthConfig{Bus: m.bannerBus}
-	if cfg := m.config; cfg != nil && cfg.Vastai.R2.Bucket != "" {
+	if cfg := m.config; cfg != nil && cfg.R2Settings().Bucket != "" {
 		if r2Client, err := buildR2Client(cfg); err == nil && r2Client != nil {
 			cloudCfg.R2 = r2Client
 		}
@@ -215,7 +237,7 @@ func (m *watchRouterModel) stopBanners() {
 	}
 }
 
-func newInstanceWatchRouterModel(database *sql.DB, cfg *config.Config, mode watchMode, instanceIDs []int64, r2Client *r2.Client, projectFilter string) watchRouterModel {
+func newInstanceWatchRouterModel(ctx context.Context, database *sql.DB, cfg *config.Config, mode watchMode, instanceIDs []int64, r2Client *r2.Client, projectFilter string) watchRouterModel {
 	watch := newWatchModelWithMode(mode, database, instanceIDs, r2Client, cfg)
 	watch.projectFilter = projectFilter
 	watch.unplacedJobs = filterInstanceModeUnplacedJobs(watch.unplacedJobs, projectFilter)
@@ -230,11 +252,12 @@ func newInstanceWatchRouterModel(database *sql.DB, cfg *config.Config, mode watc
 		listArgs:      nil,
 		listTitle:     "Jobs",
 		listSync:      true,
+		ctx:           ctx,
 	}
 	return r.startBanners()
 }
 
-func newProjectWatchRouterModel(database *sql.DB, cfg *config.Config, recentWindow time.Duration, syncEnabled bool, projectFilter string) watchRouterModel {
+func newProjectWatchRouterModel(ctx context.Context, database *sql.DB, cfg *config.Config, recentWindow time.Duration, syncEnabled bool, projectFilter string) watchRouterModel {
 	watch := newProjectWatchModel(database, cfg, recentWindow, syncEnabled, projectFilter)
 	r := watchRouterModel{
 		active:        watch,
@@ -247,11 +270,12 @@ func newProjectWatchRouterModel(database *sql.DB, cfg *config.Config, recentWind
 		listArgs:      nil,
 		listTitle:     "Jobs",
 		listSync:      true,
+		ctx:           ctx,
 	}
 	return r.startBanners()
 }
 
-func newHostsWatchRouterModel(database *sql.DB, cfg *config.Config) watchRouterModel {
+func newHostsWatchRouterModel(ctx context.Context, database *sql.DB, cfg *config.Config) watchRouterModel {
 	hosts := newHostsTUIModel(database)
 	r := watchRouterModel{
 		active:    hosts,
@@ -260,11 +284,12 @@ func newHostsWatchRouterModel(database *sql.DB, cfg *config.Config) watchRouterM
 		homeMode:  watchModeSystem,
 		listSync:  true,
 		listTitle: "Hosts",
+		ctx:       ctx,
 	}
 	return r.startBanners()
 }
 
-func newListWatchRouterModel(database *sql.DB, cfg *config.Config, args []string, jobs []*db.Job, title string, syncEnabled bool, groupedByStatus bool, projectFilter string) watchRouterModel {
+func newListWatchRouterModel(ctx context.Context, database *sql.DB, cfg *config.Config, args []string, jobs []*db.Job, title string, syncEnabled bool, groupedByStatus bool, projectFilter string) watchRouterModel {
 	list := newListTUIModel(database, args, jobs, title, syncEnabled, groupedByStatus, projectFilter)
 	r := watchRouterModel{
 		active:        list,
@@ -275,12 +300,16 @@ func newListWatchRouterModel(database *sql.DB, cfg *config.Config, args []string
 		listArgs:      append([]string(nil), args...),
 		listTitle:     title,
 		listSync:      syncEnabled,
+		ctx:           ctx,
 	}
-	return r.startBanners()
+	r = r.startBanners()
+	list.needs = r.needs
+	r.active = list
+	return r
 }
 
 func (m watchRouterModel) Init() tea.Cmd {
-	cmds := []tea.Cmd{m.active.Init()}
+	cmds := []tea.Cmd{m.active.Init(), m.waitForNeedsObservation()}
 	if m.bannerSub != nil {
 		cmds = append(cmds, banner.SubscribeNext(m.bannerSub))
 	}
@@ -288,6 +317,32 @@ func (m watchRouterModel) Init() tea.Cmd {
 		cmds = append(cmds, waitForSchemaRelaunch(m.relaunchSignal))
 	}
 	return tea.Batch(cmds...)
+}
+
+// One subscription survives view changes; inactive views cannot consume and
+// drop publication readiness that has no corresponding database write.
+func (m watchRouterModel) waitForNeedsObservation() tea.Cmd {
+	if m.needs == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		select {
+		case <-m.needs.Wake():
+			return listNeedsObservedMsg{}
+		case <-m.needs.Done():
+			return nil
+		}
+	}
+}
+
+func (m *watchRouterModel) resumeNeedsObservation() tea.Cmd {
+	if _, ok := m.active.(listTUIModel); !ok || !m.needsWakePending {
+		return nil
+	}
+	m.needsWakePending = false
+	updated, cmd := m.active.Update(listNeedsObservedMsg{})
+	m.active = updated
+	return cmd
 }
 
 // waitForSchemaRelaunch returns a tea.Cmd that blocks until the
@@ -344,7 +399,7 @@ func (m *watchRouterModel) cleanupActiveAsync() {
 // and a deferred WindowSizeMsg so the new model gets the current terminal size.
 func (m *watchRouterModel) switchTo(model tea.Model) (watchRouterModel, tea.Cmd) {
 	m.active = model
-	cmds := []tea.Cmd{model.Init()}
+	cmds := []tea.Cmd{m.resumeNeedsObservation(), m.active.Init()}
 	if m.windowSize.Width > 0 {
 		ws := m.windowSize
 		cmds = append(cmds, func() tea.Msg { return ws })
@@ -354,6 +409,11 @@ func (m *watchRouterModel) switchTo(model tea.Model) (watchRouterModel, tea.Cmd)
 
 func (m watchRouterModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case listNeedsObservedMsg:
+		m.needsWakePending = true
+		cmd := m.resumeNeedsObservation()
+		return m, tea.Batch(cmd, m.waitForNeedsObservation())
+
 	case banner.TeaMsg:
 		if m.bannerView != nil {
 			m.bannerView.Apply(banner.Event(msg))
@@ -378,7 +438,7 @@ func (m watchRouterModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case switchToLaunchMsg:
-		// Clean up watch model and sync auto-pilot state
+		// Clean up watch model and sync autopilot state
 		if w, ok := m.active.(watchModel); ok {
 			if m.homeMode.isInstanceBased() {
 				m.instanceIDs = append([]int64(nil), w.instanceIDs...)
@@ -453,11 +513,12 @@ func (m watchRouterModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		prev := m.attemptsPrev
 		m.attemptsPrev = nil
 		m.active = prev
+		cmds := []tea.Cmd{m.resumeNeedsObservation()}
 		if m.windowSize.Width > 0 {
 			ws := m.windowSize
-			return m, func() tea.Msg { return ws }
+			cmds = append(cmds, func() tea.Msg { return ws })
 		}
-		return m, nil
+		return m, tea.Batch(cmds...)
 	}
 
 	// Delegate all other messages to the active model
@@ -509,7 +570,7 @@ func (m watchRouterModel) buildDashboardWithOpts(o DashboardOptions) *dashtabs.M
 // as the initial child. Used by `weft dashboard` so that pressing 'L' from
 // the dashboard transitions seamlessly into the list TUI (same alt-screen,
 // no flash) — and vice versa via 'D' from the list.
-func newDashboardWatchRouterModel(database *sql.DB, cfg *config.Config, opts DashboardOptions) watchRouterModel {
+func newDashboardWatchRouterModel(ctx context.Context, database *sql.DB, cfg *config.Config, opts DashboardOptions) watchRouterModel {
 	r := watchRouterModel{
 		database:  database,
 		config:    cfg,
@@ -517,13 +578,14 @@ func newDashboardWatchRouterModel(database *sql.DB, cfg *config.Config, opts Das
 		listArgs:  nil,
 		listTitle: "Jobs",
 		listSync:  true,
+		ctx:       ctx,
 	}
 	r.active = r.buildDashboardWithOpts(opts)
 	return r.startBanners()
 }
 
 func (m watchRouterModel) buildJobsList(groupedByStatus bool) listTUIModel {
-	return newListTUIModel(
+	list := newListTUIModel(
 		m.database,
 		append([]string(nil), m.listArgs...),
 		nil,
@@ -532,6 +594,8 @@ func (m watchRouterModel) buildJobsList(groupedByStatus bool) listTUIModel {
 		groupedByStatus,
 		m.projectFilter,
 	)
+	list.needs = m.needs
+	return list
 }
 
 // buildHomeWatch creates a watchModel for the router's home mode.
@@ -558,8 +622,9 @@ func (m watchRouterModel) buildHomeWatch(flash string) watchModel {
 func (m watchRouterModel) prepareLaunch() tea.Cmd {
 	database := m.database
 	cfg := m.config
+	ctx := m.ctx
 	return func() tea.Msg {
-		jobs, err := db.ListUnplacedJobs(database)
+		jobs, err := db.ListUnplacedJobs(context.Background(), database)
 		if err != nil {
 			return launchPlanReadyMsg{err: fmt.Errorf("list unplaced jobs: %w", err)}
 		}
@@ -577,15 +642,18 @@ func (m watchRouterModel) prepareLaunch() tea.Cmd {
 			return launchPlanReadyMsg{flash: msg}
 		}
 
-		if cfg.Vastai.R2.Bucket == "" || cfg.Vastai.R2.AccessKeyID == "" {
-			return launchPlanReadyMsg{err: fmt.Errorf("R2 not configured in ~/.config/weft/config.toml (vastai.r2)")}
+		if cfg.R2Settings().Bucket == "" || cfg.R2Settings().AccessKeyID == "" {
+			return launchPlanReadyMsg{err: fmt.Errorf("R2 not configured in ~/.config/weft/config.toml (r2)")}
 		}
 
 		r2Client, err := buildR2Client(cfg)
 		if err != nil {
 			slog.Warn("failed to build R2 client for disk estimation", "error", err)
 		}
-		groups := campaign.PrepareGroupsWithConfig(jobs, database, cfg, "", r2Client)
+		groups, err := campaign.PrepareGroupsWithConfig(ctx, jobs, database, cfg, "", r2Client)
+		if err != nil {
+			return launchPlanReadyMsg{err: fmt.Errorf("estimate placement disk requirements: %w", err)}
+		}
 
 		opts := campaign.LaunchOpts{Strategy: bidding.StrategyCheap, GPUWarmup: cfg.Campaign.GPUWarmup}
 		if gracePeriod := cfg.DefaultGracePeriod(); gracePeriod != "0" {
@@ -596,7 +664,7 @@ func (m watchRouterModel) prepareLaunch() tea.Cmd {
 
 		clients, providerErr := buildCloudClients(cfg)
 		predCfg := buildPredictorConfig(cfg)
-		model := newLaunchModel(database, clients, providerErr, cfg, groups, opts, &predCfg, "", m.projectFilter, nil, true, true, true)
+		model := newLaunchModel(ctx, database, clients, providerErr, cfg, groups, opts, &predCfg, "", m.projectFilter, nil, true, true, true)
 		return launchPlanReadyMsg{model: &model}
 	}
 }

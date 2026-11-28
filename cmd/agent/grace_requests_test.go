@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -14,7 +15,58 @@ import (
 
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/controlplane"
+	"github.com/osteele/weft/internal/r2keys"
 )
+
+func TestTerminalSweepRejectsOrphanedCheckpointRequestAfterRestart(t *testing.T) {
+	resetGraceJobDecisions(t)
+	instanceID := int64(731)
+	artifactKey, _ := controlplane.AllocationCheckpointArtifactKey(instanceID, "hold_01")
+	checkpoint := controlplane.AllocationCheckpoint{Schema: controlplane.AllocationCheckpointSchema, ID: "hold_01", InstanceID: instanceID, ProducerJobID: 91, ProducerRunID: 1, GPUUUIDs: []string{"GPU-1"}, ArtifactSHA256: strings.Repeat("a", 64), ArtifactR2Key: artifactKey, SourceSHA256: strings.Repeat("b", 64), CreatedAtUnix: 1, ExpiresAtUnix: 9999999999, State: "expired"}
+	checkpointData, err := json.Marshal(checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestPrefix, _ := controlplane.AllocationCheckpointRequestsPrefix(instanceID, checkpoint.ID)
+	objects := map[string]string{"allocation-checkpoints/731/hold_01/status.json": string(checkpointData), path.Join(requestPrefix, "loser.json"): `{"request_id":"loser","action":"continue"}`}
+	var written = map[string]string{}
+	prevList, prevRecursive, prevGet, prevPut := graceR2List, graceR2ListRecursive, graceR2Get, graceR2Put
+	t.Cleanup(func() {
+		graceR2List, graceR2ListRecursive, graceR2Get, graceR2Put = prevList, prevRecursive, prevGet, prevPut
+	})
+	graceR2List = func(_ context.Context, _ string, prefix string) ([]string, error) {
+		switch prefix {
+		case controlplane.GraceJobsPrefix(instanceID):
+			return nil, nil
+		case "allocation-checkpoints/731/":
+			return []string{"hold_01/status.json"}, nil
+		case requestPrefix:
+			return []string{"loser.json"}, nil
+		default:
+			return nil, fmt.Errorf("unexpected prefix %s", prefix)
+		}
+	}
+	graceR2ListRecursive = graceR2List
+	graceR2Get = func(_ context.Context, _ string, key string) (string, error) {
+		if value, ok := written[key]; ok {
+			return value, nil
+		}
+		return objects[key], nil
+	}
+	graceR2Put = func(_ context.Context, _ string, key, value string) error { written[key] = value; return nil }
+	if got := rejectUnadmittedJobRequests("bucket", instanceID, "teardown"); got != 1 {
+		t.Fatalf("rejected = %d, want one", got)
+	}
+	for _, key := range []string{"allocation-checkpoints/731/hold_01/acks/loser.json", controlplane.GraceCommandAckKey(instanceID, "loser")} {
+		var ack controlplane.GraceCommandAck
+		if err := json.Unmarshal([]byte(written[key]), &ack); err != nil {
+			t.Fatalf("ack %s: %v", key, err)
+		}
+		if ack.Accepted {
+			t.Fatalf("ack %s unexpectedly accepted", key)
+		}
+	}
+}
 
 func TestActiveSuccessHandoffDeadlineAcknowledgesAndRetainsLease(t *testing.T) {
 	instanceID := int64(58)
@@ -26,15 +78,17 @@ func TestActiveSuccessHandoffDeadlineAcknowledgesAndRetainsLease(t *testing.T) {
 
 	prevList, prevGet, prevPut, prevDelete := graceR2List, graceR2Get, graceR2Put, graceR2Delete
 	t.Cleanup(func() { graceR2List, graceR2Get, graceR2Put, graceR2Delete = prevList, prevGet, prevPut, prevDelete })
-	graceR2List = func(_ string, gotPrefix string) ([]string, error) {
+	graceR2List = func(_ context.Context, _ string, gotPrefix string) ([]string, error) {
 		if gotPrefix != prefix {
 			t.Fatalf("prefix = %q, want %q", gotPrefix, prefix)
 		}
 		return []string{"deferred-demand.json"}, nil
 	}
-	graceR2Get = func(_ string, _ string) (string, error) { return string(payload), nil }
-	graceR2Put = func(_ string, _ string, content string) error { return json.Unmarshal([]byte(content), &ack) }
-	graceR2Delete = func(_ string, key string) error { deleted = append(deleted, key); return nil }
+	graceR2Get = func(_ context.Context, _ string, _ string) (string, error) { return string(payload), nil }
+	graceR2Put = func(_ context.Context, _ string, _ string, content string) error {
+		return json.Unmarshal([]byte(content), &ack)
+	}
+	graceR2Delete = func(_ context.Context, _ string, key string) error { deleted = append(deleted, key); return nil }
 
 	got, err := activeSuccessHandoffDeadline("bucket", instanceID)
 	if err != nil {
@@ -58,9 +112,13 @@ func TestDrainGraceJobRequestsAggregatesQueuedPayloads(t *testing.T) {
 	acks := map[string]controlplane.GraceCommandAck{}
 	var deleted []string
 
+	first := cloud.AgentJob{ID: 1, RunID: 10, Command: "echo 1"}
+	first.Dir = attemptProjectDir(cloud.RentalAttemptsDir, first)
+	second := cloud.AgentJob{ID: 2, RunID: 20, Command: "echo 2"}
+	second.Dir = attemptProjectDir(cloud.RentalAttemptsDir, second)
 	payloads := []controlplane.GraceJobsRequest{
-		{Jobs: []cloud.AgentJob{{ID: 1, Command: "echo 1"}}},
-		{Jobs: []cloud.AgentJob{{ID: 2, Command: "echo 2"}}},
+		{Jobs: []cloud.AgentJob{first}},
+		{Jobs: []cloud.AgentJob{second}},
 	}
 	for i, payload := range payloads {
 		data, err := json.Marshal(payload)
@@ -76,16 +134,16 @@ func TestDrainGraceJobRequestsAggregatesQueuedPayloads(t *testing.T) {
 		graceR2List, graceR2Get, graceR2Put, graceR2Delete = prevList, prevGet, prevPut, prevDelete
 	})
 
-	graceR2List = func(_ string, gotPrefix string) ([]string, error) {
+	graceR2List = func(_ context.Context, _ string, gotPrefix string) ([]string, error) {
 		if gotPrefix != prefix {
 			t.Fatalf("prefix = %q, want %q", gotPrefix, prefix)
 		}
 		return []string{"req-a.json", "req-b.json"}, nil
 	}
-	graceR2Get = func(_ string, key string) (string, error) {
+	graceR2Get = func(_ context.Context, _ string, key string) (string, error) {
 		return objects[key], nil
 	}
-	graceR2Put = func(_ string, key, content string) error {
+	graceR2Put = func(_ context.Context, _ string, key, content string) error {
 		var ack controlplane.GraceCommandAck
 		if err := json.Unmarshal([]byte(content), &ack); err != nil {
 			t.Fatalf("Unmarshal ack: %v", err)
@@ -93,7 +151,7 @@ func TestDrainGraceJobRequestsAggregatesQueuedPayloads(t *testing.T) {
 		acks[key] = ack
 		return nil
 	}
-	graceR2Delete = func(_ string, key string) error {
+	graceR2Delete = func(_ context.Context, _ string, key string) error {
 		deleted = append(deleted, key)
 		return nil
 	}
@@ -124,9 +182,11 @@ func TestDrainGraceJobRequestsAppliesSourcesBeforeReturningJobs(t *testing.T) {
 	objects := map[string]string{}
 	acks := map[string]controlplane.GraceCommandAck{}
 
-	remoteDir := filepath.Join(t.TempDir(), "workspace", "project")
+	job := cloud.AgentJob{ID: 99, RunID: 990, Command: "python train.py"}
+	remoteDir := attemptProjectDir(t.TempDir(), job)
+	job.Dir = remoteDir
 	payload := controlplane.GraceJobsRequest{
-		Jobs: []cloud.AgentJob{{ID: 99, Command: "python train.py"}},
+		Jobs: []cloud.AgentJob{job},
 		Sources: []controlplane.SourceUpdate{{
 			RemoteDir: remoteDir,
 			R2Key:     "sources/test.tar.gz",
@@ -179,16 +239,16 @@ printf 'ok' > "$dir/source-applied.txt"
 		graceR2List, graceR2Get, graceR2Put, graceR2Delete = prevList, prevGet, prevPut, prevDelete
 	})
 
-	graceR2List = func(_ string, gotPrefix string) ([]string, error) {
+	graceR2List = func(_ context.Context, _ string, gotPrefix string) ([]string, error) {
 		if gotPrefix != prefix {
 			t.Fatalf("prefix = %q, want %q", gotPrefix, prefix)
 		}
 		return []string{"req-a.json"}, nil
 	}
-	graceR2Get = func(_ string, key string) (string, error) {
+	graceR2Get = func(_ context.Context, _ string, key string) (string, error) {
 		return objects[key], nil
 	}
-	graceR2Put = func(_ string, key, content string) error {
+	graceR2Put = func(_ context.Context, _ string, key, content string) error {
 		var ack controlplane.GraceCommandAck
 		if err := json.Unmarshal([]byte(content), &ack); err != nil {
 			t.Fatalf("Unmarshal ack: %v", err)
@@ -196,7 +256,7 @@ printf 'ok' > "$dir/source-applied.txt"
 		acks[key] = ack
 		return nil
 	}
-	graceR2Delete = func(_ string, _ string) error { return nil }
+	graceR2Delete = func(_ context.Context, _ string, _ string) error { return nil }
 
 	var phases []string
 	jobs, err := drainGraceJobRequests("test-bucket", instanceID, func(phase string) {
@@ -220,13 +280,16 @@ printf 'ok' > "$dir/source-applied.txt"
 			t.Fatalf("ack = %+v, want accepted", ack)
 		}
 	}
+	// Sources applied for a grace job before its .started marker are staging,
+	// not setup: the setup timers of the reconciler and the on-instance
+	// supervisor both start at .started.
 	for i, phase := range phases {
-		if phase != "setup:99" {
-			t.Fatalf("phase[%d] = %q, want setup:99 in %v", i, phase, phases)
+		if phase != "staging:99" {
+			t.Fatalf("phase[%d] = %q, want staging:99 in %v", i, phase, phases)
 		}
 	}
 	if len(phases) == 0 {
-		t.Fatal("phases is empty, want setup attribution")
+		t.Fatal("phases is empty, want staging attribution")
 	}
 }
 
@@ -254,9 +317,9 @@ func TestDrainGraceJobRequestsRejectsInvalidSourceUpdate(t *testing.T) {
 		graceR2List, graceR2Get, graceR2Put, graceR2Delete = prevList, prevGet, prevPut, prevDelete
 	})
 
-	graceR2List = func(_ string, _ string) ([]string, error) { return []string{"req-a.json"}, nil }
-	graceR2Get = func(_ string, key string) (string, error) { return objects[key], nil }
-	graceR2Put = func(_ string, key, content string) error {
+	graceR2List = func(_ context.Context, _ string, _ string) ([]string, error) { return []string{"req-a.json"}, nil }
+	graceR2Get = func(_ context.Context, _ string, key string) (string, error) { return objects[key], nil }
+	graceR2Put = func(_ context.Context, _ string, key, content string) error {
 		var ack controlplane.GraceCommandAck
 		if err := json.Unmarshal([]byte(content), &ack); err != nil {
 			t.Fatalf("Unmarshal ack: %v", err)
@@ -264,7 +327,7 @@ func TestDrainGraceJobRequestsRejectsInvalidSourceUpdate(t *testing.T) {
 		acks[key] = ack
 		return nil
 	}
-	graceR2Delete = func(_ string, _ string) error { return nil }
+	graceR2Delete = func(_ context.Context, _ string, _ string) error { return nil }
 
 	jobs, err := drainGraceJobRequests("test-bucket", instanceID, nil)
 	if err != nil {
@@ -400,14 +463,14 @@ func TestDrainGraceCancelAttemptRequestsAggregatesIDs(t *testing.T) {
 	t.Cleanup(func() {
 		graceR2List, graceR2Get, graceR2Put, graceR2Delete = prevList, prevGet, prevPut, prevDelete
 	})
-	graceR2List = func(_ string, _ string) ([]string, error) {
+	graceR2List = func(_ context.Context, _ string, _ string) ([]string, error) {
 		return []string{"req-a.json", "req-b.json"}, nil
 	}
-	graceR2Get = func(_ string, key string) (string, error) { return objects[key], nil }
-	graceR2Put = func(_ string, _, _ string) error { return nil }
-	graceR2Delete = func(_ string, _ string) error { return nil }
+	graceR2Get = func(_ context.Context, _ string, key string) (string, error) { return objects[key], nil }
+	graceR2Put = func(_ context.Context, _ string, _, _ string) error { return nil }
+	graceR2Delete = func(_ context.Context, _ string, _ string) error { return nil }
 
-	got, err := drainGraceCancelAttemptRequests("test-bucket", instanceID)
+	got, err := drainGraceCancelAttemptRequests(context.Background(), "test-bucket", instanceID, nil)
 	if err != nil {
 		t.Fatalf("drainGraceCancelAttemptRequests: %v", err)
 	}
@@ -420,6 +483,7 @@ func TestDrainGraceCancelAttemptRequestsAggregatesIDs(t *testing.T) {
 
 func resetSourceUpdateState(t *testing.T) {
 	t.Helper()
+	resetGraceJobDecisions(t)
 	prevCacheDir := sourceCacheDirOverride
 	prevSources := sources
 	prevActive := activeSourceWorkdirs
@@ -485,14 +549,26 @@ copy_key() {
     echo "forced failure for $key" >&2
     return 1
   fi
+  if [ "${RCLONE_BLOCK_KEY:-}" = "$key" ]; then
+    : > "$RCLONE_STARTED_FILE"
+    while [ ! -e "$RCLONE_RELEASE_FILE" ]; do sleep 0.01; done
+  fi
   source="$(source_for_key "$key")"
   mkdir -p "$(dirname "$dest")"
   cp "$source" "$dest"
 }
 case "$1" in
+  cat)
+    if [ "$2" != "--no-traverse" ]; then
+      echo "missing --no-traverse: $*" >&2
+      exit 1
+    fi
+    ;;
   copyto)
-    src="$2"
-    dest="$3"
+    shift
+    if [ "$1" = "--checksum" ]; then shift; fi
+    src="$1"
+    dest="$2"
     key="${src#*/}"
     copy_key "$key" "$dest"
     ;;
@@ -676,10 +752,12 @@ func TestDrainGraceJobRequestsRejectsBlobHashMismatch(t *testing.T) {
 
 	instanceID := int64(58)
 	prefix := controlplane.GraceJobsPrefix(instanceID)
+	job := cloud.AgentJob{ID: 101, RunID: 1010, Command: "python main.py"}
+	job.Dir = attemptProjectDir(t.TempDir(), job)
 	payload := controlplane.GraceJobsRequest{
-		Jobs: []cloud.AgentJob{{ID: 101, Command: "python main.py"}},
+		Jobs: []cloud.AgentJob{job},
 		Sources: []controlplane.SourceUpdate{{
-			RemoteDir: filepath.Join(t.TempDir(), "workspace", "project"),
+			RemoteDir: job.Dir,
 			R2Key:     "sources/source.tar.gz",
 			Blobs: []controlplane.SourceBlob{{
 				R2Key: blobKey, RelPath: "data/input.bin", SHA256: declaredHash,
@@ -694,10 +772,12 @@ func TestDrainGraceJobRequestsRejectsBlobHashMismatch(t *testing.T) {
 	var ack controlplane.GraceCommandAck
 	prevList, prevGet, prevPut, prevDelete := graceR2List, graceR2Get, graceR2Put, graceR2Delete
 	t.Cleanup(func() { graceR2List, graceR2Get, graceR2Put, graceR2Delete = prevList, prevGet, prevPut, prevDelete })
-	graceR2List = func(_ string, _ string) ([]string, error) { return []string{"req-a.json"}, nil }
-	graceR2Get = func(_ string, key string) (string, error) { return objects[key], nil }
-	graceR2Put = func(_ string, _ string, content string) error { return json.Unmarshal([]byte(content), &ack) }
-	graceR2Delete = func(_ string, _ string) error { return nil }
+	graceR2List = func(_ context.Context, _ string, _ string) ([]string, error) { return []string{"req-a.json"}, nil }
+	graceR2Get = func(_ context.Context, _ string, key string) (string, error) { return objects[key], nil }
+	graceR2Put = func(_ context.Context, _ string, _ string, content string) error {
+		return json.Unmarshal([]byte(content), &ack)
+	}
+	graceR2Delete = func(_ context.Context, _ string, _ string) error { return nil }
 
 	jobs, err := drainGraceJobRequests("test-bucket", instanceID, nil)
 	if err != nil {
@@ -914,5 +994,192 @@ func TestApplySourceUpdateRejectsUpdateToSiblingMountOfRunningJob(t *testing.T) 
 	}
 	if string(got) != "second\n" {
 		t.Fatalf("lib.py = %q, want updated tree after release", got)
+	}
+}
+
+// An accepted grace extension rewrites the published authorized end: the
+// sidecar's Lifetime rule must move with the extension instead of firing at
+// the static launch bound.
+func TestApplyGraceExtendRequestsPublishesAuthorizedEnd(t *testing.T) {
+	instanceID := int64(77)
+	prefix := controlplane.GraceExtendPrefix(instanceID)
+
+	endPath := filepath.Join(t.TempDir(), supervisorAuthorizedEndMarker)
+	prevPath := supervisorAuthorizedEndPath
+	t.Cleanup(func() { supervisorAuthorizedEndPath = prevPath })
+	supervisorAuthorizedEndPath = endPath
+
+	prevList, prevGet, prevPut, prevDelete := graceR2List, graceR2Get, graceR2Put, graceR2Delete
+	t.Cleanup(func() { graceR2List, graceR2Get, graceR2Put, graceR2Delete = prevList, prevGet, prevPut, prevDelete })
+	graceR2List = func(_ context.Context, _ string, gotPrefix string) ([]string, error) {
+		if gotPrefix != prefix {
+			t.Fatalf("prefix = %q, want %q", gotPrefix, prefix)
+		}
+		return []string{"req-a.json"}, nil
+	}
+	graceR2Get = func(_ context.Context, _ string, _ string) (string, error) { return "2h", nil }
+	graceR2Put = func(_ context.Context, _ string, _ string, _ string) error { return nil }
+	graceR2Delete = func(_ context.Context, _ string, _ string) error { return nil }
+
+	before := time.Now()
+	deadline, err := applyGraceExtendRequests("test-bucket", instanceID, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	published, _ := readSupervisorAuthorizedEnd(endPath)
+	if published.IsZero() {
+		t.Fatal("accepted extension did not publish an authorized end")
+	}
+	if published.Unix() != deadline.Unix() {
+		t.Fatalf("published end = %s, want the extended deadline %s", published, deadline)
+	}
+	if !deadline.After(before.Add(2*time.Hour - time.Minute)) {
+		t.Fatalf("deadline = %s, want now + the requested 2h", deadline)
+	}
+}
+
+// An invalid extension is not accepted and moves nothing: no rewrite, no
+// published end.
+func TestApplyGraceExtendRequestsInvalidDurationPublishesNothing(t *testing.T) {
+	instanceID := int64(78)
+
+	endPath := filepath.Join(t.TempDir(), supervisorAuthorizedEndMarker)
+	prevPath := supervisorAuthorizedEndPath
+	t.Cleanup(func() { supervisorAuthorizedEndPath = prevPath })
+	supervisorAuthorizedEndPath = endPath
+
+	prevList, prevGet, prevPut, prevDelete := graceR2List, graceR2Get, graceR2Put, graceR2Delete
+	t.Cleanup(func() { graceR2List, graceR2Get, graceR2Put, graceR2Delete = prevList, prevGet, prevPut, prevDelete })
+	graceR2List = func(_ context.Context, _ string, _ string) ([]string, error) { return []string{"req-bad.json"}, nil }
+	graceR2Get = func(_ context.Context, _ string, _ string) (string, error) { return "soon", nil }
+	graceR2Put = func(_ context.Context, _ string, _ string, _ string) error { return nil }
+	graceR2Delete = func(_ context.Context, _ string, _ string) error { return nil }
+
+	deadline := time.Now().Add(15 * time.Minute)
+	got, err := applyGraceExtendRequests("test-bucket", instanceID, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Equal(deadline) {
+		t.Fatalf("deadline = %s, want unchanged %s", got, deadline)
+	}
+	if published, _ := readSupervisorAuthorizedEnd(endPath); !published.IsZero() {
+		t.Fatalf("rejected extension published an authorized end: %s", published)
+	}
+}
+
+func TestReadHedgeExecutionStartedRequiresMatchingAttemptIdentity(t *testing.T) {
+	prevGet := graceR2Get
+	t.Cleanup(func() { graceR2Get = prevGet })
+	job := cloud.AgentJob{ID: 91, AttemptID: 902}
+	var requestedKey string
+	graceR2Get = func(_ context.Context, _ string, key string) (string, error) {
+		requestedKey = key
+		return `{"job_id":91,"attempt_id":902,"started_unix":1700000000,"observed_live_unix":1700000000}`, nil
+	}
+	evidence, found, err := readHedgeExecutionStarted("bucket", job.ID, job.AttemptID)
+	if err != nil || !found {
+		t.Fatalf("read evidence = (%+v, %v, %v), want found", evidence, found, err)
+	}
+	if evidence.JobID != job.ID || evidence.AttemptID != job.AttemptID ||
+		evidence.StartedUnix != 1700000000 || evidence.ObservedLiveUnix != 1700000000 {
+		t.Fatalf("evidence = %+v", evidence)
+	}
+	if requestedKey != r2keys.HedgeExecutionStarted(job.ID, job.AttemptID) {
+		t.Fatalf("key = %q, want attempt-specific %q", requestedKey, r2keys.HedgeExecutionStarted(job.ID, job.AttemptID))
+	}
+	graceR2Get = func(_ context.Context, _ string, _ string) (string, error) {
+		return `{"job_id":91,"attempt_id":903,"started_unix":1700000000}`, nil
+	}
+	if _, _, err := readHedgeExecutionStarted("bucket", job.ID, job.AttemptID); err == nil {
+		t.Fatal("accepted execution marker belonging to another attempt")
+	}
+}
+
+func TestHedgeExecutionLivenessRefreshPreservesStartTime(t *testing.T) {
+	prevPut := graceR2Put
+	t.Cleanup(func() { graceR2Put = prevPut })
+	job := cloud.AgentJob{ID: 91, AttemptID: 902}
+	started := time.Unix(1700000000, 0)
+	observed := started.Add(10 * time.Second)
+	var key string
+	var evidence hedgeExecutionEvidence
+	graceR2Put = func(_ context.Context, _ string, gotKey string, content string) error {
+		key = gotKey
+		return json.Unmarshal([]byte(content), &evidence)
+	}
+	if err := putHedgeExecutionStarted("bucket", job, started); err != nil {
+		t.Fatal(err)
+	}
+	if err := putHedgeExecutionObservedLive("bucket", job, started, observed); err != nil {
+		t.Fatal(err)
+	}
+	if key != r2keys.HedgeExecutionStarted(job.ID, job.AttemptID) {
+		t.Fatalf("evidence key = %q", key)
+	}
+	if evidence.StartedUnix != started.Unix() || evidence.ObservedLiveUnix != observed.Unix() {
+		t.Fatalf("refreshed evidence = %+v; start timestamp must remain immutable", evidence)
+	}
+}
+
+func TestHedgeExecutionAndPublicationGrantsHaveSeparateDeadlines(t *testing.T) {
+	prevGet := graceR2Get
+	t.Cleanup(func() { graceR2Get = prevGet })
+	now := time.Unix(1700000100, 0)
+	job := cloud.AgentJob{
+		ID: 91, AttemptID: 902, CohortID: 700,
+		Speculative: true, SpeculativeDeadlineUnix: 1700000200,
+	}
+	graceR2Get = func(_ context.Context, _ string, key string) (string, error) {
+		switch key {
+		case r2keys.HedgeExecutionGrant(job.AttemptID):
+			return `{"attempt_id":902,"cohort_id":700,"granted_at_unix":1700000000,"expires_at_unix":1700000200}`, nil
+		case r2keys.HedgePublicationGrant(job.AttemptID):
+			// A winner's durable authority can outlive speculative startup.
+			return `{"attempt_id":902,"cohort_id":700,"authority_epoch":3,"granted_at_unix":1700000050,"expires_at_unix":0}`, nil
+		default:
+			t.Fatalf("unexpected grant key %q", key)
+			return "", nil
+		}
+	}
+	if err := validHedgeExecutionGrant("bucket", job, now); err != nil {
+		t.Fatalf("valid execution grant: %v", err)
+	}
+	if _, err := validHedgePublicationGrant(context.Background(), "bucket", job, now.Add(time.Hour)); err != nil {
+		t.Fatalf("durable authority grant expired at startup deadline: %v", err)
+	}
+}
+
+func TestHedgeRetainedMarkerRequiresPublicationAuthority(t *testing.T) {
+	dir := t.TempDir()
+	oldDir, oldGet := supervisorMarkerDir, graceR2Get
+	t.Cleanup(func() {
+		supervisorMarkerDir = oldDir
+		graceR2Get = oldGet
+	})
+	supervisorMarkerDir = dir
+	const jobID, attemptID = int64(91), int64(902)
+	trackHedgeJobAttempt(jobID, attemptID)
+	now := time.Unix(1700000000, 0)
+	graceR2Get = func(_ context.Context, _ string, key string) (string, error) {
+		if key != r2keys.HedgePublicationGrant(attemptID) {
+			t.Fatalf("grant key = %q", key)
+		}
+		return `{"attempt_id":902,"cohort_id":700,"authority_epoch":2,"granted_at_unix":1699999990,"expires_at_unix":0}`, nil
+	}
+	if !hedgeRetainedForPhase("bucket", "running:91", now) {
+		t.Fatal("selected publication grant did not adopt the running attempt")
+	}
+	if _, err := os.Stat(hedgeRetainedAttemptMarkerPath(attemptID)); err != nil {
+		t.Fatalf("persist retained marker: %v", err)
+	}
+
+	_ = os.Remove(hedgeRetainedAttemptMarkerPath(attemptID))
+	graceR2Get = func(_ context.Context, _ string, _ string) (string, error) {
+		return `{"attempt_id":903,"cohort_id":700,"authority_epoch":2,"granted_at_unix":1699999990,"expires_at_unix":0}`, nil
+	}
+	if hedgeRetainedForPhase("bucket", "running:91", now) {
+		t.Fatal("attempt with a mismatched grant was treated as retained")
 	}
 }

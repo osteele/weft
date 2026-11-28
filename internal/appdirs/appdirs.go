@@ -1,10 +1,11 @@
-// Package appdirs resolves Weft's XDG base directories.
+// Package appdirs resolves Weft's user storage directories.
 package appdirs
 
 import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -18,6 +19,19 @@ func StateDir() (string, error) {
 // DataDir returns the directory for durable user data.
 func DataDir() (string, error) {
 	return resolveDir(os.Getenv("XDG_DATA_HOME"), ".local/share")
+}
+
+// CacheDir returns the directory for disposable user cache data.
+func CacheDir() (string, error) {
+	return resolveCacheDir(runtime.GOOS, os.Getenv("XDG_CACHE_HOME"))
+}
+
+func resolveCacheDir(goos, override string) (string, error) {
+	fallback := ".cache"
+	if goos == "darwin" {
+		fallback = "Library/Caches"
+	}
+	return resolveDir(override, fallback)
 }
 
 func resolveDir(override, fallback string) (string, error) {

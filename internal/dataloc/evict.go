@@ -115,6 +115,8 @@ func assetInputRef(asset DataAsset) string {
 		return "hf:" + asset.ID
 	case AssetHFDataset:
 		return "hf-dataset:" + asset.ID
+	case AssetHFFile:
+		return "hf-file:" + asset.ID
 	case AssetCheckpoint:
 		return "checkpoint:" + asset.ID
 	case AssetJobOutput:

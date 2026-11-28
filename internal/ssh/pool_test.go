@@ -58,6 +58,34 @@ func TestSessionExecuteSimple(t *testing.T) {
 	}
 }
 
+func TestSessionExecuteShellBoundaries(t *testing.T) {
+	cases := []struct {
+		name    string
+		command string
+		want    string
+	}{
+		{"heredoc", "cat <<'CACHE_EOF'\nexact cached file\nCACHE_EOF", "exact cached file\n"},
+		{"trailing comment", "printf 'exact cached file\\n' # cache probe", "exact cached file\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sess, err := newLocalSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.close()
+			stdout, stderr, err := sess.execute(tc.command, 5*time.Second)
+			if err != nil || stdout != tc.want || stderr != "" {
+				t.Fatalf("shell command output=%q stderr=%q error=%v, want %q", stdout, stderr, err, tc.want)
+			}
+			stdout, stderr, err = sess.execute("printf 'next command\\n'", 5*time.Second)
+			if err != nil || stdout != "next command\n" || stderr != "" {
+				t.Fatalf("reused shell output=%q stderr=%q error=%v", stdout, stderr, err)
+			}
+		})
+	}
+}
+
 func TestSessionExecuteExitCode(t *testing.T) {
 	sess, err := newLocalSession()
 	if err != nil {
@@ -66,11 +94,9 @@ func TestSessionExecuteExitCode(t *testing.T) {
 	defer sess.close()
 
 	_, _, err = sess.execute("exit 42", 5*time.Second)
-	if err == nil {
-		t.Fatal("expected error for exit 42")
-	}
-	if !strings.Contains(err.Error(), "exit status 42") {
-		t.Errorf("error = %q, want 'exit status 42'", err)
+	var exitErr *commandError
+	if !errors.As(err, &exitErr) || exitErr.exitCode != 42 {
+		t.Fatalf("exit error = %v, want commandError with exit code 42", err)
 	}
 }
 
@@ -90,6 +116,31 @@ func TestSessionExecuteStderr(t *testing.T) {
 	}
 	if got := strings.TrimSpace(stderr); got != "err" {
 		t.Errorf("stderr = %q, want %q", got, "err")
+	}
+}
+
+// Output without a trailing newline (printf '%s' "$HOME") shares a line with
+// the wrapper's markers. The exact bytes must come back, the exit status must
+// survive, and the session must stay usable for the next command.
+func TestSessionExecuteUnterminatedOutput(t *testing.T) {
+	sess, err := newLocalSession()
+	if err != nil {
+		t.Fatalf("newLocalSession: %v", err)
+	}
+	defer sess.close()
+
+	stdout, stderr, err := sess.execute(`printf '%s' /Users/agent; printf '%s' oops >&2`, 5*time.Second)
+	if err != nil || stdout != "/Users/agent" || stderr != "oops" {
+		t.Fatalf("stdout=%q stderr=%q err=%v, want exact unterminated output", stdout, stderr, err)
+	}
+	_, _, err = sess.execute(`printf '%s' partial; exit 7`, 5*time.Second)
+	var exitErr *commandError
+	if !errors.As(err, &exitErr) || exitErr.exitCode != 7 {
+		t.Fatalf("exit error = %v, want exit code 7 after unterminated output", err)
+	}
+	stdout, _, err = sess.execute("echo next", 5*time.Second)
+	if err != nil || stdout != "next\n" {
+		t.Fatalf("next command stdout=%q err=%v", stdout, err)
 	}
 }
 
@@ -208,8 +259,9 @@ func TestSessionPoolNew(t *testing.T) {
 }
 
 func TestHostPoolNewSessionHonorsShortDeadline(t *testing.T) {
+	// Model a silent transport without loading ambient shell startup files.
 	cleanup := SetExecCommand(func(_ string, _ ...string) *exec.Cmd {
-		return exec.Command("bash", "-c", "sleep 10")
+		return exec.Command("sleep", "10")
 	})
 	t.Cleanup(cleanup)
 

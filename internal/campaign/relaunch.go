@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -90,6 +91,16 @@ type RelaunchConfig struct {
 	// It lets higher-level durable workflows (for example move-to-new intents)
 	// attach their own state to the new launch without forking relaunch logic.
 	OnInstanceLaunched func(group InstanceGroup, instanceID int64)
+	// Needs decides how the pre-planning --needs filter learns publication
+	// readiness: an autopilot pass passes its loop's observer, a one-shot
+	// manual relaunch AwaitNeeds. The zero value lets no --needs consumer
+	// through. See FilterRentalNeedsReady.
+	Needs NeedsSource
+
+	// coverageCampaign is set only on the per-job pass relaunchCoverageJobs
+	// runs for a job whose latest launch belongs to a distinct_machines
+	// campaign. It scopes the pass to that campaign's coverage exclusion.
+	coverageCampaign *db.Campaign
 }
 
 // RetryBudget defines hard retry-stop limits by retry tier.
@@ -152,7 +163,10 @@ type RelaunchResult struct {
 // RelaunchOrphanedJobs finds unplaced cloud jobs, filters by attempt count,
 // groups them, fetches offers, and launches new instances. It reuses the
 // campaign from the most recent attempt (if any) for cost inheritance.
-func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
+// ctx is the owning pass/request context; the disk estimation inside honors
+// its cancellation instead of waiting on the database behind the caller's
+// back.
+func RelaunchOrphanedJobs(ctx context.Context, cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 	maxAttempts := cfg.MaxAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = DefaultMaxCloudAttempts
@@ -181,7 +195,7 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 		})
 	}()
 
-	unplaced, err := db.ListUnplacedJobs(cfg.Database)
+	unplaced, err := db.ListUnplacedJobs(ctx, cfg.Database)
 	if err != nil {
 		return nil, fmt.Errorf("list unplaced jobs: %w", err)
 	}
@@ -222,14 +236,45 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 		JobReasons:         map[int64]string{},
 	}
 
+	unhedged := unplaced[:0]
+	for _, job := range unplaced {
+		hedged, err := db.IsHedgedJob(cfg.Database, job.ID)
+		if err != nil {
+			return nil, fmt.Errorf("check hedge retry reservation for job %d: %w", job.ID, err)
+		}
+		if hedged {
+			reason := "hedge cohort reservation is exhausted; automatic replacement is not authorized"
+			result.Skipped++
+			if failedLaunchID, ok := cfg.ResetJobs[job.ID]; ok {
+				result.NotReplacedReasons[failedLaunchID] = reason
+			}
+			result.JobReasons[job.ID] = reason
+			continue
+		}
+		unhedged = append(unhedged, job)
+	}
+	unplaced = unhedged
+
+	// A rental --needs consumer whose producer's exact attempt has not
+	// positively published leaves this pass before any reuse submission,
+	// breaker evaluation, eligibility event, grouping, disk estimate, offer
+	// search, or ceiling check can count it. It stays unplaced with no
+	// claim or consumer-side write; healthy jobs (including its producer)
+	// continue normally.
+	unplaced, _, _ = FilterRentalNeedsReady(ctx, cfg.Database, relaunchR2Client(cfg), cfg.Needs, unplaced)
+
 	// Reuse pass: place unplaced jobs onto already-running cloud instances
 	// when a compatible host exists. The runaway breaker only gates *new*
 	// instance creation (which is the source of churn the breaker exists to
 	// stop), so this pass runs unconditionally — a tripped breaker must not
-	// strand jobs whose --needs producer is already running on a paid-up
-	// instance. After this pass, `unplaced` retains only jobs that still
+	// strand jobs that a paid-up instance can already accept. After this pass, `unplaced` retains only jobs that still
 	// require a fresh instance.
-	unplaced = tryPlaceOntoExistingInstances(cfg, unplaced, maxAttempts)
+	if cfg.coverageCampaign == nil {
+		var coverageJobs []coverageJob
+		unplaced, coverageJobs = partitionCoverageJobs(cfg.Database, unplaced, result)
+		relaunchCoverageJobs(ctx, cfg, coverageJobs, result)
+		unplaced = tryPlaceOntoExistingInstances(ctx, cfg, unplaced, maxAttempts)
+	}
 
 	if cfg.RunawayPolicy != nil && cfg.RunawayPolicy.Enabled && !cfg.BypassRunawayBreaker {
 		if blocked, reason, err := evaluateRunawayBreaker(cfg.Database, cfg, unplaced, time.Now()); err != nil {
@@ -302,7 +347,20 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 		}
 		if cfg.RetryBudget != nil && count > 0 {
 			budget := applyRetryBudgetMultiplier(*cfg.RetryBudget, count, budgetMultiplierForFailedInstance(cfg, failedInstanceID))
+			originalBudget := budget
 			elapsed, spendCents := retryBudgetUsage(facts, time.Now())
+			budget, err = retryBudgetForQueuedAttempt(cfg.Database, j, budget, count)
+			if err != nil {
+				result.Skipped++
+				recordJobSkipReason(result, j.ID, failedInstanceID, "retry-time authorization unavailable: "+err.Error())
+				continue
+			}
+			if budget != originalBudget {
+				if cfg.LaunchOpts.retryTimeAttemptIDs == nil {
+					cfg.LaunchOpts.retryTimeAttemptIDs = make(map[int64]int64)
+				}
+				cfg.LaunchOpts.retryTimeAttemptIDs[j.ID] = *j.LatestRunID
+			}
 			if exceeded, detail := exceedsRetryBudget(budget, count, elapsed, spendCents); exceeded {
 				slog.Info("job exceeds retry budget, skipping",
 					"component", "relaunch",
@@ -343,23 +401,6 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 			recordJobSkipReason(result, j.ID, failedInstanceID, reason)
 			continue
 		}
-		// Pre-flight: skip consumers whose --needs producers aren't ready
-		// (avoids guaranteed 404s in ResolveSpecs and the resulting retry loop).
-		if reason, blocked := queueblock.WaitingOnProducerReason(cfg.Database, j); blocked {
-			slog.Debug("job waiting on producer, skipping",
-				"component", "relaunch",
-				"job_id", j.ID,
-				"reason", reason)
-			_ = db.InsertLifecycleEvent(cfg.Database, &db.LifecycleEvent{
-				EventKind: db.EventRelaunchSkippedWaitingOnProducer,
-				JobID:     j.ID,
-				GPUSpec:   j.GPUClass,
-				Detail:    reason,
-			})
-			result.Skipped++
-			recordJobSkipReason(result, j.ID, failedInstanceID, reason)
-			continue
-		}
 		eligible = append(eligible, j)
 	}
 
@@ -387,20 +428,14 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 	groups = SplitGroupsByImage(cfg.Database, groups)
 	groups = ApplyImageMetadataRequirements(cfg.AppConfig, groups)
 	ApplyBidLossEscalation(cfg.Database, groups)
-	var r2Client *r2.Client
-	if cfg.R2Cfg.Bucket != "" && cfg.R2Cfg.AccessKeyID != "" {
-		var err error
-		r2Client, err = r2.New(r2.Config{
-			AccountID:       cfg.R2Cfg.AccountID,
-			AccessKeyID:     cfg.R2Cfg.AccessKeyID,
-			SecretAccessKey: cfg.R2Cfg.SecretAccessKey,
-			Bucket:          cfg.R2Cfg.Bucket,
-		})
-		if err != nil {
-			slog.Warn("failed to build R2 client for disk estimation", "component", "relaunch", "error", err)
-		}
+	r2Client := relaunchR2Client(cfg)
+	groups, estErr := EstimateGroupDisks(ctx, groups, cfg.Database, r2Client)
+	if estErr != nil {
+		// A canceled or failed estimate must not masquerade as an empty
+		// relaunch pass: surface it so the owning pass/CLI reports the
+		// refusal instead of silently launching nothing.
+		return nil, fmt.Errorf("estimate relaunch disk requirements: %w", estErr)
 	}
-	groups = EstimateGroupDisks(groups, cfg.Database, r2Client)
 
 	// If the most recent attempt for a group failed with disk_full, bump the
 	// disk allocation so we don't retry a failing configuration. This only
@@ -444,6 +479,15 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 		}
 	}
 	rawOffers := FetchGroupRawOffers(cfg.Clients, groups, minReliability)
+	rawOffers = applyGPUAdmissionMachineBlocks(cfg.Database, rawOffers)
+	rawOffers = applyDistinctGroupMachineBlocks(ctx, cfg.Database, rawOffers)
+	if err := applyCoverageExclusions(cfg, rawOffers); err != nil {
+		result.Errors = append(result.Errors, err)
+		for _, group := range groups {
+			recordGroupReasons(result, cfg.ResetJobs, group, err.Error())
+		}
+		return result, nil
+	}
 	driverExclusionSummaries := applyDriverFailureExclusions(cfg.Database, r2Client, rawOffers)
 	groupOffers := RankGroupOffersWithPredictor(rawOffers, cfg.PredictorConfig, cfg.SurvivalModel, cfg.SetupFactory, strategy, cfg.MinSurvival)
 	RecordOfferAvailabilitySnapshots(cfg.Database, rawOffers, groupOffers, minReliability)
@@ -498,6 +542,7 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 	// proceed. The outer error is reserved for fatal failures (agent
 	// upload, stager init) where no launch is possible.
 	r2Assets, perDirErr, err := PrepareR2AssetsPerDirWithReporter(
+		cfg.Database,
 		cfg.R2Cfg,
 		launchGroups,
 		func(status AssetStageStatus) {
@@ -539,9 +584,16 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 		}
 	}
 
-	// Determine campaign ID from most recent attempt
+	// Determine campaign ID from most recent attempt. A coverage pass keeps
+	// the job in its own campaign so the coverage set stays whole.
 	var campaignID *int64
+	if cfg.coverageCampaign != nil {
+		campaignID = &cfg.coverageCampaign.ID
+	}
 	for _, j := range eligible {
+		if campaignID != nil {
+			break
+		}
 		attempts, err := db.GetLaunchAttempts(cfg.Database, j.ID)
 		if err != nil || len(attempts) == 0 {
 			continue
@@ -620,6 +672,17 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 			continue
 		}
 
+		if err := ctx.Err(); err != nil {
+			// The pass ended: start no further launch. These jobs remain
+			// unplaced for a later pass; launches already started finish
+			// below before the pass, and its slot, is released.
+			reason := fmt.Sprintf("placement pass ended before launch; deferred: %v", err)
+			mu.Lock()
+			result.Skipped += len(group.Jobs)
+			recordGroupReasons(result, cfg.ResetJobs, group, reason)
+			mu.Unlock()
+			continue
+		}
 		predecessorID, hasPredecessor := groupPredecessorIDs[i]
 		wg.Add(1)
 		go func(group InstanceGroup, offer cloud.Offer, client cloud.Client, predecessorID int64, hasPredecessor bool) {
@@ -666,64 +729,125 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 					Detail:    runpodSSHWaitingPhase,
 				})
 			})
-			replans := retrypolicy.MaxGroupReplans()
-			if cfg.LaunchOpts.DistinctMachines || (offer.Provider == cloud.ProviderRunpod && group.MinDriverVersion > 0) {
-				replans += retrypolicy.MaxCreateAttempts() - 1
-			}
+			hedgeOffers, hedgeDeadline := hedgeOffersForGroup(ctx, cfg.Database, cfg.AppConfig, group, offer, cfg.Clients, cfg.SurvivalModel, cfg.Strategy, cfg.MinSurvival, cfg.SetupFactory, cfg.LaunchOpts.retryTimeAttemptIDs)
+			var hedgeResults []hedgeLaunchResult
+			var instanceID int64
+			var currentOffer cloud.Offer
+			var err error
 			var blockers []runpodHeldBlocker
-			instanceID, _, _, err := runGroupLaunchWithReplan(
-				offer,
-				client,
-				replans,
-				func(c cloud.Client, o cloud.Offer) (int64, error) {
-					createOpts, optsErr := createOptsForOffer(o)
+			targetClients := make(map[string]cloud.Client, len(hedgeOffers))
+			targetOpts := make(map[string]cloud.CreateOpts, len(hedgeOffers))
+			if len(hedgeOffers) > 1 {
+				targets := make([]cloud.Offer, 0, len(hedgeOffers))
+				for _, candidate := range hedgeOffers {
+					candidateClient := clientForProvider(cfg.Clients, candidate.Provider)
+					if candidateClient == nil {
+						continue
+					}
+					candidateOpts, optsErr := resolveRelaunchCreateOpts(cfg, candidate.Provider)
 					if optsErr != nil {
-						return 0, optsErr
+						continue
 					}
+					targets = append(targets, candidate)
+					targetClients[candidate.Key()] = candidateClient
+					targetOpts[candidate.Key()] = candidateOpts
+				}
+				if len(targets) < 2 {
+					hedgeOffers = nil
+				} else {
+					hedgeOffers = targets
+					hedgeDeadline = hedgeStartupDeadline(cfg.AppConfig.Campaign.Hedge, hedgeOffers, time.Now())
+				}
+			}
+			if len(hedgeOffers) > 1 && hedgeDeadline.After(time.Now()) {
+				batch := newHedgeLaunchBatch(cfg.Database, r2Assets.Client, append([]*db.Job(nil), group.Jobs...), len(hedgeOffers), hedgeDeadline)
+				hedgeResults = launchHedgeCandidates(hedgeOffers, func(slot int, candidate cloud.Offer) (int64, error) {
 					launchOpts := cfg.LaunchOpts
-					launchOpts.holdRunpodDriverBlockers = true
-					id, launchErr := LaunchInstance(
-						c, cfg.Clients, cfg.Database, campaignID, group, o,
-						launchOpts, cfg.R2Cfg, createOpts,
-						*r2Assets, nil, progress, nil,
-					)
-					var conflictErr *distinctMachinePostCreateConflictError
-					if errors.As(launchErr, &conflictErr) && conflictErr.KeepAlive {
-						blockers = append(blockers, runpodHeldBlocker{
-							LaunchID:   conflictErr.LaunchID,
-							Provider:   conflictErr.Provider,
-							ProviderID: conflictErr.ProviderID,
-						})
-					}
-					var driverErr *postCreateDriverCompatibilityError
-					if errors.As(launchErr, &driverErr) && driverErr.KeepAlive {
-						blockers = append(blockers, runpodHeldBlocker{
-							LaunchID:   driverErr.LaunchID,
-							Provider:   driverErr.Provider,
-							ProviderID: driverErr.ProviderID,
-						})
+					launchOpts.holdRunpodDriverBlockers = false
+					launchOpts.hedgeBatch = batch
+					launchOpts.hedgeSlot = slot
+					id, launchErr := LaunchInstance(ctx, targetClients[candidate.Key()], cfg.Clients, cfg.Database, campaignID, cloneHedgeGroup(group), candidate, launchOpts, cfg.R2Cfg, targetOpts[candidate.Key()], *r2Assets, nil, progress, nil)
+					if launchErr != nil {
+						batch.abortUnregistered(slot, launchErr)
 					}
 					return id, launchErr
-				},
-				func() (*cloud.Offer, error) {
-					return relaunchFreshOffer(cfg, group, minReliability, strategy, r2Assets.Client)
-				},
-				func(p cloud.Provider) cloud.Client {
-					return clientForProvider(cfg.Clients, p)
-				},
-				progress,
-			)
+				})
+				for _, launched := range hedgeResults {
+					if launched.Err == nil {
+						instanceID, currentOffer = launched.LaunchID, launched.Offer
+						break
+					}
+				}
+				if instanceID == 0 {
+					err = fmt.Errorf("all hedged launches failed")
+					for _, launched := range hedgeResults {
+						if launched.Err != nil {
+							err = errors.Join(err, launched.Err)
+						}
+					}
+				}
+			} else {
+				replans := retrypolicy.MaxGroupReplans()
+				if cfg.LaunchOpts.DistinctMachines || jobsRequireMachineIdentity(group.Jobs) || (offer.Provider == cloud.ProviderRunpod && group.MinDriverVersion > 0) {
+					replans += retrypolicy.MaxCreateAttempts() - 1
+				}
+				instanceID, currentOffer, _, err = runGroupLaunchWithReplan(
+					offer,
+					client,
+					replans,
+					func(c cloud.Client, o cloud.Offer) (int64, error) {
+						createOpts, optsErr := createOptsForOffer(o)
+						if optsErr != nil {
+							return 0, optsErr
+						}
+						launchOpts := cfg.LaunchOpts
+						launchOpts.holdRunpodDriverBlockers = true
+						id, launchErr := LaunchInstance(ctx, c, cfg.Clients, cfg.Database, campaignID, group, o, launchOpts, cfg.R2Cfg, createOpts, *r2Assets, nil, progress, nil)
+						var conflictErr *distinctMachinePostCreateConflictError
+						if errors.As(launchErr, &conflictErr) && conflictErr.KeepAlive {
+							blockers = append(blockers, runpodHeldBlocker{LaunchID: conflictErr.LaunchID, Provider: conflictErr.Provider, ProviderID: conflictErr.ProviderID})
+						}
+						var driverErr *postCreateDriverCompatibilityError
+						if errors.As(launchErr, &driverErr) && driverErr.KeepAlive {
+							blockers = append(blockers, runpodHeldBlocker{LaunchID: driverErr.LaunchID, Provider: driverErr.Provider, ProviderID: driverErr.ProviderID})
+						}
+						return id, launchErr
+					},
+					func(excluded map[string]struct{}) (*cloud.Offer, error) {
+						return relaunchFreshOffer(ctx, cfg, group, minReliability, strategy, r2Assets.Client, excluded)
+					},
+					func(p cloud.Provider) cloud.Client {
+						return clientForProvider(cfg.Clients, p)
+					},
+					progress,
+				)
+			}
 			blockerDetail := "replacement accepted; releasing held RunPod pod"
 			if err != nil {
 				blockerDetail = "launch failed; releasing held RunPod pod"
 			}
-			destroyRunpodHeldBlockers(cfg.Database, func(p cloud.Provider) cloud.Client {
-				return clientForProvider(cfg.Clients, p)
-			}, blockers, blockerDetail)
+			destroyRunpodHeldBlockers(cfg.Database, func(p cloud.Provider) cloud.Client { return clientForProvider(cfg.Clients, p) }, blockers, blockerDetail)
 			mu.Lock()
 			defer mu.Unlock()
+			var unknown *launchOutcomeUnknownError
+			if errors.As(err, &unknown) {
+				// The jobs are assigned to a registered rental whose admission
+				// is unconfirmed. They stay with it (no replacement is
+				// launched for them) and the outcome is reported, not
+				// counted as a success.
+				closeRelaunchIntents(cfg.Database, intentIDs, true, "launch registered; "+unknown.Stage+" outcome unknown")
+				slog.Warn("launch outcome unknown for group", "component", "relaunch", "gpu_spec", group.GPUSpec(), "launch_id", unknown.LaunchID, "error", err)
+				result.Errors = append(result.Errors, fmt.Errorf("%s: %w", group.GPUSpec(), err))
+				return
+			}
 			if err != nil {
 				closeRelaunchIntents(cfg.Database, intentIDs, false, err.Error())
+				if errors.Is(err, db.ErrRentalBudgetExceeded) {
+					result.Skipped += len(group.Jobs)
+					recordGroupReasons(result, cfg.ResetJobs, group, err.Error())
+					slog.Info("cumulative rental budget holds launch", "component", "relaunch", "budget", group.RentalBudgetID, "error", err)
+					return
+				}
 				slog.Warn("launch failed for group", "component", "relaunch", "gpu_spec", group.GPUSpec(), "error", err)
 				_ = db.InsertLifecycleEvent(cfg.Database, &db.LifecycleEvent{
 					EventKind: db.EventRelaunchLaunchFailed,
@@ -736,25 +860,34 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
 				return
 			}
 			closeRelaunchIntents(cfg.Database, intentIDs, true, "placement succeeded")
-			if hasPredecessor {
-				if setErr := db.SetLaunchReplacedID(cfg.Database, instanceID, predecessorID); setErr != nil {
-					slog.Warn("failed to set replaced_instance_id", "component", "relaunch", "instance", instanceID, "error", setErr)
+			if len(hedgeResults) == 0 {
+				hedgeResults = []hedgeLaunchResult{{LaunchID: instanceID, Offer: currentOffer}}
+			}
+			for _, launched := range hedgeResults {
+				if launched.Err != nil || launched.LaunchID <= 0 {
+					continue
 				}
+				if hasPredecessor {
+					if setErr := db.SetLaunchReplacedID(cfg.Database, launched.LaunchID, predecessorID); setErr != nil {
+						slog.Warn("failed to set replaced_instance_id", "component", "relaunch", "instance", launched.LaunchID, "error", setErr)
+					}
+				}
+				if cfg.OnInstanceLaunched != nil {
+					cfg.OnInstanceLaunched(group, launched.LaunchID)
+				}
+				_ = db.InsertLifecycleEvent(cfg.Database, &db.LifecycleEvent{
+					EventKind: db.EventRelaunchLaunchSuccess,
+					LaunchID:  launched.LaunchID,
+					GPUSpec:   group.GPUSpec(),
+					JobCount:  len(group.Jobs),
+					Detail:    "hedge cohort member",
+				})
+				result.InstanceIDs = append(result.InstanceIDs, launched.LaunchID)
+			}
+			if hasPredecessor {
 				delete(result.NotReplacedReasons, predecessorID)
 				delete(result.BudgetBlocked, predecessorID)
 			}
-			slog.Info("launched instance for relaunch", "component", "relaunch", "instance", instanceID, "job_count", len(group.Jobs), "gpu_spec", group.GPUSpec())
-			if cfg.OnInstanceLaunched != nil {
-				cfg.OnInstanceLaunched(group, instanceID)
-			}
-			_ = db.InsertLifecycleEvent(cfg.Database, &db.LifecycleEvent{
-				EventKind: db.EventRelaunchLaunchSuccess,
-				LaunchID:  instanceID,
-				GPUSpec:   group.GPUSpec(),
-				JobCount:  len(group.Jobs),
-			})
-			result.InstanceIDs = append(result.InstanceIDs, instanceID)
-			launchHedgeProbes(cfg, campaignID, group, offer, *r2Assets, instanceID, &mu, result)
 		}(group, offer, client, predecessorID, hasPredecessor)
 	}
 	wg.Wait()
@@ -809,82 +942,6 @@ func assetStageEventDetail(status AssetStageStatus) string {
 	return fmt.Sprintf("%s %s %s", status.Kind, label, status.Phase)
 }
 
-// launchHedgeProbes spawns probe instances for the primary's hedge
-// cohort. Probe launches run in a background goroutine and tolerate
-// individual failures — they're fire-and-forget; the cull rule
-// enforces single-survivor.
-func launchHedgeProbes(cfg RelaunchConfig, campaignID *int64, group InstanceGroup, primaryOffer cloud.Offer, r2Assets R2Assets, primaryInstanceID int64, mu *sync.Mutex, result *RelaunchResult) {
-	if cfg.AppConfig == nil {
-		return
-	}
-	hedge := cfg.AppConfig.Campaign.Hedge
-	if !hedge.Enabled || hedge.Count <= 1 {
-		return
-	}
-	if hedge.MaxCostPerHour > 0 && primaryOffer.CostPerHour > hedge.MaxCostPerHour {
-		return
-	}
-	if err := db.SetLaunchHedgeCohort(cfg.Database, primaryInstanceID, primaryInstanceID); err != nil {
-		slog.Warn("set hedge cohort id on primary", "component", "relaunch", "instance", primaryInstanceID, "error", err)
-		return
-	}
-
-	probeCount := hedge.Count - 1
-	go func() {
-		var setupOverhead bidding.OfferSetupFunc
-		if cfg.SetupFactory != nil {
-			setupOverhead = cfg.SetupFactory(group)
-		}
-		offers := SearchTopKOffersForGroup(
-			cfg.Clients, group, probeCount, cfg.SurvivalModel, 0, setupOverhead,
-			map[string]struct{}{primaryOffer.Key(): {}},
-			cfg.Strategy, cfg.AppConfig.CampaignReliability(), cfg.MinSurvival,
-		)
-		for _, gOffer := range offers {
-			probeOffer := *gOffer.Offer
-			if hedge.MaxCostPerHour > 0 && probeOffer.CostPerHour > hedge.MaxCostPerHour {
-				return
-			}
-			probeClient, probeCreateOpts, targetErr := resolveHedgeProbeLaunchTarget(cfg, probeOffer)
-			if targetErr != nil {
-				slog.Warn("hedge probe launch target unavailable", "component", "relaunch", "primary", primaryInstanceID, "provider", probeOffer.Provider, "error", targetErr)
-				continue
-			}
-			probeOpts := cfg.LaunchOpts
-			probeOpts.HedgeProbe = true
-			probeOpts.HedgeCohortID = primaryInstanceID
-			probeID, err := LaunchInstance(probeClient, nil, cfg.Database, campaignID, group, probeOffer, probeOpts, cfg.R2Cfg, probeCreateOpts, r2Assets, nil, nil, nil)
-			if err != nil {
-				slog.Warn("hedge probe launch failed", "component", "relaunch", "primary", primaryInstanceID, "error", err)
-				continue
-			}
-			slog.Info("hedge probe launched", "component", "relaunch", "primary", primaryInstanceID, "probe", probeID, "machine", probeOffer.MachineID)
-			_ = db.InsertLifecycleEvent(cfg.Database, &db.LifecycleEvent{
-				EventKind: db.EventRelaunchLaunchSuccess,
-				LaunchID:  probeID,
-				GPUSpec:   group.GPUSpec(),
-				JobCount:  0,
-				Detail:    fmt.Sprintf("hedge probe of primary=%d", primaryInstanceID),
-			})
-			mu.Lock()
-			result.InstanceIDs = append(result.InstanceIDs, probeID)
-			mu.Unlock()
-		}
-	}()
-}
-
-func resolveHedgeProbeLaunchTarget(cfg RelaunchConfig, offer cloud.Offer) (cloud.Client, cloud.CreateOpts, error) {
-	client := clientForProvider(cfg.Clients, offer.Provider)
-	if client == nil {
-		return nil, cloud.CreateOpts{}, fmt.Errorf("no cloud client configured for provider %q", offer.Provider)
-	}
-	createOpts, err := resolveRelaunchCreateOpts(cfg, offer.Provider)
-	if err != nil {
-		return nil, cloud.CreateOpts{}, err
-	}
-	return client, createOpts, nil
-}
-
 func resolveRelaunchCreateOpts(cfg RelaunchConfig, provider cloud.Provider) (cloud.CreateOpts, error) {
 	if cfg.CreateOptsForProvider != nil {
 		return cfg.CreateOptsForProvider(provider)
@@ -896,10 +953,28 @@ func resolveRelaunchCreateOpts(cfg RelaunchConfig, provider cloud.Provider) (clo
 	return createOpts, nil
 }
 
-func relaunchFreshOffer(cfg RelaunchConfig, group InstanceGroup, minReliability float64, strategy bidding.SelectionStrategy, r2Client *r2.Client) (*cloud.Offer, error) {
+func excludeReplanOffers(ranked []GroupOffer, excluded map[string]struct{}) []GroupOffer {
+	if len(excluded) == 0 {
+		return ranked
+	}
+	return slices.DeleteFunc(ranked, func(candidate GroupOffer) bool {
+		if candidate.Offer == nil {
+			return false
+		}
+		_, found := excluded[candidate.Offer.Key()]
+		return found
+	})
+}
+
+func relaunchFreshOffer(ctx context.Context, cfg RelaunchConfig, group InstanceGroup, minReliability float64, strategy bidding.SelectionStrategy, r2Client *r2.Client, excluded map[string]struct{}) (*cloud.Offer, error) {
 	raw := FetchGroupRawOffers(cfg.Clients, []InstanceGroup{group}, minReliability)
+	raw = applyDistinctGroupMachineBlocks(ctx, cfg.Database, raw)
+	if err := applyCoverageExclusions(cfg, raw); err != nil {
+		return nil, err
+	}
 	applyDriverFailureExclusions(cfg.Database, r2Client, raw)
 	ranked := RankGroupOffersWithPredictor(raw, cfg.PredictorConfig, cfg.SurvivalModel, cfg.SetupFactory, strategy, cfg.MinSurvival)
+	ranked = excludeReplanOffers(ranked, excluded)
 	if len(ranked) == 0 {
 		return nil, ErrNoReplacementOffer
 	}
@@ -1155,7 +1230,9 @@ func runawayProjectFromDetail(detail string) string {
 // reset (e.g. `weft autopilot budget reset`) actually clear a
 // campaign-scoped trip.
 func latestRunawayEventAt(database *sql.DB, kind string, campaignID int64, project string) int64 {
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
+	// The autopilot pass has no per-pass context to inherit; this bounded
+	// read is unscoped by design.
+	events, err := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{
 		Kind:  kind,
 		Limit: 500,
 	})
@@ -1346,7 +1423,7 @@ func inferActiveRunawayCampaignID(database *sql.DB, project string) int64 {
 	if database == nil {
 		return 0
 	}
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
+	events, err := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{
 		KindPrefix: "relaunch.runaway_",
 		Limit:      200,
 	})
@@ -1377,7 +1454,7 @@ func inferActiveRunawayCampaignID(database *sql.DB, project string) int64 {
 }
 
 func latestRunawayPausedAt(database *sql.DB, campaignID int64, project string) (int64, string) {
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
+	events, err := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{
 		CampaignID: campaignID,
 		KindPrefix: "relaunch.runaway_",
 		Limit:      200,
@@ -1501,7 +1578,7 @@ func unplacedForHealthyProviders(database *sql.DB, jobs []*db.Job) []*db.Job {
 	if trippedAt <= resumedAt {
 		return jobs
 	}
-	tripped, err := db.LatestLifecycleEvent(database, db.LifecycleEventFilter{
+	tripped, err := db.LatestLifecycleEvent(context.Background(), database, db.LifecycleEventFilter{
 		Kind: db.EventRelaunchRunawayTripped,
 	})
 	if err != nil || tripped == nil {
@@ -1570,13 +1647,25 @@ func queryRunawayMetrics(database *sql.DB, campaignID int64, jobIDs []int64, sin
 		infraArgs = append(infraArgs, r)
 	}
 
+	// Positively rejected destinations never started: the receiver refused
+	// the move or reuse request. They are
+	// neutral evidence, not orphans. Never-started work without such a
+	// rejection record still counts.
+	rejectedReasons := db.DestinationRejectedAbandonReasons()
+	rejectedPlaceholders := strings.TrimRight(strings.Repeat("?,", len(rejectedReasons)), ",")
+	rejectedArgs := make([]any, 0, len(rejectedReasons))
+	for _, r := range rejectedReasons {
+		rejectedArgs = append(rejectedArgs, r)
+	}
+
 	countClause, countCampaignArgs := campaignFilter("l", campaignID)
 	// Completed counts every cloud_outcome=completed attempt; orphaned counts
-	// only orphans whose launch wasn't an infrastructure-side failure
-	// (provider/infra/bootstrap-timeout/phase-stall/preempted). Infra failures
-	// count distinct failed launches rather than job attempts, so one bad rental
-	// carrying many queued jobs contributes one infrastructure-weather sample.
-	countArgs := append([]any{db.AttemptOutcomeCompleted, db.AttemptOutcomeOrphaned}, infraArgs...)
+	// orphans whose launch was not attributed to the rental (db.ClassifyTermination):
+	// infra failures count distinct failed launches rather than job attempts, so
+	// one bad rental carrying many queued jobs contributes one
+	// infrastructure-weather sample.
+	countArgs := append([]any{db.AttemptOutcomeCompleted, db.AttemptOutcomeOrphaned}, rejectedArgs...)
+	countArgs = append(countArgs, infraArgs...)
 	countArgs = append(countArgs, db.AttemptOutcomeOrphaned)
 	countArgs = append(countArgs, infraArgs...)
 	countArgs = append(countArgs, args...)
@@ -1587,6 +1676,7 @@ func queryRunawayMetrics(database *sql.DB, campaignID int64, jobIDs []int64, sin
 			COALESCE(SUM(CASE WHEN ja.cloud_outcome = ? THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE
 				WHEN ja.cloud_outcome = ?
+				 AND COALESCE(ja.abandoned_reason, '') NOT IN (%s)
 				 AND COALESCE(l.termination_reason, '') NOT IN (%s)
 				THEN 1 ELSE 0 END), 0),
 			COALESCE(COUNT(DISTINCT CASE
@@ -1597,7 +1687,7 @@ func queryRunawayMetrics(database *sql.DB, campaignID int64, jobIDs []int64, sin
 		JOIN launches l ON l.id = ja.launch_id
 		WHERE ja.launch_id IS NOT NULL
 		  AND ja.job_id IN (%s)%s
-		  AND COALESCE(ja.end_time, ja.start_time, 0) >= ?`, infraPlaceholders, infraPlaceholders, inClause, countClause),
+		  AND COALESCE(ja.end_time, ja.start_time, 0) >= ?`, rejectedPlaceholders, infraPlaceholders, infraPlaceholders, inClause, countClause),
 		countArgs...,
 	)
 	if err := row.Scan(&m.CompletedCount, &m.OrphanedCount, &m.InfraFailureCount); err != nil {
@@ -1612,6 +1702,13 @@ func queryRunawayMetrics(database *sql.DB, campaignID int64, jobIDs []int64, sin
 		fmt.Sprintf(`SELECT COALESCE(SUM(
 			CASE
 				WHEN l.actual_spend_cents > 0 THEN l.actual_spend_cents
+				WHEN l.rental_budget_id IS NOT NULL
+				 AND COALESCE(l.provider_instance_id, '') = ''
+				 AND NOT EXISTS (
+					SELECT 1 FROM rental_create_attempts r
+					WHERE r.launch_id = l.id AND r.dispatched_at IS NOT NULL
+					  AND r.state != 'confirmed_no_allocation'
+				 ) THEN 0
 				WHEN l.cost_per_hour_cents > 0 THEN CAST(ROUND(
 					(MAX(0, COALESCE(l.ended_at, ?) - COALESCE(l.launched_at, l.created_at))) / 3600.0
 					* l.cost_per_hour_cents
@@ -1644,6 +1741,11 @@ func queryRunawayMetrics(database *sql.DB, campaignID int64, jobIDs []int64, sin
 		trailing := 0
 		for i := len(attempts) - 1; i >= 0; i-- {
 			a := attempts[i]
+			if db.IsDestinationRejectedAbandonment(a.AbandonedReason) {
+				// A destination that positively rejected admission never started;
+				// it is neutral in the chain but does not mask prior real orphans.
+				continue
+			}
 			if a.StartedAt < since {
 				break
 			}
@@ -2107,6 +2209,24 @@ func launchElapsedAndSpendCents(ci *db.Launch, now time.Time) (time.Duration, in
 	return elapsed, cents
 }
 
+func retryBudgetForQueuedAttempt(database *sql.DB, job *db.Job, budget RetryBudget, count int) (RetryBudget, error) {
+	if job.LatestRunID == nil {
+		return budget, nil
+	}
+	authorized, err := db.HasRetryTimeAuthorization(database, job.ID, *job.LatestRunID)
+	if err != nil || !authorized {
+		return budget, err
+	}
+	// Waive only historical elapsed time for this exact queued attempt.
+	// The normal launch claim creates a successor and invalidates the grant.
+	if count == 1 {
+		budget.FirstTimeLimit = 0
+	} else {
+		budget.NextTimeLimit = 0
+	}
+	return budget, nil
+}
+
 func exceedsRetryBudget(budget RetryBudget, attemptCount int, elapsed time.Duration, spendCents int) (bool, string) {
 	limitTime := budget.NextTimeLimit
 	limitCost := budget.NextCostCents
@@ -2184,15 +2304,23 @@ func ReuseRetryBlocked(database *sql.DB, jobID int64, maxAttempts int, now time.
 // tryPlaceOntoExistingInstances attempts to place each unplaced cloud job
 // onto an already-running cloud instance via ReuseSource scoring. Returns
 // the subset of jobs that could not be placed (those still need a fresh
-// instance). Runs ahead of the runaway-breaker check so that consumers of
-// running producers ride the producer's instance even when the breaker
-// has paused new launches. The breaker is the only limiter this pass is
+// instance). Runs ahead of the runaway-breaker check so that consumers whose
+// producers have published can ride an existing instance (typically the
+// producer's) even when the breaker has paused new launches. Consumers of a
+// producer that has not completed are never submitted here: rental --needs
+// delivery is the producer's published R2 artifact, not co-location. The
+// breaker is the only limiter this pass is
 // exempt from: the per-job attempt cap and backoff apply here just as in
 // the new-instance path, so a job that instances repeatedly bounce
 // (submit succeeds, attempt orphans, job returns to unplaced) cannot
 // re-submit every pass without bound — a placement succeeding is not
 // evidence the job will stick.
-func tryPlaceOntoExistingInstances(cfg RelaunchConfig, jobs []*db.Job, maxAttempts int) []*db.Job {
+//
+// ctx is the owning relaunch pass's context. The producer-wait check
+// resolves each consumer's publishing job from the declaration index, a
+// full declaration enumeration on busy ledgers, so it observes ctx and
+// stops as soon as the pass is canceled.
+func tryPlaceOntoExistingInstances(ctx context.Context, cfg RelaunchConfig, jobs []*db.Job, maxAttempts int) []*db.Job {
 	if cfg.Database == nil || len(jobs) == 0 {
 		return jobs
 	}
@@ -2212,7 +2340,6 @@ func tryPlaceOntoExistingInstances(cfg RelaunchConfig, jobs []*db.Job, maxAttemp
 
 	sources := []placement.CandidateSource{&ReuseSource{}}
 	remaining := make([]*db.Job, 0, len(jobs))
-	ctx := context.Background()
 	for _, j := range jobs {
 		if j == nil || j.HasTag(db.TagInventory) {
 			remaining = append(remaining, j)
@@ -2236,21 +2363,23 @@ func tryPlaceOntoExistingInstances(cfg RelaunchConfig, jobs []*db.Job, maxAttemp
 			remaining = append(remaining, j)
 			continue
 		}
-		constraints := placement.ConstraintsFromJob(j)
-		// Bias scoring toward the live instance hosting any --needs producer
-		// so consumers co-locate with their producers (zero-wait estimate
-		// in reuse_source.go). cmd/run.go does this at submit time; the
-		// daemon-side relaunch path needs the same hint.
-		constraints.PreferredInstanceIDs = PreferredInstanceIDsFromNeeds(cfg.Database, j.Needs)
-		// Skip dep-blocked consumers only when no live producer instance can
-		// accept them. Same-instance --needs edges are valid: the agent gates
-		// the consumer behind the producer via cloud_after.
-		if _, blocked := queueblock.WaitingOnProducerReason(cfg.Database, j); blocked && len(constraints.PreferredInstanceIDs) == 0 {
+		// A consumer whose --needs producer has not completed cannot be
+		// admitted anywhere, including the producer's own rental: delivery is
+		// always the producer's published R2 artifact. Leave it unplaced so
+		// the new-instance eligibility loop records the wait.
+		if _, blocked := queueblock.WaitingOnProducerReason(ctx, cfg.Database, j); blocked {
 			remaining = append(remaining, j)
 			continue
 		}
+		constraints := placement.ConstraintsFromJob(j)
+		// Bias scoring toward the live instance that hosted a --needs
+		// producer (zero-wait estimate in reuse_source.go). This is a
+		// locality preference only; admission still requires published R2
+		// bytes. cmd/run.go does this at submit time; the daemon-side
+		// relaunch path needs the same hint.
+		constraints.PreferredInstanceIDs = PreferredInstanceIDsFromNeeds(ctx, cfg.Database, j.Needs)
 
-		plan, err := placement.Evaluate(placement.EvaluateRequest{
+		plan, err := placement.Evaluate(ctx, placement.EvaluateRequest{
 			Constraints: constraints,
 			Sources:     sources,
 			Database:    cfg.Database,
@@ -2268,10 +2397,17 @@ func tryPlaceOntoExistingInstances(cfg RelaunchConfig, jobs []*db.Job, maxAttemp
 			continue
 		}
 		instanceID := pick.Reuse.InstanceID
-		if err := submitJobsToInstanceForReusePass(ctx, cfg.Database, r2Client, instanceID, []*db.Job{j}); err != nil {
+		result, err := submitJobsToInstanceForReusePass(ctx, cfg.Database, r2Client, instanceID, []*db.Job{j})
+		if errors.Is(err, db.ErrJobCanceled) {
+			continue
+		}
+		if err != nil {
 			slog.Warn("reuse pass submit failed",
 				"component", "relaunch", "job_id", j.ID, "instance", instanceID, "error", err)
 			remaining = append(remaining, j)
+			continue
+		}
+		if len(result.SubmittedJobIDs) != 1 || result.SubmittedJobIDs[0] != j.ID {
 			continue
 		}
 		slog.Info("reuse pass placed job onto existing instance",
@@ -2280,12 +2416,34 @@ func tryPlaceOntoExistingInstances(cfg RelaunchConfig, jobs []*db.Job, maxAttemp
 	return remaining
 }
 
+// relaunchR2Client builds the pass's R2 client, or nil when R2 is not
+// configured. A nil client never proves --needs readiness: dependency
+// admission treats it as unknown and the consumer waits.
+func relaunchR2Client(cfg RelaunchConfig) *r2.Client {
+	if cfg.R2Cfg.Bucket == "" || cfg.R2Cfg.AccessKeyID == "" {
+		return nil
+	}
+	client, err := r2.New(r2.Config{
+		AccountID:       cfg.R2Cfg.AccountID,
+		AccessKeyID:     cfg.R2Cfg.AccessKeyID,
+		SecretAccessKey: cfg.R2Cfg.SecretAccessKey,
+		Bucket:          cfg.R2Cfg.Bucket,
+	})
+	if err != nil {
+		slog.Warn("failed to build R2 client for relaunch", "component", "relaunch", "error", err)
+		return nil
+	}
+	return client
+}
+
 // PreferredInstanceIDsFromNeeds returns the set of live rental instance IDs
 // hosting any --needs producer of the consumer job, used as a soft placement
 // tip so consumers co-locate with their producers
 // (see internal/placement.Constraints.PreferredInstanceIDs). Best-effort:
-// skips malformed specs, missing producers, and on-prem producers.
-func PreferredInstanceIDsFromNeeds(database *sql.DB, needs []string) []int64 {
+// skips malformed specs, missing producers, and on-prem producers. ctx is the
+// owning pass's context and only bounds the producer lookup; malformed specs
+// and missing producers stay silent skips.
+func PreferredInstanceIDsFromNeeds(ctx context.Context, database *sql.DB, needs []string) []int64 {
 	if database == nil || len(needs) == 0 {
 		return nil
 	}
@@ -2301,7 +2459,7 @@ func PreferredInstanceIDsFromNeeds(database *sql.DB, needs []string) []int64 {
 			// staged from R2 wherever the consumer lands.
 			continue
 		}
-		producer, err := db.GetJobByID(database, parsed.Version)
+		producer, err := db.ResolveArtifactProducer(ctx, database, parsed.Path, parsed.Version)
 		if err != nil || producer == nil {
 			continue
 		}
@@ -2418,7 +2576,7 @@ func MaybeAutoResumeBreaker(database *sql.DB) error {
 // MaybeAutoResumeBreaker will lift the breaker.
 //
 // Returns the probe launch ID (0 if no probe was launched) and any error.
-func MaybeLaunchAutoProbe(cfg RelaunchConfig) (int64, error) {
+func MaybeLaunchAutoProbe(ctx context.Context, cfg RelaunchConfig) (int64, error) {
 	if cfg.RunawayPolicy == nil || cfg.Database == nil {
 		return 0, nil
 	}
@@ -2469,7 +2627,7 @@ func MaybeLaunchAutoProbe(cfg RelaunchConfig) (int64, error) {
 		"component", "relaunch", "job_id", probeJob.ID,
 		"interval", interval, "since_gate", now.Sub(time.Unix(gateAt, 0)).Truncate(time.Second))
 
-	result, err := RelaunchOrphanedJobs(probeCfg)
+	result, err := RelaunchOrphanedJobs(ctx, probeCfg)
 	if err != nil {
 		return 0, fmt.Errorf("auto-probe relaunch: %w", err)
 	}
@@ -2488,24 +2646,36 @@ func MaybeLaunchAutoProbe(cfg RelaunchConfig) (int64, error) {
 // latestRunawayEventByID returns the newest event of kind by insertion order.
 // When globalOnly is true, campaign- and project-scoped events are excluded.
 func latestRunawayEventByID(database *sql.DB, kind string, globalOnly bool) (*db.LifecycleEvent, error) {
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
-		Kind:  kind,
-		Limit: 500,
-	})
+	// The kind index includes row IDs. Stream in that order until the scope
+	// matches: event timestamps do not define breaker chronology.
+	rows, err := database.Query(`
+		SELECT id, occurred_at, event_kind,
+			COALESCE(launch_id, 0), COALESCE(campaign_id, 0), COALESCE(job_id, 0),
+			COALESCE(gpu_spec, ''), COALESCE(job_count, 0),
+			COALESCE(detail, ''), COALESCE(error_text, ''),
+			COALESCE(attempt_number, 0), COALESCE(max_attempts, 0), COALESCE(disk_gb, 0)
+		FROM lifecycle_events
+		WHERE event_kind = ?
+		ORDER BY id DESC`, kind)
 	if err != nil {
 		return nil, err
 	}
-	var latest *db.LifecycleEvent
-	for i := range events {
-		event := &events[i]
-		if globalOnly && (event.CampaignID != 0 || !eventMatchesRunawayProject(*event, "")) {
-			continue
+	defer rows.Close()
+	var event db.LifecycleEvent
+	for rows.Next() {
+		if err := rows.Scan(
+			&event.ID, &event.OccurredAt, &event.EventKind,
+			&event.LaunchID, &event.CampaignID, &event.JobID,
+			&event.GPUSpec, &event.JobCount, &event.Detail, &event.ErrorText,
+			&event.AttemptNumber, &event.MaxAttempts, &event.DiskGB,
+		); err != nil {
+			return nil, err
 		}
-		if latest == nil || event.ID > latest.ID {
-			latest = event
+		if !globalOnly || (event.CampaignID == 0 && eventMatchesRunawayProject(event, "")) {
+			return &event, nil
 		}
 	}
-	return latest, nil
+	return nil, rows.Err()
 }
 
 // pickAutoProbeJob returns one cheap eligible unplaced job for use as a
@@ -2515,7 +2685,7 @@ func pickAutoProbeJob(cfg RelaunchConfig) (*db.Job, error) {
 	if cfg.Database == nil {
 		return nil, nil
 	}
-	jobs, err := db.ListUnplacedJobs(cfg.Database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), cfg.Database)
 	if err != nil {
 		return nil, err
 	}

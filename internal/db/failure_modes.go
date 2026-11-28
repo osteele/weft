@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -38,26 +39,32 @@ const (
 
 	// Runner-detected forensic reasons live here so lower-level consumers can
 	// match them without importing runner and creating a package cycle.
-	FailureReasonDiskFull            = "disk_full"
-	FailureReasonOOM                 = "oom"
-	FailureReasonGPUOOM              = "gpu_oom"
-	FailureReasonSegfault            = "segfault"
-	FailureReasonAborted             = "aborted"
-	FailureReasonKilledSIGKILL       = "killed_sigkill"
-	FailureReasonKilledSIGTERM       = "killed_sigterm"
-	FailureReasonGPUIdle             = "killed_gpu_idle"
-	FailureReasonStdoutSilence       = "killed_stdout_silence"
-	FailureReasonSetupTimeout        = "setup_timeout"
-	FailureReasonRunTimeout          = "run_timeout"
-	FailureReasonWallTimeout         = "wall_timeout"
-	FailureReasonCUDADriverTooOld    = "cuda_driver_too_old"
-	FailureReasonError               = "error"
-	FailureReasonPrewarmFailed       = "prewarm_failed"
-	FailureReasonArtifactStageFailed = "artifact_stage_failed"
-	FailureReasonR2ResultsNotSynced  = "infra_r2_results_not_synced"
-	FailureReasonSourceRestoreFailed = "source_restore_failed"
+	FailureReasonDiskFull                    = "disk_full"
+	FailureReasonOOM                         = "oom"
+	FailureReasonGPUOOM                      = "gpu_oom"
+	FailureReasonSegfault                    = "segfault"
+	FailureReasonAborted                     = "aborted"
+	FailureReasonKilledSIGKILL               = "killed_sigkill"
+	FailureReasonKilledSIGTERM               = "killed_sigterm"
+	FailureReasonGPUIdle                     = "killed_gpu_idle"
+	FailureReasonStdoutSilence               = "killed_stdout_silence"
+	FailureReasonSetupTimeout                = "setup_timeout"
+	FailureReasonRunTimeout                  = "run_timeout"
+	FailureReasonWallTimeout                 = "wall_timeout"
+	FailureReasonRentalLifetimeTimeout       = "rental_lifetime_timeout"
+	FailureReasonJobSpendCap                 = "job_spend_cap_reached"
+	FailureReasonJobSpendUnknown             = "job_spend_meter_unknown"
+	FailureReasonRentalSpendCap              = "rental_spend_cap_reached"
+	FailureReasonRentalBudgetStartUnobserved = "rental_budget_start_unobserved"
+	FailureReasonCUDADriverTooOld            = "cuda_driver_too_old"
+	FailureReasonError                       = "error"
+	FailureReasonPrewarmFailed               = "prewarm_failed"
+	FailureReasonArtifactStageFailed         = "artifact_stage_failed"
+	FailureReasonR2ResultsNotSynced          = "infra_r2_results_not_synced"
+	FailureReasonSourceRestoreFailed         = "source_restore_failed"
 
 	FailureReasonGPUCountPreflightFailed     = "gpu_count_preflight_failed"
+	FailureReasonGPUPreflightFailed          = "gpu_preflight_failed"
 	FailureReasonPinnedSourceUnavailable     = "pinned_source_unavailable"
 	FailureReasonPinnedSourceFetchFailed     = "pinned_source_fetch_failed"
 	FailureReasonR2IsolatedSourceUnavailable = "r2_isolated_source_unavailable"
@@ -65,12 +72,25 @@ const (
 	FailureReasonSourceProvenanceMismatch    = "source_provenance_mismatch"
 	FailureReasonCloudAfterFailed            = "cloud_after_failed"
 	FailureReasonDependencyFailed            = "dependency_failed"
+	FailureReasonWorkerHarnessFailed         = "worker_harness_failed"
+	FailureReasonWorkerResultFailed          = "worker_result_failed"
 
 	// FailureReasonInfraPrewarmDownloadFailed marks a weft-owned input staging
 	// failure that happened before the user command started. Launch
 	// normalization treats this as retryable when the launch itself ends with
 	// an infrastructure-side termination reason.
 	FailureReasonInfraPrewarmDownloadFailed = "infra_prewarm_download_failed"
+	FailureReasonStagingTimeout             = "staging_timeout"
+
+	// FailureReasonInputUnavailable marks a weft-owned input staging failure
+	// that is the job's fault, not the rental's: the declared HF model or
+	// dataset cannot be had from anywhere (gated, private, renamed, or
+	// misspelled), so retrying on a fresh rental fails identically. The HF
+	// client signals this with authorization, gated-repo, or not-found
+	// errors in the prewarm log (see hfInputUnavailablePhrases). Recorded
+	// as job-attributed: the job's retry budget pays, the breaker and the
+	// survival model do not. See docs/design/failure-classification.md.
+	FailureReasonInputUnavailable = "input_unavailable"
 
 	// FailureReasonInfraCloudArtifactStageFailed marks a weft-owned artifact
 	// staging failure that happened before the user command started.
@@ -83,12 +103,21 @@ const (
 	// FailureReasonInfraTorchPreflightFailed marks a weft-owned torch CUDA
 	// preflight failure before the user command started.
 	FailureReasonInfraTorchPreflightFailed = "infra_torch_preflight_failed"
+	// Positive evidence that admission/placement selected an incompatible host.
+	FailureReasonTorchPreflightPlacementDefect = "torch_preflight_placement_defect"
 
-	// FailureReasonTorchPreflightEnvironmentFailed marks failure to start the
-	// Python environment used by the torch preflight. Dependency resolution and
-	// interpreter selection happen here, so this is not a CUDA infrastructure
-	// diagnosis.
+	// Positive pre-command GPU occupancy, not an inference from user OOM.
+	FailureReasonInfraGPUOccupied = "infra_gpu_occupied"
+	// Admission could not confirm host idleness; this does not condemn hardware.
+	FailureReasonBenchmarkNotIdle = "benchmark_not_idle"
+
+	// FailureReasonTorchPreflightEnvironmentFailed marks ordinary failure to
+	// start the Python environment. Resolution/interpreter errors remain job-owned.
 	FailureReasonTorchPreflightEnvironmentFailed = "torch_preflight_environment_failed"
+	// FailureReasonInfraTorchEnvironmentTimeout marks a positively observed
+	// runner-owned deadline while preparing the environment. It is not evidence
+	// that the GPU or physical machine is defective.
+	FailureReasonInfraTorchEnvironmentTimeout = "infra_torch_environment_timeout"
 
 	// FailureReasonTorchPreflightImportFailed marks failure after Python starts
 	// but before torch imports. This is a user-environment failure, not evidence
@@ -101,6 +130,38 @@ const (
 )
 
 var dynamicFailureReasonPattern = regexp.MustCompile(`^(?:exit_-?\d+|signal_[a-z0-9 ]+)$`)
+
+// hfInputUnavailablePhrases match log-tail evidence that the HF client
+// rejected the download because the declared repo cannot be had at all:
+// authorization failures (a gated or private repo), not-found errors (a
+// renamed or misspelled repo), or bad credentials. These fail identically
+// on any rental, so the failure is the job's, not the rental's. Matched
+// case-insensitively as substrings; every phrase must be an HF-client error
+// signature, not a bare transport symptom (connection resets, 5xx and
+// timeouts stay infrastructure-side).
+var hfInputUnavailablePhrases = []string{
+	"401 client error",
+	"403 client error",
+	"404 client error",
+	"repository not found",
+	"repositorynotfounderror",
+	"gatedrepoerror",
+	"cannot access gated repo",
+	"invalid username or password",
+}
+
+// hfInputUnavailableText reports whether a prewarm log tail carries
+// HF-client evidence that the declared input is unavailable everywhere
+// (gated, private, renamed, or misspelled).
+func hfInputUnavailableText(text string) bool {
+	text = strings.ToLower(text)
+	for _, phrase := range hfInputUnavailablePhrases {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
+}
 
 // IsKnownFailureReason reports whether reason satisfies the closed vocabulary
 // in specs/job-lifecycle.allium. Empty means that no failure was classified.
@@ -121,6 +182,9 @@ func IsKnownFailureReason(reason string) bool {
 		FailureReasonSetupTimeout,
 		FailureReasonRunTimeout,
 		FailureReasonWallTimeout,
+		FailureReasonRentalLifetimeTimeout,
+		FailureReasonJobSpendCap, FailureReasonJobSpendUnknown,
+		FailureReasonRentalSpendCap, FailureReasonRentalBudgetStartUnobserved,
 		FailureReasonCUDADriverTooOld,
 		FailureReasonError,
 		FailureReasonPrewarmFailed,
@@ -128,6 +192,7 @@ func IsKnownFailureReason(reason string) bool {
 		FailureReasonR2ResultsNotSynced,
 		FailureReasonSourceRestoreFailed,
 		FailureReasonGPUCountPreflightFailed,
+		FailureReasonGPUPreflightFailed,
 		FailureReasonPinnedSourceUnavailable,
 		FailureReasonPinnedSourceFetchFailed,
 		FailureReasonR2IsolatedSourceUnavailable,
@@ -135,12 +200,20 @@ func IsKnownFailureReason(reason string) bool {
 		FailureReasonSourceProvenanceMismatch,
 		FailureReasonCloudAfterFailed,
 		FailureReasonDependencyFailed,
+		FailureReasonWorkerHarnessFailed,
+		FailureReasonWorkerResultFailed,
 		FailureReasonInfraPrewarmDownloadFailed,
+		FailureReasonInputUnavailable,
 		FailureReasonInfraCloudArtifactStageFailed,
 		FailureReasonInfraCUDAHardwareFault,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonTorchPreflightPlacementDefect,
+		FailureReasonInfraGPUOccupied,
+		FailureReasonBenchmarkNotIdle,
 		FailureReasonTorchPreflightEnvironmentFailed,
-		FailureReasonTorchPreflightImportFailed:
+		FailureReasonInfraTorchEnvironmentTimeout,
+		FailureReasonTorchPreflightImportFailed,
+		FailureReasonStagingTimeout:
 		return true
 	}
 	return dynamicFailureReasonPattern.MatchString(reason)
@@ -156,10 +229,14 @@ func SanitizeFailureReason(reason string) string {
 }
 
 var infraFailureReasons = []string{
+	FailureReasonGPUCountPreflightFailed,
 	FailureReasonInfraPrewarmDownloadFailed,
+	FailureReasonGPUCountPreflightFailed,
 	FailureReasonInfraCloudArtifactStageFailed,
 	FailureReasonInfraCUDAHardwareFault,
 	FailureReasonInfraTorchPreflightFailed,
+	FailureReasonInfraTorchEnvironmentTimeout,
+	FailureReasonInfraGPUOccupied,
 }
 
 // FailurePhase identifies where in an attempt's lifecycle a failure was
@@ -180,6 +257,9 @@ const (
 	PhaseTorchPreflightEnvironment FailurePhase = "torch_preflight_environment"
 	// PhaseTorchPreflightImport imports torch inside the selected environment.
 	PhaseTorchPreflightImport FailurePhase = "torch_preflight_import"
+	// PhaseTorchPreflightEnvironmentTimeout is selected only when the runner's
+	// environment setup context positively expired (not from exit code alone).
+	PhaseTorchPreflightEnvironmentTimeout FailurePhase = "torch_preflight_environment_timeout"
 	// PhaseTorchPreflightCUDA exercises torch's CUDA runtime and assigned GPU.
 	PhaseTorchPreflightCUDA FailurePhase = "torch_preflight_cuda"
 	// PhaseSetup is a detected setup command (uv sync, etc.) run by the
@@ -200,10 +280,19 @@ const (
 func ClassifyInfraFailure(phase FailurePhase, exitCode int, logTail string) (reason string, infra bool) {
 	switch phase {
 	case PhasePrewarmDownload:
-		// Any failure of weft-owned HF input staging, regardless of exit
-		// code: the user command never started, so the fault cannot be
-		// user code. The download already survived bounded retries with
-		// xet fallback before reaching this classification.
+		// Weft-owned HF input staging, which runs before the user command —
+		// but the deciding question is whether the same failure recurs on
+		// any rental (docs/design/failure-classification.md). An
+		// authorization, gated-repo, or not-found error from the HF client
+		// means the job's declared input cannot be had anywhere: that is
+		// the job's fault (stop; the job's retry budget pays, never the
+		// breaker or the survival model). A transport, 5xx, or timeout
+		// error stays infrastructure-side: the download already survived
+		// bounded retries with xet fallback before reaching this
+		// classification.
+		if hfInputUnavailableText(logTail) {
+			return FailureReasonInputUnavailable, false
+		}
 		return FailureReasonInfraPrewarmDownloadFailed, true
 	case PhaseCloudArtifactStaging:
 		// Artifact staging is weft-owned and happens before the user
@@ -211,8 +300,12 @@ func ClassifyInfraFailure(phase FailurePhase, exitCode int, logTail string) (rea
 		return FailureReasonInfraCloudArtifactStageFailed, true
 	case PhaseGPUCountPreflight:
 		// The provider allocated fewer GPUs than the offer advertised —
-		// nothing the user's code did.
-		return "", true
+		// nothing the user's code did. Persist the same typed reason used by
+		// the runner's admission guard so retrySQL and controller decisions
+		// share this infrastructure classification.
+		return FailureReasonGPUCountPreflightFailed, true
+	case PhaseTorchPreflightEnvironmentTimeout:
+		return FailureReasonInfraTorchEnvironmentTimeout, true
 	case PhaseTorchPreflightEnvironment:
 		return FailureReasonTorchPreflightEnvironmentFailed, false
 	case PhaseTorchPreflightImport:
@@ -255,7 +348,9 @@ func IsRentalTargetIncompatibleFailureReason(reason string) bool {
 	case FailureReasonCUDADriverTooOld,
 		FailureReasonGPUCountPreflightFailed,
 		FailureReasonInfraCUDAHardwareFault,
-		FailureReasonInfraTorchPreflightFailed:
+		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonTorchPreflightPlacementDefect,
+		FailureReasonInfraGPUOccupied:
 		return true
 	default:
 		return false
@@ -272,7 +367,10 @@ func InfraFailureReasons() []string {
 // PredictFailureModes estimates likely failure modes for a command on a host.
 // It uses the most specific historical slice with enough observations, then
 // shrinks each mode through a Beta prior so small cells do not dominate.
-func PredictFailureModes(database *sql.DB, command, host, gpuClass string) ([]FailureModePrediction, error) {
+func PredictFailureModes(ctx context.Context, database *sql.DB, command, host, gpuClass string) ([]FailureModePrediction, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if database == nil {
 		return nil, nil
 	}
@@ -293,7 +391,7 @@ func PredictFailureModes(database *sql.DB, command, host, gpuClass string) ([]Fa
 		if strings.TrimSpace(scope.gpuClass) == "" && scope.name == "gpu_class" {
 			continue
 		}
-		preds, total, err := queryFailureModeScope(database, scope)
+		preds, total, err := queryFailureModeScope(ctx, database, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -312,21 +410,61 @@ type failureModeScope struct {
 	minTotal int
 }
 
-func queryFailureModeScope(database *sql.DB, scope failureModeScope) ([]FailureModePrediction, int, error) {
-	rows, err := database.Query(`
-		SELECT
-			COALESCE(ja.failure_reason, ''),
-			COALESCE(ja.error_diagnosis, ''),
-			COALESCE(ja.error_message, ''),
-			COALESCE(ja.exit_code, 0)
-		FROM job_attempts ja
-		JOIN jobs j ON j.id = ja.job_id
-		LEFT JOIN launches l ON l.id = ja.launch_id
-		WHERE ja.end_time IS NOT NULL
-		  AND (? = '' OR j.command = ?)
-		  AND (? = '' OR ja.host = ?)
-		  AND (? = '' OR lower(COALESCE(l.gpu_class, j.gpu_class, '')) = lower(?))
-	`, scope.command, scope.command, scope.host, scope.host, scope.gpuClass, scope.gpuClass)
+func queryFailureModeScope(ctx context.Context, database *sql.DB, scope failureModeScope) ([]FailureModePrediction, int, error) {
+	const observations = `
+		SELECT COALESCE(ja.failure_reason, ''),
+		       COALESCE(ja.error_diagnosis, ''),
+		       COALESCE(ja.error_message, ''),
+		       COALESCE(ja.exit_code, 0)
+	`
+	// Command-scoped reads walk the covering jobs index before looking up
+	// attempts. CROSS JOIN keeps unrelated attempt histories out of that walk.
+	const commandHistory = `FROM jobs j CROSS JOIN job_attempts ja ON ja.job_id = j.id`
+	// Attempt ownership is enforced by job_attempts.job_id's foreign key.
+	// Host/global slices need no job fields or per-attempt job-row reads.
+	const attemptHistory = `FROM job_attempts ja`
+	const gpuHistory = attemptHistory + ` JOIN jobs j ON j.id = ja.job_id`
+	const deliveredGPU = ` LEFT JOIN launches l ON l.id = ja.launch_id`
+	const closed = ` WHERE ja.end_time IS NOT NULL`
+	const commandFilter = ` AND j.command = ?`
+	const hostFilter = ` AND ja.host = ?`
+	const gpuFilter = ` AND lower(COALESCE(l.gpu_class, j.gpu_class, '')) = lower(?)`
+
+	hasCommand, hasHost, hasGPU := scope.command != "", scope.host != "", scope.gpuClass != ""
+	var args [3]any
+	n := 0
+	if hasCommand {
+		args[n] = scope.command
+		n++
+	}
+	if hasHost {
+		args[n] = scope.host
+		n++
+	}
+	if hasGPU {
+		args[n] = scope.gpuClass
+		n++
+	}
+	var query string
+	switch {
+	case hasCommand && hasHost && hasGPU:
+		query = observations + commandHistory + deliveredGPU + closed + commandFilter + hostFilter + gpuFilter
+	case hasCommand && hasHost:
+		query = observations + commandHistory + closed + commandFilter + hostFilter
+	case hasCommand && hasGPU:
+		query = observations + commandHistory + deliveredGPU + closed + commandFilter + gpuFilter
+	case hasCommand:
+		query = observations + commandHistory + closed + commandFilter
+	case hasHost && hasGPU:
+		query = observations + gpuHistory + deliveredGPU + closed + hostFilter + gpuFilter
+	case hasHost:
+		query = observations + attemptHistory + closed + hostFilter
+	case hasGPU:
+		query = observations + gpuHistory + deliveredGPU + closed + gpuFilter
+	default:
+		query = observations + attemptHistory + closed
+	}
+	rows, err := database.QueryContext(ctx, query, args[:n]...)
 	if err != nil {
 		return nil, 0, err
 	}

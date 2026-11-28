@@ -34,8 +34,11 @@ func (m watchModel) retryFailedInstances(extraAttempts int) tea.Cmd {
 	cfg := m.appConfig
 	retryBudgetMultipliers := m.retryBudgetMultiplier
 	scopeJobIDs := rentalScopedUnplacedJobIDs(m.unplacedJobs)
+	ctx := m.ctx
 	return func() tea.Msg {
-		result, err := attemptRelaunchOrphanedJobs(database, cfg, extraAttempts, retryBudgetMultipliers, scopeJobIDs, m.projectFilter, false, false)
+		// A user-requested retry: one-shot, off the UI goroutine, reporting
+		// its own outcome, so it classifies --needs inline.
+		result, err := attemptRelaunchOrphanedJobs(ctx, database, cfg, extraAttempts, retryBudgetMultipliers, scopeJobIDs, m.projectFilter, false, false, campaign.AwaitNeeds())
 		if err != nil {
 			return retryResultMsg{err: err}
 		}
@@ -89,7 +92,7 @@ func (m watchModel) countRetryableFailedInstances() int {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-pilot commands
+// Autopilot commands
 // ---------------------------------------------------------------------------
 
 // autopilotEnabled reports whether the singleton autopilot is enabled,
@@ -208,7 +211,7 @@ func (m watchModel) autoPlaceUnplacedJobs() (tea.Cmd, string, map[int64]string, 
 		return nil, "auto-place: no active reusable instances", reasonsByJob, false
 	}
 
-	plan, err := buildAutoPlacementPlan(m.database, m.appConfig, queued, capacities)
+	plan, err := buildAutoPlacementPlan(m.ctx, m.database, m.appConfig, queued, capacities)
 	if err != nil {
 		for _, job := range queued {
 			reasonsByJob[job.ID] = "auto-place: planner error"
@@ -246,8 +249,12 @@ func (m watchModel) autoPlaceUnplacedJobs() (tea.Cmd, string, map[int64]string, 
 		if err != nil || job == nil {
 			return autoPlaceDoneMsg{jobID: jobID, instanceID: instanceID, err: fmt.Errorf("get job %s: %w", ids.FormatJobID(jobID), err)}
 		}
-		if err := campaign.SubmitJobsToInstance(ctx, database, r2Client, instanceID, []*db.Job{job}); err != nil {
+		result, err := campaign.SubmitJobsToInstance(ctx, database, r2Client, instanceID, []*db.Job{job})
+		if err != nil {
 			return autoPlaceDoneMsg{jobID: jobID, instanceID: instanceID, err: err}
+		}
+		if len(result.SubmittedJobIDs) != 1 || result.SubmittedJobIDs[0] != jobID {
+			return autoPlaceDoneMsg{jobID: jobID, instanceID: instanceID, err: db.ErrJobCanceled}
 		}
 		return autoPlaceDoneMsg{jobID: jobID, instanceID: instanceID}
 	}, "", reasonsByJob, true
@@ -294,7 +301,7 @@ func (m *watchModel) autoLaunchForUnplacedJobs(hasPlaceable bool) (tea.Cmd, stri
 		}
 	}
 	capacities := m.buildInstanceCapacities()
-	plan, planErr := buildAutoPlacementPlan(database, cfg, planScope, capacities)
+	plan, planErr := buildAutoPlacementPlan(m.ctx, database, cfg, planScope, capacities)
 	if planErr == nil && len(plan.LaunchJobIDs) > 0 {
 		scopeJobIDs = append([]int64(nil), plan.LaunchJobIDs...)
 	}
@@ -303,8 +310,11 @@ func (m *watchModel) autoLaunchForUnplacedJobs(hasPlaceable bool) (tea.Cmd, stri
 			return nil, reason
 		}
 	}
+	launchCtx := m.ctx
 	return func() tea.Msg {
-		result, err := attemptRelaunchOrphanedJobs(database, cfg, 0, nil, scopeJobIDs, m.projectFilter, false, true)
+		// The watch view's auto-launch command runs off the UI goroutine
+		// and owns no needs observer; it classifies --needs inline.
+		result, err := attemptRelaunchOrphanedJobs(launchCtx, database, cfg, 0, nil, scopeJobIDs, m.projectFilter, false, true, campaign.AwaitNeeds())
 		if err != nil {
 			return autoLaunchDoneMsg{err: err}
 		}
@@ -446,7 +456,7 @@ func preserveWatchCurrentJobs(instanceID int64, prevJobs, jobs []*db.Job) ([]*db
 // Refresh commands
 // ---------------------------------------------------------------------------
 
-func refreshWatchInstancesFromDB(database *sql.DB, instanceIDs []int64, quitAfter bool) tea.Cmd {
+func refreshWatchInstancesFromDB(ctx context.Context, database *sql.DB, instanceIDs []int64, quitAfter bool) tea.Cmd {
 	return func() tea.Msg {
 		cloudInstances := make(map[int64]*db.Launch, len(instanceIDs))
 		jobs := make(map[int64][]*db.Job, len(instanceIDs))
@@ -456,7 +466,7 @@ func refreshWatchInstancesFromDB(database *sql.DB, instanceIDs []int64, quitAfte
 				cloudInstances[id] = ci
 			}
 			if instanceJobs, err := db.GetLaunchJobsIncludingAttempts(database, id); err == nil && instanceJobs != nil {
-				orchestration.HydrateCloudQueuedRetryBlockedReasons(database, instanceJobs)
+				orchestration.HydrateCloudQueuedRetryBlockedReasons(ctx, database, instanceJobs)
 				jobs[id] = instanceJobs
 			}
 			if instanceOutcomes, err := db.GetAttemptOutcomesByLaunch(database, id); err == nil {
@@ -472,7 +482,7 @@ func refreshWatchInstancesFromDB(database *sql.DB, instanceIDs []int64, quitAfte
 	}
 }
 
-func refreshWatchSystem(database *sql.DB, cfg *config.Config, previousLaunches []*db.Launch) tea.Cmd {
+func refreshWatchSystem(ctx context.Context, database *sql.DB, cfg *config.Config, previousLaunches []*db.Launch) tea.Cmd {
 	previousLaunchIDs := make([]int64, 0, len(previousLaunches))
 	for _, launch := range previousLaunches {
 		if launch == nil {
@@ -481,7 +491,7 @@ func refreshWatchSystem(database *sql.DB, cfg *config.Config, previousLaunches [
 		previousLaunchIDs = append(previousLaunchIDs, launch.ID)
 	}
 	return func() tea.Msg {
-		snapshot, err := loadWatchSystemSnapshot(database, cfg, nil, false, previousLaunchIDs)
+		snapshot, err := loadWatchSystemSnapshot(ctx, database, cfg, nil, false, previousLaunchIDs)
 		return watchAllRefreshedMsg{snapshot: snapshot, err: err}
 	}
 }
@@ -516,8 +526,12 @@ func requestWatchJobSubmit(ctx context.Context, database *sql.DB, r2Client *r2.C
 		if job == nil {
 			return watchSubmitDoneMsg{jobID: jobID, instanceID: instanceID, err: fmt.Errorf("job %s not found", ids.FormatJobID(jobID))}
 		}
-		if err := campaign.SubmitJobsToInstance(ctx, database, r2Client, instanceID, []*db.Job{job}); err != nil {
+		result, err := campaign.SubmitJobsToInstance(ctx, database, r2Client, instanceID, []*db.Job{job})
+		if err != nil {
 			return watchSubmitDoneMsg{jobID: jobID, instanceID: instanceID, err: err}
+		}
+		if len(result.SubmittedJobIDs) != 1 || result.SubmittedJobIDs[0] != jobID {
+			return watchSubmitDoneMsg{jobID: jobID, instanceID: instanceID, err: db.ErrJobCanceled}
 		}
 		return watchSubmitDoneMsg{jobID: jobID, instanceID: instanceID}
 	}
@@ -579,7 +593,11 @@ func requestWatchJobCordon(database *sql.DB, job *db.Job, cordon bool) tea.Cmd {
 				cordoned:    cordon,
 			}
 		case db.JobTargetInventoryHost:
-			if err := db.SetInventoryExecutionTargetCordoned(database, job.Host, cordon, ""); err != nil {
+			setCordon := db.SetInventoryExecutionTargetCordoned
+			if !cordon {
+				setCordon = db.SetInventoryExecutionTargetCordonedManually
+			}
+			if err := setCordon(database, job.Host, cordon, ""); err != nil {
 				return watchCordonDoneMsg{jobID: jobID, err: err}
 			}
 			return watchCordonDoneMsg{
@@ -649,39 +667,42 @@ func requestWatchJobToggleProcessed(database *sql.DB, jobID int64) tea.Cmd {
 	}
 }
 
-func refreshWatchOnPrem(database *sql.DB) tea.Cmd {
+// refreshWatchOnPrem refreshes on-prem hosts and the unplaced pool under the
+// watch session's context: the blocked-reason hydration re-resolves producer
+// declarations, so a closed session stops the reads.
+func refreshWatchOnPrem(ctx context.Context, database *sql.DB) tea.Cmd {
 	return func() tea.Msg {
 		onPremJobs, err := db.ListActiveOnPremJobs(database)
 		if err != nil {
 			return watchOnPremRefreshedMsg{err: err}
 		}
 		queueblock.Apply(onPremJobs, queueblock.Fetch(onPremJobs, 5*time.Second))
-		unplacedJobs, err := db.ListUnplacedJobs(database)
+		unplacedJobs, err := listUnplacedJobsWithRoots(database)
 		if err != nil {
 			return watchOnPremRefreshedMsg{err: err}
 		}
-		orchestration.HydrateUnplacedBlockedReasons(database, unplacedJobs)
+		orchestration.HydrateUnplacedBlockedReasons(ctx, database, unplacedJobs)
 		return watchOnPremRefreshedMsg{
 			updateOnPremHosts:  true,
 			onPremHosts:        groupOnPremHosts(onPremJobs),
 			updateUnplacedJobs: true,
 			unplacedJobs:       unplacedJobs,
-			autoPassPhase:      loadLatestAutoPilotPhase(database),
+			autoPassPhase:      loadLatestAutoPilotPhase(ctx, database),
 		}
 	}
 }
 
-func refreshWatchUnplacedJobs(database *sql.DB) tea.Cmd {
+func refreshWatchUnplacedJobs(ctx context.Context, database *sql.DB) tea.Cmd {
 	return func() tea.Msg {
-		unplacedJobs, err := db.ListUnplacedJobs(database)
+		unplacedJobs, err := listUnplacedJobsWithRoots(database)
 		if err != nil {
 			return watchOnPremRefreshedMsg{err: err}
 		}
-		orchestration.HydrateUnplacedBlockedReasons(database, unplacedJobs)
+		orchestration.HydrateUnplacedBlockedReasons(ctx, database, unplacedJobs)
 		return watchOnPremRefreshedMsg{
 			updateUnplacedJobs: true,
 			unplacedJobs:       unplacedJobs,
-			autoPassPhase:      loadLatestAutoPilotPhase(database),
+			autoPassPhase:      loadLatestAutoPilotPhase(ctx, database),
 		}
 	}
 }
@@ -805,6 +826,7 @@ func scheduleMoveLookupTick(requestID int64) tea.Cmd {
 // queuedCounts is a snapshot of queued-job counts per instance (built on the main goroutine
 // to avoid a data race on the updates map).
 func requestMoveOptions(
+	ctx context.Context,
 	requestID int64,
 	database *sql.DB,
 	cfg *config.Config,
@@ -817,6 +839,9 @@ func requestMoveOptions(
 	jobID := job.ID
 	jobHost := job.Host
 	return func() tea.Msg {
+		if err := ctx.Err(); err != nil {
+			return moveOptionsReadyMsg{requestID: requestID, jobID: jobID, err: err, loadingNew: loadingNew}
+		}
 		lookupStarted := time.Now()
 		logPhase := func(phase string, started time.Time, detail string, err error) {
 			msg := "phase=" + phase
@@ -836,7 +861,10 @@ func requestMoveOptions(
 
 		// --- Existing destinations ---
 		existingStarted := time.Now()
-		jmOptions := orchestration.BuildMovePickerExistingOptions(database, cfg, job, capacities, queuedCounts, sourceInstanceID)
+		jmOptions := orchestration.BuildMovePickerExistingOptions(ctx, database, cfg, job, capacities, queuedCounts, sourceInstanceID)
+		if err := ctx.Err(); err != nil {
+			return moveOptionsReadyMsg{requestID: requestID, jobID: jobID, err: err, loadingNew: loadingNew}
+		}
 		options := moveOptionsFromOrchestration(jmOptions)
 		existingCount, _, disabledCount := countMoveOptions(options)
 		logPhase("existing_instances", existingStarted, fmt.Sprintf("count=%d", existingCount), nil)
@@ -873,7 +901,7 @@ func (m watchModel) requestMoveOptionsForActivePicker() tea.Cmd {
 	if job.LaunchID != nil {
 		sourceInstanceID = *job.LaunchID
 	}
-	return requestMoveOptions(m.movePicker.requestID, m.database, m.appConfig, false, job, capacities, queuedCounts, sourceInstanceID)
+	return requestMoveOptions(m.ctx, m.movePicker.requestID, m.database, m.appConfig, false, job, capacities, queuedCounts, sourceInstanceID)
 }
 
 func requestMoveNewOptions(

@@ -87,7 +87,7 @@ func TestRunInfoRoutesToInstanceStatus(t *testing.T) {
 		return nil
 	}
 
-	err := runInfo(&cobra.Command{}, []string{"wi123", "456"})
+	err := runInfo(commandForTest(t), []string{"wi123", "456"})
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("runInfo() error = %v, want %v", err, wantErr)
 	}
@@ -114,7 +114,7 @@ func TestRunInfoRoutesBareNumericToJob(t *testing.T) {
 	// Regression (BR2): `weft info 3000` (bare numeric) must resolve to a job
 	// rather than erroring as ambiguous — instances are always wi-prefixed.
 	routed = ""
-	if err := runInfo(&cobra.Command{}, []string{"3000"}); err != nil {
+	if err := runInfo(commandForTest(t), []string{"3000"}); err != nil {
 		t.Fatalf("runInfo(bare) error = %v", err)
 	}
 	if routed != "job" {
@@ -122,7 +122,7 @@ func TestRunInfoRoutesBareNumericToJob(t *testing.T) {
 	}
 
 	routed = ""
-	if err := runInfo(&cobra.Command{}, []string{"wj3000", "3001"}); err != nil {
+	if err := runInfo(commandForTest(t), []string{"wj3000", "3001"}); err != nil {
 		t.Fatalf("runInfo(wj) error = %v", err)
 	}
 	if routed != "job" {
@@ -131,13 +131,13 @@ func TestRunInfoRoutesBareNumericToJob(t *testing.T) {
 
 	// An explicit wi route still wins, and a wj+wi mix is still rejected.
 	routed = ""
-	if err := runInfo(&cobra.Command{}, []string{"wi42"}); err != nil {
+	if err := runInfo(commandForTest(t), []string{"wi42"}); err != nil {
 		t.Fatalf("runInfo(wi) error = %v", err)
 	}
 	if routed != "instance" {
 		t.Fatalf("wi routed to %q, want instance", routed)
 	}
-	if err := runInfo(&cobra.Command{}, []string{"wj1", "wi2"}); err == nil {
+	if err := runInfo(commandForTest(t), []string{"wj1", "wi2"}); err == nil {
 		t.Fatal("expected error for mixed job/instance IDs")
 	}
 }
@@ -192,7 +192,7 @@ func TestRunTerminateRoutesByPrefix(t *testing.T) {
 			return nil
 		}
 
-		err := runTerminate(&cobra.Command{}, []string{"wi123", "456"})
+		err := runTerminate(commandForTest(t), []string{"wi123", "456"})
 		if !errors.Is(err, wantErr) {
 			t.Fatalf("runTerminate() error = %v, want %v", err, wantErr)
 		}
@@ -221,7 +221,7 @@ func TestRunTerminateRoutesByPrefix(t *testing.T) {
 			return wantErr
 		}
 
-		err := runTerminate(&cobra.Command{}, []string{"wj123", "456"})
+		err := runTerminate(commandForTest(t), []string{"wj123", "456"})
 		if !errors.Is(err, wantErr) {
 			t.Fatalf("runTerminate() error = %v, want %v", err, wantErr)
 		}

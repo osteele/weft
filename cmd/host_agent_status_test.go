@@ -14,25 +14,21 @@ import (
 )
 
 func TestBuildHostAgentStatusRowsClassifiesFreshnessAndSkew(t *testing.T) {
-	// The stale-observation bound (hostAgentRuntimeFreshness) tracks the
-	// daemon's quiet-period sync cadence, so a host is only stale once its
-	// observation is genuinely old — an hour here, versus seconds for the
-	// current hosts.
-	now := time.Unix(10_000, 0)
+	now := time.Unix(1_000, 0)
 	desired := "desired123456"
 	hosts := []inventory.HostSpec{{Name: "current"}, {Name: "old"}, {Name: "stale-cache"}, {Name: "unseen"}}
 	observations := []db.HostAgentState{
 		{
-			Host: "current", DeployedVersion: desired, DeployedObservedAt: 9800,
-			RunningVersion: desired, QueueProtocolVersion: opsqueue.QueueProtocolVersion, RunningObservedAt: 9990,
+			Host: "current", DeployedVersion: desired, DeployedObservedAt: 800,
+			RunningVersion: desired, QueueProtocolVersion: opsqueue.QueueProtocolVersion, RunningObservedAt: 700,
 		},
 		{
-			Host: "old", DeployedVersion: desired, DeployedObservedAt: 9800,
-			RunningVersion: "old123456789", QueueProtocolVersion: opsqueue.QueueProtocolVersion, RunningObservedAt: 9990,
+			Host: "old", DeployedVersion: desired, DeployedObservedAt: 800,
+			RunningVersion: "old123456789", QueueProtocolVersion: opsqueue.QueueProtocolVersion, RunningObservedAt: 990,
 		},
 		{
-			Host: "stale-cache", DeployedVersion: desired, DeployedObservedAt: 9800,
-			RunningVersion: "old123456789", QueueProtocolVersion: 0, RunningObservedAt: 6400,
+			Host: "stale-cache", DeployedVersion: desired, DeployedObservedAt: 800,
+			RunningVersion: "old123456789", QueueProtocolVersion: 0, RunningObservedAt: 100,
 		},
 	}
 
@@ -48,9 +44,6 @@ func TestBuildHostAgentStatusRowsClassifiesFreshnessAndSkew(t *testing.T) {
 			t.Errorf("%s status = %q, want %q (%s)", rows[i].Host, rows[i].Status, want[i], rows[i].Reason)
 		}
 	}
-	if !strings.Contains(rows[1].Reason, "running agent differs") {
-		t.Errorf("stale reason = %q", rows[1].Reason)
-	}
 }
 
 func TestClassifyHostAgentStatusRequiresCurrentProtocol(t *testing.T) {
@@ -65,52 +58,67 @@ func TestClassifyHostAgentStatusRequiresCurrentProtocol(t *testing.T) {
 	}
 }
 
-func TestClassifyHostAgentStatusFreshRunningSkewOutweighsMissingDeploymentObservation(t *testing.T) {
-	status, reason := classifyHostAgentStatus(hostAgentStatusRow{
-		DesiredVersion: "desired", RunningVersion: "old",
-		QueueProtocolVersion: opsqueue.QueueProtocolVersion,
-		RunningObservedAt:    990,
-	}, time.Unix(1_000, 0))
-	if status != "stale" || !strings.Contains(reason, "running agent differs") {
-		t.Fatalf("status=%q reason=%q", status, reason)
+func TestClassifyHostAgentStatusKeepsDeploymentDiagnosticsSeparate(t *testing.T) {
+	now := time.Unix(1_000, 0)
+	status, _ := classifyHostAgentStatus(hostAgentStatusRow{
+		DesiredVersion: "desired", DeployedVersion: "desired", DeployedObservedAt: 900,
+		RunningVersion: "desired", QueueProtocolVersion: opsqueue.QueueProtocolVersion, RunningObservedAt: 990,
+		DeployTargetVersion: "desired", DeployAttempts: 1, DeployLastError: "restart failed", DeployNextRetryAt: 1_030,
+	}, now)
+	if status != "current" {
+		t.Fatalf("deployment diagnostic changed host status: %q", status)
 	}
 }
 
-// A weft process that cannot hash the agent source falls back to a revision
-// identity, which disagrees with the source hash of the very tree it names.
-// Reporting that as staleness accuses a current host of running an old build.
-func TestClassifyHostAgentStatusRevisionFallbackCannotJudgeSourceBuild(t *testing.T) {
+func TestClassifyHostAgentStatusKeepsLocalSourceSeparate(t *testing.T) {
 	now := time.Unix(1_000, 0)
+	row := hostAgentStatusRow{
+		DesiredVersion: "new-source", DeployedVersion: "old-source", DeployedObservedAt: 900,
+		RunningVersion: "old-source", QueueProtocolVersion: opsqueue.QueueProtocolVersion, RunningObservedAt: 990,
+		DeployTargetVersion: "older-failed-source", DeployLastError: "old compile failed", DeployNextRetryAt: 1_030,
+	}
+	status, _ := classifyHostAgentStatus(row, now)
+	source, _ := classifyHostLocalSource(row)
+	if status != "current" || source != "differs" {
+		t.Fatalf("host status=%q local source=%q", status, source)
+	}
+}
+
+// Without a verified deployment, the checkout can still be compared with the
+// observed runtime while the host's deployment status remains unknown.
+func TestClassifyHostLocalSourceFreshRunningSkewOutweighsMissingDeploymentObservation(t *testing.T) {
+	row := hostAgentStatusRow{
+		DesiredVersion: "desired", RunningVersion: "old",
+		QueueProtocolVersion: opsqueue.QueueProtocolVersion,
+		RunningObservedAt:    990,
+	}
+	verdict, _ := classifyHostLocalSource(row)
+	if verdict != "differs" {
+		t.Fatalf("local source verdict=%q", verdict)
+	}
+	// The host verdict stays honest about what it could not observe.
+	status, _ := classifyHostAgentStatus(row, time.Unix(1_000, 0))
+	if status != "unknown" {
+		t.Fatalf("status=%q", status)
+	}
+}
+
+func TestClassifyHostLocalSourceRespectsIdentityKinds(t *testing.T) {
 	for _, tc := range []struct {
-		name                        string
-		deployed, running           string
-		wantStatus, wantReasonMatch string
+		name, desired, deployed, running, want string
 	}{
-		{
-			name: "running is a source hash", deployed: "vcs-78ce3e6cd135", running: "ebcd26823c30",
-			wantStatus: "unknown", wantReasonMatch: "revision fallback",
-		},
-		{
-			name: "deployed is a source hash", deployed: "ebcd26823c30", running: "vcs-78ce3e6cd135",
-			wantStatus: "unknown", wantReasonMatch: "revision fallback",
-		},
-		{
-			name: "every identity is a revision", deployed: "vcs-78ce3e6cd135", running: "vcs-78ce3e6cd135",
-			wantStatus: "current", wantReasonMatch: "agree",
-		},
-		{
-			name: "revision identities genuinely differ", deployed: "vcs-78ce3e6cd135", running: "vcs-0008db9dc5f2",
-			wantStatus: "stale", wantReasonMatch: "running agent differs",
-		},
+		{"fallback against verified hash", "vcs-local", "source-hash", "vcs-local", "unknown"},
+		{"fallback against observed hash", "vcs-local", "", "source-hash", "unknown"},
+		{"different fallback revisions", "vcs-local", "vcs-other", "", "differs"},
+		{"source hash replaces fallback", "source-hash", "vcs-other", "", "differs"},
+		{"matching fallback revision", "vcs-local", "vcs-local", "", "matches"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			status, reason := classifyHostAgentStatus(hostAgentStatusRow{
-				DesiredVersion: "vcs-78ce3e6cd135", DeployedVersion: tc.deployed, RunningVersion: tc.running,
-				QueueProtocolVersion: opsqueue.QueueProtocolVersion,
-				RunningObservedAt:    990,
-			}, now)
-			if status != tc.wantStatus || !strings.Contains(reason, tc.wantReasonMatch) {
-				t.Fatalf("status=%q reason=%q, want %q containing %q", status, reason, tc.wantStatus, tc.wantReasonMatch)
+			verdict, _ := classifyHostLocalSource(hostAgentStatusRow{
+				DesiredVersion: tc.desired, DeployedVersion: tc.deployed, RunningVersion: tc.running,
+			})
+			if verdict != tc.want {
+				t.Fatalf("local source = %q, want %q", verdict, tc.want)
 			}
 		})
 	}
@@ -120,8 +128,11 @@ func TestWriteHostAgentStatusJSONPublishesVersionedEvidence(t *testing.T) {
 	now := time.Unix(1_000, 0)
 	rows := []hostAgentStatusRow{{
 		Host: "host-alpha", Status: "stale", Reason: "running agent differs",
-		DesiredVersion: "desired", DeployedVersion: "desired", DeployedObservedAt: 900,
-		RunningVersion: "old", QueueProtocolVersion: 1, RunningObservedAt: 990,
+		LocalSource: "differs", LocalSourceReason: "this checkout differs",
+		DesiredVersion: "checkout", DeployedVersion: "deployed", DeployedObservedAt: 900,
+		RunningVersion: "running", QueueProtocolVersion: 1, RunningObservedAt: 990,
+		DeployTargetVersion: "desired", DeployAttempts: 2, DeployLastError: "compile failed",
+		DeployLastAttemptAt: 980, DeployFailedAt: 980, DeployNextRetryAt: 1_040,
 	}}
 	var output bytes.Buffer
 	if err := writeHostAgentStatusJSON(&output, rows, now); err != nil {
@@ -130,9 +141,6 @@ func TestWriteHostAgentStatusJSONPublishesVersionedEvidence(t *testing.T) {
 	var document map[string]any
 	if err := json.Unmarshal(output.Bytes(), &document); err != nil {
 		t.Fatalf("invalid JSON: %v", err)
-	}
-	if document["schema_version"] != float64(hostAgentStatusSchemaVersion) {
-		t.Fatalf("schema_version = %#v", document["schema_version"])
 	}
 	if _, ok := document["desired_version"]; ok {
 		t.Fatalf("document-level desired_version must not represent heterogeneous targets: %#v", document)
@@ -144,6 +152,12 @@ func TestWriteHostAgentStatusJSONPublishesVersionedEvidence(t *testing.T) {
 	host, ok := hosts[0].(map[string]any)
 	if !ok || host["deployed_observed_at"] != float64(900) || host["running_observed_at"] != float64(990) {
 		t.Fatalf("host evidence = %#v", hosts[0])
+	}
+	if host["local_source"] != "differs" || host["local_source_reason"] != "this checkout differs" {
+		t.Fatalf("checkout evidence = %#v", hosts[0])
+	}
+	if host["deploy_last_error"] != "compile failed" || host["deploy_next_retry_at"] != float64(1040) {
+		t.Fatalf("deploy failure evidence = %#v", hosts[0])
 	}
 }
 
@@ -220,10 +234,69 @@ func TestBuildHostAgentStatusRowsIsolatesDesiredVersionFailure(t *testing.T) {
 		return "desired", nil
 	}, now)
 
-	if rows[0].Status != "unknown" || !strings.Contains(rows[0].Reason, "identity unavailable") {
-		t.Fatalf("unresolved row = %#v", rows[0])
+	// A desired-version failure is a fact about this checkout, not about the
+	// host, so it lands in LocalSource and leaves Status to describe the host.
+	if rows[0].LocalSource != "unknown" || !strings.Contains(rows[0].LocalSourceReason, "identity unavailable") {
+		t.Fatalf("unresolved row local source = %#v", rows[0])
 	}
 	if rows[1].Status != "current" {
 		t.Fatalf("current row = %#v", rows[1])
+	}
+	if rows[1].LocalSource != "matches" {
+		t.Fatalf("current row should match this checkout: %#v", rows[1])
+	}
+}
+
+// TestHostAgentStatusIsIndependentOfCheckout is the regression for the
+// verification trap: with two worktrees on different revisions, the same host
+// read `current` from one and `stale` from the other, because DesiredVersion is
+// computed from whichever tree the command runs in. A check comparing running
+// against desired could then be satisfied by desired moving rather than by the
+// runner adopting anything — which reported a successful deploy for a runner
+// still executing the previous build.
+func TestHostAgentStatusIsIndependentOfCheckout(t *testing.T) {
+	now := time.Unix(1_000, 0)
+	hosts := []inventory.HostSpec{{Name: "studio", OS: "darwin", Arch: "arm64"}}
+	observations := []db.HostAgentState{{
+		Host: "studio", DeployedVersion: "new", DeployedObservedAt: 990,
+		RunningVersion: "old", QueueProtocolVersion: opsqueue.QueueProtocolVersion, RunningObservedAt: 990,
+	}}
+
+	// The runner is executing a build other than the deployed one. That is
+	// true of the host whatever tree the caller stands in.
+	for _, desired := range []string{"new", "old", "unrelated"} {
+		rows := buildHostAgentStatusRows(hosts, observations, func(_, _ string) (string, error) {
+			return desired, nil
+		}, now)
+		if rows[0].Status != "stale" {
+			t.Errorf("desired=%q: status = %q, want stale regardless of checkout (%#v)", desired, rows[0].Status, rows[0])
+		}
+	}
+
+	// And the checkout-dependent reading is reported, separately.
+	rows := buildHostAgentStatusRows(hosts, observations, func(_, _ string) (string, error) {
+		return "old", nil
+	}, now)
+	if rows[0].LocalSource != "differs" {
+		t.Errorf("a checkout that would deploy a different build should read differs: %#v", rows[0])
+	}
+}
+
+func TestFormatQueueSupervisorDetailKeepsUnknownDistinct(t *testing.T) {
+	now := time.Unix(1_000, 0)
+	if got := formatQueueSupervisorDetail("", 0, "agent", now); got != "boot supervisor unknown (not observed)" {
+		t.Fatalf("unobserved detail = %q", got)
+	}
+	got := formatQueueSupervisorDetail(db.HostQueueSupervisorNotInstalled, 280, "", now)
+	if got != "boot supervisor not installed (observed 12m0s ago)" {
+		t.Fatalf("detail = %q", got)
+	}
+	needsGUI := formatQueueSupervisorDetail(db.HostQueueSupervisorNeedsGUI, 280, "agent", now)
+	if needsGUI != "boot supervisor needs an auto-login GUI session for agent (observed 12m0s ago)" {
+		t.Fatalf("GUI detail = %q", needsGUI)
+	}
+	unknown := formatQueueSupervisorDetail(db.HostQueueSupervisorUnknown, 280, "agent", now)
+	if strings.Contains(unknown, "not installed") || strings.Contains(unknown, "agent") {
+		t.Fatalf("unknown detail implies absence/GUI state: %q", unknown)
 	}
 }

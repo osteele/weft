@@ -10,8 +10,8 @@ import (
 	"github.com/osteele/weft/internal/ids"
 )
 
-// createInventoryRunningAheadPair queues two jobs on one inventory host and
-// moves the first to running, so the second reads as head-of-line queued.
+// createInventoryRunningAheadPair queues a job beside a running peer on one
+// inventory host, without a recorded admission reason for the queued job.
 func createInventoryRunningAheadPair(t *testing.T, database *sql.DB) (aheadID, queuedID int64) {
 	t.Helper()
 
@@ -32,71 +32,55 @@ func createInventoryRunningAheadPair(t *testing.T, database *sql.DB) (aheadID, q
 	return aheadID, queuedID
 }
 
-func TestQueuedActionBlockerOutranksHeadOfLine(t *testing.T) {
+func TestQueueAdmissionWithoutPerJobReasonDoesNotInferPeerBlock(t *testing.T) {
 	database := db.SetupTestDB(t)
 	aheadID, queuedID := createInventoryRunningAheadPair(t, database)
 	job, err := db.GetJobByID(database, queuedID)
 	if err != nil {
 		t.Fatalf("GetJob: %v", err)
 	}
-	job.QueueBlockedReason = "remote publication failed: ssh timeout"
+	job.LastSyncedStatus = db.StatusQueued
 
-	action := queuedAction(database, job)
-	if !strings.Contains(action, "remote publication failed") {
-		t.Fatalf("action does not name the recorded blocker, got: %s", action)
+	peer := ids.FormatJobID(aheadID)
+	reason := queueReasonSummary(t.Context(), database, job)
+	action := queuedAction(t.Context(), database, job)
+	for _, text := range []string{reason, action} {
+		if strings.Contains(text, peer) || strings.Contains(text, "behind") {
+			t.Fatalf("unknown admission was attributed to peer %s: %q", peer, text)
+		}
 	}
-	blockerAt := strings.Index(action, "remote publication failed")
-	behindAt := strings.Index(action, "queued behind")
-	if behindAt < 0 {
-		t.Fatalf("action dropped the true head-of-line context, got: %s", action)
+	if reason != "waiting for assigned target to start the job" {
+		t.Fatalf("queue reason = %q, want neutral queued status", reason)
 	}
-	if behindAt < blockerAt {
-		t.Fatalf("head-of-line attribution precedes the operative blocker, got: %s", action)
-	}
-	if !strings.Contains(action, "(also queued behind "+ids.FormatJobID(aheadID)+")") {
-		t.Fatalf("head-of-line context is not subordinated as context, got: %s", action)
+	if !strings.HasPrefix(action, "wait; no manual retry or kill indicated") {
+		t.Fatalf("action = %q, want neutral wait", action)
 	}
 }
 
-func TestQueuedActionBlockerWithoutAheadJob(t *testing.T) {
-	database := db.SetupTestDB(t)
-	id, err := db.RecordQueuedWithGPU(database, "host-alpha", "/tmp", "echo hi", "queued job", "")
-	if err != nil {
-		t.Fatalf("RecordQueuedWithGPU: %v", err)
-	}
-	job, err := db.GetJobByID(database, id)
-	if err != nil {
-		t.Fatalf("GetJob: %v", err)
-	}
-	job.QueueBlockedReason = "remote publication failed: ssh timeout"
-
-	action := queuedAction(database, job)
-	if !strings.Contains(action, "remote publication failed") {
-		t.Fatalf("action does not name the recorded blocker, got: %s", action)
-	}
-	if strings.Contains(action, "queued behind") {
-		t.Fatalf("action invents head-of-line attribution with no job ahead, got: %s", action)
-	}
-}
-
-func TestQueuedActionHeadOfLinePhrasingUnchangedWithoutBlocker(t *testing.T) {
-	// Guard: a job that is genuinely only waiting its turn keeps the
-	// existing phrasing.
+func TestQueueAdmissionUsesPerJobBlockerWithoutPeerAttribution(t *testing.T) {
 	database := db.SetupTestDB(t)
 	aheadID, queuedID := createInventoryRunningAheadPair(t, database)
 	job, err := db.GetJobByID(database, queuedID)
 	if err != nil {
 		t.Fatalf("GetJob: %v", err)
 	}
+	job.LastSyncedStatus = db.StatusQueued
+	job.QueueBlockedReason = "remote publication failed: ssh timeout"
 
-	want := "wait; queued behind " + ids.FormatJobID(aheadID) +
-		", monitor with weft status " + ids.FormatJobID(queuedID) + " --wait"
-	if got := queuedAction(database, job); got != want {
-		t.Fatalf("action = %q, want %q", got, want)
+	peer := ids.FormatJobID(aheadID)
+	reason := queueReasonSummary(t.Context(), database, job)
+	action := queuedAction(t.Context(), database, job)
+	for _, text := range []string{reason, action} {
+		if !strings.Contains(text, "remote publication failed") {
+			t.Fatalf("per-job blocker missing: %q", text)
+		}
+		if strings.Contains(text, peer) || strings.Contains(text, "behind") {
+			t.Fatalf("per-job blocker was supplemented with unsupported peer attribution: %q", text)
+		}
 	}
 }
 
-func TestQueuedActionPlainWaitUnchangedWithoutBlockerOrAheadJob(t *testing.T) {
+func TestQueuedActionPlainWaitWithoutPeer(t *testing.T) {
 	database := db.SetupTestDB(t)
 	id, err := db.RecordQueuedWithGPU(database, "host-alpha", "/tmp", "echo hi", "queued job", "")
 	if err != nil {
@@ -109,58 +93,23 @@ func TestQueuedActionPlainWaitUnchangedWithoutBlockerOrAheadJob(t *testing.T) {
 
 	want := "wait; no manual retry or kill indicated, monitor with weft status " +
 		ids.FormatJobID(id) + " --wait"
-	if got := queuedAction(database, job); got != want {
+	if got := queuedAction(t.Context(), database, job); got != want {
 		t.Fatalf("action = %q, want %q", got, want)
 	}
 }
 
-func TestQueueReasonSummaryBlockerOutranksHeadOfLine(t *testing.T) {
-	database := db.SetupTestDB(t)
-	aheadID, queuedID := createInventoryRunningAheadPair(t, database)
-	job, err := db.GetJobByID(database, queuedID)
-	if err != nil {
-		t.Fatalf("GetJob: %v", err)
-	}
-	job.QueueBlockedReason = "remote publication failed: ssh timeout"
-
-	reason := queueReasonSummary(database, job)
-	if !strings.HasPrefix(reason, "blocked: remote publication failed") {
-		t.Fatalf("queue reason does not lead with the operative blocker, got: %s", reason)
-	}
-	if !strings.Contains(reason, "(also waiting behind "+ids.FormatJobID(aheadID)+")") {
-		t.Fatalf("queue reason dropped head-of-line context, got: %s", reason)
-	}
-}
-
-func TestQueueReasonSummaryHeadOfLinePhrasingUnchangedWithoutBlocker(t *testing.T) {
-	database := db.SetupTestDB(t)
-	aheadID, queuedID := createInventoryRunningAheadPair(t, database)
-	job, err := db.GetJobByID(database, queuedID)
-	if err != nil {
-		t.Fatalf("GetJob: %v", err)
-	}
-
-	want := "waiting behind " + ids.FormatJobID(aheadID)
-	if got := queueReasonSummary(database, job); got != want {
-		t.Fatalf("queue reason = %q, want %q", got, want)
-	}
-}
-
-// wb181: status named wj8967 as the job ahead, and kept a growing wait, for a
-// job that had already failed on studio — while wj8967 had itself completed.
-// Both rows were stale because the host had stopped publishing runner state.
-// Queue position is only as good as that publication, so while it is stale the
-// answer is "unknown", not a job id.
-func TestQueueReasonSummaryRefusesPositionWhileHostPublicationIsStale(t *testing.T) {
+// Stale runner state preserves the age-qualified unknown diagnosis, but
+// neither fresh nor stale peer rows establish this job's admission reason.
+func TestQueueReasonSummaryDoesNotInferPeerFromPublication(t *testing.T) {
 	now := time.Now()
 	for _, tc := range []struct {
 		name        string
 		observedAgo time.Duration
 		wantUnknown bool
 	}{
-		{name: "fresh publication keeps the position", observedAgo: time.Minute},
-		{name: "stale publication withholds it", observedAgo: hostAgentRuntimeFreshness + time.Minute, wantUnknown: true},
-		{name: "future-dated observation is not fresh", observedAgo: -time.Hour, wantUnknown: true},
+		{name: "fresh publication is not per-job admission evidence", observedAgo: time.Minute},
+		{name: "stale publication reports unknown", observedAgo: hostAgentRuntimeFreshness + time.Minute, wantUnknown: true},
+		{name: "future-dated observation reports unknown", observedAgo: -time.Hour, wantUnknown: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			database := db.SetupTestDB(t)
@@ -172,26 +121,24 @@ func TestQueueReasonSummaryRefusesPositionWhileHostPublicationIsStale(t *testing
 			if err != nil {
 				t.Fatalf("GetJobByID: %v", err)
 			}
-			// The job is on the host's queue; an undispatched one is covered
-			// by TestQueueReasonSummaryLeavesUndispatchedJobsToDispatchReasons.
 			job.LastSyncedStatus = db.StatusQueued
 
-			reason := queueReasonSummary(database, job)
-			action := queuedAction(database, job)
-			ahead := ids.FormatJobID(aheadID)
-			if !tc.wantUnknown {
-				if reason != "waiting behind "+ahead || !strings.Contains(action, "queued behind "+ahead) {
-					t.Fatalf("fresh publication lost the position: reason=%q action=%q", reason, action)
-				}
-				return
-			}
-			if strings.Contains(reason, ahead) || strings.Contains(action, ahead) {
-				t.Fatalf("named a job ahead from an unobserved queue: reason=%q action=%q", reason, action)
-			}
+			reason := queueReasonSummary(t.Context(), database, job)
+			action := queuedAction(t.Context(), database, job)
+			peer := ids.FormatJobID(aheadID)
 			for _, text := range []string{reason, action} {
-				if !strings.Contains(text, "host-alpha") || !strings.Contains(text, "unknown") {
-					t.Fatalf("stale publication was not reported as unknown: %q", text)
+				if strings.Contains(text, peer) || strings.Contains(text, "behind") {
+					t.Fatalf("peer row was treated as admission evidence: %q", text)
 				}
+			}
+			if tc.wantUnknown {
+				for _, text := range []string{reason, action} {
+					if !strings.Contains(text, "host-alpha") || !strings.Contains(text, "unknown") {
+						t.Fatalf("stale publication was not reported as unknown: %q", text)
+					}
+				}
+			} else if strings.Contains(reason, "unknown") || reason != "waiting for assigned target to start the job" {
+				t.Fatalf("fresh publication changed neutral queue reason: %q", reason)
 			}
 		})
 	}
@@ -216,7 +163,7 @@ func TestQueueReasonSummaryLeavesUndispatchedJobsToDispatchReasons(t *testing.T)
 	}
 	job.LastSyncedStatus = ""
 
-	reason := queueReasonSummary(database, job)
+	reason := queueReasonSummary(t.Context(), database, job)
 	if strings.Contains(reason, "queue position") {
 		t.Fatalf("undispatched job was told its queue position is unknown: %q", reason)
 	}
@@ -225,10 +172,8 @@ func TestQueueReasonSummaryLeavesUndispatchedJobsToDispatchReasons(t *testing.T)
 	}
 }
 
-// A host that stops publishing often stops because the thing the blocker names
-// has failed, so the unobserved queue must qualify the blocker rather than
-// replace it: the blocker is recorded on this job's own row and an unread
-// queue does not make it less true.
+// A per-job runner reason remains authoritative when the queue publication is
+// stale; missing queue evidence does not erase it.
 func TestQueueReasonSummaryKeepsRecordedBlockerWhilePublicationIsStale(t *testing.T) {
 	database := db.SetupTestDB(t)
 	aheadID, queuedID := createInventoryRunningAheadPair(t, database)
@@ -243,8 +188,8 @@ func TestQueueReasonSummaryKeepsRecordedBlockerWhilePublicationIsStale(t *testin
 	job.LastSyncedStatus = db.StatusQueued
 	job.QueueBlockedReason = "remote publication failed: ssh timeout"
 
-	reason := queueReasonSummary(database, job)
-	action := queuedAction(database, job)
+	reason := queueReasonSummary(t.Context(), database, job)
+	action := queuedAction(t.Context(), database, job)
 	for _, text := range []string{reason, action} {
 		if !strings.Contains(text, "remote publication failed") {
 			t.Fatalf("stale publication suppressed the recorded blocker: %q", text)
@@ -276,7 +221,7 @@ func TestQueueReasonSummaryUnplacedKeepsDiagnosePointer(t *testing.T) {
 	job.QueueBlockedReason = "no rental headroom; disk insufficient"
 
 	want := "blocked: no rental headroom; disk insufficient - see weft diagnose job " + ids.FormatJobID(id)
-	if got := queueReasonSummary(database, job); got != want {
+	if got := queueReasonSummary(t.Context(), database, job); got != want {
 		t.Fatalf("queue reason = %q, want %q", got, want)
 	}
 }
@@ -294,7 +239,7 @@ func TestRecordedBlockerEmptyForHealthyQueuedJob(t *testing.T) {
 		t.Fatalf("GetJob: %v", err)
 	}
 
-	if blocker := recordedBlocker(database, job); blocker != "" {
+	if blocker := recordedBlocker(t.Context(), database, job); blocker != "" {
 		t.Fatalf("recordedBlocker = %q for a healthy queued job, want empty", blocker)
 	}
 }

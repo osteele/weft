@@ -62,3 +62,29 @@ achieve Q, accepting D.*
   cost of every condition nobody has classified rather than one condition at a
   time, accepting up to ten minutes' added latency when a blocker does clear on
   its own.
+
+- **2026-10-03** — In the context of the daemon's cloud reconcile, which runs
+  every rental watchdog, facing a 30s pre-pass deadline that a loaded laptop
+  always exceeded (rentals with no agent ran 2.5h past their bootstrap
+  deadline), we decided to run the reconcile on its own daemon loop with a
+  10-minute deadline and to alarm when live rentals go 15 minutes without a
+  completed reconcile, and neglected raising the pre-pass deadline, to keep
+  the watchdogs independent of autopilot pass length and of the pre-pass
+  cadence, accepting a reconcile that runs concurrently with autopilot passes
+  in the same process.
+
+- **2026-10-10** — In the context of job attributes (`--attr KEY=VALUE`), which
+  submitting libraries such as agent-review and agent-offload use to say who
+  submitted a job and what it is, facing the temptation to special-case a
+  well-known key (for example placing or admitting by `client`), we decided
+  that weft stores, filters, and displays attributes but attaches no behaviour
+  to any key, extending to job metadata the opacity
+  [0022](0022-attach-capability-behaviour-to-the-namespace-prefix.md) set for
+  capability names, and neglected key-specific semantics for the common
+  clients, so that a new client or key never needs a weft change and weft
+  holds no fact about any client, accepting that a client wanting weft to act
+  on its jobs must use tags, capabilities, or flags that weft does define.
+
+- **2026-11-19** — In the context of an inventory host shared with its owner on fixed weekday hours, facing the choice between hiding the host from placement only and making its availability visible, we decided for a persisted scheduled cordon with restore-only-if-previously-uncordoned semantics, and neglected a stateless placement-time blackout filter, which would not show as cordoned and could not compose safely with manual cordons, to make the schedule durable and observable, accepting a new durable per-host schedule state.
+
+- **2026-11-18** — In the context of staging charged to wall time making short walls unusable for input-heavy jobs, decided wall excludes staging with a separate staging bound; neglected keeping staging inside wall, accepting that walls no longer bound total attempt time.

@@ -3,10 +3,15 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/osteele/weft/internal/hosttelemetry"
 )
 
 // TelemetrySample represents one raw telemetry sample for a job run.
@@ -27,16 +32,24 @@ type TelemetrySample struct {
 
 // TelemetryGPUSample represents one GPU's telemetry at a timestamp.
 type TelemetryGPUSample struct {
-	GPUIndex       string   `json:"gpu_index"`
-	GPUName        string   `json:"gpu_name,omitempty"`
-	GPUMemUsedMiB  int      `json:"gpu_mem_used_mib,omitempty"`
-	GPUUtilPct     *float64 `json:"gpu_util_pct,omitempty"`
-	GPUMemUtilPct  *float64 `json:"gpu_mem_util_pct,omitempty"`
-	GPUPowerW      *float64 `json:"gpu_power_w,omitempty"`
-	GPUPCIeTxMiBS  *float64 `json:"gpu_pcie_tx_mib_s,omitempty"`
-	GPUPCIeRxMiBS  *float64 `json:"gpu_pcie_rx_mib_s,omitempty"`
-	GPUSMClockMHz  *uint32  `json:"gpu_sm_clock_mhz,omitempty"`
-	GPUMemClockMHz *uint32  `json:"gpu_mem_clock_mhz,omitempty"`
+	GPUIndex                 string                      `json:"gpu_index"`
+	GPUName                  string                      `json:"gpu_name,omitempty"`
+	GPUMemUsedMiB            int                         `json:"gpu_mem_used_mib,omitempty"`
+	GPUUtilPct               *float64                    `json:"gpu_util_pct,omitempty"`
+	GPUMemUtilPct            *float64                    `json:"gpu_mem_util_pct,omitempty"`
+	GPUPowerW                *float64                    `json:"gpu_power_w,omitempty"`
+	GPUPCIeTxMiBS            *float64                    `json:"gpu_pcie_tx_mib_s,omitempty"`
+	GPUPCIeRxMiBS            *float64                    `json:"gpu_pcie_rx_mib_s,omitempty"`
+	GPUSMClockMHz            *uint32                     `json:"gpu_sm_clock_mhz,omitempty"`
+	GPUMemClockMHz           *uint32                     `json:"gpu_mem_clock_mhz,omitempty"`
+	GPUThrottleReasonsActive *uint64                     `json:"gpu_throttle_reasons_active,omitempty"`
+	GPUECCCorrected          *uint64                     `json:"gpu_ecc_corrected_volatile,omitempty"`
+	GPUECCUncorrected        *uint64                     `json:"gpu_ecc_uncorrected_volatile,omitempty"`
+	GPUPCIeReplayCounter     *uint64                     `json:"gpu_pcie_replay_counter,omitempty"`
+	GPUXidErrorsObserved     *uint64                     `json:"gpu_xid_errors_observed,omitempty"`
+	GPULastXid               *uint64                     `json:"gpu_last_xid,omitempty"`
+	GPUXidObservedSinceNano  *int64                      `json:"gpu_xid_observed_since_unix_nano,omitempty"`
+	GPUObservations          []hosttelemetry.Observation `json:"gpu_observations,omitempty"`
 }
 
 // RichTelemetryRollup is the compact per-attempt representation retained in
@@ -72,26 +85,26 @@ func BuildRichTelemetryRollup(jobID, attemptID int64, samples []TelemetrySample,
 
 // BuildRichTelemetryRollupForJob resolves attempt-scoped duration and device
 // assignments before deriving a rollup. Historical attempts must not inherit a
-// later retry's wall-clock bounds.
-func BuildRichTelemetryRollupForJob(database *sql.DB, jobID, attemptID int64, samples []TelemetrySample) (*RichTelemetryRollup, error) {
-	job, err := GetJobByID(database, jobID)
+// later retry's wall-clock bounds. Pass a *sql.Tx to resolve them from the
+// same transaction that stores the rollup.
+func BuildRichTelemetryRollupForJob(database dbExecer, jobID, attemptID int64, samples []TelemetrySample) (*RichTelemetryRollup, error) {
+	job, err := scanJob(database.QueryRow(fmt.Sprintf(`SELECT %s FROM job_status WHERE id = ?`, jobSelectColumns), jobID))
 	if err != nil {
 		return nil, err
 	}
 	if job == nil {
 		return nil, fmt.Errorf("job %d not found", jobID)
 	}
+	// Only the job's own, non-abandoned attempt supplies wall-clock bounds.
 	var wallDuration float64
-	attempts, err := ListAttempts(database, jobID)
-	if err != nil {
-		return nil, err
+	var startTime, endTime sql.NullInt64
+	err = database.QueryRow(`SELECT start_time, end_time FROM job_attempts
+		WHERE id = ? AND job_id = ? AND abandoned_at IS NULL`, attemptID, jobID).Scan(&startTime, &endTime)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("resolve attempt %d bounds: %w", attemptID, err)
 	}
-	for i := range attempts {
-		attempt := attempts[i]
-		if attempt.ID == attemptID && attempt.StartTime != nil && attempt.EndTime != nil && *attempt.EndTime > *attempt.StartTime {
-			wallDuration = float64(*attempt.EndTime - *attempt.StartTime)
-			break
-		}
+	if startTime.Valid && endTime.Valid && endTime.Int64 > startTime.Int64 {
+		wallDuration = float64(endTime.Int64 - startTime.Int64)
 	}
 	var assigned []string
 	if job.Metadata != nil && job.Metadata.Resource != nil {
@@ -100,7 +113,9 @@ func BuildRichTelemetryRollupForJob(database *sql.DB, jobID, attemptID int64, sa
 	return BuildRichTelemetryRollup(jobID, attemptID, samples, wallDuration, assigned), nil
 }
 
-func UpsertRichTelemetryRollup(database *sql.DB, rollup *RichTelemetryRollup) error {
+// UpsertRichTelemetryRollup stores the per-attempt rollup. It is a single
+// statement; pass a *sql.Tx to make it part of a larger unit.
+func UpsertRichTelemetryRollup(database dbExecer, rollup *RichTelemetryRollup) error {
 	if rollup == nil || rollup.AttemptID == 0 || rollup.Summary == nil {
 		return nil
 	}
@@ -176,7 +191,15 @@ func InsertTelemetrySamples(database *sql.DB, jobID int64, samples []TelemetrySa
 	if runID == nil {
 		return nil
 	}
+	return InsertTelemetrySamplesForRun(database, jobID, *runID, samples)
+}
 
+// InsertTelemetrySamplesForRun bulk-inserts telemetry for one exact attempt.
+// Samples already stored for the attempt at the same timestamp are kept.
+func InsertTelemetrySamplesForRun(database *sql.DB, jobID, runID int64, samples []TelemetrySample) error {
+	if len(samples) == 0 {
+		return nil
+	}
 	tx, err := database.Begin()
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
@@ -198,8 +221,10 @@ func InsertTelemetrySamples(database *sql.DB, jobID int64, samples []TelemetrySa
 		INSERT OR IGNORE INTO job_telemetry_gpus (
 			job_id, attempt_id, ts, gpu_index, gpu_name, gpu_mem_used_mib, gpu_util_pct,
 			gpu_mem_util_pct, gpu_power_w, gpu_pcie_tx_mib_s, gpu_pcie_rx_mib_s,
-			gpu_sm_clock_mhz, gpu_mem_clock_mhz
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			gpu_sm_clock_mhz, gpu_mem_clock_mhz, gpu_throttle_reasons_active,
+			gpu_ecc_corrected_volatile, gpu_ecc_uncorrected_volatile, gpu_pcie_replay_counter,
+			gpu_xid_errors_observed, gpu_last_xid, gpu_xid_observed_since_unix_nano, gpu_observations_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return fmt.Errorf("prepare gpu insert: %w", err)
@@ -207,20 +232,26 @@ func InsertTelemetrySamples(database *sql.DB, jobID int64, samples []TelemetrySa
 	defer gpuStmt.Close()
 
 	for _, sample := range samples {
-		sample.JobRunID = runID
 		if _, err := sampleStmt.Exec(
-			jobID, *runID, sample.Ts, sample.ElapsedS, sample.ProcCPUUserS, sample.ProcCPUSysS, sample.ProcRSSKB,
+			jobID, runID, sample.Ts, sample.ElapsedS, sample.ProcCPUUserS, sample.ProcCPUSysS, sample.ProcRSSKB,
 			nullableFloatPtr(sample.HostCPUUtilPct), nullableFloatPtr(sample.ProcDiskReadBPS), nullableFloatPtr(sample.ProcDiskWriteBPS),
 			nullableFloatPtr(sample.ProcNetRxBPS), nullableFloatPtr(sample.ProcNetTxBPS),
 		); err != nil {
 			return fmt.Errorf("insert telemetry sample: %w", err)
 		}
 		for _, gpu := range sample.GPUs {
+			observationsJSON, err := marshalGPUObservations(gpu.GPUObservations)
+			if err != nil {
+				return err
+			}
 			if _, err := gpuStmt.Exec(
-				jobID, *runID, sample.Ts, gpu.GPUIndex, nullIfEmpty(gpu.GPUName), gpu.GPUMemUsedMiB,
+				jobID, runID, sample.Ts, gpu.GPUIndex, nullIfEmpty(gpu.GPUName), gpu.GPUMemUsedMiB,
 				nullableFloatPtr(gpu.GPUUtilPct), nullableFloatPtr(gpu.GPUMemUtilPct), nullableFloatPtr(gpu.GPUPowerW),
 				nullableFloatPtr(gpu.GPUPCIeTxMiBS), nullableFloatPtr(gpu.GPUPCIeRxMiBS), nullUint32(gpu.GPUSMClockMHz),
-				nullUint32(gpu.GPUMemClockMHz),
+				nullUint32(gpu.GPUMemClockMHz), nullableUint64Text(gpu.GPUThrottleReasonsActive),
+				nullableUint64Text(gpu.GPUECCCorrected), nullableUint64Text(gpu.GPUECCUncorrected),
+				nullableUint64Text(gpu.GPUPCIeReplayCounter), nullableUint64Text(gpu.GPUXidErrorsObserved),
+				nullableUint64Text(gpu.GPULastXid), nullableInt64(gpu.GPUXidObservedSinceNano), observationsJSON,
 			); err != nil {
 				return fmt.Errorf("insert telemetry gpu sample: %w", err)
 			}
@@ -230,8 +261,21 @@ func InsertTelemetrySamples(database *sql.DB, jobID int64, samples []TelemetrySa
 	return tx.Commit()
 }
 
-// GetTelemetryByRun reads all raw telemetry for a run, ordered by time.
-func GetTelemetryByRun(database *sql.DB, runID int64) ([]TelemetrySample, error) {
+// GetTelemetryByRun reads all raw telemetry for a run, ordered by time. Pass
+// a *sql.Tx to read inside a write transaction; the process-sample result set
+// is closed before the GPU query runs on the same connection.
+func GetTelemetryByRun(database dbQuerier, runID int64) ([]TelemetrySample, error) {
+	samples, err := queryTelemetrySamples(database, runID)
+	if err != nil {
+		return nil, err
+	}
+	if err := attachTelemetryGPUs(database, runID, samples); err != nil {
+		return nil, err
+	}
+	return samples, nil
+}
+
+func queryTelemetrySamples(database dbQuerier, runID int64) ([]TelemetrySample, error) {
 	rows, err := database.Query(`
 		SELECT attempt_id, ts, elapsed_s, proc_cpu_user_s, proc_cpu_sys_s, proc_rss_kb,
 		       host_cpu_util_pct, proc_disk_read_bps, proc_disk_write_bps, proc_net_rx_bps, proc_net_tx_bps
@@ -245,11 +289,6 @@ func GetTelemetryByRun(database *sql.DB, runID int64) ([]TelemetrySample, error)
 	defer rows.Close()
 
 	var samples []TelemetrySample
-	// Indexed by position, not by pointer: append reallocates the backing
-	// array as the slice grows, so a pointer captured before a reallocation
-	// refers to the discarded copy and any GPU rows attached through it are
-	// silently lost.
-	byTS := make(map[int64]int)
 	for rows.Next() {
 		var (
 			s                TelemetrySample
@@ -275,42 +314,65 @@ func GetTelemetryByRun(database *sql.DB, runID int64) ([]TelemetrySample, error)
 		s.ProcNetRxBPS = floatPtrFromNull(procNetRxBPS)
 		s.ProcNetTxBPS = floatPtrFromNull(procNetTxBPS)
 		samples = append(samples, s)
-		byTS[s.Ts] = len(samples) - 1
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	return samples, nil
+}
 
+// attachTelemetryGPUs appends each stored GPU row to the process sample with
+// its timestamp. GPU rows without a process sample are not reported.
+func attachTelemetryGPUs(database dbQuerier, runID int64, samples []TelemetrySample) error {
+	// Indexed by position, not by pointer, so the lookup stays valid however
+	// samples was grown.
+	byTS := make(map[int64]int, len(samples))
+	for i := range samples {
+		byTS[samples[i].Ts] = i
+	}
 	gpuRows, err := database.Query(`
 		SELECT ts, gpu_index, gpu_name, gpu_mem_used_mib, gpu_util_pct, gpu_mem_util_pct,
-		       gpu_power_w, gpu_pcie_tx_mib_s, gpu_pcie_rx_mib_s, gpu_sm_clock_mhz, gpu_mem_clock_mhz
+		       gpu_power_w, gpu_pcie_tx_mib_s, gpu_pcie_rx_mib_s, gpu_sm_clock_mhz,
+		       gpu_mem_clock_mhz, gpu_throttle_reasons_active, gpu_ecc_corrected_volatile,
+		       gpu_ecc_uncorrected_volatile, gpu_pcie_replay_counter, gpu_xid_errors_observed,
+		       gpu_last_xid, gpu_xid_observed_since_unix_nano, gpu_observations_json
 		FROM job_telemetry_gpus
 		WHERE attempt_id = ?
 		ORDER BY ts ASC, gpu_index ASC
 	`, runID)
 	if err != nil {
-		return nil, fmt.Errorf("query telemetry gpus: %w", err)
+		return fmt.Errorf("query telemetry gpus: %w", err)
 	}
 	defer gpuRows.Close()
 
 	for gpuRows.Next() {
 		var (
-			ts             int64
-			gpu            TelemetryGPUSample
-			gpuName        sql.NullString
-			gpuUtilPct     sql.NullFloat64
-			gpuMemUtilPct  sql.NullFloat64
-			gpuPowerW      sql.NullFloat64
-			gpuPCIeTxMiBS  sql.NullFloat64
-			gpuPCIeRxMiBS  sql.NullFloat64
-			gpuSMClockMHz  sql.NullInt64
-			gpuMemClockMHz sql.NullInt64
+			ts                  int64
+			gpu                 TelemetryGPUSample
+			gpuName             sql.NullString
+			gpuUtilPct          sql.NullFloat64
+			gpuMemUtilPct       sql.NullFloat64
+			gpuPowerW           sql.NullFloat64
+			gpuPCIeTxMiBS       sql.NullFloat64
+			gpuPCIeRxMiBS       sql.NullFloat64
+			gpuSMClockMHz       sql.NullInt64
+			gpuMemClockMHz      sql.NullInt64
+			gpuThrottleReason   sql.NullString
+			gpuECCCorrected     sql.NullString
+			gpuECCUncorrected   sql.NullString
+			gpuPCIeReplay       sql.NullString
+			gpuXidErrors        sql.NullString
+			gpuLastXid          sql.NullString
+			gpuXidObservedSince sql.NullInt64
+			gpuObservationsJSON sql.NullString
 		)
 		if err := gpuRows.Scan(
 			&ts, &gpu.GPUIndex, &gpuName, &gpu.GPUMemUsedMiB, &gpuUtilPct, &gpuMemUtilPct,
 			&gpuPowerW, &gpuPCIeTxMiBS, &gpuPCIeRxMiBS, &gpuSMClockMHz, &gpuMemClockMHz,
+			&gpuThrottleReason, &gpuECCCorrected, &gpuECCUncorrected, &gpuPCIeReplay, &gpuXidErrors,
+			&gpuLastXid, &gpuXidObservedSince, &gpuObservationsJSON,
 		); err != nil {
-			return nil, fmt.Errorf("scan telemetry gpu: %w", err)
+			return fmt.Errorf("scan telemetry gpu: %w", err)
 		}
 		if gpuName.Valid {
 			gpu.GPUName = gpuName.String
@@ -322,12 +384,36 @@ func GetTelemetryByRun(database *sql.DB, runID int64) ([]TelemetrySample, error)
 		gpu.GPUPCIeRxMiBS = floatPtrFromNull(gpuPCIeRxMiBS)
 		gpu.GPUSMClockMHz = uint32PtrFromNull(gpuSMClockMHz)
 		gpu.GPUMemClockMHz = uint32PtrFromNull(gpuMemClockMHz)
+		if gpu.GPUThrottleReasonsActive, err = uint64TextPtrFromNull(gpuThrottleReason); err != nil {
+			return fmt.Errorf("decode GPU throttle mask: %w", err)
+		}
+		if gpu.GPUECCCorrected, err = uint64TextPtrFromNull(gpuECCCorrected); err != nil {
+			return fmt.Errorf("decode GPU corrected ECC count: %w", err)
+		}
+		if gpu.GPUECCUncorrected, err = uint64TextPtrFromNull(gpuECCUncorrected); err != nil {
+			return fmt.Errorf("decode GPU uncorrected ECC count: %w", err)
+		}
+		if gpu.GPUPCIeReplayCounter, err = uint64TextPtrFromNull(gpuPCIeReplay); err != nil {
+			return fmt.Errorf("decode GPU PCIe replay count: %w", err)
+		}
+		if gpu.GPUXidErrorsObserved, err = uint64TextPtrFromNull(gpuXidErrors); err != nil {
+			return fmt.Errorf("decode GPU Xid error count: %w", err)
+		}
+		if gpu.GPULastXid, err = uint64TextPtrFromNull(gpuLastXid); err != nil {
+			return fmt.Errorf("decode GPU last Xid: %w", err)
+		}
+		gpu.GPUXidObservedSinceNano = int64PtrFromNull(gpuXidObservedSince)
+		if gpuObservationsJSON.Valid {
+			if err := json.Unmarshal([]byte(gpuObservationsJSON.String), &gpu.GPUObservations); err != nil {
+				return fmt.Errorf("decode GPU observation diagnostics: %w", err)
+			}
+		}
 		if idx, ok := byTS[ts]; ok {
 			sample := &samples[idx]
 			sample.GPUs = append(sample.GPUs, gpu)
 		}
 	}
-	return samples, gpuRows.Err()
+	return gpuRows.Err()
 }
 
 // GetTelemetryLastTS returns the latest telemetry timestamp for a job's latest run.
@@ -378,23 +464,6 @@ func RefreshJobTelemetrySummary(database *sql.DB, jobID int64) error {
 	}
 	meta.Telemetry = rollup.Summary
 	return SetJobMetadata(database, jobID, meta)
-}
-
-// DeleteTelemetryByRun removes raw rich telemetry after a verified durable
-// object and its per-attempt summary have both been recorded.
-func DeleteTelemetryByRun(database *sql.DB, runID int64) error {
-	tx, err := database.Begin()
-	if err != nil {
-		return fmt.Errorf("begin telemetry prune: %w", err)
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM job_telemetry_gpus WHERE attempt_id = ?`, runID); err != nil {
-		return fmt.Errorf("delete telemetry GPU rows: %w", err)
-	}
-	if _, err := tx.Exec(`DELETE FROM job_telemetry_samples WHERE attempt_id = ?`, runID); err != nil {
-		return fmt.Errorf("delete telemetry sample rows: %w", err)
-	}
-	return tx.Commit()
 }
 
 // SummarizeTelemetry converts raw samples into a compact per-run summary.
@@ -547,25 +616,14 @@ func splitCSVStrings(value string) []string {
 	return result
 }
 
-// ParseTelemetrySamplesJSONL parses newline-delimited JSON telemetry records,
-// returning only samples newer than lastTS.
-func ParseTelemetrySamplesJSONL(data string, lastTS int64) []TelemetrySample {
-	var samples []TelemetrySample
-	for _, line := range strings.Split(data, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var sample TelemetrySample
-		if err := json.Unmarshal([]byte(line), &sample); err != nil {
-			continue
-		}
-		if sample.Ts <= lastTS {
-			continue
-		}
-		samples = append(samples, sample)
-	}
-	return samples
+// ParseTelemetrySamplesJSONL reads newline-delimited JSON telemetry records
+// from r in one streaming pass, keeping samples newer than lastTS. A
+// malformed record fails the whole read (see JSONLMode for the one
+// in-progress tail a checkpoint may carry); it is never skipped.
+func ParseTelemetrySamplesJSONL(r io.Reader, lastTS int64, mode JSONLMode) ([]TelemetrySample, error) {
+	return decodeTelemetryJSONL(r, mode, func(sample *TelemetrySample) bool {
+		return sample.Ts > lastTS
+	})
 }
 
 func nullableFloatPtr(value *float64) any {
@@ -596,4 +654,40 @@ func uint32PtrFromNull(value sql.NullInt64) *uint32 {
 	}
 	v := uint32(value.Int64)
 	return &v
+}
+func nullableUint64Text(value *uint64) any {
+	if value == nil {
+		return nil
+	}
+	return strconv.FormatUint(*value, 10)
+}
+
+func uint64TextPtrFromNull(value sql.NullString) (*uint64, error) {
+	if !value.Valid {
+		return nil, nil
+	}
+	n, err := strconv.ParseUint(value.String, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	return &n, nil
+}
+
+func int64PtrFromNull(value sql.NullInt64) *int64 {
+	if !value.Valid {
+		return nil
+	}
+	n := value.Int64
+	return &n
+}
+
+func marshalGPUObservations(observations []hosttelemetry.Observation) (any, error) {
+	if len(observations) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(observations)
+	if err != nil {
+		return nil, fmt.Errorf("encode GPU observation diagnostics: %w", err)
+	}
+	return string(raw), nil
 }

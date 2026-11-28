@@ -229,6 +229,7 @@ entity Instance {
     max_spend_cents: Integer
     max_time_seconds: Integer
     actual_spend_cents: Integer
+    rental_budget: RentalBudget?       -- durable authorization shared across attempts
 
     -- Timestamps
     created_at: Timestamp
@@ -312,11 +313,24 @@ entity Instance {
     -- observed, costing one extra watchdog cycle for that launch.
     has_started_job: jobs.any(j =>
         j.latest_attempt.start_time != null and j.latest_attempt.start_time > 0)
+    -- is_retryable is derived, not enumerated: per
+    -- docs/design/failure-classification.md (invariant
+    -- FailureClassificationHasTwoAxes) a failed launch is retryable when
+    -- db.ClassifyTermination(reason).disposition is retry or wait — the
+    -- set is {provider_failure, infra_failure, bootstrap_timeout,
+    -- phase_stall, preempted, provider_timeout, upload_stall,
+    -- account_credit_exhausted, offer_unavailable, unknown, empty}.
+    -- offer_unavailable is a market wait; account_credit_exhausted is a
+    -- provider-account wait (the jobs requeue for another provider or a
+    -- topped-up account). disk_full stays a stop until resize-and-retry is
+    -- bounded. Job failures, invalid requests, policy stops (canceled,
+    -- spend_cap_reached) and weft_bug are not retryable.
     is_retryable: termination_reason in {provider_failure, infra_failure,
-                                          bootstrap_timeout, phase_stall,
-                                          preempted, provider_timeout,
-                                          upload_stall, account_credit_exhausted,
-                                          unknown}
+                                          bootstrap_timeout,
+                                          phase_stall, preempted,
+                                          provider_timeout, upload_stall,
+                                          account_credit_exhausted,
+                                          offer_unavailable, unknown}
 
     -- Status
     --
@@ -522,17 +536,19 @@ config {
     -- toward ~2 min. The 12-minute constant survives as the fallback.
     launching_phase_timeout: Duration = 12.minutes
 
-    -- Hedge configuration. When enabled, the autopilot launches `count`
-    -- instances on distinct offers per group; once any of them reaches
-    -- agent_ready, the others are culled. Trades a small extra spend
-    -- on probe launches for far higher launch survival on flaky
-    -- provider classes. The relaunch loop spawns probes alongside the
-    -- primary; the cull rule (HedgeCohortCull) enforces single-survivor.
-    -- See SearchTopKOffersForGroup, launchHedgeProbes, and
-    -- LaunchOpts.HedgeProbe for the launch-path wiring.
+    -- Duplicate-safe speculative rental configuration. Hedges are opt-in.
     hedge_enabled: Boolean = false
-    hedge_count: Integer = 3
+    -- Includes the primary rental; valid values are 2 or 3.
+    hedge_count: Integer = 2
+    -- Maximum known whole-instance quoted rate for each offer.
     hedge_max_cost_per_hour: Number = 0.25
+    -- Aggregate quoted speculative cost authorized for a cohort.
+    hedge_max_speculative_cost: Number = 0.25
+    -- Upper bound on the speculative phase, reserved before provider create.
+    hedge_max_startup_minutes: Integer = 20
+    -- Default excludes A100 and H200; an explicit empty list disables class
+    -- exclusions and leaves the price gate in force.
+    hedge_excluded_gpu_classes: List<String> = ["a100", "h200"]
 
     self_destruct_linger_threshold: Duration = 2.minutes
     self_destruct_unknown_end_fallback: Duration = 3.minutes
@@ -615,7 +631,9 @@ config {
 -- The reject is scoped to jobs that request a GPU (gpu_class / gpu_mem_gb /
 -- gpu_count set via CLI flag or PEP 723 [tool.weft] metadata): only those
 -- consume a GPU rental where a driver floor is enforced. A no-GPU / CPU-only
--- job is CPU-placed, where the driver floor is moot (CPU hosts satisfy GPU
+-- job (including explicit `--gpu cpu` / PEP 723 gpu = "cpu" intent, which
+-- resolves to the canonical no-GPU request before this gate; see
+-- inventory-placement.allium BuildConstraintsFromJob) is CPU-placed, where the driver floor is moot (CPU hosts satisfy GPU
 -- floor checks vacuously), so it is exempt — e.g. an API-only PEP 723 script
 -- (openai-only, run with `uv run --no-project`) that merely lives in a torch
 -- repo whose lockfile pins a CPU/macOS wheel. Users can submit a GPU job after
@@ -783,7 +801,7 @@ contract CUDACompatibilityChain {
 -- compares against CampaignManifest.RequiredDriverMajor (populated from
 -- group.MinDriverVersion at launch time). On insufficient driver, it
 -- uploads a structured failure report to R2 and self-destructs the
--- instance with infra_failure rather than running the full ~3-5 minute
+-- instance as a non-retryable placement defect (weft_bug), rather than running the full ~3-5 minute
 -- setup before vLLM/torch hits the runtime driver check. Catches the
 -- fallback path where weft selected an unknown-compat (RunPod) offer
 -- whose driver turned out to be too old, and is a safety net for cases
@@ -796,6 +814,13 @@ contract CUDACompatibilityChain {
 -- internal/cloud/wrapper.go CampaignManifest.RequiredDriverMajor;
 -- internal/campaign/lifecycle.go (manifest population).
 
+-- An explicit empty CUDA_VISIBLE_DEVICES in the effective job environment
+-- selects CPU execution, including on GPU rentals or with placement constraints.
+-- Last-writer-wins environment precedence applies. The runner preserves the
+-- empty value, does not auto-assign a CUDA device, and skips torch CUDA preflight.
+-- An unset or nonempty value retains normal GPU assignment and fail-closed
+-- CUDA preflight; the cpu-intensive tag alone does not disable either.
+--
 -- Defense in depth after setup: when a job has been assigned CUDA devices and
 -- the project uses torch, the agent must run a torch CUDA preflight before the
 -- user command. The preflight is fail-closed: it must require
@@ -804,11 +829,17 @@ contract CUDACompatibilityChain {
 -- stage-specific diagnosis instead of silently running the user script on CPU.
 -- Runner-owned output markers distinguish failure before Python starts, during
 -- torch import, and after torch imports when the CUDA probe runs. Only the last
--- class is infrastructure-side: dependency resolution, interpreter selection,
--- and torch import belong to the job environment and must not trigger rental
--- replacement or machine avoidance. A CUDA-stage failure terminates the
--- instance as infra_failure, resets the job to the queue, and lets autopilot
--- place it on a fresh instance.
+-- class uses the bootstrap observation: a driver below the job's floor or
+-- a GPU outside the pinned wheel's arch range is a placement defect, not a
+-- rental failure; it must not trigger an infrastructure relaunch. With a
+-- compatible recorded driver or no usable observation, CUDA-stage failures
+-- retain infrastructure attribution; unknown driver evidence is explicit in
+-- the failure detail. Dependency resolution, interpreter selection, and torch
+-- import belong to the job environment and must not trigger rental replacement.
+-- At bootstrap the agent uploads the observed driver, driver-supported CUDA
+-- API version, and each GPU's model and compute capability (or a failed/no-GPU
+-- status). Controller sync persists this separately from offer metadata; old
+-- rows remain unrecorded.
 --
 -- Bounded recovery: a job may be auto-requeued for at most three distinct
 -- instance launches that fail torch preflight. After the third distinct
@@ -822,7 +853,7 @@ contract CUDACompatibilityChain {
 -- internal/runner/single.go (call site before user command);
 -- internal/db/failure_modes.go ClassifyInfraFailure(PhaseTorchPreflightCUDA);
 -- internal/db/cloud_instances.go ResetLaunchJobs cap logic;
--- internal/db/placement_transitions.go FailedTorchPreflightMachineIDs.
+-- internal/db/placement_transitions.go FailedGPUAdmissionMachineIDs.
 
 -- Auto-relaunch must classify per-group offer outcomes by error first,
 -- not by Offer == nil first. A failed provider search returns Offer = nil
@@ -886,16 +917,16 @@ contract CUDACompatibilityChain {
 --
 -- Separately, a job's `needs` (set by `--needs` at submission, see
 -- job-lifecycle.allium) is a data dependency, not a placement gate. At
--- launch time the placement classifier inspects each referenced producer's
--- current state: if the producer is live on a reusable rental instance the
--- consumer is co-located there (and the agent gates the consumer on
--- producer success via cloud_after). The consumer should be assigned to the
--- producer's rental queue so it starts automatically after the producer
--- completes, without another autopilot pass. If no live reusable producer
--- rental exists, the classifier emits cloud_needs so the producer's outputs
--- are staged from R2 onto the consumer's fresh instance. Users who require
--- the producer to finish before the consumer can run must combine `--needs`
--- with `--after`.
+-- launch time the classifier resolves each referenced producer's
+-- authoritative attempt and admits the consumer only once that attempt has
+-- positively published the artifact in R2; the consumer receives the bytes
+-- by staging into its own exact-attempt tree (wb281). A producer that shares
+-- the consumer's rental is treated like any other: co-location is never a
+-- backing, and a consumer whose producer has not published is left unplaced
+-- (no claim or consumer-side write) until the publication is verified.
+-- Inventory producer outputs use this same R2 path; their host locality is
+-- not a backing on a rental. `--after` additionally defers rental
+-- selection by ordering, independently of artifact readiness.
 --
 -- Semantics by dependency mode:
 --   --after (strict):    upstream must be Completed with exit_code = 0
@@ -935,13 +966,20 @@ rule DependencyGatesRentalLaunch {
         -- not get scheduled onto independent cloud instances that cannot
         -- coordinate queue ordering with each other.
         -- Deferred jobs are re-evaluated on the next launch pass.
+        -- Status and diagnosis re-evaluate this same predicate from current
+        -- authoritative upstream state. Recorded ordering waits remain
+        -- historical evidence after the gate clears; they never revive an
+        -- older placement failure. Lookup errors mean unknown and defer.
         --
         -- Artifact dependency admission runs before fresh launch allocation
         -- and reuse claims (campaign.preflightCloudNeeds). Confirmed failed
         -- publication or positively absent ready payloads fail only the
         -- affected consumer with dependency_failed. Pending publication,
         -- unknown evidence, and lookup errors defer without allocating a
-        -- rental attempt. Same-batch producer pins are resolved after claims.
+        -- rental attempt. Every rental need is resolved from positively
+        -- verified publication of the producer's authoritative attempt,
+        -- including inventory-host producers; co-location and a satisfied
+        -- host marker are not delivery evidence.
         -- A dependency rejection after claims closes a pre-provider launch
         -- as invalid_request for confirmed failure, or canceled otherwise,
         -- and releases healthy siblings without orphan outcomes. Reuse
@@ -973,6 +1011,28 @@ rule SuccessfulProducerEntersBoundedHandoff {
     ensures: HandoffExpiresOrCanBeReleased()
 }
 
+invariant GraceJobsAdmissionDecisionIsStable {
+    -- One agent serializes jobs-inbox admission and terminal rejection. A
+    -- recorded jobs acknowledgment for the exact request is a decision, not
+    -- permission for a later sweep to replace it with another outcome.
+    -- Existing durable decisions remain authoritative after agent re-exec.
+    -- Controller observation and settlement of its local pending binding do
+    -- not consume the R2 decision. The receiver still needs that decision
+    -- when an already-read request outlives failed deletion and agent re-exec.
+    --
+    -- Admission records its local custody before publishing the acceptance.
+    -- Failed acknowledgment publication or request deletion cannot make that
+    -- work an unadmitted request while the agent still owns it.
+    --
+    -- A failed or unreadable acknowledgment lookup is unknown. Neither the
+    -- admission path nor teardown may treat it as confirmed absence, delete
+    -- the queued request, or replace its decision.
+    --
+    -- Before the initial post-cleanup drain and every handoff polling drain,
+    -- an elapsed known rental maximum-time deadline prevents new admission.
+    -- The request remains available for explicit terminal rejection.
+}
+
 rule TerminalStrictDependencySkipsDescendants {
     when: StrictDependencyTerminatesWithJobOutcome(parent)
 
@@ -988,126 +1048,110 @@ rule RetryableInfrastructureKeepsStrictDescendantsDeferred {
     ensures: StrictDescendantsRemainDeferred(parent)
 }
 
-rule StaleCloudAfterPinsAreReconciled {
-    when: EvaluateStaleCloudAfterPinsAreReconciled()
+rule RentalNeedsAdmitOnlyFromPublishedExactAttempt {
+    when: EvaluateRentalNeedsAdmitOnlyFromPublishedExactAttempt(consumer, producer, attempt) -- legacy: a rental placement admits a --needs consumer
 
-    -- Legacy body retained as migration guidance:
-    -- when: AutoPilotTick(database)
-
-    -- for consumer in jobs:
-    -- requires: consumer.status = queued
-    -- and consumer.start_time = null
-    -- and consumer.launch_id != null
-    -- and consumer.metadata.dependencies.resolved_cloud_after != null
-    -- for pin in consumer.metadata.dependencies.resolved_cloud_after:
-    -- let producer = Job(pin.job_id)
-    -- legacy: if producer is readable
-    -- and (
-    -- legacy: producer.latest_run_id != null
-    -- legacy: and producer.latest_run_id != pin.run_id
-    -- legacy: or producer.launch_id != consumer.launch_id
-    -- legacy: ):
-    -- ensures: ResetJobToUnplaced(consumer)
-    -- legacy: ensures: next AutoPilotTick does not select the same consumer row
+    requires: producer.id = consumer.needs.producer_id
+    ensures: attempt = producer.latest_run_id
+    ensures: NeedsHaveVerifiedR2Backing(consumer, producer, attempt)
+    -- legacy: ensures: a pending or unknown publication leaves the consumer unplaced with no claim or consumer-side write
+    -- legacy: ensures: a confirmed publication failure fails only that consumer
 
     -- legacy annotation: @guidance
-    -- wb59 recorded repeated cases where a same-instance `--needs`
-    -- consumer was classified into a CloudAfter ref with the producer's
-    -- then-current LatestRunID, then the producer attempt changed before
-    -- the consumer started. The agent probes exactly
-    -- r2keys.JobAttemptComplete(producer_job_id, pinned_run_id); when
-    -- the producer runs under a newer attempt, that old marker never
-    -- appears and the consumer skip-fails as cloud_after_incomplete.
-    --
-    -- Event-driven resets are still useful latency optimizations. The
-    -- move acceptance paths call ResetStrandedCloudAfterConsumers as soon
-    -- as a producer leaves the source instance. They are not sufficient
-    -- as the only correctness mechanism because they require every
-    -- producer run/placement churn site to remember the hook; wb59's
-    -- partial fix covered successful move churn but missed same-launch
-    -- orphan/retry churn.
-    --
-    -- Launch assembly must persist the resolved attempt pin separately
-    -- from submit-time dependency semantics:
-    --   * metadata.dependencies.cloud_after / cloud_needs describe the
-    --     user's logical dependency and are carried forward by
-    --     carryForwardDependencyMetadata so host sync and later attempts
-    --     still know the submission semantics.
-    --   * metadata.dependencies.resolved_cloud_after describes the
-    --     concrete producer attempt shipped to one agent manifest and is
-    --     not carried forward to a later attempt.
-    --
-    -- Be careful with the overloaded name "CloudAfter":
-    -- metadata.dependencies.cloud_after is the submit-time --after /
-    -- --after-any ordering gate, including AllowFailure for --after-any.
-    -- cloud.CloudAfterRef is the agent-manifest same-instance --needs
-    -- attempt pin. Current --needs syntax has no failure-tolerant variant,
-    -- so same-instance classification does not propagate the metadata
-    -- AllowFailure field.
-    --
-    -- The reconciler may reset only on positive mismatch evidence. A
-    -- missing resolved pin, unreadable producer row, or producer with an
-    -- unknown current attempt is an unknown state, not evidence that the
-    -- consumer should be disrupted. A producer still running under the
-    -- pinned run on the same launch is current and must not be selected.
-    --
-    -- Convergence is mandatory: after ResetJobToUnplaced the consumer no
-    -- longer has the same launch-bound queued attempt, so the same
-    -- predicate is false on the next tick. The next placement pass
-    -- reclassifies against the producer's current run if co-location
-    -- still applies.
-    --
-    -- Implementation: internal/campaign/needs_classify.go builds
-    -- cloud.CloudAfterRef; internal/campaign/lifecycle.go and
-    -- internal/campaign/reuse.go persist resolved_cloud_after during
-    -- manifest assembly; internal/campaign/stranded_cloud_after.go
-    -- ReconcileStaleCloudAfterPins performs the autopilot backstop.
+        -- wb59 recorded repeated cases where a same-instance `--needs`
+        -- consumer was classified into a CloudAfter ref with the producer's
+        -- then-current LatestRunID and strand-chased that attempt. wb281
+        -- removed the same-instance co-location path entirely: attempts run
+        -- in exact-attempt trees, so a consumer receives the producer's
+        -- artifact only through staging from the authoritative attempt's
+        -- verified R2 publication (cloudneeds resolution). There is no
+        -- launch-time attempt pin to persist or reconcile; the submit-time
+        -- metadata.dependencies.cloud_after remains the --after/--after-any
+        -- ordering gate and is unrelated to artifacts.
+        -- Consumer readiness is re-read from durable state, including when
+        -- an earlier planner snapshot had no needs. Missing, terminal, draft,
+        -- or tombstoned consumers leave placement; unknown reads defer
+        -- without a claim or new attempt.
+        --
+        -- Implementation: internal/campaign/needs_classify.go
+        -- ClassifyNeedsForLaunch/admitJobCloudNeeds and
+        -- preflightCloudNeeds/FilterRentalNeedsReady; internal/cloudneeds
+        -- resolve.go classifies publication readiness.
 }
 
-rule SameInstanceCloudAfterConstrainsManifestOrder {
-    when: EvaluateSameInstanceCloudAfterConstrainsManifestOrder(consumer, job, jobs, manifest, ref) -- legacy: a rental manifest or grace jobs request contains multiple jobs
+rule SustainedPlanningObservesRentalNeedsOffPass {
+    when: AutoPilotTick(unplaced_jobs) -- in a sustained runner: daemon, headless autopilot run, narrate, list TUI
 
-    for consumer in manifest.jobs:
-      for ref in consumer.cloud_after:
-        let producer = manifest.jobs.find(job.id = ref.job_id)
-        -- legacy: if producer exists and producer.id != consumer.id:
-          ensures: manifest.index(producer) < manifest.index(consumer)
-          -- legacy: ensures: priority ordering does not place consumer before producer
+    for consumer in unplaced_jobs where HasRentalNeeds(consumer):
+		ensures: PassDoesNotAwaitR2(consumer)
+		ensures: AdmittedOnlyByCompletedObservationOfCurrentGeneration(consumer)
+		ensures: ConfirmedFailureAppliedOnlyFromCurrentGeneration(consumer)
+		ensures: TimedOutCanceledOrSupersededObservationIsNeverConfirmedAbsence(consumer)
 
-    -- legacy: ensures: manifest order begins from the path's preferred scheduling order
-    -- legacy: ensures: only same-payload CloudAfter producer traversal can move one
-             -- legacy: payload job ahead of another payload job
+    -- Guidance:
+        -- The pre-planning --needs filter must not hold the pass on R2. Each
+        -- sustained runner owns one bounded NeedsObserver for its lifetime
+        -- (not per pass: the gated pass's AutopilotRunner is rebuilt every
+        -- pass) and closes it — cancel and join — before closing the
+        -- database. The pass snapshots the consumer's dependency generation
+        -- from the database (consumer attempt and placement; per producer
+        -- spec the resolved publisher, its status, authoritative attempt and
+        -- stored publication sequence) and asks the observer for an exact
+        -- ClassifyNeedsForLaunch of that generation. The worker only
+        -- observes. A later pass applies the result only while the
+        -- generation is unchanged, through the same policy as the inline
+        -- path: verified ready admits to planning, a confirmed failed or
+        -- missing publication fails that consumer alone with
+        -- dependency_failed, anything else waits with no consumer write.
+        -- The pass carries the observer's current waiting reason in its
+        -- in-memory blocked-reason result; it does not write that reason to
+        -- the consumer row. Queue explanations may show the last completed
+        -- observation or perform a separately bounded inline check; timeout
+        -- and unavailable evidence are rendered as unknown.
+        -- A consumer with no completed observation of its current generation
+        -- waits; healthy jobs plan normally. One outstanding request per
+        -- consumer, bounded concurrency and per-observation timeout; a
+        -- superseded or shut-down observation is discarded, and one that
+        -- timed out or saw its generation move is recorded as unknown. Within
+        -- one generation, each individually verified ready need is retained
+        -- across rounds and only unconfirmed needs are retried; newly
+        -- confirmed progress wakes the runner so another bounded round can
+        -- continue. Launch still
+        -- rechecks all needs inline before execution. A completed observation
+        -- that changes the pass's answer (or frees
+        -- capacity for a never-observed consumer) wakes the runner through
+        -- the shared dispatch wait (InvalidationOptions.Wake) with no
+        -- database write; an unchanged answer is silent, so idle passes
+        -- never poll. Actual launch and reuse admission still classify
+        -- inline and authoritatively (preflightCloudNeeds,
+        -- ClassifyNeedsForLaunch at manifest construction). One-shot manual
+        -- operations (autopilot run --once, narrate --once, quick launch,
+        -- watch retry/auto-launch commands) pass AwaitNeeds explicitly.
+        -- The TUI router owns one wake subscription across view changes and
+        -- retains readiness while another view is active. Returning to jobs
+        -- consumes that wake; closing the observer stops the subscription.
+        --
+        -- Implementation: internal/campaign/needs_observer.go;
+        -- internal/orchestration/dispatch.go WaitForInvalidation Wake.
+}
+
+rule RentalManifestOrderIsSchedulingOrder {
+    when: EvaluateRentalManifestOrderIsSchedulingOrder(jobs, manifest) -- legacy: a rental manifest or grace jobs request contains multiple jobs
+
+    ensures: ManifestPreservesSchedulingOrder(jobs, manifest)
+    -- legacy: ensures: submission sorts jobs by ID and does not reorder for dependencies
 
     -- legacy annotation: @guidance
-        -- Same-instance `--needs` edges are shipped to the agent as
-        -- CloudAfter refs. The rental agent dispatches manifest jobs
-        -- sequentially in manifest order; cmd/agent/jobloop.go
-        -- checkCloudAfter probes the producer's R2 completion marker before
-        -- the consumer starts. A consumer that appears earlier than its
-        -- same-payload producer deterministically skip-fails with
-        -- cloud_after_incomplete even when the dependency would succeed if
-        -- the producer ran first.
-        --
-        -- Manifest assembly first applies the path's scheduling preference,
-        -- then applies a stable topological adjustment over only
-        -- same-payload CloudAfter refs. Reuse and move submission therefore
-        -- preserve db.SchedulingLess priority-descending order except where
-        -- a producer-before-consumer edge is present. Fresh launch preserves
-        -- its ID-ascending submission order, with the same adjustment making
-        -- the dependency invariant explicit.
-        --
-        -- Degenerate refs cannot repair dependency semantics by ordering:
-        -- refs to jobs outside this payload and self-refs impose no manifest
-        -- order; duplicate refs collapse to one edge. If same-payload refs
-        -- contain a cycle, there is no satisfying order. The dependency walk
-        -- emits each job once as traversal completes, so the manifest never
-        -- hangs or silently drops jobs.
-        --
-        -- Implementation: internal/campaign/manifest_order.go
-        -- orderAgentJobsForManifest performs the stable adjustment.
-        -- internal/campaign/reuse.go calls it before writing
-        -- controlplane.GraceJobsRequest. internal/campaign/lifecycle.go calls
-        -- it after the fresh-launch ID sort and before GPU slot assignment.
+        -- wb281 removed same-instance CloudAfter refs and their
+        -- producer-before-consumer manifest adjustment
+        -- (internal/campaign/manifest_order.go): a consumer never observes
+        -- a producer's outputs through a shared directory, so manifest
+        -- ordering carries no dependency invariant. Each attempt runs in
+        -- its own exact-attempt tree and every --needs input is staged from
+        -- the producer attempt's verified R2 publication; ordering is the
+        -- scheduling order alone (reuse/move preserve db.SchedulingLess,
+        -- fresh launch preserves ID-ascending submission order before GPU
+        -- slot assignment).
 }
 
 -- --------------------------------------------------------------------------
@@ -1244,9 +1288,6 @@ rule PerJobRentalPolicy {
     -- let hourly_ceiling = min(job.cli_overrides.max_hourly_rate_cents
     -- for job in group.jobs
     -- legacy: where the field is present)
-    -- legacy: let spend_ceiling = min(job.cli_overrides.max_spend_cents
-    -- legacy: for job in group.jobs
-    -- legacy: where the field is present)
     -- legacy: let time_ceiling = min(job.cli_overrides.max_time_seconds
     -- legacy: for job in group.jobs
     -- legacy: where the field is present)
@@ -1264,8 +1305,9 @@ rule PerJobRentalPolicy {
     -- legacy: no hourly-rate-compatible offer implies every job in group remains queued
     -- legacy: and each job's placement diagnosis identifies the hourly-rate cap
     -- legacy: ensures:
-    -- legacy: instance.max_spend_cents <= spend_ceiling when spend_ceiling is present
-    -- legacy: and instance.max_time_seconds <= time_ceiling when time_ceiling is present
+    -- instance.max_spend_cents is an independent instance-total cap.
+    -- Job spend is never copied into it (see docs/guides/instances.md).
+    -- instance.max_time_seconds <= time_ceiling when time_ceiling is present
     -- legacy: ensures:
     -- legacy: every EstimatedOfferSurvival(offer, survival_model) >= survival_floor
     -- legacy: when survival_floor is present and survival_floor > 0
@@ -1285,13 +1327,13 @@ rule PerJobRentalPolicy {
     -- requests more disk. The storage-inclusive rate feeds ranking, the
     -- per-job cap, persisted launch cost, and RateCapAuthorized.
     --
-    -- Jobs with different rental policy values or different field
-    -- presence never share or merge into one fresh launch group. This
-    -- preserves exact grace semantics and prevents one job's absent cap
-    -- from weakening another job's explicit authorization.
+    -- Different rental-wide policy values/presence remain distinct groups.
+    -- Job spend caps do not affect grouping: each job has its own scope.
+    -- Exact grace and time field-presence semantics are unchanged.
     --
-    -- Launch-time application uses the stricter positive value when a
-    -- manual launch also supplies max-spend or max-time. An explicit job
+    -- Launch-time application uses the stricter positive time value when a
+    -- manual launch also supplies max-time. Spend limits remain independent
+    -- and stricter explicit limits win only within the same scope. An explicit job
     -- grace period overrides the launch default, including zero. The
     -- resulting values are persisted on the launch and passed through the
     -- existing manifest and agent enforcement paths.
@@ -1339,6 +1381,52 @@ invariant PriceAuthorizationDoesNotTripCircuitBreaker {
     -- Implementation: internal/orchestration/autopilot.go
     -- (failure-streak accounting); the price-gate block reason carries
     -- a distinct tag that the breaker filters out.
+}
+
+invariant OfferRaceDoesNotTripCircuitBreaker {
+    -- An offer can sell out between the search that found it and the
+    -- create that tries to rent it. When every offer the launch tried was
+    -- gone and no provider instance was created, the launch ends
+    -- failed/offer_unavailable and its job attempts are recorded
+    -- cancelled, not orphaned. It is retryable, but it is not an
+    -- infrastructure failure: no rental existed, nothing was spent, and
+    -- nothing about a machine or provider failed. Counting it tripped the
+    -- breaker on 2026-10-02 (four RunPod sell-outs for one job in 90s).
+    --
+    -- A rejection after a rental existed (duplicate machine, driver too
+    -- old) remains an infrastructure failure even though it also steers
+    -- the replacement loop to another offer.
+    --
+    -- Implementation: internal/campaign/lifecycle.go
+    -- offerSoldOutBeforeCreate; db.TerminationReasonOfferUnavailable.
+}
+
+invariant FailureClassificationHasTwoAxes {
+    -- Every consequence weft draws from a failure label (a launch's
+    -- termination_reason, a job attempt's failure_reason) answers one of
+    -- two independent questions: attribution (whose fault — who pays: the
+    -- job's retry budget, the runaway breaker, or the survival model) and
+    -- disposition (what happens next — retry, wait for a signal, or stop
+    -- for a human). Fusing the two is what produced the 2026-10-02
+    -- defects: infra_failure meant both "the rental did it" and "retry
+    -- for free", so a gated Hugging Face model (the job's fault, never
+    -- going to succeed) was retried on fresh rentals and counted toward
+    -- the global breaker, while a sold-out offer (the market, no rental
+    -- existed) was charged to the breaker and the survival model.
+    --
+    -- The termination-reason table in
+    -- docs/design/failure-classification.md is the contract;
+    -- db.ClassifyTermination is its single source in code. Every derived
+    -- consequence — db.IsInfrastructureTermination (attribution rental),
+    -- db.IsRetryableTermination (disposition retry or wait),
+    -- db.InfrastructureTerminationReasons, the breaker's infra/orphan
+    -- tallies, and bidding.ClassifySurvivalTrainingOutcome — derives from
+    -- db.ClassifyTermination rather than keeping its own reason lists.
+    -- No consumer may maintain a parallel classification table.
+    --
+    -- Implementation: internal/db/failure_classification.go
+    -- (db.ClassifyTermination); internal/db/cloud_instances.go,
+    -- internal/bidding/build.go, internal/campaign/relaunch.go.
 }
 
 -- --------------------------------------------------------------------------
@@ -1633,7 +1721,99 @@ rule RunPodPostCreateMachineAcceptance {
     -- bound RunPod sampling.
 }
 
--- The defining property: failures never exclude their machine.
+-- Per-job physical-machine anti-affinity: `weft run --distinct-group KEY`.
+-- The opaque key is persisted on the job (CLIResourceOverrides.distinct_group,
+-- canonicalized by trimming; a blank key is refused at submission and at edge
+-- admission) and is replayed by retry, source refresh and `--from`. It is a
+-- job property, not a campaign one, so autopilot, explicit launches, manual
+-- reuse, moves, hedges and relaunch all enforce it. Jobs sharing a key in one
+-- ledger never share a provider-qualified physical machine
+-- (provider/machine_id); equal raw machine ids from different providers are
+-- different machines. Ungrouped jobs are unaffected, and --affinity and other
+-- explicit constraints still apply: a pin whose only machine the group holds
+-- is reported as unplaceable, never resolved to one side.
+--
+-- A machine is HELD for group g by another member job with an open,
+-- unabandoned attempt on a non-terminal launch on it (in-flight, including a
+-- launch reserved before provider create), or with a completed attempt on it
+-- (accepted coverage, as CoveredInstances). Failed attempts release it, as in
+-- FailedMachinesRemainEligible.
+rule DistinctGroupClaimExclusion {
+    when: EvaluateDistinctGroupClaimExclusion()
+
+    -- legacy: when: a claim write binds job j with j.distinct_group = g to launch l
+    -- legacy: ensures: l.machine_key not in HeldMachines(g, excluding j)
+    -- legacy: ensures: no other member of g has an open attempt on l itself
+    -- legacy: ensures: l.machine_key != null, unless l has no provider instance yet
+    -- legacy:          (status planned/launching), in which case
+    -- legacy:          DistinctGroupPostReadbackAcceptance must accept l before use
+    -- legacy: ensures: a grouped job is never bound to an inventory host
+
+    -- legacy annotation: @guidance
+    -- Implementation: db.assertDistinctGroupSatisfied runs inside every claim
+    -- transaction — setJobLaunchIDOnce (ordinary, transfer and retry-time
+    -- claims), createHedgeAttemptOnce, CreateMoveTargetAttempt — and
+    -- db.assertNoDistinctGroupForHost guards AssignJobHost,
+    -- AssignQueuedJobToInventoryHost and host move targets. Transactions begin
+    -- immediate, so reading the group's holdings and inserting the attempt are
+    -- one serialized step: two simultaneous admissions cannot both take the
+    -- same known machine. A refused claim happens before provider create; the
+    -- launch path skips that job, which stays queued for the next pass.
+}
+
+-- Readback acceptance for launches that carry grouped jobs, mirroring
+-- RunPodPostCreateMachineAcceptance for every provider.
+rule DistinctGroupPostReadbackAcceptance {
+    when: EvaluateDistinctGroupPostReadbackAcceptance()
+
+    -- legacy: when: launch l carrying grouped jobs is created and read back
+    -- legacy: ensures: l records the observed machine before the check
+    -- legacy: ensures: if l.machine_key = null or l.machine_key in HeldMachines(g, excluding j)
+    -- legacy:          for any bound job j of group g:
+    -- legacy:   l is not accepted and its jobs are released
+    -- legacy:   a RunPod pod on a known held machine is cordoned and held while
+    -- legacy:   a bounded replacement is sampled, then destroyed; otherwise l is destroyed
+
+    -- legacy annotation: @guidance
+    -- Implementation: LaunchInstance calls verifyDistinctGroupAfterReadback
+    -- (db.VerifyDistinctGroupLaunch) after CreateInstance/ShowInstance and
+    -- before destination acceptance. Write-then-check means two launches
+    -- racing onto one machine cannot both pass. The refusal is a
+    -- distinctMachinePostCreateConflictError, so the existing create/replan
+    -- caps bound replacement sampling.
+}
+
+-- Planning keeps grouped jobs apart so plans do not dead-end at the claim.
+rule DistinctGroupPlanning {
+    when: EvaluateDistinctGroupPlanning()
+
+    -- legacy: ensures: no execution unit (sequential group, merged candidate,
+    -- legacy:          GPU-slot packing) contains two members of one group
+    -- legacy: ensures: offers for a unit with grouped jobs have a machine_key
+    -- legacy:          not in HeldMachines(g) for each member's group
+    -- legacy: ensures: a reusable rental serves a grouped job only when its machine
+    -- legacy:          is known and not held by another member, counting reuse
+    -- legacy:          decisions earlier in the same pass on the same machine
+    -- legacy: ensures: an emptied unit is a placement blocker
+    -- legacy:          (ErrDistinctGroupUnsatisfied), never an unconstrained plan
+
+    -- legacy annotation: @guidance
+    -- Implementation: grouping (groupConstrained, affinityGroupUnconstrained,
+    -- MergeCompatibleGroupsWithDisk, groupCanUseGPUSlots), plan shaping
+    -- (splitDistinctGroupPairs), applyDistinctGroupMachineBlocks in
+    -- applyPlanningOfferBlocks and relaunch, the identity filter in every
+    -- rank/search path and hedge-sibling selection, and matchDistinctGroupIntent
+    -- in the reuse matcher. Offers without pre-create machine identity (RunPod
+    -- REST v2) are therefore not planned for grouped jobs, as
+    -- validateDistinctMachineOffers refuses them for --distinct-machines.
+    -- Generic ReuseSource candidate collection carries both DistinctGroup
+    -- and SelfJobID from the resolved constraints: peer-held machines are
+    -- excluded, while the same job's own membership is not a peer hold.
+    -- Planning, capacity and post-readback queries retain the existing
+    -- operation's context; canceling an observation never releases a hold.
+}
+
+-- Failed attempts do not establish coverage anti-affinity.
 invariant FailedMachinesRemainEligible {
     -- legacy: for campaign where campaign.distinct_machines:
         -- legacy: for instance in campaign.instances
@@ -1646,11 +1826,13 @@ invariant FailedMachinesRemainEligible {
 
     -- legacy annotation: @guidance
         -- A failed or boot-failed machine produced no datapoint, so coverage
-        -- anti-affinity must NOT exclude it. The only ways a once-failed
-        -- machine becomes excluded are (a) a later attempt SUCCEEDS on it
-        -- (now covered) or (b) the operator names it via `--avoid`. This is
-        -- the inverse of the move-repair path (FailedMoveTargetMachineIDs),
-        -- which excludes failed machines; the coverage query selects success.
+        -- anti-affinity must NOT exclude it. Coverage exclusions come from
+        -- successful attempts and the operator's `--avoid` set.
+        -- Independent job-scoped GPU admission exclusions still apply to
+        -- positive torch-preflight or infra_gpu_occupied failures; ordinary
+        -- OOM and unknown occupancy do not establish those exclusions.
+        -- The move-repair path (FailedMoveTargetMachineIDs) also has its own
+        -- failure exclusions; the coverage query itself selects success.
 }
 
 -- For a coverage campaign, an infra-failure replacement must RE-SEARCH offers
@@ -1677,6 +1859,45 @@ rule CoverageReplacementResearchesOffer {
         -- excluding the covered + in-flight set is what spreads coverage.
 }
 
+-- A coverage job is only ever placed by a fresh offer search under its
+-- campaign's exclusion. It never fills an existing rental.
+rule CoverageJobsNeverReuse {
+    when: EvaluateReusePlacement(job, instance)
+    requires: job.latest_attempt.cloud_instance.campaign.distinct_machines
+
+    -- legacy: ensures: job is not submitted to instance
+    -- legacy: ensures: job is relaunched alone, in its own campaign, under
+    -- legacy:          CoverageOfferExclusion (CoverageReplacementResearchesOffer)
+
+    -- legacy annotation: @guidance
+        -- Queueing a coverage job on a live rental puts its datapoint on
+        -- whatever machine that rental holds. That is usually a sibling
+        -- datapoint's machine: the operator launches a matrix with
+        -- one-job distinct-machines campaigns chained by --avoid, so a
+        -- sibling's machine is excluded by neither this campaign's covered
+        -- nor its in-flight set. Incident wb187: wj9727's launch failed
+        -- OnStart, the job reset to queued, and the next pass queued it on
+        -- wi8061 behind wj9726.
+        --
+        -- The coverage status comes from the campaign of the job's LATEST
+        -- launch attempt, so an operator who relaunches the job without
+        -- --distinct-machines lifts the constraint. A failed lookup is
+        -- unknown and holds the job unplaced for the pass.
+        --
+        -- The relaunch pass also stops grouping coverage jobs with other
+        -- jobs and stops inheriting a campaign across groups: each coverage
+        -- job relaunches as its own group, in its own campaign, with that
+        -- campaign's avoid and affinity sets. Vast.ai offers with no
+        -- machine_id are dropped because coverage cannot be checked.
+        --
+        -- Implementation: JobCoverageCampaign, partitionCoverageJobs,
+        -- relaunchCoverageJobs and applyCoverageExclusions in
+        -- internal/campaign/coverage_relaunch.go; the reuse chokepoint
+        -- validateJobsFitReusableInstance in internal/campaign/reuse.go; the
+        -- autopilot reuse-fill candidate filter in
+        -- internal/orchestration/autopilot.go.
+}
+
 -- When the exclusion empties the eligible offer pool, say so explicitly.
 rule CoverageExhaustion {
     when: EvaluateCoverageExhaustion()
@@ -1698,36 +1919,19 @@ rule CoverageExhaustion {
 }
 
 -- Provider capability gate: coverage anti-affinity needs a real physical
--- machine id. Providers may expose it before create (Vast.ai) or only after
--- create/readback (RunPod).
+-- machine id. RunPod REST v2 does not expose physical machine identity.
 invariant MachineAntiAffinityProviderSupport {
     -- legacy: for campaign where campaign.distinct_machines:
-        -- legacy: campaign.instances.all(i => i.provider.name in {"vastai", "runpod"})
+        -- legacy: campaign.instances.all(i => i.provider.name in {"vastai"})
 
     -- legacy annotation: @guidance
         -- Vast.ai populates per-offer machine_id at search time
         -- (OfferSnapshot.machine_id), so offer selection excludes covered,
         -- in-flight, and avoided machines before provider create.
-        --
-        -- RunPod offers carry NO machine identity: offer search returns GPU
-        -- TYPES, and ProviderID is the GPU-type id, not a machine — the
-        -- machine_id only exists after a pod is created/read back.
-        -- (Implementation: internal/runpod/client.go buildOffersFromGraphQL
-        -- sets ProviderID = gt.ID and never sets MachineID.)
-        --
-        -- For RunPod distinct-machine launches, Weft creates the pod, records
-        -- provider id and machine_id, then checks the machine against
-        -- campaign coverage, in-flight accepted pods, and avoid_machines
-        -- BEFORE uploading/running the job bootstrap. If the sampled machine
-        -- is covered/avoided/in-flight, Weft cordons and holds that pod while
-        -- sampling a replacement under the normal bounded retry budget, then
-        -- destroys the held blocker after a distinct replacement is accepted
-        -- or the group gives up. A RunPod pod that never reports machine_id is
-        -- destroyed immediately and treated as a retryable provider sample.
-        --
-        -- Providers other than Vast.ai and RunPod MUST fail loudly at request
-        -- time for distinct_machines rather than silently downgrading to no
-        -- anti-affinity.
+        -- RunPod MUST fail at request time: v2 pod dataCenterId and
+        -- cudaVersion do not identify a physical machine. Do not create a
+        -- pod and attempt a post-create machine identity check.
+        -- Other unsupported providers MUST also fail loudly at request time.
 }
 
 rule GPUMemoryHardwareCeilingResolution {
@@ -1837,10 +2041,13 @@ rule FreshRentalDiskEstimate {
         -- Fresh rental disk sizing combines declared inputs, observed
         -- post-mortem inputs, cached uv-lock manifests (or a package-count
         -- fallback), Docker/workspace overhead, CUDA setup overhead, explicit
-        -- runtime scratch, empirical history, and user disk floors. PyTorch
-        -- images use reduced CUDA setup overhead for launch sizing; reuse
-        -- admission is stricter because it checks remaining free disk on a
-        -- mutable live instance.
+        -- runtime scratch, empirical history, and user disk floors. CUDA
+        -- setup reserves full installation headroom regardless of the image
+        -- tag because estimate-time evidence cannot establish installed image
+        -- distributions or the effective workload environment. Small cached manifests retain the installed-environment floor
+        -- and its cache copies for each physical attempt; larger observed
+        -- footprints are preserved. This can overreserve disk when runtime
+        -- Torch conformance succeeds.
         --
         -- Historical disk telemetry above the plausibility bound is rejected
         -- and surfaced as an anomaly instead of silently clamped.
@@ -1993,14 +2200,12 @@ rule LaunchInstance {
 rule BeginLaunching {
     when: instance: Instance.status becomes planned
 
-    -- Create provider instance, upload bootstrap script and job manifest
+    -- Publish startup prerequisites, then create the provider instance.
     ensures: instance.status = launching
 
     -- legacy annotation: @guidance
         -- The launch sequence:
-        -- 1. Create provider instance via API
-        -- 2. Record provider instance ID
-        -- 3. Ensure agent binary exists in R2 for the computed agent version:
+        -- 1. Ensure agent binary exists in R2 for the computed agent version:
         --    a) use local cache if present
         --    b) otherwise try builders in configured order
         --    c) ssh builders must fail fast on basic connectivity failures
@@ -2014,9 +2219,34 @@ rule BeginLaunching {
         --       The staging error preserves the requested version and the
         --       builder failure so the operator can repair agent deployment.
         --       Implementation: internal/agentdeploy/r2.go.
-        -- 4. Upload bootstrap shell script to R2
-        -- 5. Write agent startup manifest to R2 with job list and environment
+        -- 2. Allocate the local instance ID and claim jobs.
+        -- 3. Write the agent startup manifest, then bootstrap shell script,
+        --    to R2 before invoking the provider create API. Publication
+        --    failure releases claims without creating a billed rental.
+        -- 4. Create provider instance and record its provider ID.
+        -- 5. Complete post-create admission and publish startup-accepted
+        --    with the exact "<provider>:<provider-instance-id>" identity.
+        --    Only then may bootstrap download assets or start the agent.
+        --    Publication failure destroys the new rental and releases jobs.
+        -- Bootstrap waits for a matching acceptance with the existing
+        -- bootstrap timeout. Each R2 read is individually bounded. Absent
+        -- or unreadable acceptance never authorizes work; mismatched identity
+        -- fails immediately, preventing leaked attempts from using a
+        -- replacement rental's acceptance. Timeout/mismatch writes a failed
+        -- bootstrap stage and attempts self-destruction.
+        -- This bounded post-create launcher dependency preserves admission
+        -- checks even when the provider starts bootstrap immediately.
+        -- Each replacement create republishes the final provider's manifest,
+        -- price and bootstrap wiring. Self-destruct commands resolve IDs from
+        -- provider-injected environment variables inside the container.
         -- The provider's onstart handler fetches and executes the bootstrap script.
+        -- onstart-deps-ready means system tools are installed. Configuration,
+        -- fetch and execution have separate subsequent stage markers.
+        -- The fetch has ten attempts, each bounded to 25 seconds with a
+        -- five-second kill grace; failed attempts wait five seconds, except
+        -- after the last. Only a successful nonempty download is executed.
+        -- Configuration/fetch failure writes a terminal stage, retains stderr,
+        -- and attempts self-destruction with provider-injected credentials.
 
         -- Container image defaults are provider-specific. Each Provider
         -- declares its own default image; when LaunchInstance.options
@@ -2094,8 +2324,8 @@ rule InstanceStartsRunning {
 --
 -- Before the agent picks up any job from the manifest, it runs two
 -- pre-flight probes against the container's local environment. Both
--- probes operate on data shipped in the agent startup manifest written
--- at LaunchInstance step 5 (see BeginLaunching guidance).
+-- probes operate on data shipped in the agent startup manifest published
+-- before provider creation (see BeginLaunching guidance).
 --
 -- The manifest carries:
 --   * requested_disk_gb: the container disk weft asked the provider for
@@ -2208,15 +2438,13 @@ rule GPUShapePreflightBeforeSpend {
         -- Implementation: cmd/agent/gpu_count_probe.go checkGPUCount,
         -- called at the top of runJobSequence (cmd/agent/jobloop.go)
         -- before the setup-prewarm manager can start any work; phase
-        -- string "infra-failure:gpu-count-insufficient". Covers both the
-        -- manifest path and jobs migrated onto hedge probes. Fail-open
-        -- when nvidia-smi is unavailable or unparseable, mirroring the
-        -- bootstrap driver probe — failing closed on broken probe tooling
-        -- would strand CPU-only instances. Single-GPU jobs (gpu_count
-        -- 0/1) never trip it. The runner's gpu_count_preflight
-        -- (internal/runner runner.go / single.go) remains the final
-        -- AVAILABILITY guard before the user command: this rule checks
-        -- physical shape, not concurrent free devices.
+        -- string "infra-failure:gpu-count-insufficient". Covers the manifest
+        -- path and jobs migrated onto multi-attempt rentals. Fail-open when
+        -- nvidia-smi is unavailable or unparseable, mirroring the bootstrap
+        -- driver probe. Single-GPU jobs (gpu_count 0/1) never trip it.
+        -- The runner's gpu_count_preflight (internal/runner runner.go /
+        -- single.go) remains the final AVAILABILITY guard before the user
+        -- command: this rule checks physical shape, not concurrent free devices.
 }
 
 -- ==========================================================================
@@ -2279,6 +2507,11 @@ rule SelfDestructFailed {
     when: AllJobsTerminalButInstanceLingering(instance)
     requires: instance.status = running
     requires: instance.has_started_job
+    -- Every deciding physical attempt on this launch has canonical required
+    -- artifact and drain evidence in {ready, failed}. Pending, unknown,
+    -- missing, unreadable, or mismatched evidence cannot satisfy this gate.
+    -- Positively superseded or non-authoritative attempts need no publication.
+    requires: LaunchPublicationSettled(instance)
 
     -- A superseded attempt (the job migrated to a newer attempt — e.g. a
     -- `weft edit --retry` requeue) is terminal-and-neutral for this launch:
@@ -2343,6 +2576,22 @@ rule SelfDestructFailed {
         -- -> vacuously all-completed) rather than failed. Implementation:
         -- campaign.ComputeJobState / hasActiveLaunchJobs skip superseded
         -- attempts; TerminalLaunchStatus then yields completed.
+        -- Ordering with a retained running phase: while
+        -- RunningPhaseJobTerminalSince records a conflict between the
+        -- published running phase and a terminal attempt, this cleanup rule
+        -- stands down. A live provider is routed through the job-stop path;
+        -- confirmed provider death is adjudicated by ProviderInstanceDied
+        -- through its confirmation window. Unknown provider state does not
+        -- authorize a provider-death action. Without a retained phase
+        -- conflict, healthy terminal-job cleanup timing and outcome are
+        -- unchanged.
+        -- Command completion is not safe-to-destroy evidence: required
+        -- uploads and drain can continue after exit. LaunchPublicationSettled
+        -- requires positive exact-attempt evidence, not phase or elapsed time.
+        -- A terminal publication failure permits bounded cleanup and remains
+        -- recorded as a failure; pending or unknown evidence defers this rule.
+        -- Independent provider-death, termination-intent, spend/time-cap,
+        -- agent-death, stall, and grace-expiry paths retain their own bounds.
 }
 
 -- ==========================================================================
@@ -2564,41 +2813,300 @@ rule SetupStall {
 		-- with unknown phase timing cannot be terminated by this rule.
 }
 
-rule HedgeCohortCull {
-    when: EvaluateHedgeCohortCull(instance)
-    requires: instance.agent_ready_at = null
-    requires: instance.status in {launching, running}
-            -- legacy: and exists sibling: Instance where
-                -- legacy: sibling.hedge_cohort_id = instance.hedge_cohort_id
-                -- legacy: and sibling.id != instance.id
-                -- legacy: and sibling.agent_ready_at != null
+rule PreCommandStall {
+    when: PreCommandStalled(instance)
+    requires: instance.status = running
+    requires: AgentReportsPreCommand(instance)
+    requires: PreCommandTimingAnchor(instance) != null
 
-    ensures: instance.status = canceled
-    ensures: instance.termination_reason = canceled
-    ensures: instance.ended_at = now
+    -- legacy: ensures (warn): StallWarningShown(instance)
+    -- legacy: ensures (terminate, only with progress evidence):
+    --   instance.status = failed, termination_reason = phase_stall,
+    --   jobs reset to queued with attempt outcome orphaned
 
     -- legacy annotation: @guidance
-        -- Hedge cohort: when the autopilot launches `config.hedge_count`
-        -- instances in parallel for a single group, the first to reach
-        -- agent_ready is the survivor and the rest are culled. Cull is
-        -- strictly preferable to letting losers run to their bootstrap
-        -- deadline because:
-        --   - Probe instances have no claimed jobs, so culling reclaims
-        --     no work.
-        --   - Each minute a loser stays alive burns cost without
-        --     contributing to throughput.
-        --   - Survivor has already proven the hardware class works for
-        --     this campaign; we don't need redundant evidence.
+        -- Elapsed time in a pre-command phase is not evidence of a stall.
+        -- A fresh heartbeat in that phase shows the command has not
+        -- started; it does not show the agent is stuck, because HF input
+        -- prewarm and environment setup run in this window. A job declaring
+        -- several large models (wj9762: six, including gpt2-xl whose repo
+        -- holds ~32 GB across five weight formats) downloads for longer
+        -- than the setup threshold while healthy; a time-only version of
+        -- this rule destroyed it three times at ~47m.
         --
-        -- The rule is gated on agent_ready_at = null so the survivor
-        -- (which by definition has agent_ready_at != null) is never
-        -- the one culled. Status is set to canceled rather than failed
-        -- because losing a hedged race is not an infrastructure failure.
-        -- Implementation: internal/campaign/instance_check.go §1a
-        -- (ActionHedgeCull). The pre-computed
-        -- HedgeCohortHasReadySibling field on CheckInstanceParams
-        -- avoids a per-rule DB query inside the pure-decision
-        -- CheckInstance.
+        -- The evidence is HeartbeatSample.progress_at: the unix time at
+        -- which the sidecar last measured pre-command byte activity
+        -- (RentalSelfSupervision § progress). Stall age is now minus the
+        -- later of the applicable phase/start anchor and progress_at.
+        -- Advancing progress resets idle age; total prewarm age alone does
+        -- not license termination. Missing or zero progress only warns.
+        --
+        -- HF input prewarm remains inside financial authorization and
+        -- outside job setup-and-command wall time. The money meter starts
+        -- before HF; .started is written after it. During prewarm the agent
+        -- reports staging:<job>. No command watchdog is armed in that phase.
+        -- The controller therefore covers staging before .started as well
+        -- as setup after it, without moving the job wall-time boundary.
+        --
+        -- AgentReportsPreCommand requires a heartbeat that was read, is
+        -- within the effective heartbeat_stale_threshold, and does not
+        -- report the agent dead; a pre-command heartbeat phase (none,
+        -- starting, staging:<job>, setup:<job>, or gpu_warmup:<job>); and a
+        -- successful raw R2 phase read that is also pre-command. A fresh
+        -- running heartbeat defeats a stale setup/staging phase marker.
+        --
+        -- PreCommandTimingAnchor uses PhaseChangedAt for staging, regardless
+        -- of whether another job on the instance has already started.
+        -- Heartbeat, raw R2 phase and reconciled phase must all name the
+        -- same positive staging job ID, and phase timing must be known.
+        -- Disagreement or missing timing cannot fall back to a previous
+        -- job's .started marker. A progress timestamp before this staging
+        -- anchor is not current-phase evidence and cannot license a kill.
+        --
+        -- For post-.started phases, the timing anchor is PreCommandSince:
+        -- the named job's start_time, else that of the latest started
+        -- non-terminal job. Thresholds are SetupStall's learned values when
+        -- available, else config.setup_stall_warn and
+        -- config.setup_stall_timeout. Warn is display-only.
+        --
+        -- The agent reports staging:<job> before source recovery/artifact
+        -- staging and keeps it through HF prewarm, then reports setup:<job>
+        -- after writing .started. Legacy starting phases retain marker-based
+        -- behavior when timing evidence exists. Incident wb186: wj9624 sat
+        -- 1h50m on wi8040 with a fresh starting heartbeat and no R2 phase,
+        -- log or telemetry.
+        --
+        -- Implementation: internal/campaign/instance_check.go
+        -- §5c (agentReportsPreCommand); PreCommandSince is computed by
+        -- preCommandSince in internal/campaign/sync_state.go.
+}
+
+rule RentalSelfSupervision {
+    when: EvaluateOnInstanceSupervisor(instance)
+    requires: not instance.manifest.supervisor.disabled
+
+    ensures: TerminationIntentWritten(instance)
+    ensures: ProviderDestroyRequestedFromInstance(instance)
+
+    -- legacy annotation: @guidance
+        -- ADR 0029. The rental bounds itself; the reconciler is not required
+        -- to be running. Four rules, each acting only on the instance's own
+        -- positive observations:
+        --
+        --   ReadyDeadline — the bootstrap shell starts a background timer
+        --     when it launches the agent. If the agent has not written its
+        --     ready file within the bootstrap terminate threshold, the shell
+        --     writes stage "failed:agent-not-ready" and destroys the
+        --     instance. A bootstrap ERR also destroys it after marking the
+        --     stage, since no agent will ever run. OnStart also destroys it on
+        --     rclone-missing-exit, bootstrap-config-failed,
+        --     bootstrap-fetch-failed or bootstrap-missing-exit using the
+        --     provider's injected credentials.
+        --   AgentDead — the sidecar observes the agent process gone for
+        --     supervisor.agent_dead_grace_seconds.
+        --   PhaseStall — the agent's phase file holds "starting" longer than
+        --     supervisor.starting_seconds, one staging:<job> value longer
+        --     than supervisor.staging_seconds (zero defaults to 60 minutes;
+        --     source recovery and cloud
+        --     artifact staging before the job's .started marker; the
+        --     per-copy rclone timeouts bound individual copies, this is
+        --     the backstop for a hung staging step overall), or one
+        --     setup:<job> / gpu_warmup:<job> value longer than
+        --     supervisor.setup_stall_seconds. The setup clock starts at
+        --     the .started marker, the same anchor the reconciler's
+        --     pre-command rules measure from. Mirrors PreCommandStall.
+        --     For staging:, setup: and gpu_warmup: the stall age is
+        --     measured from the later of the phase change and the last
+        --     progress (below), never from the phase change alone.
+        --
+        --   progress — on every tick the sidecar sums the bytes under the
+        --     directories pre-command work writes to: the Hugging Face
+        --     cache roots (runner.HFDownloadProgressBytes, which resolves
+        --     the environment the download sees), the uv cache, the
+        --     setup-prewarm log directory, and the agent's log directory
+        --     less its operations log (agent-ops.jsonl), which the agent
+        --     writes whether or not job work advances — on wi8040 it gained
+        --     a failed-heartbeat entry every few minutes while the job loop
+        --     was wedged.
+        --     A change in the sum since the previous tick is progress; the
+        --     sidecar records its time and publishes it in every heartbeat
+        --     as progress_at (unix seconds). The clock starts at the
+        --     sidecar's own start, so a restarted sidecar never reports a
+        --     stall it has not measured. The agent's own heartbeat reporter
+        --     writes the same key and carries the sidecar's latest value
+        --     from a local file beside the supervisor markers, removed at
+        --     agent start so a previous container's value is never sent. A
+        --     sum it cannot compute is no change, never progress. Growth
+        --     anywhere in those trees counts: the rule needs evidence of no
+        --     work, so a false "progress" only delays a kill, while a false
+        --     "no progress" destroys live work.
+        --   Lifetime — the agent publishes its authorized end time (unix
+        --     seconds, initially the launch's MaxTime plus grace period) to
+        --     a marker beside the other supervisor markers, and rewrites it
+        --     whenever its authorized end moves: a grace extension, a
+        --     grace resubmit (published before the resubmitted jobs run,
+        --     covering their declared wall time), and the post-run
+        --     deadline push. The sidecar fires when now passes that end
+        --     plus cloud.SupervisorDrainAllowanceSeconds, the same drain
+        --     allowance the launcher adds to
+        --     supervisor.max_lifetime_seconds. Without a published end —
+        --     a launch with no time budget has none — the rule falls back
+        --     to supervisor.max_lifetime_seconds elapsed since agent
+        --     start.
+        --
+        -- Every rule writes the termination intent first (reason, phase, job,
+        -- and a bounded diagnostics bundle: log tails, process list, disk
+        -- usage, last heartbeat) and then runs the manifest's self-destruct
+        -- command. AgentDead and PhaseStall use termination_reason
+        -- infra_failure and phase_stall respectively, so the reconciler
+        -- resets jobs to queued exactly as for its own rules.
+        --
+        -- Sync adopts the first agent intent against the launch's known
+        -- provider context. Progress for the same decision retains that
+        -- identity and its recorded destroy events. Request time, terminal
+        -- status, reason, phase and job identify the decision; a different
+        -- decision cannot replace an in-flight destroy generation.
+        -- Reconciliation requires matching provider-qualified evidence and
+        -- the current receipt generation before terminal job or budget effects.
+        --
+        -- Elapsed time is measured on ticks. A tick gap longer than three
+        -- tick intervals means the container was paused (interruptible
+        -- preemption, account pause); the stall anchors restart at the
+        -- resume, since a paused agent made no progress because it could
+        -- not, not because it is wedged. Lifetime is exempt: a rental paused
+        -- past its lifetime has still exceeded it.
+        --
+        -- Grace and handoff phases are not stall phases; their own deadlines
+        -- govern them. The agent restarts a sidecar that exits unexpectedly,
+        -- at most three times, so a dead sidecar does not leave the agent
+        -- unsupervised and a crash-looping one does not spin.
+        --
+        -- Implementation: cmd/agent/heartbeat_sidecar.go (supervisor),
+        -- cmd/agent/runinstance.go (ready file, sidecar restart),
+        -- internal/campaign/bootstrap.go (ready deadline, ERR destroy),
+        -- internal/cloud/types.go (OnStart destroy),
+        -- cloud.SupervisorSettings (thresholds), populated in
+        -- internal/campaign/lifecycle.go.
+}
+
+rule ExternalReaper {
+    when: ReaperSweep(provider_instance)
+    requires: WeftLabeled(provider_instance)
+
+    ensures: TerminationIntentWritten(provider_instance)
+    ensures: ProviderDestroyRequestedByReaper(provider_instance)
+
+    -- legacy annotation: @guidance
+        -- `weft instance reap`: the last-resort killer, run from an always-on
+        -- host (the AWS node) so rentals are bounded when the laptop is off
+        -- or its reconciler starves, and when the instance never booted far
+        -- enough to supervise itself (RentalSelfSupervision runs on the
+        -- instance and cannot act if nothing started there). Incident
+        -- 2026-10-02: wi8144 and wi8146 showed no bootstrap activity and
+        -- wi8145 sat in "extracting sources" for 2.5h while the laptop's
+        -- reconcile was canceled every pass.
+        --
+        -- It reads only the provider listing and R2, never the SQLite
+        -- database. The launch id comes from the provider label/name
+        -- ("weft/i<id>", "weft-i<id>"); an unlabeled instance is never
+        -- touched. The launch time is the earliest R2 write time of the
+        -- launch-requested marker and the campaign manifest, both written
+        -- before provider creation. Older launches may have a manifest
+        -- published after creation; the earliest marker still dates them.
+        --
+        -- Every marker read is three-valued: present (with its R2
+        -- last-modified time), confirmed absent (not-found), or unknown (any
+        -- other error). Unknown on any marker a rule consults means the rule
+        -- does not fire for that instance this sweep; the sweep reports it.
+        -- A missing manifest is unknown, not evidence: the instance is not
+        -- one the reaper can date.
+        --
+        -- Rules, each with a threshold far above the reconciler's and the
+        -- supervisor's so those act first:
+        --   NeverBooted — launch age >= reaper.never_booted (45m) and the
+        --     OnStart stage, bootstrap stage and heartbeat markers are all
+        --     confirmed absent.
+        --   BootstrapStuck — no heartbeat (confirmed absent), and the later
+        --     of the OnStart and bootstrap stage markers was last written
+        --     >= reaper.bootstrap_stuck (90m) ago.
+        --   AgentGone — the heartbeat was last written >= reaper.agent_gone
+        --     (60m) ago.
+        --   LifetimeExceeded — the manifest's supervisor
+        --     max_lifetime_seconds is set (it already includes the grace
+        --     period and drain allowance), the time since the agent-startup
+        --     marker was written exceeds it plus reaper.lifetime_margin
+        --     (30m), and the launch's grace prefix is
+        --     confirmed empty. Grace extension and grace resubmission both
+        --     move the authorized end to one only the instance knows, so
+        --     any grace object, or an unreadable prefix, blocks the rule.
+        --     The supervisor measures the bound from the agent's first
+        --     start; the agent rewrites the startup marker on every start,
+        --     so measuring from it can only fire later than the supervisor
+        --     would. An absent or unknown startup marker blocks the rule.
+        --   SelfDestructFailed — the campaign-complete marker was written
+        --     >= reaper.complete_margin (30m) ago.
+        --
+        -- An instance the provider lists as paused ("stopped" / "offline")
+        -- writes no markers. The age and heartbeat rules then wait
+        -- reaper.paused_hold (7h), above the reconciler's 6h
+        -- stalePauseTimeout for an outbid interruptible to resume.
+        --
+        -- Before destroying, the reaper writes a termination intent naming
+        -- "reaper:<rule>" and its evidence so the laptop records the cause.
+        -- A failed intent write does not block the destroy: the reaper
+        -- exists for when the rest of the system is unavailable. Default is
+        -- a dry run that prints each would-be destroy with its evidence;
+        -- --apply acts.
+}
+
+rule HedgeAttemptAuthorityAndExpiry {
+    when: EvaluateHedgeAttemptAuthorityAndExpiry(cohort)
+
+    -- legacy: requires: every job in the group explicitly permits duplicate execution with
+                 -- legacy: the hedge-safe tag
+    -- legacy: requires: no job has prior hedge history and the group has no
+                 -- legacy: intra-group dependency edge
+    -- legacy: requires: every reserved offer has a known provider, machine id,
+                 -- legacy: GPU name, and positive quoted rate within the per-instance cap
+    -- legacy: requires: reserved offers use distinct (provider, machine_id) pairs
+    -- legacy: ensures: the primary and every speculative rental are reserved
+                 -- legacy: before provider creation, including failed creates
+    -- legacy: ensures: the absolute deadline is the earlier of the configured
+                 -- legacy: startup limit and the duration allowed by aggregate
+                 -- legacy: quoted rate times cohort cost cap
+
+    -- legacy annotation: @guidance
+        -- A rental can be adopted only for a specific job, after its command
+        -- process successfully starts and a fresh live-process observation
+        -- reaches the controller, or after the command is recorded successful.
+        -- The controller treats a live observation as fresh for 45 seconds.
+        -- The absolute deadline is carried into OnStart, bootstrap, and agent
+        -- supervision so speculative setup and command work stop without a
+        -- controller. The provider must still run OnStart for that bound to
+        -- reach the rental.
+
+        -- Readiness and setup markers are not adoption evidence. Per-job
+        -- authority allows different rentals to remain productive for
+        -- different jobs. A stale or unavailable observation is unknown and
+        -- cannot promote an attempt or justify culling one.
+        --
+        -- At the reserved deadline, open unadopted attempts receive durable
+        -- stop intents, even when they have no remaining jobs. This is
+        -- explicit speculative lease expiry, not an inference from a failed
+        -- provider lookup. Adopted attempts and ordinary authorized reuse
+        -- retain normal command and publication bounds. A successful command
+        -- can be adopted before output publication is ready; dependency
+        -- consumers remain blocked until the selected producer's publication
+        -- gate opens.
+        -- Blocked dependency descendants remain unassigned until the selected
+        -- producer attempt is published. Groups with an intra-group dependency
+        -- are never hedged.
+
+        --
+        -- The finite limit bounds quoted speculative authorization. A
+        -- provider outage or a rental that never executes OnStart prevents
+        -- the agent from enforcing the deadline and makes a hard billing or
+        -- teardown guarantee impossible.
 }
 
 rule IdleAfterReadyTimeout {
@@ -2829,6 +3337,8 @@ rule OnStartChainWatchdog {
     when: EvaluateOnStartChainWatchdog(instance)
     requires: instance.agent_ready_at = null
     requires: not HasStartedJob(instance)
+    requires: not BootstrapActivitySeen(instance)
+    requires: not HeartbeatObserved(instance)
     requires: InstancePhase(instance) = ""
     requires: BootstrapStage(instance) = ""
     requires: (OnStartStage(instance) != ""
@@ -2842,6 +3352,11 @@ rule OnStartChainWatchdog {
     ensures: instance.ended_at = now
 
     -- legacy annotation: @guidance
+        -- Heartbeat, instance-phase, and bootstrap-stage absence must be
+        -- positively observed. An unreadable observation is unknown and
+        -- cannot license termination from an OnStart marker.
+        -- Provider OnStart shells include $HOME/.local/bin in PATH so a
+        -- successful uv installer is visible before reporting uv-ok/failed.
         -- Closes the gap DudVastDetection deliberately leaves. Dud
         -- detection fires only when NO OnStart probe landed — "the
         -- container never started." But the OnStart shell can run far
@@ -2865,8 +3380,10 @@ rule OnStartChainWatchdog {
         -- Two sub-cases:
         --   - IsOnStartFailureStage: the marker is a definitive failure
         --     token (apt-failed, uv-failed, rclone-failed,
-        --     rclone-missing-exit) — terminate immediately. This set MUST
-        --     stay in sync with DefaultOnStartCmd in internal/cloud/types.go.
+        --     rclone-missing-exit, bootstrap-config-failed,
+        --     bootstrap-fetch-failed, bootstrap-missing-exit). Terminate
+        --     immediately. This set MUST stay in sync with the generated
+        --     OnStart shells in internal/cloud/types.go.
         --   - Stall: an in-progress token (apt-installing, etc.) unchanged
         --     for EffectiveOnStartStallTimeout — the chain hung (e.g. an
         --     unresponsive apt mirror) and will not recover.
@@ -2945,6 +3462,81 @@ rule OnStartChainWatchdog {
         -- persists FirstOnStartProbeSeenUnix set-once on first probe sighting.
 }
 
+-- ==========================================================================
+-- Startup trace (weft-startup-trace/v1)
+-- ==========================================================================
+--
+-- The OnStart probe/stage markers answer "did OnStart run" and "what was
+-- the last step to begin", but a launch that dies between markers cannot
+-- distinguish a failed fetch from execution without progress publication.
+-- The startup trace is the bounded middle ground: a versioned JSONL header
+-- plus the most recent 128 step checkpoints, retained at <= 32 KiB, written
+-- by the generated OnStart and bootstrap shells and read by
+-- `weft diagnose instance`. Contract: internal/cloud/startup_trace.go
+-- (writer constants + shell helpers) and startup_trace_parse.go (reader).
+--
+-- Header: schema, launch ID, provider, provider-instance ID, trace ID.
+-- Event: schema, UTC timestamp, step token, state (start|end), optional
+-- retry, elapsed seconds, exit code, failure category
+-- (timeout|not-found|auth|transport|local-filesystem|other). Step tokens
+-- and numeric fields are generated by weft and trusted; identity strings
+-- are validated against a safe character set and interpolated, or the
+-- trace disables itself (fail closed) rather than emitting malformed JSON.
+-- Elapsed seconds are omitted when wall-clock subtraction is negative:
+-- the duration is unknown, not zero.
+--
+-- Instrumented steps: prerequisite installation (apt/uv/rclone), bootstrap
+-- configuration, each bootstrap fetch retry, bootstrap execution, the
+-- startup acceptance wait, bootstrap-marker publication, agent install, ready-marker publication, and
+-- agent start. A start checkpoint is emitted (and flushed) BEFORE its
+-- command runs, the end after; a start with no end means completion was
+-- unobserved, never proof of a hang. Operation exit statuses are unchanged:
+-- _weft_trace_run returns the wrapped command's own code, and every other
+-- helper always returns success so logging cannot abort startup or cleanup
+-- under set +e or set -euo pipefail (ERR trap included).
+--
+-- Omitted stderr: failure categories are derived by fixed matching on a
+-- bounded (4 KiB) temporary stderr capture. The capture is never persisted
+-- in the trace; stderr streams to the provider's own logs, and the end
+-- event records stderr_omitted=true. Categories derived from stderr are
+-- hints, not verified causes. The trace never contains environment dumps,
+-- script or command text, signed URLs, tokens, or raw stderr.
+--
+-- Delay bounds: each upload is a dedicated presigned HTTP PUT (never
+-- rclone) with a hard 2 s wall-clock bound via one available HTTP tool --
+-- no curl-to-wget fallback chaining. Regular uploads share a cumulative
+-- 20 s budget across the OnStart shell and the child bootstrap, tracked in
+-- a budget file next to the trace (not shell-local SECONDS), so a child
+-- shell cannot reset it; one terminal flush of at most 3 s is allowed on
+-- top, used before self-destruction on startup failure and at agent start.
+-- Budget or timeout-tool absence degrades to local-only: the trace file
+-- (/tmp/weft-startup-trace.jsonl, mode 0600, startup user) remains and
+-- every event is mirrored to the script's stderr as a weft-trace: line.
+-- Trace uploads are never themselves instrumented, avoiding recursion.
+-- Bootstrap progress-marker publication is an instrumented startup step.
+--
+-- Attempt attribution: every provider create attempt allocates its own
+-- trace ID (launch-scoped nonce in the edge submission-nonce pattern) and
+-- its own presigned destination, so failed or retried create attempts
+-- cannot overwrite the current attempt's trace. The pointer object
+-- (instance/<id>/startup-trace) is written only after a create succeeds,
+-- last-write-wins, naming the winning attempt's trace. Presigning follows
+-- the existing 6-hour diagnostic expiration and is best-effort: when
+-- unavailable the launch proceeds without a remote trace, logged as
+-- unavailable rather than a launch failure. RunPod's SSH bootstrap path
+-- runs no provider OnStart script, so OnStart-stage checkpoints are absent
+-- there by construction (reported at launch); the bootstrap-stage
+-- checkpoints reach the pod through the SSH-supplied environment.
+--
+-- Consumer contract: the diagnose reader validates schema, per-field
+-- types/enums, and the header identity against the launch record
+-- (launch ID, provider, provider-instance ID) and explains any mismatch.
+-- Unsupported, malformed, or oversized traces are explicit diagnostics;
+-- lookup failures and missing pointers leave retained trace presence unknown.
+-- Only a confirmed 404 for the selected trace object establishes its absence.
+-- Trace transport is independent of rclone but still depends on R2 and
+-- the network, so absence of a trace says nothing about the instance.
+
 -- Structured job progress is a presentation signal: progress bars, ETA
 -- estimates, status display. It deliberately terminates nothing.
 --
@@ -3003,10 +3595,11 @@ rule HeartbeatStaleWarningAfterReady {
         -- the agent — is a strictly stronger signal.
         --
         -- ShowInstance fallback: when the bulk list omits an instance,
-        -- the reconciler issues a per-instance ShowInstance lookup
-        -- before treating the instance as missing. Only an explicit
-        -- per-ID terminal status (see ProviderInstanceDied) is treated
-        -- as provider-confirmed death.
+        -- the reconciler issues a per-instance ShowInstance lookup before
+        -- treating the instance as missing. Only an explicit terminal
+        -- status or authoritative per-ID confirmed absence is provider-
+        -- confirmed death; list omission and failed/ambiguous lookups remain
+        -- unknown.
         --
         -- Cases not covered by this rule:
         --   - Bootstrap never completes (agent_ready_at never set):
@@ -3055,9 +3648,17 @@ rule ProviderStatusUnknownDefersTermination {
         -- The unknown window is tracked per launch across reconcile passes
         -- and resets on any poll that returns instance data.
         --
-        -- Non-interruptible launches are never deferred, and nothing
-        -- changes when polls succeed. Provider-dead detection
-        -- (ProviderInstanceDied) remains gated on a successful poll.
+        -- Two exemptions. A fresh heartbeat (read, not unknown, within the
+        -- effective heartbeat_stale_threshold) is positive evidence the
+        -- container is running, not paused, so an unknown provider status
+        -- gives no reason to wait. And the spend-cap rule is never
+        -- deferred: a ceiling the user declared is not conditional on
+        -- provider status.
+        --
+        -- Non-interruptible launches are never deferred, and nothing changes
+        -- when polls succeed. Provider-dead detection (ProviderInstanceDied)
+        -- requires terminal status or authoritative per-ID confirmed absence;
+        -- ordinary provider lookup failures remain unknown.
         --
         -- Implementation: deferTerminationForUnknownStatus and
         -- CheckInstanceParams.ProviderStatusUnknownFor in
@@ -3132,6 +3733,14 @@ rule LivePhaseConflictsWithTerminalAttempt {
     -- agent's durable per-job stop path, let the worker report its outcome,
     -- and allow normal completion sync to close the launch. Destruction still
     -- requires confirmed dead evidence through the heartbeat/provider paths.
+    --
+    -- Confirmed-death exception: when the provider observation is itself
+    -- confirmed death — an observed terminal status or an authoritative
+    -- per-ID not-found — this rule must not fire its stop signal. The
+    -- retained running phase is then presumed stale: the provider cannot
+    -- acknowledge a stop, so ProviderInstanceDied owns the launch through
+    -- its dead-confirm window instead. The stop signal fires only when the
+    -- provider evidence is alive or unknown.
 }
 
 
@@ -3150,36 +3759,41 @@ rule ProviderInstanceDied {
         -- kill an active grace session. Grace instances reach terminal
         -- status via GracePeriodExpires / ReleaseGraceInstance instead.
         --
-        -- A concrete terminal provider status (exited, destroyed, error,
-        -- dead) reported for a specific instance is terminal. A missing
-        -- row from a provider-wide batch list is NOT a terminal signal:
-        -- the bulk list endpoint may transiently omit live instances.
-        -- When the batch lookup misses an instance, reconcile falls back
-        -- to a per-instance ShowInstance call to confirm; only an
-        -- explicit per-ID terminal status — a non-nil instance in a
-        -- terminal state — is treated as provider-confirmed death.
-        -- Per-ID not-found is NOT sufficient to initiate termination:
-        -- the per-instance lookup transiently reports not-found for
-        -- still-booting instances, so confirmed-absence reaping falls to
-        -- the heartbeat/bootstrap watchdogs, which not-found does not
-        -- defer (contrast ProviderStatusUnknownDefersTermination).
-        -- Not-found does confirm an *expected* destroy: for a launch
-        -- carrying a termination intent, per-ID not-found marks the
-        -- destroy succeeded (providerConfirmedTerminal in
-        -- internal/campaign/reconcile.go); for a launch that is already
-        -- terminal, the safety-net sweep does the same (see
-        -- ReconcileOrphanedProviderInstance).
-        -- A launch that was never polled this pass — no provider ID
-        -- recorded yet because the create call is still in flight, or
-        -- no client configured for its provider in this session — is
-        -- unknown, never dead. Treating never-polled as dead reaped
-        -- launches mid-create (2026-05-15: 16 launches failed with
-        -- "provider returned no instance", no provider ID recorded).
-        -- Agent liveness is otherwise checked by HeartbeatStale, not by list
-        -- absence. Task progress is evaluated separately.
+        -- A concrete terminal provider status for a specific instance is
+        -- terminal. A missing row from a provider-wide batch list is NOT a
+        -- terminal signal: the bulk list endpoint may transiently omit live
+        -- instances. When the batch lookup misses an instance, reconcile
+        -- falls back to a per-instance ShowInstance call; only an explicit
+        -- terminal status or the provider's confirmed-absence sentinel from
+        -- an authoritative per-ID lookup is provider-confirmed death.
+        -- Ordinary lookup errors, empty or malformed responses, wrong IDs,
+        -- and bulk-list omissions remain unknown. The Vast.ai adapter obtains
+        -- confirmed absence only from its per-ID endpoint's explicit
+        -- {"instances":null} response, never from account-list omission.
+        -- Not-found also confirms an expected destroy: for a launch carrying
+        -- a termination intent, per-ID not-found marks the destroy succeeded
+        -- (providerConfirmedTerminal in internal/campaign/reconcile.go); for
+        -- an already-terminal launch, the safety-net sweep does the same.
+        -- A launch that was never polled this pass — no provider ID recorded
+        -- because create is still in flight, or no configured client — is
+        -- unknown, never dead. Agent liveness is otherwise checked by
+        -- HeartbeatStale; task progress is evaluated separately.
+        -- Priority over SelfDestructFailed: a retained running phase that
+        -- conflicts with a terminal attempt causes that cleanup rule to
+        -- stand down. A live provider is signaled through
+        -- LivePhaseConflictsWithTerminalAttempt; a terminal provider status
+        -- or authoritative per-ID not-found starts this rule's dead-confirm
+        -- window. An alive observation resets the timer, and only sustained
+        -- positive evidence acts. After confirmation the launch closes with
+        -- the actual terminal job outcome (TerminalLaunchStatus:
+        -- completed/canceled/failed), with DestroyProvider determined from
+        -- the observed resource state (false for confirmed absence, true
+        -- for an observed exited/stopped instance still needing destroy).
+        -- Unknown provider evidence remains unknown and cannot authorize a
+        -- provider-death action.
         -- Implementation: internal/campaign/reconcile.go
-        -- (providerConfirmedTerminal) and
-        -- internal/campaign/instance_check.go rule 7.
+        -- (providerConfirmedTerminal) and internal/campaign/instance_check.go
+        -- rule 7.
 }
 
 rule ProviderInstancePaused {
@@ -3320,9 +3934,10 @@ rule LastAssignedJobStoppedCancelsInstance {
         -- with the durable intent active for the reconciler to retry. Terminal
         -- job intents are never reset or requeued by this cancellation.
         --
-        -- A launch with zero membership is not covered: jobless hedge probes
-        -- have an intentional lifecycle and cannot be inferred to be empty
-        -- work from absence alone. Implementation:
+        -- Hedge cohorts contain assigned jobs from creation. When an explicit
+        -- speculative deadline expires, the hedge authority rule records
+        -- stop intents for unadopted attempts; ordinary empty launches retain
+        -- their independent lifecycle. Implementation:
         -- db.RecordEmptyLaunchDestroyIntent,
         -- orchestration.CancelLaunchIfNoActiveJobs, and
         -- campaign.finishLaunchTerminationRequestedDuringCreate.
@@ -3365,6 +3980,17 @@ rule UserTerminatesCampaign {
 -- ==========================================================================
 -- Relaunch (retry on infrastructure failure)
 -- ==========================================================================
+
+-- Explicit retry-time authorization is scoped to one current, unstarted,
+-- unplaced queued attempt and a persisted operator reason. It changes only
+-- the historical elapsed-time admission gate. The launch claim atomically
+-- rechecks that attempt and creates its successor, invalidating the grant.
+-- Authorized admissions use ordinary single-launch claims; their launch
+-- groups cannot create speculative hedge reservations.
+-- Later placements cannot inherit it. Historical attempts, source, financial
+-- limits, attempt caps, backoff, breaker state and execution ceilings remain
+-- unchanged. Granting authority does not itself queue, place or launch work.
+-- `weft job authorize-retry-time JOB` exposes active and expired audit rows.
 
 rule RelaunchAfterInfraFailure {
     when: instance: Instance.status transitions_to failed
@@ -3699,8 +4325,10 @@ rule AutoPilotPass {
     when: AutoPilotTick(unplaced_jobs, job, plan)
     requires: for job in unplaced_jobs: job.is_unplaced_awaiting_placement
 
-    -- Partition: inventory-tagged jobs are handled by on-prem dispatch
-    -- (internal/app/hostsync/worker.go), not by the cloud planner.
+    -- Partition: inventory-tagged jobs are handled by the on-prem
+    -- pre-rental pass below (placeOnPremBeforeRental); the interactive
+    -- hostsync worker (internal/app/hostsync/worker.go) is a secondary
+    -- assigner. They never reach the cloud planner.
     let cloud_candidates = unplaced_jobs where not ("inventory" in job.tags)
     let inventory_awaiting = unplaced_jobs where "inventory" in job.tags
 
@@ -3716,6 +4344,15 @@ rule AutoPilotPass {
                    <= OnPremPlacement(job).completion_time - 30.minutes:
             ensures: AssignJobHost(job, OnPremPlacement(job).host)
             ensures: job.id not in plan.launch_job_ids
+
+    -- The comparison is evaluated by the shared placement scorer
+    -- (placeOnPremBeforeRental in internal/orchestration/autopilot.go via
+    -- placement.ShouldSpillToRental), whose margins are tag-aware: the
+    -- 30-minute margin above applies to cpu-intensive jobs; an ordinary
+    -- job defers to rental planning when a rental is estimated strictly
+    -- faster. Rental-tagged and provider-pinned jobs are never captured
+    -- on-prem here. See specs/inventory-placement.allium § Autopilot
+    -- interaction.
 
     ensures:
         for job in cloud_candidates where job.id in plan.launch_job_ids:
@@ -3816,6 +4453,13 @@ rule TypedBlockerRecheckCadence {
 -- The wake snapshot is the filter on "observed change". A database write that
 -- leaves the snapshot equal is discarded: the file changed, but not in a way
 -- that changes what a pass would decide.
+--
+-- A snapshot read either completes or yields no snapshot. Its job fields come
+-- from the canonical job_status projection, never an approximation of it. A
+-- field that cannot be read (including dispatch history behind the backoff
+-- count) is unknown state, not zero: the waiting runner treats the failed
+-- read as an observed change. A read abandoned because the
+-- runner's own context ended is not a failure and ends the wait as done.
 
 rule AutoPilotDispatchPolicy {
     when: AutoPilotPassCompleted(outcome, blocked_reasons)
@@ -3855,16 +4499,28 @@ rule AutoPilotDispatchPolicy {
             where RequiresStringFallback(reason) and not Recognized(reason):
             Recheck(reason) = recheck_market
 
-    -- The backstop covers more than missed wake-ups. Parts of a pass advance
-    -- on a clock rather than on a change — source-sync auto-cordons whose
-    -- retest window elapsed, deferred checkpoint publishes past their
-    -- cooldown — and host definitions live in YAML outside the database. No
-    -- runner may wait longer than the backstop without running a pass.
-    ensures: WaitDuration() <= AutopilotQuietBackstop
+    -- The backstop covers clock-driven work such as source-sync retests and
+    -- deferred checkpoint publishes, plus host definitions outside the DB.
+    -- WaitDuration includes consecutive refresh-only iterations since the
+    -- last planning attempt. A refresh cannot re-arm that planning deadline.
+    -- Explicit pause disarms placement and retains the paused cadence.
+    if outcome != paused:
+        ensures: WaitDuration() <= AutopilotQuietBackstop
 
     -- legacy annotation: @guidance
         -- Policy: internal/orchestration/dispatch.go — ClassifyPass,
         -- TimerRunsPass, WakeSnapshot/ReadWakeSnapshot, WaitForInvalidation.
+        -- PlanningLiveness carries the absolute deadline across refresh-only
+        -- iterations. Only a planning attempt re-arms it; paused disarms it.
+        -- Post-pass observations use the earlier cadence/planning deadline,
+        -- so a blocked read cannot prevent a paused runner from checking
+        -- resume. WaitForInvalidation bounds reads and quiet probes by the
+        -- same deadlines, retaining the previous baseline on cutoff.
+        -- The snapshot's job inputs are read by db.ReadWakeJobProjection in
+        -- bounded job-id ranges, one job_status evaluation per job. One
+        -- reserved connection owns preparation, reads and cleanup; each
+        -- statement honors cancellation. The connection returns to the pool
+        -- after both prepared statements close.
         -- Typed classification: internal/blockreason/verdict.go —
         -- BlockerKind.RecheckNeed and VerdictBuilder.Need. Boundary fallback:
         -- internal/blockreason/market.go — Recheck / RecheckFor, returning
@@ -3882,6 +4538,9 @@ rule AutoPilotDispatchPolicy {
         -- whether that wake runs a pass. It drops to daemonQuietSyncInterval
         -- only when the snapshot is quiet AND the last sync completed: an
         -- unreachable host is unknown state, not idle state.
+        -- Inventory host sync also bounds its post-refresh cadence lookup
+        -- by daemonActiveHostSyncInterval. Failure keeps the short cadence
+        -- and unknown state; it cannot prevent the next dispatch attempt.
 }
 
 -- An unrecognized blocker keeps its timer: TypedBlockerRecheckCadence's
@@ -3920,11 +4579,10 @@ rule UnchangedBlockerDispatchDecay {
     -- eligibility flap inside its own window.
     ensures: Deterministic(DispatchDelay(job, run))
 
-    -- A deferred attempt is not a failed one, and is not part of the run it
-    -- defers. Reading the gate's own bookkeeping event back as the freshest
-    -- row would reset the run's start to now on every check and flatten the
-    -- decay to nothing.
-    ensures: DeferredDispatchEvent(job) = queue_dispatch_deferred
+    -- A cadence skip is not a failed attempt or a genuine host deferral.
+    -- Its typed bookkeeping event must not replace the causal blocker or
+    -- reset the attempt clock. Genuine deferrals retain their own kind.
+    ensures: DeferredDispatchEvent(job) = queue_dispatch_backoff
 
     -- A job that cannot be attempted is not work in flight. Counting it as
     -- such holds the daemon at its short sync cadence — a full R2 and SSH
@@ -4161,10 +4819,29 @@ rule ExplainInventoryDispatchBlock {
         }
 
     -- legacy annotation: @guidance
-        -- Implementation: internal/explain/explain.go. The consecutive
-        -- window starts at the first failed/deferred dispatch event after
-        -- the job's queued floor (QueuedAt, or CreatedAt when QueuedAt is
-        -- absent), and is cleared by a fresher queue.dispatch.ok event.
+        -- Implementation: internal/explain/explain.go and
+        -- internal/db/lifecycle_events.go. The consecutive window includes
+        -- only this queue request: occurred_at >= QueuedAt (CreatedAt only
+        -- when QueuedAt is absent). A successor attempt supplies a new floor.
+        -- Causes are ordered by occurred_at then event ID, not insertion ID
+        -- alone. A genuine newer queue.dispatch.deferred replaces an older
+        -- failure; queue.dispatch.ok clears the ordinary cause. The existing
+        -- runner-side R2 isolated source-fetch failure exception remains:
+        -- successful queue append alone does not certify runner-side fetch.
+        -- queue.dispatch.backoff is machine-owned cadence bookkeeping, never
+        -- a causal blocker. Attach only the latest observation by the same
+        -- timestamp/ID order, within the same floor and newer than every
+        -- genuine failed/deferred/ok transition. Importing an old timer later
+        -- cannot revive it, even when its insertion ID is higher.
+        -- Shared explanation/diagnosis renders the attached LifecycleEvent
+        -- with kind, ID, UTC occurred_at and quoted historical detail. Its
+        -- wording is an observation recorded then, not a fresh countdown;
+        -- current countdown remains unknown without owned deadline evidence.
+        -- No parsing timer prose, inferred TTL, or eligibility/cadence change.
+        -- Causal query, scan and iteration errors remain LookupError and are
+        -- rendered as unavailable history with low confidence, not absence.
+        -- Missing history cannot establish runner progress. Diagnostics do
+        -- not override authoritative status DB values.
 }
 
 rule AutoReplanStuckInventoryDispatch {
@@ -4619,6 +5296,22 @@ rule InstanceReuseSkipsCordoned {
         -- internal/campaign/reuse.go.
 }
 
+rule InstanceReuseRequiresCompatibleReceiver {
+    when: BuildAutoPlacementPlan(unplaced_jobs)
+
+    -- Running and grace-period rentals require a fresh cached heartbeat
+    -- advertising at least the client's native receiver protocol before any
+    -- new reuse claim. A missing agent-ready timestamp is not an exemption;
+    -- a fresh compatible heartbeat supplies the required receiver evidence.
+    -- Protocol 5 provides publication-safe handoffs and queued busy-source
+    -- requests. The same admission gate applies to explicit submissions and
+    -- move destinations, including the move's final eligibility recheck.
+    -- Missing, stale, unknown, or older protocol evidence is ineligibility,
+    -- not evidence of death or rejection. Existing jobs are not interrupted,
+    -- and previously bound requests retain custody until receiver evidence
+    -- settles their receipt.
+}
+
 rule InstanceReuseGPUMemoryCheck {
     when: MatchJobToInstance(job, instance)
     requires: job.gpu_mem_gb != null
@@ -4648,12 +5341,14 @@ rule InstanceReuseDiskCheck {
         -- Reuse admission checks remaining disk, not just the original
         -- requested disk. The incremental estimate includes inputs not
         -- already provisioned on the instance, cached uv-sync manifest bytes
-        -- when present, explicit runtime scratch, and image-aware setup
-        -- fallback. CUDA projects on CUDA-only images require full CUDA setup
-        -- headroom because those images do not provide the project's torch
-        -- wheel. PyTorch images may use reduced setup headroom only when the
-        -- system-torch shortcut is plausibly compatible; uncertain cases are
-        -- treated as full CUDA setup.
+        -- when present, explicit runtime scratch, and setup fallback. CUDA
+        -- projects reserve full CUDA installation headroom even when an
+        -- image tag and Python version appear compatible or a cached
+        -- manifest is smaller: only runtime evidence can establish the shared
+        -- shortcut predicate's image and effective-environment requirements.
+        -- Larger observed footprints are preserved.
+        -- Runtime Torch conformance is checked during setup, not inferred
+        -- from the image tag during admission.
         --
         -- A reuse rejection is preferable to accepting a job that can make a
         -- shared rental terminate with disk_full. Implementation:
@@ -4671,6 +5366,35 @@ rule InstanceReuseDiskCheck {
         -- participate here: it bounds the fresh-launch request only, and
         -- EstimatedReuseIncrementalDiskGB is unaffected by it. See the open
         -- question on ceiling scope.
+}
+
+rule InstanceReuseRespectsRentalLifetime {
+    when: MatchJobToInstance(job, instance)
+
+    requires: instance.max_time_seconds > 0 implies
+        instance.bootstrap_origin != null
+    requires: instance.max_time_seconds > 0 implies
+        job.wall_time_seconds > 0 and
+        job.wall_time_seconds <=
+            instance.max_time_seconds - (now - instance.bootstrap_origin)
+
+    -- legacy annotation: @guidance
+        -- A rental launched with a time ceiling is a hard lifetime, not a
+        -- forecast of what this consumer needs. The remaining lifetime is
+        -- computed from the rental's start anchor — bootstrap_origin:
+        -- provider_running_at, falling back to launched_at. Reuse,
+        -- rebalance, and move all go through the same MatchJobToInstance
+        -- gate, so a bounded rental admits a consumer only when that anchor
+        -- exists and the job declares a wall-time that fits inside the
+        -- remaining lifetime. A missing anchor, an exhausted remainder, and
+        -- a job without a declared wall-time each fail closed: no execution
+        -- horizon can be established for the consumer, so the bounded
+        -- rental is conservatively ineligible rather than guessed at.
+        -- When the rental agent's armed remaining-lifetime timer does fire,
+        -- the kill records rental_lifetime_timeout (jobs spec), not
+        -- run_timeout — an infrastructure timeout, not the job's failure.
+        -- Implementation: internal/campaign/reuse.go matchRentalLifetime
+        -- via matchRentalPolicy in matchJobToInstance.
 }
 
 -- Reuse must not be a hole in constraint enforcement: an axis the offer
@@ -4755,7 +5479,11 @@ rule InstanceReuseHostAxes {
     -- cores_floor > 0 implies
     -- instance.cpu_cores > 0 and instance.cpu_cores >= cores_floor
 
-    -- Host RAM (--cpu-mem, effective): known-insufficient fails; unknown
+    -- Host RAM uses max(explicit --host-mem, effective workload --cpu-mem),
+    -- in GiB. Only workload RAM receives non-strict +2 GiB headroom. Capacity
+    -- selection never rounds reported RAM up or applies an OS allowance.
+    -- The same combined floor governs provider search, filtering, and reuse.
+    -- Known-insufficient fails; unknown
     -- (instance.ram_gb == 0, every RunPod launch) passes, matching the
     -- launch-time filter — reuse must not be stricter than a fresh launch
     -- on the same axis, or a job buys a new pod identical to the reusable
@@ -5069,9 +5797,9 @@ rule ReconcileOrphanedProviderInstance {
         -- ShowInstance lookup before concluding that tracked instances were
         -- destroyed. For this safety-net path — the launch is already
         -- terminal, so the destroy is expected — an explicit per-ID
-        -- not-found confirms the provider resource is gone. For LIVE
-        -- launches, per-ID not-found never initiates termination (see
-        -- ProviderInstanceDied).
+        -- not-found confirms the provider resource is gone. The same
+        -- authoritative per-ID sentinel initiates provider-dead hysteresis
+        -- for a live launch; provider-wide list omission does not.
         -- Implementation: internal/campaign/reconcile.go
         -- (ReconcileLaunches recently-terminal safety-net sweep);
         -- internal/runpod/client.go ListInstances / ShowInstance.
@@ -5160,6 +5888,28 @@ invariant TerminalInstancesHaveEndTime {
     for instance in Instances:
         if instance.is_terminal:
             instance.ended_at != null
+}
+
+invariant TerminalTeardownIdentityRepairRequiresExactProof {
+    -- The native `weft instance reconcile-teardown` route is an identity-only
+    -- repair for an already terminal launch. Historical execution is allowed;
+    -- this is deliberately separate from failed-create custody reconciliation.
+    -- It requires one canonical gone create allocation, exact launch/provider/
+    -- label ownership, settled financial and teardown receipts, a succeeded
+    -- inactive marker with no conflicting identity or chronology, no active
+    -- work, and a fresh exact (nil, ErrInstanceNotFound) provider observation.
+    -- The CAS changes only the launch provider identity and omitted marker
+    -- provider binding; it never destroys, recreates, resets jobs, or rewrites
+    -- attempt/accounting history. Unknown or conflicting facts are no-write.
+    for instance in Instances:
+        if TerminalTeardownIdentityRepairApplied(instance):
+            instance.is_terminal
+            CanonicalCreateAllocations(instance).count = 1
+            CanonicalCreateAllocations(instance).single.state = gone
+            CanonicalCreateAllocations(instance).single.provider = instance.provider
+            CanonicalCreateAllocations(instance).single.provider_instance_id = instance.provider_instance.provider_id
+            instance.termination_intent.effective_state = succeeded
+            FreshExactProviderAbsence(instance.provider_instance)
 }
 
 invariant SucceededTerminationIntentBoundsEndTime {
@@ -5400,7 +6150,14 @@ rule AutoPilotManualResume {
 --
 --   1. Contention: only one autopilot pass may execute at a time across
 --      all weft processes that share the database. A pass holder
---      heartbeats every few seconds; an aged-out claim is reclaimed.
+--      heartbeats every few seconds; an aged-out claim is reclaimed,
+--      except that a runner recorded on the claimant's own host is
+--      displaced only once its process is confirmed gone (or its pid now
+--      runs a different program). A late heartbeat is unknown, not death:
+--      the write stalls behind the same load that delays the pass. An
+--      unobserved or living runner keeps its claim until its heartbeat is
+--      ten times the stale bound old, after which the claim is reclaimed
+--      so a wedged runner cannot block the slot until it exits.
 --   2. Pause: a sticky `paused` flag halts every autopilot runner
 --      (list TUI, watch TUI, autopilot, sync loop) without
 --      requiring any process to exit. This is the single, global
@@ -5634,6 +6391,333 @@ rule TelemetryMachineSurface {
         -- document with the wrong structure.
         --
         -- Implementation: cmd/telemetry.go runTelemetry.
+        -- Host telemetry is an independent one-Hz attempt-scoped stream,
+        -- enabled by benchmark or host-telemetry tags and overridden by
+        -- no-host-telemetry. It never inserts host-only rows into the GPU
+        -- stream or changes benchmark GPU cadence.
+        -- Each JSON result contains host_telemetry with explicit observation
+        -- status, source coverage, bounds, and diagnostics. --samples adds
+        -- host_telemetry.raw_samples; --run fences both streams to one owned
+        -- attempt. Missing historical observations are not_observed, not zero.
+        -- CPU/process/cgroup observations identify observer-visible scope.
+        -- Shared cgroups and device events are not job-exclusive evidence.
+        -- Unsupported and failed observations remain distinct from measured
+        -- zero. Raw host samples are verified and archived before pruning.
+}
+
+-- ==========================================================================
+-- Cumulative rental authorization and provider billing
+-- ==========================================================================
+
+entity RentalBudget {
+    target_micros: Integer
+    billing_slop_micros: Integer
+    job_ids: Set<Integer>
+    created_at: Timestamp
+    balance: RentalAdmissionBalance     -- coherent derived projection, not stored authorization
+    attempts: RentalCreateAttempt with budget = this
+}
+
+entity RentalCreateAttempt {
+    budget: RentalBudget?
+    instance: Instance
+    provider: Provider
+    label: String
+    provider_instance_id: String?
+    state: reserved | unknown | allocated | confirmed_no_allocation | gone
+    reservation_micros: Integer
+    hourly_rate_micros: Integer
+    created_at: Timestamp
+    dispatched_at: Timestamp?
+    destroy_succeeded_at: Timestamp?
+    absent_observed_at: Timestamp?
+    provisional_micros: Integer?
+    actual_micros: Integer?
+    actual_source: String?
+    actual_observed_at: Timestamp?
+    actual_final: Boolean
+}
+
+value RentalAdmissionBalance {
+    admission_used_micros: Integer
+    billing_correction_micros: Integer
+    exposure_micros: Integer
+    available_micros: Integer
+}
+
+invariant RentalBudgetScopeIsDurable {
+    -- --budget is the admission target B. The single shared billing tolerance S
+    -- defaults to 250000 USD micros; explicit zero remains zero. --billing-slop
+    -- requires --budget. B + S is total authorization, not B plus a new S for
+    -- every retry. Manual start-instance --max-spend is an independent
+    -- per-instance upper bound; job --max-spend is cumulative per logical job.
+    --
+    -- Original job membership, B, and S are immutable. Restarting or relaunching
+    -- the same jobs reuses their scope and journal. Selecting an existing scope
+    -- together with unbound jobs, or selecting several scopes, cannot create a
+    -- fresh authorization. Unbudgeted and budgeted jobs are distinct scopes.
+    -- Reuse and shared donors require matching scope identity for every payer.
+    -- Every external create has one durable attempt; provider plus resource ID
+    -- has unique custody even across attempts or scopes.
+}
+
+invariant RentalBudgetBalanceUsesOneSharedCorrectionTolerance {
+    -- For each settled attempt, P is its original provisional admission base.
+    -- With no actual A, effective exposure is P. With nonfinal A it is max(P,A).
+    -- With positively final A it is A. Actual replaces provisional; it is not
+    -- added to it. Positive final evidence may reduce an admission base to A
+    -- when A < P. A > P never grows that base to hide a billing correction.
+    --
+    -- AdmissionUsed = outstanding reservations + effective admission bases.
+    -- BillingCorrection = sum(max(A - original P, 0)) across observed attempts.
+    -- Exposure = outstanding reservations + effective settled exposures.
+    -- Available is nonnegative headroom constrained by all three admission
+    -- predicates below; aggregate BillingCorrection > S makes it zero even
+    -- when some B remains unused. Slop never authorizes planned creates.
+    --
+    -- Signed integer USD micros and checked arithmetic preserve truthful
+    -- credits and overruns. Neither an overrun nor a partial invoice is clamped
+    -- to B + S. Missing charges, failed queries, and unsupported billing mean
+    -- unknown, not zero. Vast charges supply no finality signal.
+}
+
+rule RentalProviderCreateRequiresAtomicReservation {
+    when: BeforeRentalProviderCreate(instance, reservation_micros)
+    requires: instance.rental_budget != null
+    let balance = instance.rental_budget.balance
+    requires: reservation_micros > 0
+    requires: balance.admission_used_micros + reservation_micros <= instance.rental_budget.target_micros
+    requires: balance.exposure_micros + reservation_micros <= instance.rental_budget.target_micros + instance.rental_budget.billing_slop_micros
+    requires: balance.billing_correction_micros <= instance.rental_budget.billing_slop_micros
+
+    ensures: ReservationCommittedBeforeExternalCreate(instance, reservation_micros)
+    -- SQLite serializes reservation checks with busy retry. Network work is
+    -- outside the transaction. Requested per-instance allowance can shrink to
+    -- funded whole cents, but cannot exceed its existing per-instance limit.
+}
+
+rule RentalCreateUnknownRetainsAuthorization {
+    when: RentalProviderCreateOutcomeUnknown(attempt)
+    ensures: attempt.state = unknown
+    ensures: RentalReservationRetained(attempt)
+    -- A known allocated ID accompanying an error is persisted before cleanup.
+    -- Lookup errors, empty inventory, and nil-without-evidence cannot release
+    -- authorization or prove physical absence.
+}
+
+rule LaunchStartupPublicationIsPhaseBounded {
+    when: LaunchStartupPublicationStalled(instance)
+    requires: not ProviderCreateDispatched(instance)
+    ensures: RentalReservationReleasedAtZero(instance)
+    ensures: LaunchJobsReturnedToPlacement(instance)
+    -- Each startup object (manifest, agent version, bootstrap script) has its
+    -- own publication bound, and the owning pass's cancellation reaches it.
+    -- Expiry before provider dispatch leaves no rental and fails only this
+    -- launch; a pass that has ended starts no further launch. There is no
+    -- total pass deadline: staging and provider calls keep their own bounds.
+}
+
+rule LaunchAdmissionUnknownRetainsCustody {
+    when: LaunchStartupAdmissionUnconfirmed(instance)
+    requires: ProviderCreateDispatched(instance)
+    ensures: instance.status = launching
+    ensures: LaunchJobsRetained(instance)
+    ensures: not ProviderDestroyRequested(instance)
+    ensures: not ReplacementLaunchAdmittedFor(instance)
+    -- Once a provider instance exists, ending the owning pass does not
+    -- interrupt registration or admission. If the startup admission write
+    -- cannot be confirmed within its bound, the outcome is unknown: the
+    -- launch keeps its provider identity and jobs and is settled by its
+    -- bootstrap deadline and the reconciler from observed evidence. It is
+    -- reported, never counted as a successful launch.
+}
+
+rule RentalCreateExplicitNoAllocationReleasesAuthorization {
+    when: RentalProviderConfirmsNoAllocation(attempt)
+    requires: attempt.provider_instance_id = null
+    ensures: attempt.state = confirmed_no_allocation
+    ensures: RentalReservationReleasedAtZero(attempt)
+    -- A positively proven failure before provider dispatch has the same effect.
+}
+
+rule RentalCreatePositiveAllocationOverridesNoAllocation {
+    when: RentalProviderObservesOwnedAllocation(attempt, provider_instance_id)
+    requires: attempt.state = confirmed_no_allocation
+    requires: provider_instance_id != null
+
+    ensures: attempt.provider_instance_id = provider_instance_id
+    ensures: attempt.state = allocated
+    ensures: RentalReservationRetained(attempt)
+    -- Positive inventory evidence must match the provider and exact attempt
+    -- label. Restore the original reservation and journal the allocation ID
+    -- before cleanup, even when the released headroom has already been used.
+    -- A custody write failure defers destruction; it cannot authorize it.
+}
+
+rule RentalCreatePositiveTeardownSettlesProvisionally {
+    when: RentalProviderFreshlyConfirmsAbsent(attempt)
+    requires: attempt.provider_instance_id != null
+    requires: attempt.destroy_succeeded_at != null
+    requires: attempt.absent_observed_at >= attempt.destroy_succeeded_at
+
+    ensures: attempt.state = gone
+    ensures: ConservativeProvisionalChargeReplacesReservation(attempt)
+    -- Destroy success or explicit NotFound must precede a fresh Show NotFound
+    -- for this exact provider ID. Equal wall-clock timestamps are valid for
+    -- sequential observations; backward timestamps are not. Provisional cost
+    -- is ceil(conservative hourly-rate ceiling * elapsed dispatched time /
+    -- one hour). A budgeted interruptible bid raise durably binds its rounded
+    -- provider quote to that exact budget/launch/provider/allocation attempt
+    -- before ChangeBid; the finite reservation is not enlarged. The ceiling
+    -- applies to all elapsed time, so it may overestimate time before a raise.
+    -- A failed/timeout provider mutation does not lower the committed ceiling.
+    -- This is provisional conservative accounting, not actual billing or
+    -- finality. Releasing the unused reservation does not require an invoice.
+    -- Watcher and reconciler teardown settle primary attempts in that pass.
+    -- Recovery preserves the first recorded charge and absence time. Job end
+    -- timestamps and reservation ceilings are not evidence that billing ended.
+    -- A failed create retains positive allocation identity even when the
+    -- provider also returns an error. A singular settled receipt can project
+    -- identity and teardown together onto a failed instance only after a fresh
+    -- absence check and an atomic recheck of launch, attempts, and absence of
+    -- execution/admission evidence. Budget zero does not waive custody.
+    -- Multiple allocations retain aggregate receipts, never a fabricated
+    -- primary ID. Recovery preserves associated job state and scientific caps.
+}
+
+rule ExplicitAlreadyAbsentCanonicalAllocationAcknowledgment {
+    when: OperatorRequestsCanonicalAbsenceAcknowledgment(instance, attempt)
+    requires: instance.status in {launching, failed}
+    requires: SelectedAttemptIsSoleCanonicalAllocation(instance, attempt)
+    requires: NoUnresolvedSiblingCreateAttempts(instance)
+    requires: ExactDispatchedProviderIdentity(attempt)
+    requires: NoExecutionOrDestinationAcceptanceEvidence(instance)
+    requires: NoActiveTerminationIntent(instance)
+    requires: FreshExactProviderShowNotFound(attempt)
+
+    ensures: InspectionOnlyPreservesCanonicalExposure(attempt)
+    ensures: ApplyUsesRealDestroyAcknowledgmentThenFreshShowNotFound(attempt)
+    ensures: FailedOrUnknownAcknowledgmentRetainsCanonicalExposure(attempt)
+    ensures: SuccessfulApplyPreservesLaunchAndJobIdentityStatusClocksSourceAndCaps(instance)
+    ensures: RepeatedApplyPreservesFirstSettledReceipt(attempt)
+    -- The opt-in --ack-absent mode requires an exact positive --create-attempt
+    -- ID. It settles only that canonical attempt through the ordinary rental
+    -- teardown accounting path. Presence-only identity recovery is unchanged.
+}
+
+rule ExplicitAbsentCreateLaunchFinalization {
+    when: OperatorRequestsAbsentCreateLaunchFinalization(instance, attempt)
+    requires: instance.status = launching
+    requires: SelectedAttemptIsSoleCanonicalAllocation(instance, attempt)
+    requires: NoUnresolvedSiblingCreateAttempts(instance)
+    requires: ExactDispatchedProviderIdentity(attempt)
+    requires: CanonicalDestroyAcknowledgmentThenAbsence(attempt)
+    requires: FreshExactProviderShowNotFound(attempt)
+    requires: NoExecutionOrDestinationAcceptanceEvidence(instance)
+    requires: NoActiveTerminationIntent(instance)
+
+    ensures: InspectionDoesNotMutateLaunchOrJobs(instance)
+    ensures: ApplyAtomicallyRechecksLaunchAttemptsAndExecution(instance)
+    ensures: SuccessfulApplyRecordsFailedLaunchWithoutExecutionStart(instance)
+    ensures: OnlyStillCurrentUnstartedAttemptsCloseForNormalSameIDPlacement(instance)
+    ensures: OriginalSourceInputsCommandCapsAndCumulativeHistoryPreserved(instance)
+    ensures: CanonicalAllocationReceiptAndOriginalSettlementTimesPreserved(attempt)
+    ensures: NoProviderDestroyOrReplacementAllocationPerformed(instance)
+    -- --finalize-absent requires the exact --create-attempt and an already
+    -- settled canonical receipt. A missing ACK is not manufactured by this
+    -- mode. Repeating against the failed launch uses ordinary failed-create
+    -- projection and never releases the job's newer receiver.
+}
+
+rule RentalBudgetHoldIsNotInfrastructureFailure {
+    when: RentalAdmissionDenied(instance)
+    ensures: SelectedJobsRemainQueuedWithBudgetReason(instance)
+    ensures: not InfrastructureFailureRecordedForBudgetHold(instance)
+    -- No-dispatch and confirmed-no-allocation attempts contribute zero inferred
+    -- rental spend to the runaway breaker. An unknown paid outcome retains
+    -- conservative accounting. Existing four inner creates and one outer
+    -- replan remain; this contract adds no overall workflow/time limit.
+}
+
+invariant RentalBudgetDoesNotGrantHedgeConsent {
+    -- A funded second attempt cannot duplicate non-hedge-safe execution while
+    -- an earlier create remains unresolved. Existing admission and exact
+    -- provider-ID fences still apply. Provider outages may prevent physical
+    -- enforcement; report unknown resource state and retained exposure.
+}
+
+rule RentalBudgetFundsChangeWakesQueuedDispatch {
+    when: QueuedRentalBudgetUsableHeadroomChanged(budget)
+    ensures: DispatchWakeSnapshotChanged(budget)
+    -- Fingerprint each pending scope independently. Offsetting changes across
+    -- scopes do not cancel. An observation-timestamp refresh without a change
+    -- to usable funds does not trigger this financial wake.
+}
+
+rule RentalBudgetMachineSurface {
+    when: QueryRentalBudgets(json_output, sync)
+    ensures: RentalBudgetReportVersionIs("weft.cost.budgets.v1")
+    ensures: CoherentScopeAndAttemptSnapshotReported()
+    -- Default reporting is read-only: no provider calls, migrations, or writes.
+    -- Include scope jobs and every create attempt, nullable unknown actuals,
+    -- provisional and actual amounts, source, observed time, and finality.
+    -- Known actual totals can be partial and nonfinal. Within this query, only
+    -- explicit --sync may reconcile abandoned owned creates or query billing.
+    -- Automatic orphan recovery settles resource evidence without querying
+    -- provider billing.
+}
+
+-- ==========================================================================
+-- Exact-GPU instrument-to-main allocation checkpoints
+-- ==========================================================================
+
+rule SuccessfulInstrumentFreezesAllocationCheckpoint {
+    when: SuccessfulCheckpointInstrumentPublished(producer)
+    requires: SingleSourceBoundNonHedgedBenchmarkRental(producer)
+    requires: PositiveOriginalRentalLifetime(producer)
+    ensures: FrozenArtifactDigestAndFreshGPUUUIDsIdentifyHeldAllocation(producer)
+    ensures: CheckpointDeadlineDoesNotExceedOriginalRentalDeadline(producer)
+    ensures: OrdinaryJobHandoffsDisabledDuringCheckpoint(producer)
+}
+
+rule CheckpointMainRequiresExactLiveAdmission {
+    when: CheckpointMainCommandStarting(main)
+    requires: ExplicitDecisionBindsFrozenArtifactAndCheckpoint(main)
+    requires: ExactConsumerAttemptAndFreshGPUUUIDsMatchCheckpoint(main)
+    requires: MaterializedArtifactStillMatchesFrozenDigest(main)
+    requires: OriginalRentalAndCheckpointDeadlinesUnexpired(main)
+    ensures: ScientificEligibilityRemainsCallerOwned(main)
+    ensures: NoFinancialOrLifetimeControlRenewedByCheckpoint(main)
+}
+
+invariant CheckpointMainCannotFallBackToOrdinaryPlacement {
+    -- A main is persistently bound before its reuse claim is opened.
+    -- Rejection, pre-command failure and retries retain that requirement.
+    -- Source-pinned attempts carry the producer checkpoint declaration and main
+    -- requirement into every claimed attempt; draft binding updates the latest
+    -- authoritative attempt metadata as well as the submission record.
+    -- Rejected claims, instance termination and other requeues return the main
+    -- to draft, outside ordinary placement, retaining its exact binding.
+    -- Explicit admission can claim that draft again while the checkpoint is live.
+    -- Queued bound mains remain isolated from ordinary groups and GPU slots.
+    -- Ordinary reuse and new-rental launch refuse it. A missing, expired,
+    -- denied or unreadable decision never grants execution or instrument replay.
+    -- Admission acknowledgment is distinct from observed command execution.
+}
+
+invariant CheckpointProducerSequenceIsolation {
+    -- Each producer owns a dedicated launch group; compatible-group merging
+    -- and GPU-slot packing cannot combine it with another job.
+    -- Ordinary instance reuse and both late-admission boundaries refuse it.
+    -- A mixed checkpoint sequence records an early failure for each member.
+}
+
+invariant CheckpointRequestSettlementPreservesDecisionCustody {
+    -- Wait exit and teardown settle undecided requests at both checkpoint
+    -- and ordinary job-admission acknowledgment keys, including after restart.
+    -- Partial acknowledgments are completed with the existing decision bytes.
+    -- Existing decisions and unreadable custody are never overwritten.
+    -- One request's unknown custody does not stop independent settlement.
 }
 
 -- ==========================================================================

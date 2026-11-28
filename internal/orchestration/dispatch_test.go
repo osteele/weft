@@ -325,7 +325,7 @@ func TestWakeSnapshotCarriesRunRateSoLaunchEndingIsObservable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
-	running, err := ReadWakeSnapshot(database)
+	running, err := ReadWakeSnapshot(t.Context(), database)
 	if err != nil {
 		t.Fatalf("read running snapshot: %v", err)
 	}
@@ -336,7 +336,7 @@ func TestWakeSnapshotCarriesRunRateSoLaunchEndingIsObservable(t *testing.T) {
 	if err := db.UpdateLaunchStatus(database, launchID, db.LaunchStatusCompleted); err != nil {
 		t.Fatalf("UpdateLaunchStatus: %v", err)
 	}
-	after, err := ReadWakeSnapshot(database)
+	after, err := ReadWakeSnapshot(t.Context(), database)
 	if err != nil {
 		t.Fatalf("read completed snapshot: %v", err)
 	}
@@ -351,7 +351,7 @@ func TestWakeSnapshotCarriesRunRateSoLaunchEndingIsObservable(t *testing.T) {
 func TestReadWakeSnapshot(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	initial, err := ReadWakeSnapshot(database)
+	initial, err := ReadWakeSnapshot(t.Context(), database)
 	if err != nil {
 		t.Fatalf("read initial snapshot: %v", err)
 	}
@@ -362,7 +362,7 @@ func TestReadWakeSnapshot(t *testing.T) {
 	if _, err := db.RecordQueuedWithGPU(database, "", t.TempDir(), "python train.py", "unplaced", "A100"); err != nil {
 		t.Fatalf("RecordQueuedWithGPU: %v", err)
 	}
-	afterJob, err := ReadWakeSnapshot(database)
+	afterJob, err := ReadWakeSnapshot(t.Context(), database)
 	if err != nil {
 		t.Fatalf("read job snapshot: %v", err)
 	}
@@ -379,7 +379,7 @@ func TestReadWakeSnapshot(t *testing.T) {
 	if err := db.InsertLifecycleEvent(database, &db.LifecycleEvent{EventKind: db.EventRetryNoOffers}); err != nil {
 		t.Fatalf("InsertLifecycleEvent: %v", err)
 	}
-	afterLifecycle, err := ReadWakeSnapshot(database)
+	afterLifecycle, err := ReadWakeSnapshot(t.Context(), database)
 	if err != nil {
 		t.Fatalf("read lifecycle snapshot: %v", err)
 	}
@@ -391,7 +391,7 @@ func TestReadWakeSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
-	afterLaunch, err := ReadWakeSnapshot(database)
+	afterLaunch, err := ReadWakeSnapshot(t.Context(), database)
 	if err != nil {
 		t.Fatalf("read launch snapshot: %v", err)
 	}
@@ -413,7 +413,7 @@ func TestReadWakeSnapshot(t *testing.T) {
 	if _, err := db.CreateMoveIntent(database, db.CreateMoveIntentParams{JobID: moveJob, TargetKind: db.MoveTargetNew}); err != nil {
 		t.Fatalf("CreateMoveIntent: %v", err)
 	}
-	afterIntents, err := ReadWakeSnapshot(database)
+	afterIntents, err := ReadWakeSnapshot(t.Context(), database)
 	if err != nil {
 		t.Fatalf("read intent snapshot: %v", err)
 	}
@@ -469,7 +469,7 @@ func TestReadWakeSnapshot_DispatchBackoffExcludedFromQuiet(t *testing.T) {
 		}
 	}
 
-	snap, err := ReadWakeSnapshot(database)
+	snap, err := ReadWakeSnapshot(t.Context(), database)
 	if err != nil {
 		t.Fatalf("ReadWakeSnapshot: %v", err)
 	}
@@ -498,7 +498,7 @@ func TestReadWakeSnapshot_DispatchBackoffExcludedFromQuiet(t *testing.T) {
 		t.Fatalf("advance run start into the past: %v", err)
 	}
 
-	elapsed, err := ReadWakeSnapshot(database)
+	elapsed, err := ReadWakeSnapshot(t.Context(), database)
 	if err != nil {
 		t.Fatalf("ReadWakeSnapshot (elapsed): %v", err)
 	}
@@ -572,13 +572,13 @@ func TestWaitForInvalidationIgnoresChangesThatDoNotMoveTheSnapshot(t *testing.T)
 	}}
 
 	snapshot, reason := WaitForInvalidation(context.Background(), InvalidationOptions{
-		Waiter:       waiter,
-		ReadSnapshot: func() (WakeSnapshot, error) { return baseline, nil },
-		Baseline:     baseline,
-		Wait:         AutopilotCooldownIdle,
-		Backstop:     AutopilotQuietBackstop,
-		Debounce:     2 * time.Second,
-		Now:          clock.Now,
+		Waiter:           waiter,
+		ReadSnapshot:     func(context.Context) (WakeSnapshot, error) { return baseline, nil },
+		Baseline:         baseline,
+		Wait:             AutopilotCooldownIdle,
+		PlanningDeadline: clock.now.Add(AutopilotQuietBackstop),
+		Debounce:         2 * time.Second,
+		Now:              clock.Now,
 	})
 
 	if reason != WakeBackstop {
@@ -598,13 +598,13 @@ func TestWaitForInvalidationReturnsActionOnRealChange(t *testing.T) {
 	}}
 
 	snapshot, reason := WaitForInvalidation(context.Background(), InvalidationOptions{
-		Waiter:       waiter,
-		ReadSnapshot: func() (WakeSnapshot, error) { return moved, nil },
-		Baseline:     baseline,
-		Wait:         AutopilotCooldownIdle,
-		Backstop:     AutopilotQuietBackstop,
-		Debounce:     2 * time.Second,
-		Now:          clock.Now,
+		Waiter:           waiter,
+		ReadSnapshot:     func(context.Context) (WakeSnapshot, error) { return moved, nil },
+		Baseline:         baseline,
+		Wait:             AutopilotCooldownIdle,
+		PlanningDeadline: clock.now.Add(AutopilotQuietBackstop),
+		Debounce:         2 * time.Second,
+		Now:              clock.Now,
 	})
 
 	if reason != WakeAction {
@@ -629,15 +629,15 @@ func TestWaitForInvalidationDebouncesABurst(t *testing.T) {
 
 	snapshot, reason := WaitForInvalidation(context.Background(), InvalidationOptions{
 		Waiter: waiter,
-		ReadSnapshot: func() (WakeSnapshot, error) {
+		ReadSnapshot: func(context.Context) (WakeSnapshot, error) {
 			reads++
 			return WakeSnapshot{LifecycleID: int64(7 + reads)}, nil
 		},
-		Baseline: baseline,
-		Wait:     AutopilotCooldownIdle,
-		Backstop: AutopilotQuietBackstop,
-		Debounce: 2 * time.Second,
-		Now:      clock.Now,
+		Baseline:         baseline,
+		Wait:             AutopilotCooldownIdle,
+		PlanningDeadline: clock.now.Add(AutopilotQuietBackstop),
+		Debounce:         2 * time.Second,
+		Now:              clock.Now,
 	})
 
 	if reason != WakeAction {
@@ -657,14 +657,14 @@ func TestWaitForInvalidationTimerOnlyWhenPolicyAllows(t *testing.T) {
 			waiter := &scriptedWaiter{clock: clock}
 
 			_, reason := WaitForInvalidation(context.Background(), InvalidationOptions{
-				Waiter:        waiter,
-				ReadSnapshot:  func() (WakeSnapshot, error) { return baseline, nil },
-				Baseline:      baseline,
-				Wait:          AutopilotCooldownBlocked,
-				TimerRunsPass: timerRunsPass,
-				Backstop:      AutopilotQuietBackstop,
-				Debounce:      2 * time.Second,
-				Now:           clock.Now,
+				Waiter:           waiter,
+				ReadSnapshot:     func(context.Context) (WakeSnapshot, error) { return baseline, nil },
+				Baseline:         baseline,
+				Wait:             AutopilotCooldownBlocked,
+				TimerRunsPass:    timerRunsPass,
+				PlanningDeadline: start.Add(AutopilotQuietBackstop),
+				Debounce:         2 * time.Second,
+				Now:              clock.Now,
 			})
 
 			elapsed := clock.now.Sub(start)
@@ -696,15 +696,15 @@ func TestWaitForInvalidationQuietWaitEndsBeforeBackstop(t *testing.T) {
 	waiter := &scriptedWaiter{clock: clock}
 
 	_, reason := WaitForInvalidation(context.Background(), InvalidationOptions{
-		Waiter:        waiter,
-		ReadSnapshot:  func() (WakeSnapshot, error) { return baseline, nil },
-		Baseline:      baseline,
-		Wait:          AutopilotCooldownIdle,
-		TimerRunsPass: false,
-		QuietWait:     5 * time.Minute,
-		Backstop:      AutopilotQuietBackstop,
-		Debounce:      2 * time.Second,
-		Now:           clock.Now,
+		Waiter:           waiter,
+		ReadSnapshot:     func(context.Context) (WakeSnapshot, error) { return baseline, nil },
+		Baseline:         baseline,
+		Wait:             AutopilotCooldownIdle,
+		TimerRunsPass:    false,
+		QuietWait:        5 * time.Minute,
+		PlanningDeadline: start.Add(AutopilotQuietBackstop),
+		Debounce:         2 * time.Second,
+		Now:              clock.Now,
 	})
 
 	if reason != WakeTimer {
@@ -725,13 +725,13 @@ func TestWaitForInvalidationQuietTimeoutProbeEndsWait(t *testing.T) {
 	probes := 0
 
 	snapshot, reason := WaitForInvalidation(context.Background(), InvalidationOptions{
-		Waiter:       waiter,
-		ReadSnapshot: func() (WakeSnapshot, error) { return probed, nil },
-		Baseline:     baseline,
-		Wait:         AutopilotCooldownIdle,
-		Backstop:     AutopilotQuietBackstop,
-		Debounce:     2 * time.Second,
-		Now:          clock.Now,
+		Waiter:           waiter,
+		ReadSnapshot:     func(context.Context) (WakeSnapshot, error) { return probed, nil },
+		Baseline:         baseline,
+		Wait:             AutopilotCooldownIdle,
+		PlanningDeadline: clock.now.Add(AutopilotQuietBackstop),
+		Debounce:         2 * time.Second,
+		Now:              clock.Now,
 		OnQuietTimeout: func(context.Context) bool {
 			probes++
 			return probes >= 2
@@ -760,14 +760,14 @@ func TestWaitForInvalidationWatchErrorRunsPass(t *testing.T) {
 	reported := 0
 
 	_, reason := WaitForInvalidation(context.Background(), InvalidationOptions{
-		Waiter:       waiter,
-		ReadSnapshot: func() (WakeSnapshot, error) { return baseline, nil },
-		Baseline:     baseline,
-		Wait:         AutopilotCooldownIdle,
-		Backstop:     AutopilotQuietBackstop,
-		Debounce:     2 * time.Second,
-		Now:          clock.Now,
-		OnError:      func(error) { reported++ },
+		Waiter:           waiter,
+		ReadSnapshot:     func(context.Context) (WakeSnapshot, error) { return baseline, nil },
+		Baseline:         baseline,
+		Wait:             AutopilotCooldownIdle,
+		PlanningDeadline: clock.now.Add(AutopilotQuietBackstop),
+		Debounce:         2 * time.Second,
+		Now:              clock.Now,
+		OnError:          func(error) { reported++ },
 	})
 
 	if reason != WakeAction {
@@ -786,14 +786,14 @@ func TestWaitForInvalidationSnapshotErrorRunsPass(t *testing.T) {
 	}}
 
 	_, reason := WaitForInvalidation(context.Background(), InvalidationOptions{
-		Waiter:       waiter,
-		ReadSnapshot: func() (WakeSnapshot, error) { return WakeSnapshot{}, errors.New("database is locked") },
-		Baseline:     baseline,
-		Wait:         AutopilotCooldownIdle,
-		Backstop:     AutopilotQuietBackstop,
-		Debounce:     2 * time.Second,
-		Now:          clock.Now,
-		OnError:      func(error) {},
+		Waiter:           waiter,
+		ReadSnapshot:     func(context.Context) (WakeSnapshot, error) { return WakeSnapshot{}, errors.New("database is locked") },
+		Baseline:         baseline,
+		Wait:             AutopilotCooldownIdle,
+		PlanningDeadline: clock.now.Add(AutopilotQuietBackstop),
+		Debounce:         2 * time.Second,
+		Now:              clock.Now,
+		OnError:          func(error) {},
 	})
 
 	if reason != WakeAction {
@@ -808,12 +808,12 @@ func TestWaitForInvalidationCanceledContext(t *testing.T) {
 	baseline := WakeSnapshot{LifecycleID: 7}
 
 	_, reason := WaitForInvalidation(ctx, InvalidationOptions{
-		Waiter:       &scriptedWaiter{clock: clock},
-		ReadSnapshot: func() (WakeSnapshot, error) { return baseline, nil },
-		Baseline:     baseline,
-		Wait:         AutopilotCooldownIdle,
-		Backstop:     AutopilotQuietBackstop,
-		Now:          clock.Now,
+		Waiter:           &scriptedWaiter{clock: clock},
+		ReadSnapshot:     func(context.Context) (WakeSnapshot, error) { return baseline, nil },
+		Baseline:         baseline,
+		Wait:             AutopilotCooldownIdle,
+		PlanningDeadline: clock.now.Add(AutopilotQuietBackstop),
+		Now:              clock.Now,
 	})
 
 	if reason != WakeDone {
@@ -915,16 +915,18 @@ func TestDispatchStateMachine_RandomCommands(t *testing.T) {
 
 			waiter := &scriptedWaiter{clock: clock, steps: steps}
 			start := clock.now
+			// Every step models a planning pass between waits, so each wait
+			// starts with a fresh planning deadline.
 			got, reason := WaitForInvalidation(context.Background(), InvalidationOptions{
-				Waiter:        waiter,
-				ReadSnapshot:  func() (WakeSnapshot, error) { return moved, nil },
-				Baseline:      baseline,
-				Wait:          wait,
-				TimerRunsPass: timerRunsPass,
-				QuietWait:     quietWait,
-				Backstop:      AutopilotQuietBackstop,
-				Debounce:      2 * time.Second,
-				Now:           clock.Now,
+				Waiter:           waiter,
+				ReadSnapshot:     func(context.Context) (WakeSnapshot, error) { return moved, nil },
+				Baseline:         baseline,
+				Wait:             wait,
+				TimerRunsPass:    timerRunsPass,
+				QuietWait:        quietWait,
+				PlanningDeadline: start.Add(AutopilotQuietBackstop),
+				Debounce:         2 * time.Second,
+				Now:              clock.Now,
 			})
 			elapsed := clock.now.Sub(start)
 

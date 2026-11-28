@@ -181,7 +181,11 @@ func reservationOverlapsConstraints(host inventory.HostSpec, res *GPUReservation
 func gpuSpecMatchesConstraints(gpu inventory.GPUSpec, c Constraints) bool {
 	gc := ParseGPUConstraint(c.GPUClass)
 	device := TargetDeviceFromGPU(gpu.Class, gpu.Name, inventory.ParseMemGB(gpu.Memory), gpuDeviceCount(gpu), gpu.Indices)
-	return deviceSatisfiesPerDeviceConstraints(device, gc, c, false)
+	device.MemoryMiB = inventory.ParseMemMiB(gpu.Memory)
+	// A host file enumerates its GPUs, so the inventory is known: an Apple
+	// device is exempt from CUDA arch bounds for Apple-requesting jobs here
+	// too (wb207).
+	return deviceSatisfiesPerDeviceConstraints(device, gc, c, false, true)
 }
 
 func hostHasDeviceIndex(host inventory.HostSpec, idx int) bool {

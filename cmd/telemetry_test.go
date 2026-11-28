@@ -1,16 +1,39 @@
 package cmd
 
 import (
+	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/hosttelemetry"
 	"github.com/osteele/weft/internal/telemetryarchive"
 )
 
+// publishRichSamplesForTest encodes samples as a producer stream and
+// publishes and finalizes exactly those bytes.
+func publishRichSamplesForTest(t *testing.T, database *sql.DB, store telemetryarchive.ObjectStore, jobID, runID int64, samples []db.TelemetrySample) {
+	t.Helper()
+	raw, err := telemetryarchive.EncodeRich(samples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := telemetryarchive.DecodeRich(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := telemetryarchive.PublishRich(context.Background(), database, store, jobID, runID, stream); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCollectTelemetryOutputReadsArchivedRollupAndRawObject(t *testing.T) {
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	isolateTelemetryClientRoots(t)
+	store := telemetryarchive.NewMemoryStore()
+	useTelemetryObjectStore(t, store)
 	database := db.SetupTestDB(t)
 	jobID, err := db.RecordQueued(database, "host1", "/tmp/project", "python train.py", "test")
 	if err != nil {
@@ -31,14 +54,7 @@ func TestCollectTelemetryOutputReadsArchivedRollupAndRawObject(t *testing.T) {
 	if err := db.InsertTelemetrySamples(database, jobID, samples); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := telemetryarchive.EncodeRich(samples)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rollup := db.BuildRichTelemetryRollup(jobID, runID, samples, 1, []string{"0"})
-	if err := telemetryarchive.FinalizeRich(database, jobID, runID, raw, rollup, telemetryarchive.RemoteCopy{}); err != nil {
-		t.Fatal(err)
-	}
+	publishRichSamplesForTest(t, database, store, jobID, runID, samples)
 
 	withoutRaw, err := collectTelemetryOutputForRun(database, jobID, runID, false)
 	if err != nil {
@@ -53,6 +69,41 @@ func TestCollectTelemetryOutputReadsArchivedRollupAndRawObject(t *testing.T) {
 	}
 	if withRaw.RawSamples == nil || len(*withRaw.RawSamples) != 1 || (*withRaw.RawSamples)[0].ProcRSSKB != 42 {
 		t.Fatalf("raw output = %+v", withRaw.RawSamples)
+	}
+	if len(withRaw.RawObjects) != 1 || withRaw.RawObjects[0].Source != telemetryarchive.SourceR2 ||
+		withRaw.RawObjects[0].AttemptID != runID || !withRaw.RawObjects[0].CompleteStream {
+		t.Fatalf("raw provenance = %+v", withRaw.RawObjects)
+	}
+}
+
+func TestCollectTelemetryOutputReportsMissingRawObjectInsteadOfEmptySamples(t *testing.T) {
+	isolateTelemetryClientRoots(t)
+	store := telemetryarchive.NewMemoryStore()
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host1", "/tmp/project", "python train.py", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateQueuedToRunning(database, jobID); err != nil {
+		t.Fatal(err)
+	}
+	runID, err := db.GetLatestAttemptID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples := []db.TelemetrySample{{Ts: 10, ElapsedS: 1, ProcRSSKB: 42}}
+	if err := db.InsertTelemetrySamples(database, jobID, samples); err != nil {
+		t.Fatal(err)
+	}
+	publishRichSamplesForTest(t, database, store, jobID, runID, samples)
+	// R2 is reachable but no longer holds the registered object.
+	useTelemetryObjectStore(t, telemetryarchive.NewMemoryStore())
+	if out, err := collectTelemetryOutputForRun(database, jobID, runID, true); err == nil {
+		t.Fatalf("missing raw object read as %+v", out.RawSamples)
+	}
+	// Summaries do not depend on the raw object.
+	if out, err := collectTelemetryOutputForRun(database, jobID, runID, false); err != nil || out.Samples != 1 {
+		t.Fatalf("summary without raw = %+v, %v", out, err)
 	}
 }
 
@@ -260,4 +311,108 @@ func intPtrTelemetry(value int) *int {
 
 func uint32PtrTelemetry(value uint32) *uint32 {
 	return &value
+}
+func TestCollectTelemetryOutputReadsArchivedHostStreamForRequestedAttempt(t *testing.T) {
+	isolateTelemetryClientRoots(t)
+	store := telemetryarchive.NewMemoryStore()
+	useTelemetryObjectStore(t, store)
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", "/tmp", "work", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateQueuedToRunning(database, jobID); err != nil {
+		t.Fatal(err)
+	}
+	first, err := db.GetLatestAttemptID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := float64(0)
+	zero := uint64(0)
+	firstSample := hosttelemetry.Sample{
+		Version: hosttelemetry.Version, Ts: 101, TsUnixNano: 101_000_000_001, ElapsedS: 0,
+		ElapsedClock: "monotonic", CollectionDurationS: .02,
+		Host: hosttelemetry.HostObservation{Load1: &load, CPUPSI: &hosttelemetry.Pressure{SomeTotalUS: &zero}},
+		Observations: []hosttelemetry.Observation{{Source: "procfs", Scope: "host", Status: "observed"},
+			{Source: "cgroup", Scope: "job", Status: "unavailable", Error: "permission denied"}},
+	}
+	if err := db.InsertHostTelemetrySamples(database, jobID, first, []hosttelemetry.Sample{firstSample}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := telemetryarchive.EncodeHost([]hosttelemetry.Sample{firstSample})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CloseAttempt(database, jobID, db.StatusFailed, nil, 102); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := telemetryarchive.DecodeHost(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := telemetryarchive.PublishHost(context.Background(), store, jobID, first, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := telemetryarchive.FinalizeHost(context.Background(), database, jobID, first, stream, receipt); err != nil {
+		t.Fatal(err)
+	}
+	second, err := db.CreateAttempt(database, jobID, "host-alpha", nil, db.StatusRunning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateQueuedToRunning(database, jobID); err != nil {
+		t.Fatal(err)
+	}
+	secondSample := firstSample
+	secondSample.Ts, secondSample.TsUnixNano, secondSample.ElapsedS = 201, 201_000_000_001, 3
+	otherLoad := float64(9)
+	secondSample.Host.Load1 = &otherLoad
+	if err := db.InsertHostTelemetrySamples(database, jobID, second, []hosttelemetry.Sample{secondSample}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := collectTelemetryOutputForRun(database, jobID, first, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := out.HostTelemetry
+	if host == nil || !host.Observed || host.SampleCount != 1 || host.TimeMin == nil || *host.TimeMin != 101 ||
+		host.CoverageS == nil || *host.CoverageS != 0 || host.RawSamples == nil || len(*host.RawSamples) != 1 {
+		t.Fatalf("host telemetry output = %+v", host)
+	}
+	got := (*host.RawSamples)[0]
+	if got.TsUnixNano != firstSample.TsUnixNano || got.Host.Load1 == nil || *got.Host.Load1 != 0 ||
+		got.Host.CPUPSI == nil || got.Host.CPUPSI.SomeTotalUS == nil || *got.Host.CPUPSI.SomeTotalUS != 0 {
+		t.Fatalf("archived measured-zero sample = %+v", got)
+	}
+	if len(host.ObservationErrors) != 1 || host.ObservationErrors[0].Error != "permission denied" {
+		t.Fatalf("collection errors = %+v", host.ObservationErrors)
+	}
+	payload, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(payload), `"host_telemetry":{"version":1,"status":"observed","observed":true`) ||
+		!strings.Contains(string(payload), `"raw_samples":[{"version":1`) {
+		t.Fatalf("host telemetry JSON missing additive stream: %s", payload)
+	}
+}
+
+func TestCollectTelemetryOutputMarksMissingHostObservationsUnknown(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", "/tmp", "work", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := collectTelemetryOutputForRun(database, jobID, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.HostTelemetry == nil || out.HostTelemetry.Status != "not_observed" || out.HostTelemetry.Observed ||
+		out.HostTelemetry.SampleCount != 0 || out.HostTelemetry.TimeMin != nil ||
+		out.HostTelemetry.RawSamples == nil || len(*out.HostTelemetry.RawSamples) != 0 {
+		t.Fatalf("missing host observations were not represented as unknown: %+v", out.HostTelemetry)
+	}
 }

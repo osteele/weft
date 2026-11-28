@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -42,7 +43,7 @@ func TestPlatformConstrainsRentalReuseAndLaunchAdmission(t *testing.T) {
 			}
 			// Exercise final admission even when a caller constructed a group
 			// directly without copying the requirement into group metadata.
-			_, err := LaunchInstance(nil, nil, nil, nil, InstanceGroup{Jobs: []*db.Job{job}},
+			_, err := LaunchInstance(context.Background(), nil, nil, nil, nil, InstanceGroup{Jobs: []*db.Job{job}},
 				cloud.Offer{Provider: cloud.ProviderVastai}, LaunchOpts{}, cloud.R2Config{}, cloud.CreateOpts{}, R2Assets{}, nil, nil, nil)
 			if required == "linux/amd64" {
 				if !errors.Is(err, ErrR2ClientRequired) {

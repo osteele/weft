@@ -1,6 +1,7 @@
 package cloud
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -35,8 +36,9 @@ var ErrAccountCreditExhausted = errors.New("account credit exhausted")
 // weft's local timeout before returning a provider response.
 var ErrProviderCommandTimeout = errors.New("provider command timed out")
 
-// ProjectRootDir is the default root directory used for synced project trees on
-// cloud instances.
+// ProjectRootDir is the rental workspace root (the provider data volume).
+// Rental jobs never run directly in a shared project tree under it: each
+// physical attempt owns an exact-attempt tree under RentalAttemptsDir.
 const ProjectRootDir = "/workspace"
 
 // ProviderError is a structured wrapper around an upstream provider failure.
@@ -214,8 +216,90 @@ type Client interface {
 
 	// SelfDestructCmd returns the shell command for an instance to destroy itself.
 	// providerInstanceID is the provider-specific instance ID (e.g., Vast.ai instance number).
-	SelfDestructCmd(providerInstanceID string) string
+	// rentalAPIKey is a rental-scoped provider key the command may fall back on
+	// when the provider-injected instance credential fails; empty means the
+	// command uses only the injected credential. Providers whose injected
+	// credential is sufficient ignore it.
+
+	SelfDestructCmd(providerInstanceID, rentalAPIKey string) string
 }
+
+// AccountIdentifier is optionally implemented by clients that can name the
+// provider account and client configuration they act as, without contacting
+// the provider. AccountIdentity returns a stable, non-secret token that is
+// equal for independently constructed clients acting as the same account with
+// the same configuration, and different otherwise. It must never contain a
+// credential. An error means the identity is unknown: callers must neither
+// share state across clients nor retire state on its basis.
+//
+// It exists so state remembered across passes (for example the reconciler's
+// aged last-good provider listings) survives client re-creation without ever
+// being shared between accounts. Clients that do not implement it are still
+// fully usable; their observations are simply never remembered.
+type AccountIdentifier interface {
+	AccountIdentity() (string, error)
+}
+
+// CreateAllocationDisposition describes what is known about a failed create.
+type CreateAllocationDisposition uint8
+
+const (
+	// CreateAllocationUnknown is the zero value: no evidence establishes
+	// whether the provider allocated an instance.
+	CreateAllocationUnknown CreateAllocationDisposition = iota
+	// CreateAllocationNone means the provider explicitly confirmed no allocation.
+	CreateAllocationNone
+	// CreateAllocationKnown means the provider returned an allocated instance.
+	CreateAllocationKnown
+)
+
+// CreateError preserves allocation evidence independently from retry-class
+// sentinels. In particular, ErrProviderRejected alone never proves no charge.
+type CreateError struct {
+	Disposition CreateAllocationDisposition
+	Err         error
+}
+
+func (e *CreateError) Error() string {
+	if e == nil || e.Err == nil {
+		return "instance create failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *CreateError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// CreateAllocation returns disposition metadata only when the provider
+// explicitly attached it to this create failure. All untyped errors are unknown.
+func CreateAllocation(err error) CreateAllocationDisposition {
+	var createErr *CreateError
+	if errors.As(err, &createErr) && createErr != nil {
+		return createErr.Disposition
+	}
+	return CreateAllocationUnknown
+}
+
+// BillingClient is an optional capability for providers that report rental
+// charges. Missing provider IDs in the returned map are unreported, not zero.
+type BillingClient interface {
+	GetInstanceBilling(ctx context.Context, providerIDs []string, since time.Time) (map[string]InstanceBilling, error)
+}
+
+// InstanceBilling is an observed provider charge total for an exact instance.
+type InstanceBilling struct {
+	ProviderInstanceID string
+	TotalMicros        int64
+	Source             string
+	ObservedAt         time.Time
+	Final              bool
+}
+
+var _ error = (*CreateError)(nil)
 
 // BidClient is an optional extension for providers that can update the bid
 // ceiling on an existing interruptible instance.

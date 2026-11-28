@@ -2,6 +2,7 @@ package sync
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"os"
 	"path/filepath"
@@ -22,7 +23,7 @@ func TestInspectSnapshotHonorsExcludesAndSummarizesSizes(t *testing.T) {
 		t.Fatalf("write .weft.toml: %v", err)
 	}
 
-	got, err := InspectSnapshot(tmpDir, 10, 10)
+	got, err := InspectSnapshot(context.Background(), publicationTestDB(t), tmpDir, 10, 10)
 	if err != nil {
 		t.Fatalf("InspectSnapshot: %v", err)
 	}
@@ -73,7 +74,7 @@ func TestInspectSnapshotTrimsRankedLists(t *testing.T) {
 	writeTestFile(t, filepath.Join(tmpDir, "dir1", "one.bin"), 30)
 	writeTestFile(t, filepath.Join(tmpDir, "dir2", "two.bin"), 40)
 
-	got, err := InspectSnapshot(tmpDir, 2, 1)
+	got, err := InspectSnapshot(context.Background(), publicationTestDB(t), tmpDir, 2, 1)
 	if err != nil {
 		t.Fatalf("InspectSnapshot: %v", err)
 	}
@@ -105,7 +106,7 @@ func TestInspectSnapshotRanksByApproxCompressedBytes(t *testing.T) {
 	}
 	writeTestFileWithContent(t, filepath.Join(tmpDir, "random.bin"), randomData)
 
-	got, err := InspectSnapshot(tmpDir, 2, 1)
+	got, err := InspectSnapshot(context.Background(), publicationTestDB(t), tmpDir, 2, 1)
 	if err != nil {
 		t.Fatalf("InspectSnapshot: %v", err)
 	}
@@ -168,7 +169,7 @@ func TestEstimateSnapshotBytesWithInputs(t *testing.T) {
 	mustWriteFile("data/big.bin", 5000) // gitignored, declared as input
 	mustWriteFile("data/nested/more.bin", 3000)
 
-	total, overlays, err := EstimateSnapshotBytesWithInputs(dir, []string{"local:data/"})
+	total, overlays, err := EstimateSnapshotBytesWithInputs(context.Background(), publicationTestDB(t), dir, []string{"local:data/"})
 	if err != nil {
 		t.Fatalf("EstimateSnapshotBytesWithInputs: %v", err)
 	}
@@ -182,7 +183,7 @@ func TestEstimateSnapshotBytesWithInputs(t *testing.T) {
 
 	// A non-excluded overlay path must not be double-counted.
 	mustWriteFile("included/file.bin", 700)
-	total2, _, err := EstimateSnapshotBytesWithInputs(dir, []string{"local:included/"})
+	total2, _, err := EstimateSnapshotBytesWithInputs(context.Background(), publicationTestDB(t), dir, []string{"local:included/"})
 	if err != nil {
 		t.Fatalf("EstimateSnapshotBytesWithInputs: %v", err)
 	}
@@ -213,7 +214,7 @@ func TestEstimateCloudSourceTarballBytesCountsExternalSymlinkContent(t *testing.
 	if err := os.Symlink(external, filepath.Join(srcDir, "link")); err != nil {
 		t.Fatal(err)
 	}
-	total, _, err := EstimateCloudSourceTarballBytesWithInputs(srcDir, nil)
+	total, _, err := EstimateCloudSourceTarballBytesWithInputs(context.Background(), publicationTestDB(t), srcDir, nil, nil)
 	if err != nil {
 		t.Fatalf("EstimateCloudSourceTarballBytesWithInputs: %v", err)
 	}

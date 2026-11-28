@@ -152,6 +152,7 @@ func launchingSpinnerModel(t *testing.T, jobCount int) (listTUIModel, *atomic.In
 	counting, count := openCountingDB(t, db.Path())
 	m := listTUIModel{
 		database:               counting,
+		ctx:                    t.Context(),
 		groupedByStatus:        true,
 		jobs:                   jobs,
 		placementStatusByJob:   placementStatus,

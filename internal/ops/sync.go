@@ -2,6 +2,7 @@
 package ops
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/osteele/weft/internal/hooks"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/logcache"
+	logutil "github.com/osteele/weft/internal/logging"
 	"github.com/osteele/weft/internal/notify"
 	"github.com/osteele/weft/internal/opscore"
 	"github.com/osteele/weft/internal/opsqueue"
@@ -49,13 +51,18 @@ type StatusFileResult struct {
 type SyncResult struct {
 	Updated       bool // Whether the job status was updated in the database
 	HostContacted bool // Whether the remote host was successfully contacted
+	// StatusUnobserved reports that the host was contacted but the job's
+	// current attempt status was not observed (the runner reported another
+	// attempt, or only publication or completion records were read).
+	StatusUnobserved bool
 }
 
 // Merge combines two SyncResults, preserving true values from either.
 func (r SyncResult) Merge(other SyncResult) SyncResult {
 	return SyncResult{
-		Updated:       r.Updated || other.Updated,
-		HostContacted: r.HostContacted || other.HostContacted,
+		Updated:          r.Updated || other.Updated,
+		HostContacted:    r.HostContacted || other.HostContacted,
+		StatusUnobserved: r.StatusUnobserved || other.StatusUnobserved,
 	}
 }
 
@@ -96,19 +103,23 @@ func RecordJobCompletion(database *sql.DB, jobID int64, exitCode int, mtime int6
 
 // RecordJobAttemptCompletion records completion only if attemptID still owns
 // the logical job.
-func RecordJobAttemptCompletion(database *sql.DB, jobID, attemptID int64, exitCode int, startTime, endTime int64) error {
-	transitioned, err := db.RecordAttemptCompletionWithTransition(database, jobID, attemptID, exitCode, startTime, endTime)
+func RecordJobAttemptCompletion(database *sql.DB, jobID, attemptID int64, exitCode int, startTime, endTime int64, outcomes ...*db.CompletionSemanticOutcome) error {
+	transitioned, err := db.RecordAttemptCompletionWithTransition(database, jobID, attemptID, exitCode, startTime, endTime, outcomes...)
 	if err != nil {
 		return err
 	}
 	if transitioned {
-		notify.JobTerminal(database, jobID, terminalStatusForExit(exitCode), &exitCode)
+		terminal := terminalStatusForExit(exitCode)
+		if len(outcomes) > 0 && outcomes[0].Failed() {
+			terminal = db.StatusFailed
+		}
+		notify.JobTerminal(database, jobID, terminal, &exitCode)
 	}
 	return nil
 }
 
-// terminalStatusForExit maps an exit code to the terminal status used for
-// notifications, mirroring the oplog complete/fail branching.
+// terminalStatusForExit maps a process exit code to the terminal status used
+// for notifications, unless semantic evidence refines an exit-zero worker.
 func terminalStatusForExit(exitCode int) string {
 	if exitCode == 0 {
 		return db.StatusCompleted
@@ -124,8 +135,12 @@ func CacheCompletedJobLog(job *db.Job, timeout time.Duration) {
 		return
 	}
 
-	if logcache.Exists(job.ID) {
-		return // Already cached
+	if job.LatestRunID != nil && *job.LatestRunID > 0 {
+		if logcache.ExistsForRun(job.ID, *job.LatestRunID) {
+			return
+		}
+	} else if logcache.Exists(job.ID) {
+		return
 	}
 
 	cfg, _ := config.Load()
@@ -138,7 +153,11 @@ func CacheCompletedJobLog(job *db.Job, timeout time.Duration) {
 	logFile := session.JobLogFile(job.ID, job.StartTime, job.SessionName)
 
 	// Try to cache it (ignores errors - caching is best-effort)
-	logcache.CacheFromRemote(job.Host, logFile, job.ID, maxSize, timeout)
+	if job.LatestRunID != nil && *job.LatestRunID > 0 {
+		_, _ = logcache.CacheFromRemoteForRun(job.Host, logFile, job.ID, *job.LatestRunID, maxSize, timeout)
+	} else {
+		_, _ = logcache.CacheFromRemote(job.Host, logFile, job.ID, maxSize, timeout)
+	}
 }
 
 // DefaultSyncOptions returns default sync options
@@ -170,6 +189,7 @@ const (
 	// FailureReason; ExitCode is always nil and Mtime carries the rejection
 	// timestamp.
 	queueStatePreflightRejected
+	queueStateCapturePending
 )
 
 type quickStatus struct {
@@ -209,6 +229,9 @@ func setQueueRemoteClientForTesting(client remoteQueue) func() {
 // Returns SyncResult indicating whether the job was updated and whether the host was contacted.
 // This is the full sync version that uses multiple SSH calls for maximum accuracy.
 func SyncJob(database *sql.DB, job *db.Job, opts SyncOptions) (result SyncResult, err error) {
+	if job != nil && db.IsTerminalStatus(job.Status) && job.HasInventoryHost() && hostUsesR2Queue(job.Host) {
+		return syncTerminalInventoryPublication(database, job, opts)
+	}
 	writerEvidence := observeExactQueueWriter(job)
 	writerOwnershipRecovered := false
 	if writerEvidence == exactQueueWriterActive {
@@ -228,7 +251,7 @@ func SyncJob(database *sql.DB, job *db.Job, opts SyncOptions) (result SyncResult
 		}
 	}
 	if job != nil && job.UsesQueueRunner() && hostUsesR2Queue(job.Host) {
-		updated, err := BatchSyncQueueRunnerJobs(database, job.Host, []*db.Job{job}, opts.Timeout)
+		updated, observed, err := batchSyncQueueRunnerJobs(database, job.Host, []*db.Job{job}, opts.Timeout)
 		if err != nil {
 			// Missing or stale R2 state is unknown, not a failed job and not a
 			// reason to prevent a later durable inbox write in the same host-sync
@@ -237,7 +260,9 @@ func SyncJob(database *sql.DB, job *db.Job, opts SyncOptions) (result SyncResult
 			slog.Debug("R2 inventory runner state unavailable", "component", "sync", "host", job.Host, "job_id", job.ID, "error", err)
 			return SyncResult{Updated: writerOwnershipRecovered}, nil
 		}
-		return SyncResult{Updated: writerOwnershipRecovered || updated > 0, HostContacted: true}, nil
+		// Only an observation of the job's current attempt observes its
+		// status; publication or completion records alone do not.
+		return SyncResult{Updated: writerOwnershipRecovered || updated > 0, HostContacted: true, StatusUnobserved: !observed}, nil
 	}
 	oldStatus := job.Status
 	defer func() {
@@ -294,8 +319,8 @@ func SyncJob(database *sql.DB, job *db.Job, opts SyncOptions) (result SyncResult
 		if err := clearQueueOutcomeUnknown(database, job); err != nil {
 			return SyncResult{}, err
 		}
-		if refreshed, refreshErr := db.GetJobByID(database, job.ID); refreshErr == nil && refreshed != nil {
-			job.Metadata = refreshed.Metadata
+		if err := syncJobHostTelemetry(database, job, timeout); err != nil {
+			logutil.WarnDaemonCoalescedID(slog.Default(), logutil.SiteHostTelemetry, job.ID, "failed to sync host telemetry", "component", "sync", "job_id", job.ID, "error", err)
 		}
 	}
 
@@ -366,27 +391,31 @@ func SyncJob(database *sql.DB, job *db.Job, opts SyncOptions) (result SyncResult
 		CacheCompletedJobLog(job, timeout)
 		// Fetch resource usage data (best-effort)
 		_, _ = updateJobResourceUsage(database, job, timeout)
-		_ = syncJobTimeseries(database, job, timeout)
-		_ = syncJobTelemetry(database, job, timeout)
+		if err := syncJobTimeseries(database, job, timeout); err != nil {
+			slog.Warn("failed to sync timeseries", "component", "sync", "job_id", job.ID, "error", err)
+		}
+		if err := syncJobTelemetry(database, job, timeout); err != nil {
+			slog.Warn("failed to sync telemetry", "component", "sync", "job_id", job.ID, "error", err)
+		}
+		if err := syncJobHostTelemetry(database, job, timeout); err != nil {
+			logutil.WarnDaemonCoalescedID(slog.Default(), logutil.SiteHostTelemetry, job.ID, "failed to sync host telemetry", "component", "sync", "job_id", job.ID, "error", err)
+		}
 		return SyncResult{Updated: true, HostContacted: true}, nil
 	}
 
 	if writerEvidence == exactQueueWriterUnknown {
+		// Unknown writer ownership cannot be resolved by a terminal or pause
+		// intent; preserve it for a later observation, like reconciliation does.
+		if job.PendingStatus != nil && *job.PendingStatus != db.StatusRunning {
+			return SyncResult{HostContacted: true}, nil
+		}
 		// Missing tmux and status files are not proof of exit while the fresh
 		// runner observation needed to disambiguate a start-now handoff is
-		// unavailable. Preserve the open attempt — and any pending start intent
-		// that must not launch a duplicate writer — only for a bounded window:
-		// once repeated unknown evidence ages past the queue outcome unknown
-		// bound, route through the shared unresolved-outcome machinery so an
-		// unreachable inventory cannot preserve the attempt forever.
-		becameUnresolved, observeErr := observeQueueOutcomeUnresolved(database, job, syncNow(opts.Now), effectiveQueueUnknownAfter(opts.QueueUnknownAfter))
+		// unavailable. Preserve the open attempt for a bounded window, then
+		// release capacity as unresolved.
+		becameUnresolved, observeErr := observeQueueOutcomeUnresolved(database, job, syncNow(opts.Now), effectiveQueueUnknownAfter(opts.QueueUnknownAfter), queueOutcomeWriterUnknownReason)
 		if observeErr != nil {
 			return SyncResult{HostContacted: true}, observeErr
-		}
-		if becameUnresolved {
-			if refreshed, refreshErr := db.GetJobByID(database, job.ID); refreshErr == nil && refreshed != nil {
-				job.Metadata = refreshed.Metadata
-			}
 		}
 		if becameUnresolved {
 			return SyncResult{Updated: true, HostContacted: true}, nil
@@ -604,7 +633,7 @@ func startQueuedJobNow(database *sql.DB, job *db.Job, timeout time.Duration) err
 	return db.UpdateLastSyncedStatus(database, job.ID, db.StatusRunning)
 }
 
-// UpdateTimesFromMetadata reads the metadata file and updates start_time if unset.
+// UpdateTimesFromMetadata records fenced worker runtime and updates the legacy start_time if unset.
 // Returns the end_time from metadata (0 if absent) and the parsed metadata map,
 // which callers can use to avoid redundant SSH calls for the same data.
 func UpdateTimesFromMetadata(database *sql.DB, job *db.Job, timeout time.Duration) (int64, map[string]string, error) {
@@ -618,6 +647,20 @@ func UpdateTimesFromMetadata(database *sql.DB, job *db.Job, timeout time.Duratio
 	}
 
 	metadata := session.ParseMetadata(content)
+	if job.LatestRunID != nil && *job.LatestRunID > 0 && metadata["completion_token"] != "" {
+		observed, runtimeErr := parseNativeRuntimeMeta([]byte(content), job.ID, *job.LatestRunID, metadata["completion_token"])
+		if runtimeErr == nil && observed != nil {
+			// The sidecar owns hostname and setup start; only a validated
+			// completion capture establishes the terminal end.
+			observed.EndTime = 0
+			ctx, cancel := context.WithTimeout(context.Background(), effectiveSyncTimeout(timeout))
+			_, runtimeErr = db.RecordAttemptRuntimeObservation(ctx, database, job.ID, *job.LatestRunID, *observed)
+			cancel()
+		}
+		if runtimeErr != nil {
+			slog.Warn("worker runtime sidecar remains unknown", "component", "sync", "job_id", job.ID, "error", runtimeErr)
+		}
+	}
 
 	// Update start_time if not already set
 	if job.StartTime == 0 {
@@ -651,40 +694,150 @@ func UpdateStartTimeFromMetadata(database *sql.DB, job *db.Job, timeout time.Dur
 	return metadata, err
 }
 
-// BackfillStartTimeFromCompletionRecord recovers a completed attempt's
-// start_time from the host-side completion record when the metadata read did
-// not yield one.
-//
-// Completion recording is a one-shot event per attempt: UpdateTimesFromMetadata
-// swallows read failures (an unreachable or slow host is normal during sync),
-// so a single failed/empty metadata read at the tick that first observes
-// COMPLETED used to leave start_time NULL forever — the attempt closes
-// immediately after, and no later path revisited it. The completion record
-// (<id>.completion.json) carries the runner's authoritative start_time, so use
-// it as a second evidence source before recording completion. Best-effort:
-// read failures are non-fatal, mirroring the metadata path.
-func BackfillStartTimeFromCompletionRecord(database *sql.DB, job *db.Job, timeout time.Duration) {
-	if job == nil || job.StartTime != 0 {
-		return
+// sshCompletion is the completion-record subset consumed by status ingestion.
+type sshCompletion struct {
+	ExitCode        int                           `json:"exit_code"`
+	RunID           int64                         `json:"run_id"`
+	StartTime       int64                         `json:"start_time"`
+	EndTime         int64                         `json:"end_time"`
+	CompletionToken string                        `json:"completion_token"`
+	WorkerResult    *db.CompletionSemanticOutcome `json:"worker_result"`
+}
+
+// readSSHCompletion fences SSH status against a pending or stale semantic
+// capture. Empty reads are legacy only when metadata has no capture token.
+func readSSHCompletion(job *db.Job, exitCode int, timeout time.Duration) (*sshCompletion, bool, error) {
+	rec, token, err := readSSHCompletionRecord(job, timeout)
+	if err != nil {
+		return nil, false, err
 	}
-	if timeout <= 0 {
-		timeout = 5 * time.Second
+	if rec == nil {
+		return nil, token == "", nil
+	}
+	if rec.ExitCode != exitCode || (token != "" && rec.CompletionToken != token) ||
+		(rec.RunID != 0 && (job.LatestRunID == nil || rec.RunID != *job.LatestRunID)) {
+		return nil, false, nil
+	}
+	return rec, true, nil
+}
+
+// readSSHCompletionRecord reads the metadata completion fence (token) and the
+// queue runner's per-job completion record. A nil record means none exists.
+func readSSHCompletionRecord(job *db.Job, timeout time.Duration) (*sshCompletion, string, error) {
+	meta, err := queueRemoteClient.Metadata(job.Host, job.ID, timeout)
+	if err != nil {
+		return nil, "", fmt.Errorf("read completion fence for job %d: %w", job.ID, err)
+	}
+	token := ""
+	for _, line := range strings.Split(meta, "\n") {
+		if value, ok := strings.CutPrefix(line, "completion_token="); ok {
+			token = value
+		}
 	}
 	content, err := queueRemoteClient.CompletionRecord(job.Host, job.ID, timeout)
-	if err != nil || strings.TrimSpace(content) == "" {
-		return
+	if err != nil {
+		return nil, token, fmt.Errorf("read completion capture for job %d: %w", job.ID, err)
 	}
-	var rec struct {
-		StartTime int64 `json:"start_time"`
+	if strings.TrimSpace(content) == "" {
+		return nil, token, nil
 	}
-	if json.Unmarshal([]byte(content), &rec) != nil || rec.StartTime <= 0 {
-		return
+	rec, err := parseSSHCompletion([]byte(content))
+	if err != nil || rec == nil {
+		return nil, token, fmt.Errorf("invalid completion capture for job %d: %v", job.ID, err)
 	}
-	if dbErr := db.UpdateStartTime(database, job.ID, rec.StartTime); dbErr != nil {
-		slog.Warn("failed to backfill start time from completion record", "component", "sync", "job_id", job.ID, "error", dbErr)
-		return
+	return rec, token, nil
+}
+
+// confirmSSHAttemptComplete requires positive evidence that runID's process
+// finished: the queue runner's completion record names exactly runID and, when
+// metadata carries a completion token, that token. Terminal logical status is
+// not evidence (a canceled or killed job may still be running), and a
+// missing, unreadable or contradictory record is unknown, not complete.
+//
+// The record is exact sealing evidence because of how its only producer, the
+// native runner, writes it. The queue runner publishes completion under its
+// telemetry fence after joining the attempt's host collector, and every
+// basic/rich sample append re-checks that record for the exact attempt
+// (internal/runner publishAttemptCompletion and appendAttemptSample); the
+// single runner joins its host collector and ends sampling before writing
+// the record. Once the record for runID is visible, no Weft collector
+// appends to that attempt's streams. An ordinary tmux wrapper
+// (session.BuildWrapperCommand) runs no collector and writes no completion
+// record, so any stream found for such a job, or for a legacy runner without
+// attempt identity, stays an explicitly pending provisional checkpoint.
+func confirmSSHAttemptComplete(job *db.Job, runID int64, timeout time.Duration) error {
+	rec, token, err := readSSHCompletionRecord(job, timeout)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: %v", ErrTelemetrySourceUnconfirmed, err)
+	case rec == nil:
+		return fmt.Errorf("%w: job %d has no completion record for attempt %d", ErrTelemetrySourceUnconfirmed, job.ID, runID)
+	case rec.RunID != runID:
+		return fmt.Errorf("%w: job %d completion record names attempt %d, not attempt %d", ErrTelemetrySourceUnconfirmed, job.ID, rec.RunID, runID)
+	case token != "" && rec.CompletionToken != token:
+		return fmt.Errorf("%w: job %d completion record does not carry the metadata completion token", ErrTelemetrySourceUnconfirmed, job.ID)
 	}
-	job.StartTime = rec.StartTime
+	return nil
+}
+
+func parseSSHCompletion(data []byte) (*sshCompletion, error) {
+	if strings.TrimSpace(string(data)) == "null" {
+		return nil, nil
+	}
+	var header struct {
+		ExitCode *int `json:"exit_code"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
+		return nil, err
+	}
+	if header.ExitCode == nil {
+		return nil, fmt.Errorf("completion capture lacks exit_code")
+	}
+	var rec sshCompletion
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func recordSSHCompletion(database *sql.DB, job *db.Job, exitCode int, endTime, runID int64, rec *sshCompletion) error {
+	startTime := job.StartTime
+	var semantic *db.CompletionSemanticOutcome
+	if rec != nil {
+		semantic = rec.WorkerResult
+		if rec.StartTime > 0 {
+			startTime = rec.StartTime
+		}
+		if rec.EndTime > 0 {
+			endTime = rec.EndTime
+		}
+		if rec.RunID != 0 {
+			runID = rec.RunID
+		}
+	}
+	if runID == 0 && job.LatestRunID != nil {
+		runID = *job.LatestRunID
+	}
+	transitioned, err := db.RecordAttemptCompletionWithTransition(database, job.ID, runID, exitCode, startTime, endTime, semantic)
+	if err != nil {
+		return err
+	}
+	if rec != nil && rec.RunID == runID && runID > 0 && rec.EndTime > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, runtimeErr := db.RecordAttemptRuntimeObservation(ctx, database, job.ID, runID,
+			db.AttemptRuntimeObservation{SchemaVersion: db.AttemptRuntimeSchemaVersion, EndTime: rec.EndTime})
+		cancel()
+		if runtimeErr != nil {
+			slog.Warn("worker completion runtime remains unknown", "component", "sync", "job_id", job.ID, "attempt", runID, "error", runtimeErr)
+		}
+	}
+	if transitioned {
+		updated, err := db.GetJobByID(database, job.ID)
+		if err == nil && updated != nil {
+			notify.JobTerminal(database, job.ID, updated.Status, &exitCode)
+		}
+	}
+	return nil
 }
 
 // Probe functions for trinary logic
@@ -957,7 +1110,7 @@ func (sshQueueRemote) QuickStatus(host string, jobID int64, timeout time.Duratio
 
 func (sshQueueRemote) Metadata(host string, jobID int64, timeout time.Duration) (string, error) {
 	metadataPattern := session.MetadataFilePattern(jobID)
-	cmd := fmt.Sprintf("cat %s 2>/dev/null", metadataPattern)
+	cmd := fmt.Sprintf("if [ -e %s ]; then cat %s; else for f in %s; do if [ -e \"$f\" ]; then cat \"$f\" || exit; fi; done; fi", session.SimpleMetadataFile(jobID), session.SimpleMetadataFile(jobID), metadataPattern)
 	stdout, _, err := ssh.RunWithTimeout(host, cmd, timeout)
 	if err != nil {
 		return "", err
@@ -967,7 +1120,7 @@ func (sshQueueRemote) Metadata(host string, jobID int64, timeout time.Duration) 
 
 func (sshQueueRemote) CompletionRecord(host string, jobID int64, timeout time.Duration) (string, error) {
 	completionFile := session.SimpleCompletionFile(jobID)
-	cmd := fmt.Sprintf("cat %s 2>/dev/null", completionFile)
+	cmd := fmt.Sprintf("if [ -e %s ]; then cat %s; fi", completionFile, completionFile)
 	stdout, _, err := ssh.RunWithTimeout(host, cmd, timeout)
 	if err != nil {
 		return "", err

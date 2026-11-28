@@ -27,7 +27,11 @@ import (
 
 type groupedAutoPilotPassTestOptions struct {
 	realFillReusableInstances bool
-	placeInventory            func(*sql.DB, *config.Config, []*db.Job) ([]*db.Job, int)
+	realOnPremPlacement       bool
+	// needs, when set, is the pass's rental --needs source. Single-pass
+	// tests default to campaign.AwaitNeeds, the one-shot inline source;
+	// loop tests pass the observer their loop owns.
+	needs *campaign.NeedsSource
 }
 
 func TestSendDeferredDemandHandoffDoesNotClaimBlockedChild(t *testing.T) {
@@ -109,16 +113,56 @@ func TestUniqueAutoPilotOfferSnapshotGroupsMatchesPlannerDerivedDiskKeys(t *test
 		},
 	}}
 	minReliability := 0.95
-	prefetch := uniqueAutoPilotOfferSnapshotGroups(nil, groups, minReliability)
+	prefetch, err := uniqueAutoPilotOfferSnapshotGroups(t.Context(), campaign.NewDiskEstimationSession(t.Context(), nil, nil), groups, minReliability)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, packed, parallel, err := campaign.CandidateGroupings(groups, campaign.GroupDiskEstimator(context.Background(), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
 	planner := append([]campaign.InstanceGroup{}, groups...)
-	planner = append(planner, campaign.MergeCompatibleGroupsWithDisk(groups, campaign.GroupDiskEstimator(nil))...)
-	planner = append(planner, campaign.SplitToParallel(groups)...)
+	planner = append(planner, merged...)
+	planner = append(planner, packed...)
+	planner = append(planner, parallel...)
 
 	prefetchKeys := groupOfferKeySet(prefetch, minReliability)
 	plannerKeys := groupOfferKeySet(planner, minReliability)
 	for key := range plannerKeys {
 		if _, ok := prefetchKeys[key]; !ok {
 			t.Fatalf("prefetch keys missing planner key %q; prefetch=%v planner=%v", key, prefetchKeys, plannerKeys)
+		}
+	}
+}
+
+// wb189: two compatible single-GPU jobs pack onto one 2-GPU rental. The
+// planner evaluates that packed grouping; the snapshot must have fetched it.
+func TestUniqueAutoPilotOfferSnapshotGroupsIncludesPackedGrouping(t *testing.T) {
+	groups := []campaign.InstanceGroup{
+		{GPUClass: "H200", GPUMemGB: 24, DiskGB: 72, Jobs: []*db.Job{{ID: 1, GPUClass: "H200", GPUMemGB: testIntPtr(24)}}},
+		{GPUClass: "H200", GPUMemGB: 24, DiskGB: 124, Jobs: []*db.Job{{ID: 2, GPUClass: "H200", GPUMemGB: testIntPtr(24)}}},
+	}
+	_, packed, _, err := campaign.CandidateGroupings(groups, campaign.GroupDiskEstimator(context.Background(), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var multi []campaign.InstanceGroup
+	for _, g := range packed {
+		if g.NumGPUs > 1 {
+			multi = append(multi, g)
+		}
+	}
+	if len(multi) == 0 {
+		t.Fatalf("fixture does not pack: %+v", packed)
+	}
+	prefetch, err := uniqueAutoPilotOfferSnapshotGroups(t.Context(), campaign.NewDiskEstimationSession(t.Context(), nil, nil), groups, 0.95)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefetchKeys := groupOfferKeySet(prefetch, 0.95)
+	for key := range groupOfferKeySet(multi, 0.95) {
+		if _, ok := prefetchKeys[key]; !ok {
+			t.Fatalf("snapshot missing packed key %q; have %v", key, prefetchKeys)
 		}
 	}
 }
@@ -191,7 +235,7 @@ func TestGatedAutopilotClaimsSlotBeforeFetchingOffers(t *testing.T) {
 			},
 		}}, nil
 	}
-	autoPilotBuildPlanWithOptions = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity, options campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlanWithOptions = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity, options campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
 		if !options.CachedOffersOnly {
 			t.Fatal("gated pass did not force cached-only offer planning")
 		}
@@ -200,7 +244,7 @@ func TestGatedAutopilotClaimsSlotBeforeFetchingOffers(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := RunGroupedAutoPilotPassGated(context.Background(), database, nil, "slow-prefetch")
+		_, err := RunGroupedAutoPilotPassGated(context.Background(), database, nil, "slow-prefetch", campaign.AwaitNeeds())
 		done <- err
 	}()
 
@@ -232,9 +276,17 @@ func withRealFillReusableInstances(opts *groupedAutoPilotPassTestOptions) {
 	opts.realFillReusableInstances = true
 }
 
-func withPlaceInventory(fn func(*sql.DB, *config.Config, []*db.Job) ([]*db.Job, int)) groupedAutoPilotPassTestOption {
+// withRealOnPremPlacement leaves the real on-prem pre-rental pass in place.
+// Pair it with an autoPilotCollectOnPremMetrics stub so the pass runs the
+// real scorer hermetically instead of probing hosts over SSH.
+func withRealOnPremPlacement(opts *groupedAutoPilotPassTestOptions) {
+	opts.realOnPremPlacement = true
+}
+
+// withNeedsSource runs the pass with the caller's rental --needs source.
+func withNeedsSource(source campaign.NeedsSource) groupedAutoPilotPassTestOption {
 	return func(opts *groupedAutoPilotPassTestOptions) {
-		opts.placeInventory = fn
+		opts.needs = &source
 	}
 }
 
@@ -251,16 +303,14 @@ func runGroupedAutoPilotPassForTest(t *testing.T, ctx context.Context, database 
 	origInstanceRebalance := autoPilotRebalanceQueuedJobsAcrossInstances
 	origFillReusable := autoPilotFillReusableInstances
 	origCreditHealth := autoPilotCheckProviderCreditHealth
-	origPlaceComputeIntensive := autoPilotPlaceComputeIntensive
-	origPlaceInventory := autoPilotPlaceInventory
+	origPlaceOnPrem := autoPilotPlaceOnPremBeforeRental
 	t.Cleanup(func() {
 		autoPilotDrainOverloadedInventoryHosts = origDrain
 		autoPilotRebalanceQueuedRentalJobsToOnPrem = origOnPremRebalance
 		autoPilotRebalanceQueuedJobsAcrossInstances = origInstanceRebalance
 		autoPilotFillReusableInstances = origFillReusable
 		autoPilotCheckProviderCreditHealth = origCreditHealth
-		autoPilotPlaceComputeIntensive = origPlaceComputeIntensive
-		autoPilotPlaceInventory = origPlaceInventory
+		autoPilotPlaceOnPremBeforeRental = origPlaceOnPrem
 	})
 	autoPilotDrainOverloadedInventoryHosts = func(context.Context, *sql.DB, *config.Config, map[int64]struct{}, map[int64]struct{}) (int, error) {
 		return 0, nil
@@ -279,20 +329,21 @@ func runGroupedAutoPilotPassForTest(t *testing.T, ctx context.Context, database 
 	autoPilotCheckProviderCreditHealth = func(*config.Config) []ProviderCreditStatus {
 		return nil
 	}
-	autoPilotPlaceComputeIntensive = func(_ *sql.DB, _ *config.Config, jobs []*db.Job) ([]*db.Job, int) {
-		return jobs, 0
-	}
-	// Inventory placement does live SSH metric collection; neutralize it by
-	// default so inventory tests assert the "waiting" reason without probing
-	// real hosts. Tests exercising successful assignment inject their own.
-	if opts.placeInventory != nil {
-		autoPilotPlaceInventory = opts.placeInventory
-	} else {
-		autoPilotPlaceInventory = func(_ *sql.DB, _ *config.Config, jobs []*db.Job) ([]*db.Job, int) {
-			return jobs, 0
+	// The on-prem pre-rental pass does live SSH metric collection; neutralize
+	// it by default so tests assert rental-path behavior without probing real
+	// hosts. Tests exercising the pass inject a replacement or opt in to the
+	// real scorer with stubbed metrics.
+	if !opts.realOnPremPlacement {
+		autoPilotPlaceOnPremBeforeRental = func(_ context.Context, _ *sql.DB, _ *config.Config, inventoryAwaiting, unplaced []*db.Job) ([]*db.Job, []*db.Job, int) {
+			return inventoryAwaiting, unplaced, 0
+
 		}
 	}
-	return RunGroupedAutoPilotPass(ctx, database, scopedJobs)
+	needs := campaign.AwaitNeeds()
+	if opts.needs != nil {
+		needs = *opts.needs
+	}
+	return RunGroupedAutoPilotPass(ctx, database, scopedJobs, needs)
 }
 
 func TestAutoReplanStuckInventoryJobsMovesSustainedDispatchBlock(t *testing.T) {
@@ -325,7 +376,7 @@ func TestAutoReplanStuckInventoryJobsMovesSustainedDispatchBlock(t *testing.T) {
 		return ops.Result{Success: true, JobID: job.ID}, nil
 	}
 
-	count, err := autoReplanStuckInventoryJobs(database, nil, nil)
+	count, err := autoReplanStuckInventoryJobs(t.Context(), database, nil, nil)
 	if err != nil {
 		t.Fatalf("autoReplanStuckInventoryJobs: %v", err)
 	}
@@ -392,10 +443,10 @@ func TestRunGroupedAutoPilotPass_AutoReplanDisabledByDefault(t *testing.T) {
 		autoReplanConfigEnabled = origReplanGate
 		autoReplanUnplaceQueuedJob = origUnplace
 	})
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		return blockedRelaunchResult(scope, "test rental blocker"), nil
 	}
 	unplaceCalls := 0
@@ -626,7 +677,7 @@ func TestRunGroupedAutoPilotPassGatedPausedDoesNotAutoPublish(t *testing.T) {
 		return campaign.CheckpointPublishResult{}, nil
 	}
 
-	_, err := RunGroupedAutoPilotPassGated(context.Background(), database, nil, "paused-test")
+	_, err := RunGroupedAutoPilotPassGated(context.Background(), database, nil, "paused-test", campaign.AwaitNeeds())
 	if !errors.Is(err, ErrAutopilotPaused) {
 		t.Fatalf("err = %v, want ErrAutopilotPaused", err)
 	}
@@ -737,7 +788,7 @@ func TestRunGroupedAutoPilotPass_DoesNotRelaunchPlannerBlockedJobs(t *testing.T)
 		autoPilotSubmitJobsToInstance = originalSubmit
 	})
 
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			LaunchJobIDs:   nil,
 			BlockedReasons: map[int64]string{jobID: "planner: capacity unavailable"},
@@ -745,7 +796,7 @@ func TestRunGroupedAutoPilotPass_DoesNotRelaunchPlannerBlockedJobs(t *testing.T)
 	}
 
 	relaunchCalls := 0
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		relaunchCalls++
 		return &campaign.RelaunchResult{}, nil
 	}
@@ -791,7 +842,7 @@ func TestRunGroupedAutoPilotPass_InventoryTaggedJobsBypassCloudPlanner(t *testin
 	})
 
 	var plannerSawJobs []int64
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, jobs []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, jobs []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		plannerSawJobs = nil
 		for _, j := range jobs {
 			plannerSawJobs = append(plannerSawJobs, j.ID)
@@ -802,7 +853,7 @@ func TestRunGroupedAutoPilotPass_InventoryTaggedJobsBypassCloudPlanner(t *testin
 			BlockedReasons: map[int64]string{cloudID: "planner: capacity unavailable"},
 		}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		t.Fatal("autopilot should not invoke relaunch when only inventory jobs are awaiting")
 		return &campaign.RelaunchResult{}, nil
 	}
@@ -835,13 +886,8 @@ func TestRunGroupedAutoPilotPass_InventoryTaggedJobsBypassCloudPlanner(t *testin
 	}
 }
 
-// TestRunGroupedAutoPilotPass_AssignsInventoryJobOnPrem is the regression test
-// for the daemon assigning inventory jobs on-prem itself. Previously the
-// autopilot pass only marked inventory jobs "waiting for on-prem host" and
-// relied on the interactive hostsync worker to assign them, so they sat
-// unplaced whenever no TUI was open. Now an inventory job an on-prem host can
-// take is assigned by the pass, counted in Placed, and carries no awaiting
-// reason.
+// Eligible inventory-tagged jobs are assigned by the daemon's real on-prem
+// scorer without a TUI worker or an awaiting-host verdict.
 func TestRunGroupedAutoPilotPass_AssignsInventoryJobOnPrem(t *testing.T) {
 	inventory.UseTestHosts(t)
 	database := db.SetupTestDB(t)
@@ -854,26 +900,9 @@ func TestRunGroupedAutoPilotPass_AssignsInventoryJobOnPrem(t *testing.T) {
 		t.Fatalf("SetJobTags inventory: %v", err)
 	}
 
-	// Inject a placement that assigns the job on-prem, standing in for the
-	// real on-prem scorer (which does live SSH metric collection).
-	placeInventory := func(database *sql.DB, _ *config.Config, jobs []*db.Job) ([]*db.Job, int) {
-		placed := 0
-		remaining := make([]*db.Job, 0, len(jobs))
-		for _, j := range jobs {
-			if j == nil {
-				continue
-			}
-			assigned, assignErr := db.AssignJobHost(database, j.ID, "host-alpha")
-			if assignErr != nil || !assigned {
-				remaining = append(remaining, j)
-				continue
-			}
-			placed++
-		}
-		return remaining, placed
-	}
+	stubOnPremHostMetrics(t, "host-alpha")
 
-	result, err := runGroupedAutoPilotPassForTest(t, context.Background(), database, nil, withPlaceInventory(placeInventory))
+	result, err := runGroupedAutoPilotPassForTest(t, t.Context(), database, nil, withRealOnPremPlacement)
 	if err != nil {
 		t.Fatalf("RunGroupedAutoPilotPass: %v", err)
 	}
@@ -919,7 +948,7 @@ func TestRunGroupedAutoPilotPass_ErrorPathStillCarriesInventoryReasons(t *testin
 	t.Cleanup(func() { autoPilotBuildPlan = originalBuildPlan })
 
 	wantErr := errors.New("planner exploded")
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{}, wantErr
 	}
 
@@ -938,7 +967,7 @@ func TestRunGroupedAutoPilotPass_ErrorPathStillCarriesInventoryReasons(t *testin
 func TestRunGroupedAutoPilotPass_SkipsComputeIntensiveReuseBelowCPUFloor(t *testing.T) {
 	// Hermetic inventory so this test doesn't depend on the developer's
 	// ~/.config/weft/hosts/*.yaml. Without this, when a developer has
-	// real on-prem hosts visible (no opt_in_only), placeComputeIntensiveOnPremBeforeRental
+	// real on-prem hosts visible (no opt_in_only), placeOnPremBeforeRental
 	// short-circuits the auto-planner mocks under test.
 	inventory.UseTestHosts(t)
 	database := db.SetupTestDB(t)
@@ -974,22 +1003,23 @@ func TestRunGroupedAutoPilotPass_SkipsComputeIntensiveReuseBelowCPUFloor(t *test
 	originalBuildPlan := autoPilotBuildPlan
 	originalRelaunch := autoPilotRelaunch
 	originalSubmit := autoPilotSubmitJobsToInstance
-	originalPlace := autoPilotPlaceComputeIntensive
+	originalPlace := autoPilotPlaceOnPremBeforeRental
 	t.Cleanup(func() {
 		autoPilotBuildPlan = originalBuildPlan
 		autoPilotRelaunch = originalRelaunch
 		autoPilotSubmitJobsToInstance = originalSubmit
-		autoPilotPlaceComputeIntensive = originalPlace
+		autoPilotPlaceOnPremBeforeRental = originalPlace
 	})
 	// Stub the on-prem pre-pass so the test's compute-intensive job
 	// reaches the auto-planner mock under test rather than being
 	// placed on a hermetic test host (host-alpha has 64 cores and
 	// would pass the CPU floor).
-	autoPilotPlaceComputeIntensive = func(_ *sql.DB, _ *config.Config, jobs []*db.Job) ([]*db.Job, int) {
-		return jobs, 0
+	autoPilotPlaceOnPremBeforeRental = func(_ context.Context, _ *sql.DB, _ *config.Config, inventoryAwaiting, unplaced []*db.Job) ([]*db.Job, []*db.Job, int) {
+		return inventoryAwaiting, unplaced, 0
+
 	}
 
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			ReuseAssignments: []campaign.ReuseAssignment{{
 				Job: job,
@@ -1002,11 +1032,11 @@ func TestRunGroupedAutoPilotPass_SkipsComputeIntensiveReuseBelowCPUFloor(t *test
 		}, nil
 	}
 	submitCalls := 0
-	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ int64, _ []*db.Job) error {
+	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ int64, jobs []*db.Job) (campaign.SubmitResult, error) {
 		submitCalls++
-		return nil
+		return campaign.SubmitResult{SubmittedJobIDs: []int64{jobs[0].ID}}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		return blockedRelaunchResult(scope, "test rental blocker"), nil
 	}
 
@@ -1043,7 +1073,7 @@ func TestRunGroupedAutoPilotPass_FallbackRelaunchesWhenPlannerReturnsNoDecisions
 		autoPilotSubmitJobsToInstance = originalSubmit
 	})
 
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			LaunchJobIDs:   nil,
 			BlockedReasons: map[int64]string{},
@@ -1052,7 +1082,7 @@ func TestRunGroupedAutoPilotPass_FallbackRelaunchesWhenPlannerReturnsNoDecisions
 
 	relaunchCalls := 0
 	var gotScope []int64
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		relaunchCalls++
 		gotScope = append([]int64(nil), scope...)
 		return blockedRelaunchResult(scope, "test rental blocker"), nil
@@ -1211,7 +1241,7 @@ func TestNoRentalHeadroomStructured_BuildsLaunchAndReuseBreakdown(t *testing.T) 
 		{Instance: &db.Launch{ID: 11, GPUClass: "A100", GPUMemGB: 40}},
 		{Instance: &db.Launch{ID: 12, GPUClass: "A100", GPUMemGB: 24}},
 	}
-	s := placementFailureStructured(job, caps, nil, noRentalHeadroomLaunchReason)
+	s := placementFailureStructured(job, caps, nil, blockreason.KindBudget, noRentalHeadroomLaunchReason)
 	if !s.IsPlacementFailure() {
 		t.Fatalf("expected a placement failure, got %+v", s)
 	}
@@ -1233,6 +1263,227 @@ func TestNoRentalHeadroomStructured_BuildsLaunchAndReuseBreakdown(t *testing.T) 
 	if s.Flat() != noRentalHeadroomReason(job, caps, nil) {
 		t.Fatalf("Flat() = %q, want parity with noRentalHeadroomReason", s.Flat())
 	}
+}
+
+// TestRunGroupedAutoPilotPass_PlannerBlockCarriesDiagnosis is the wj9752
+// shape: a job blocked with zero offers for its own search while two running
+// instances — one with the wrong GPU class, one with an incompatible image —
+// refuse reuse. The snapshot-side diagnosis must carry the category, the
+// search, the zero offer count, and both coded rejections, and must not claim
+// structural unsatisfiability for a satisfiable A100 request.
+func TestRunGroupedAutoPilotPass_PlannerBlockCarriesDiagnosis(t *testing.T) {
+	database := db.SetupTestDB(t)
+
+	workDir := t.TempDir()
+	projectConfig := filepath.Join(workDir, ".weft.toml")
+	if err := os.WriteFile(projectConfig, []byte("[cloud]\nimage = \"python:3.12-slim\"\n"), 0o600); err != nil {
+		t.Fatalf("write project config: %v", err)
+	}
+	jobID, err := db.RecordQueuedWithGPU(database, "", workDir, "python train.py", "blocked job", "A100")
+	if err != nil {
+		t.Fatalf("RecordQueuedWithGPU: %v", err)
+	}
+	// The GPU class is the requirement the class-mismatch instance fails.
+	if err := db.SetJobGPUClass(database, jobID, "A100"); err != nil {
+		t.Fatalf("SetJobGPUClass: %v", err)
+	}
+
+	// Two running instances. The class-mismatch instance carries the job's
+	// required image so its rejection lands on the GPU class; the image
+	// mismatch instance carries a different image, which is checked first.
+	classMismatch, err := db.CreateLaunch(database, &db.Launch{
+		Status:          db.LaunchStatusRunning,
+		Provider:        "vastai",
+		GPUClass:        "RTX 4090",
+		ResolvedGPUName: "RTX 4090",
+		GPUMemGB:        24,
+		NumGPUs:         1,
+		DockerImage:     "python:3.12-slim",
+		DiskGB:          500,
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch class mismatch: %v", err)
+	}
+	imageMismatch, err := db.CreateLaunch(database, &db.Launch{
+		Status:          db.LaunchStatusRunning,
+		Provider:        "vastai",
+		GPUClass:        "A100",
+		ResolvedGPUName: "A100 PCIE",
+		GPUMemGB:        80,
+		NumGPUs:         1,
+		DockerImage:     "ubuntu:22.04",
+		DiskGB:          500,
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch image mismatch: %v", err)
+	}
+
+	originalBuildPlan := autoPilotBuildPlan
+	originalRelaunch := autoPilotRelaunch
+	originalSubmit := autoPilotSubmitJobsToInstance
+	t.Cleanup(func() {
+		autoPilotBuildPlan = originalBuildPlan
+		autoPilotRelaunch = originalRelaunch
+		autoPilotSubmitJobsToInstance = originalSubmit
+	})
+
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+		return campaign.AutoPlacementPlan{
+			LaunchJobIDs:   nil,
+			BlockedReasons: map[int64]string{jobID: "planner: no offers from providers for gpu=A100"},
+			BlockedDiagnoses: map[int64]*campaign.BlockDiagnosis{jobID: {
+				Category:        campaign.PlannerBlockNoOffers,
+				Search:          cloud.OfferConstraints{GPUClass: "A100", MinGPUMemGB: 80, MinReliability: 0.95},
+				SearchCompleted: true,
+				OffersFound:     0,
+			}},
+		}, nil
+	}
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
+		return &campaign.RelaunchResult{}, nil
+	}
+	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ int64, jobs []*db.Job) (campaign.SubmitResult, error) {
+		return campaign.SubmitResult{SubmittedJobIDs: []int64{jobs[0].ID}}, nil
+	}
+
+	result, err := runGroupedAutoPilotPassForTest(t, context.Background(), database, nil)
+	if err != nil {
+		t.Fatalf("RunGroupedAutoPilotPass: %v", err)
+	}
+	s := result.StructuredBlocked[jobID]
+	if s == nil {
+		t.Fatal("StructuredBlocked missing for the planner-blocked job")
+	}
+	diag := s.Diagnosis
+	if diag == nil {
+		t.Fatalf("structured form carries no diagnosis: %+v", s)
+	}
+	if diag.Schema != blockreason.DiagnosisSchema {
+		t.Fatalf("schema = %d, want %d", diag.Schema, blockreason.DiagnosisSchema)
+	}
+	if diag.Category != blockreason.CategoryNoOffers {
+		t.Fatalf("category = %q, want %q", diag.Category, blockreason.CategoryNoOffers)
+	}
+	if diag.Search == nil || diag.Search.GPUClass != "A100" || diag.Search.VRAMGBMin != 80 {
+		t.Fatalf("search = %+v, want the job's own A100 >=80GB search", diag.Search)
+	}
+	if diag.Search.OffersFound == nil || *diag.Search.OffersFound != 0 {
+		t.Fatalf("offers_found = %v, want 0 from the completed search", diag.Search.OffersFound)
+	}
+	if diag.FilterStage != "" {
+		t.Fatalf("filter_stage = %q, want empty: zero raw offers means nothing was filtered", diag.FilterStage)
+	}
+	if len(diag.RejectedInstances) != 2 {
+		t.Fatalf("rejected_instances = %+v, want one per running instance", diag.RejectedInstances)
+	}
+	byInstance := map[string]blockreason.DiagnosisRejectedInstance{}
+	for _, r := range diag.RejectedInstances {
+		byInstance[r.InstanceID] = r
+	}
+	classID := ids.FormatInstanceID(classMismatch)
+	got, ok := byInstance[classID]
+	if !ok {
+		t.Fatalf("rejected_instances missing %s: %+v", classID, diag.RejectedInstances)
+	}
+	if got.Reason != "gpu_class_mismatch" || !strings.Contains(got.Detail, "GPU class mismatch") {
+		t.Fatalf("instance %s = %+v, want gpu_class_mismatch with prose", classID, got)
+	}
+	if got.Label != "RTX 4090 24GB" {
+		t.Fatalf("instance %s label = %q, want the GPU description", classID, got.Label)
+	}
+	imageID := ids.FormatInstanceID(imageMismatch)
+	got, ok = byInstance[imageID]
+	if !ok {
+		t.Fatalf("rejected_instances missing %s: %+v", imageID, diag.RejectedInstances)
+	}
+	if got.Reason != "image_incompatible" || !strings.Contains(got.Detail, "image incompatible") {
+		t.Fatalf("instance %s = %+v, want image_incompatible with prose", imageID, got)
+	}
+	if diag.Structural != nil {
+		t.Fatalf("structural = %v, want omitted: an A100 80GB request is not provably unsatisfiable", diag.Structural)
+	}
+
+	// The diagnosis persisted with the blocker and survives a reload.
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	persisted := blockreason.ForJob(job)
+	if persisted == nil || persisted.Diagnosis == nil {
+		t.Fatalf("persisted blocker = %v, want a diagnosis", persisted)
+	}
+	if persisted.Diagnosis.Category != blockreason.CategoryNoOffers || len(persisted.Diagnosis.RejectedInstances) != 2 {
+		t.Fatalf("persisted diagnosis = %+v, want no_offers with two rejections", persisted.Diagnosis)
+	}
+}
+
+// TestAttachStructuralProof_CatalogProofs pins the one structural claim the
+// pass can prove from the job spec: a per-GPU memory floor above every
+// catalogued part its class matches, resolved with placement's own class
+// matcher. An uncatalogued class is not proof (the catalog is incomplete), and
+// families and generations resolve as they do for offers.
+func TestAttachStructuralProof_CatalogProofs(t *testing.T) {
+	newStructured := func() *blockreason.Structured {
+		return &blockreason.Structured{Diagnosis: blockreason.NewDiagnosis()}
+	}
+
+	unknownClass := newStructured()
+	attachStructuralProof(&db.Job{GPUClass: "H200X"}, unknownClass)
+	if unknownClass.Diagnosis.Structural != nil {
+		t.Fatalf("structural = %v, want omitted: an uncatalogued part can still be offered", unknownClass.Diagnosis.Structural)
+	}
+
+	for _, class := range []string{"nvidia", "ampere+", "hopper"} {
+		family := newStructured()
+		attachStructuralProof(&db.Job{GPUClass: class, GPUMemGB: ptr80()}, family)
+		if family.Diagnosis.Structural != nil {
+			t.Fatalf("%s: structural = %v (%q), want omitted for a satisfiable family/generation class", class, family.Diagnosis.Structural, family.Diagnosis.StructuralBasis)
+		}
+	}
+	if len(catalogPartsMatching("ampere+")) == 0 {
+		t.Fatal("ampere+ matched no catalogued part; the class matcher is not resolving generations")
+	}
+
+	// A stored 26GB on a 3090 is the historical ceiling+2 headroom; placement
+	// rolls it back to 24GB, so the job is satisfiable.
+	headroom := newStructured()
+	attachStructuralProof(&db.Job{GPUClass: "RTX 3090", GPUMemGB: ptr26()}, headroom)
+	if headroom.Diagnosis.Structural != nil {
+		t.Fatalf("structural = %v (%q), want omitted: placement searches 3090 at the rolled-back 24GB floor", headroom.Diagnosis.Structural, headroom.Diagnosis.StructuralBasis)
+	}
+
+	overFloor := newStructured()
+	thirty := 30
+	attachStructuralProof(&db.Job{GPUClass: "RTX 3090", GPUMemGB: &thirty}, overFloor)
+	if overFloor.Diagnosis.Structural == nil || !*overFloor.Diagnosis.Structural {
+		t.Fatalf("structural = %v, want true when the floor exceeds every catalogued 3090", overFloor.Diagnosis.Structural)
+	}
+	if !strings.Contains(overFloor.Diagnosis.StructuralBasis, "RTX 3090") {
+		t.Fatalf("basis = %q, want the memory-floor proof", overFloor.Diagnosis.StructuralBasis)
+	}
+
+	satisfiable := newStructured()
+	attachStructuralProof(&db.Job{GPUClass: "A100", GPUMemGB: ptr80()}, satisfiable)
+	if satisfiable.Diagnosis.Structural != nil {
+		t.Fatalf("structural = %v, want omitted for a satisfiable spec", satisfiable.Diagnosis.Structural)
+	}
+
+	// No diagnosis, no proof: single-cause blockers carry none.
+	noDiagnosis := &blockreason.Structured{Summary: "waiting for dependency"}
+	attachStructuralProof(&db.Job{GPUClass: "H200X"}, noDiagnosis)
+	if noDiagnosis.Diagnosis != nil {
+		t.Fatalf("diagnosis = %+v, want none when the site attached none", noDiagnosis.Diagnosis)
+	}
+}
+
+func ptr26() *int {
+	n := 26
+	return &n
+}
+
+func ptr80() *int {
+	n := 80
+	return &n
 }
 
 func TestRunGroupedAutoPilotPass_NoSubsetFitsTriggersPreferReuseRetry(t *testing.T) {
@@ -1272,7 +1523,7 @@ func TestRunGroupedAutoPilotPass_NoSubsetFitsTriggersPreferReuseRetry(t *testing
 		autoPilotSubmitJobsToInstance = originalSubmit
 	})
 
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			LaunchGroups:           []campaign.LaunchGroup{{JobIDs: []int64{jobID}, CostPerHourCents: 150}},
 			LaunchJobIDs:           []int64{jobID},
@@ -1282,7 +1533,7 @@ func TestRunGroupedAutoPilotPass_NoSubsetFitsTriggersPreferReuseRetry(t *testing
 	}
 
 	retryCalled := false
-	autoPilotBuildPlanWithOptions = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity, options campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlanWithOptions = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity, options campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
 		retryCalled = true
 		if !options.PreferReuse {
 			t.Fatalf("retry options PreferReuse = false, want true")
@@ -1292,7 +1543,7 @@ func TestRunGroupedAutoPilotPass_NoSubsetFitsTriggersPreferReuseRetry(t *testing
 		}, nil
 	}
 
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		t.Fatalf("autoPilotRelaunch should not be called when the run-rate gate rejects the only launch")
 		return nil, nil
 	}
@@ -1340,7 +1591,7 @@ func TestRunGroupedAutoPilotPass_RunRateAllFitLeavesLaunchScope(t *testing.T) {
 		autoPilotSubmitJobsToInstance = originalSubmit
 	})
 
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			LaunchGroups: []campaign.LaunchGroup{
 				{JobIDs: []int64{jobA}, CostPerHourCents: 120},
@@ -1353,7 +1604,7 @@ func TestRunGroupedAutoPilotPass_RunRateAllFitLeavesLaunchScope(t *testing.T) {
 	}
 
 	var gotScope []int64
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		gotScope = append([]int64(nil), scope...)
 		return blockedRelaunchResult(scope, "test rental blocker"), nil
 	}
@@ -1404,7 +1655,7 @@ func TestRunGroupedAutoPilotPass_RunRateNoneFitBlocksAll(t *testing.T) {
 		autoPilotSubmitJobsToInstance = originalSubmit
 	})
 
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			LaunchGroups: []campaign.LaunchGroup{
 				{JobIDs: []int64{jobA}, CostPerHourCents: 120},
@@ -1415,10 +1666,10 @@ func TestRunGroupedAutoPilotPass_RunRateNoneFitBlocksAll(t *testing.T) {
 			BlockedReasons:         map[int64]string{},
 		}, nil
 	}
-	autoPilotBuildPlanWithOptions = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity, _ campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlanWithOptions = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity, _ campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{BlockedReasons: map[int64]string{}}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		t.Fatalf("autoPilotRelaunch should not run when no subset fits")
 		return nil, nil
 	}
@@ -1466,7 +1717,7 @@ func TestRunGroupedAutoPilotPass_RunRateNoneFitPersistsOverStaleReason(t *testin
 		autoPilotSubmitJobsToInstance = originalSubmit
 	})
 
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			LaunchGroups:           []campaign.LaunchGroup{{JobIDs: []int64{jobID}, CostPerHourCents: 150}},
 			LaunchJobIDs:           []int64{jobID},
@@ -1474,10 +1725,10 @@ func TestRunGroupedAutoPilotPass_RunRateNoneFitPersistsOverStaleReason(t *testin
 			BlockedReasons:         map[int64]string{},
 		}, nil
 	}
-	autoPilotBuildPlanWithOptions = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity, _ campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlanWithOptions = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity, _ campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{BlockedReasons: map[int64]string{}}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		t.Fatalf("autoPilotRelaunch should not run when the run-rate gate rejects the only launch")
 		return nil, nil
 	}
@@ -1539,7 +1790,7 @@ func TestRunGroupedAutoPilotPass_ReuseFallbackExecutesAssignmentsWithoutLaunch(t
 		autoPilotSubmitJobsToInstance = originalSubmit
 	})
 
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			LaunchGroups:           []campaign.LaunchGroup{{JobIDs: []int64{jobID}, CostPerHourCents: 150}},
 			LaunchJobIDs:           []int64{jobID},
@@ -1548,7 +1799,7 @@ func TestRunGroupedAutoPilotPass_ReuseFallbackExecutesAssignmentsWithoutLaunch(t
 		}, nil
 	}
 
-	autoPilotBuildPlanWithOptions = func(_ *sql.DB, _ *config.Config, jobs []*db.Job, capacities []campaign.InstanceCapacity, options campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlanWithOptions = func(_ context.Context, _ *sql.DB, _ *config.Config, jobs []*db.Job, capacities []campaign.InstanceCapacity, options campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
 		if !options.PreferReuse {
 			t.Fatalf("retry options PreferReuse = false, want true")
 		}
@@ -1565,7 +1816,7 @@ func TestRunGroupedAutoPilotPass_ReuseFallbackExecutesAssignmentsWithoutLaunch(t
 	}
 
 	submitCalls := 0
-	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, instanceID int64, jobs []*db.Job) error {
+	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, instanceID int64, jobs []*db.Job) (campaign.SubmitResult, error) {
 		submitCalls++
 		if len(jobs) != 1 || jobs[0] == nil || jobs[0].ID != jobID {
 			t.Fatalf("submitted jobs = %#v, want [%d]", jobs, jobID)
@@ -1576,9 +1827,9 @@ func TestRunGroupedAutoPilotPass_ReuseFallbackExecutesAssignmentsWithoutLaunch(t
 		if err := db.SetJobLaunchID(database, jobs[0].ID, instanceID); err != nil {
 			t.Fatalf("SetJobLaunchID: %v", err)
 		}
-		return nil
+		return campaign.SubmitResult{SubmittedJobIDs: []int64{jobs[0].ID}}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		if len(scope) != 0 {
 			t.Fatalf("expected no launch scope after reuse fallback, got %v", scope)
 		}
@@ -1701,7 +1952,7 @@ func TestRunGroupedAutoPilotPass_ExcludesJobsWithOpenMoveIntent(t *testing.T) {
 	})
 
 	var seenUnplaced []int64
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, unplaced []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, unplaced []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		for _, j := range unplaced {
 			if j != nil {
 				seenUnplaced = append(seenUnplaced, j.ID)
@@ -1711,7 +1962,7 @@ func TestRunGroupedAutoPilotPass_ExcludesJobsWithOpenMoveIntent(t *testing.T) {
 	}
 
 	var relaunchScope []int64
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		relaunchScope = append([]int64(nil), scope...)
 		return blockedRelaunchResult(scope, "test rental blocker"), nil
 	}
@@ -1804,10 +2055,10 @@ func TestRunGroupedAutoPilotPass_RetriesOpenMoveIntentAfterNoStartLaunchFailure(
 		}
 		return 1, nil
 	}
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		return blockedRelaunchResult(scope, "test rental blocker"), nil
 	}
 
@@ -2091,19 +2342,19 @@ func TestRunGroupedAutoPilotPass_ReusesExistingInstanceWhenLaunchBlocked(t *test
 		autoPilotSubmitJobsToInstance = originalSubmit
 	})
 
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			LaunchJobIDs:   []int64{jobID},
 			BlockedReasons: map[int64]string{},
 		}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		if len(scope) != 1 || scope[0] != jobID {
 			t.Fatalf("relaunch scope = %v, want [%d]", scope, jobID)
 		}
 		return &campaign.RelaunchResult{BlockedReason: "paused: repeated launch failures without progress"}, nil
 	}
-	autoPilotBuildPlanWithOptions = func(_ *sql.DB, _ *config.Config, jobs []*db.Job, _ []campaign.InstanceCapacity, options campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlanWithOptions = func(_ context.Context, _ *sql.DB, _ *config.Config, jobs []*db.Job, _ []campaign.InstanceCapacity, options campaign.PlanOptions) (campaign.AutoPlacementPlan, error) {
 		if !options.PreferReuse {
 			t.Fatal("fallback planner did not set PreferReuse")
 		}
@@ -2121,7 +2372,7 @@ func TestRunGroupedAutoPilotPass_ReusesExistingInstanceWhenLaunchBlocked(t *test
 		}, nil
 	}
 	submitted := false
-	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, gotInstanceID int64, jobs []*db.Job) error {
+	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, gotInstanceID int64, jobs []*db.Job) (campaign.SubmitResult, error) {
 		submitted = true
 		if gotInstanceID != instanceID {
 			t.Fatalf("submit instance = %d, want %d", gotInstanceID, instanceID)
@@ -2132,7 +2383,7 @@ func TestRunGroupedAutoPilotPass_ReusesExistingInstanceWhenLaunchBlocked(t *test
 		if err := db.SetJobLaunchID(database, jobs[0].ID, gotInstanceID); err != nil {
 			t.Fatalf("SetJobLaunchID: %v", err)
 		}
-		return nil
+		return campaign.SubmitResult{SubmittedJobIDs: []int64{jobs[0].ID}}, nil
 	}
 
 	result, err := runGroupedAutoPilotPassForTest(t, context.Background(), database, nil)
@@ -2157,7 +2408,7 @@ func TestRunGroupedAutoPilotPass_FillsReusableInstanceAfterPlanner(t *testing.T)
 	if err != nil {
 		t.Fatalf("RecordQueuedWithGPU: %v", err)
 	}
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createAutoPilotReusableLaunch(t, database, &db.Launch{
 		Status:           db.LaunchStatusRunning,
 		Provider:         "vastai",
 		GPUClass:         "H100",
@@ -2179,16 +2430,16 @@ func TestRunGroupedAutoPilotPass_FillsReusableInstanceAfterPlanner(t *testing.T)
 		autoPilotSubmitJobsToInstance = originalSubmit
 	})
 
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{BlockedReasons: map[int64]string{}}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		t.Fatalf("autoPilotRelaunch scope = %v, want no launch after reuse fill", scope)
 		return nil, nil
 	}
 
 	submitCalls := 0
-	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, gotInstanceID int64, jobs []*db.Job) error {
+	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, gotInstanceID int64, jobs []*db.Job) (campaign.SubmitResult, error) {
 		submitCalls++
 		if gotInstanceID != instanceID {
 			t.Fatalf("submit instance = %d, want %d", gotInstanceID, instanceID)
@@ -2199,7 +2450,7 @@ func TestRunGroupedAutoPilotPass_FillsReusableInstanceAfterPlanner(t *testing.T)
 		if err := db.SetJobLaunchID(database, jobs[0].ID, gotInstanceID); err != nil {
 			t.Fatalf("SetJobLaunchID: %v", err)
 		}
-		return nil
+		return campaign.SubmitResult{SubmittedJobIDs: []int64{jobs[0].ID}}, nil
 	}
 
 	result, err := runGroupedAutoPilotPassForTest(t, context.Background(), database, nil, withRealFillReusableInstances)
@@ -2228,7 +2479,7 @@ func TestFillReusableInstancesRecordsRejectionReason(t *testing.T) {
 	if err := db.SetJobGPUMemGB(database, jobID, &gpuMem); err != nil {
 		t.Fatalf("SetJobGPUMemGB: %v", err)
 	}
-	if _, err := db.CreateLaunch(database, &db.Launch{
+	if _, err := createAutoPilotReusableLaunch(t, database, &db.Launch{
 		Status:          db.LaunchStatusRunning,
 		Provider:        "vastai",
 		GPUClass:        "H100",
@@ -2272,7 +2523,7 @@ func TestRunGroupedAutoPilotPass_ReuseDiagnosticAppendedNotMasking(t *testing.T)
 		t.Fatalf("GetJobByID: %v", err)
 	}
 	// A running instance far too small to host the job: reuse is rejected.
-	if _, err := db.CreateLaunch(database, &db.Launch{
+	if _, err := createAutoPilotReusableLaunch(t, database, &db.Launch{
 		Status:          db.LaunchStatusRunning,
 		Provider:        "vastai",
 		GPUClass:        "NVIDIA",
@@ -2285,23 +2536,24 @@ func TestRunGroupedAutoPilotPass_ReuseDiagnosticAppendedNotMasking(t *testing.T)
 
 	originalBuildPlan := autoPilotBuildPlan
 	originalRelaunch := autoPilotRelaunch
-	originalPlace := autoPilotPlaceComputeIntensive
+	originalPlace := autoPilotPlaceOnPremBeforeRental
 	t.Cleanup(func() {
 		autoPilotBuildPlan = originalBuildPlan
 		autoPilotRelaunch = originalRelaunch
-		autoPilotPlaceComputeIntensive = originalPlace
+		autoPilotPlaceOnPremBeforeRental = originalPlace
 	})
-	autoPilotPlaceComputeIntensive = func(_ *sql.DB, _ *config.Config, jobs []*db.Job) ([]*db.Job, int) {
-		return jobs, 0
+	autoPilotPlaceOnPremBeforeRental = func(_ context.Context, _ *sql.DB, _ *config.Config, inventoryAwaiting, unplaced []*db.Job) ([]*db.Job, []*db.Job, int) {
+		return inventoryAwaiting, unplaced, 0
+
 	}
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			LaunchJobIDs:   []int64{job.ID},
 			BlockedReasons: map[int64]string{},
 		}, nil
 	}
 	constraintReason := "12 offers found, but none passed the 80GB VRAM requirement"
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		return &campaign.RelaunchResult{JobReasons: map[int64]string{jobID: constraintReason}}, nil
 	}
 
@@ -2362,20 +2614,21 @@ func TestRunGroupedAutoPilotPass_FailedReuseFallsBackToRentalReason(t *testing.T
 	originalBuildPlan := autoPilotBuildPlan
 	originalRelaunch := autoPilotRelaunch
 	originalSubmit := autoPilotSubmitJobsToInstance
-	originalPlace := autoPilotPlaceComputeIntensive
+	originalPlace := autoPilotPlaceOnPremBeforeRental
 	t.Cleanup(func() {
 		autoPilotBuildPlan = originalBuildPlan
 		autoPilotRelaunch = originalRelaunch
 		autoPilotSubmitJobsToInstance = originalSubmit
-		autoPilotPlaceComputeIntensive = originalPlace
+		autoPilotPlaceOnPremBeforeRental = originalPlace
 	})
-	autoPilotPlaceComputeIntensive = func(_ *sql.DB, _ *config.Config, jobs []*db.Job) ([]*db.Job, int) {
-		return jobs, 0
+	autoPilotPlaceOnPremBeforeRental = func(_ context.Context, _ *sql.DB, _ *config.Config, inventoryAwaiting, unplaced []*db.Job) ([]*db.Job, []*db.Job, int) {
+		return inventoryAwaiting, unplaced, 0
+
 	}
 	// The job under test appears only as an incompatible reuse assignment,
 	// alongside an unrelated planner decision. This was the shape that used
 	// to drop the job from fresh-rental fallback.
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			ReuseAssignments: []campaign.ReuseAssignment{{
 				Job:      job,
@@ -2385,13 +2638,13 @@ func TestRunGroupedAutoPilotPass_FailedReuseFallsBackToRentalReason(t *testing.T
 		}, nil
 	}
 	submitCalls := 0
-	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ int64, _ []*db.Job) error {
+	autoPilotSubmitJobsToInstance = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ int64, jobs []*db.Job) (campaign.SubmitResult, error) {
 		submitCalls++
-		return nil
+		return campaign.SubmitResult{SubmittedJobIDs: []int64{jobs[0].ID}}, nil
 	}
 	var relaunchScope []int64
 	constraintReason := "7 offers found, but none passed the 80GB VRAM requirement"
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		relaunchScope = append([]int64(nil), scope...)
 		return &campaign.RelaunchResult{JobReasons: map[int64]string{jobID: constraintReason}}, nil
 	}
@@ -2440,13 +2693,13 @@ func TestRunGroupedAutoPilotPass_RelaunchNilResultStillFinalizesBlockedReasons(t
 		autoPilotRelaunch = originalRelaunch
 	})
 	plannerReason := "planner: no compatible offers"
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{
 			BlockedReasons: map[int64]string{blockedJobID: plannerReason},
 		}, nil
 	}
 	var relaunchScope []int64
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		relaunchScope = append([]int64(nil), scope...)
 		return nil, nil
 	}
@@ -2498,7 +2751,7 @@ func TestRunGroupedAutoPilotPass_DoesNotBlockJobCreatedAfterPlannerSnapshot(t *t
 	})
 
 	var lateID int64
-	autoPilotBuildPlan = func(database *sql.DB, _ *config.Config, jobs []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, database *sql.DB, _ *config.Config, jobs []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		if len(jobs) != 1 || jobs[0].ID != plannedID {
 			t.Fatalf("planner jobs = %+v, want only %d", jobs, plannedID)
 		}
@@ -2519,7 +2772,7 @@ func TestRunGroupedAutoPilotPass_DoesNotBlockJobCreatedAfterPlannerSnapshot(t *t
 			BlockedReasons: map[int64]string{},
 		}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		t.Fatal("newly-created job must wait for the next pass, not relaunch in this pass")
 		return &campaign.RelaunchResult{}, nil
 	}
@@ -2569,20 +2822,21 @@ func TestRunGroupedAutoPilotPass_SettlesTypedRecheckNeed(t *testing.T) {
 
 	originalBuildPlan := autoPilotBuildPlan
 	originalRelaunch := autoPilotRelaunch
-	originalPlace := autoPilotPlaceComputeIntensive
+	originalPlace := autoPilotPlaceOnPremBeforeRental
 	t.Cleanup(func() {
 		autoPilotBuildPlan = originalBuildPlan
 		autoPilotRelaunch = originalRelaunch
-		autoPilotPlaceComputeIntensive = originalPlace
+		autoPilotPlaceOnPremBeforeRental = originalPlace
 	})
-	autoPilotPlaceComputeIntensive = func(_ *sql.DB, _ *config.Config, jobs []*db.Job) ([]*db.Job, int) {
-		return jobs, 0
+	autoPilotPlaceOnPremBeforeRental = func(_ context.Context, _ *sql.DB, _ *config.Config, inventoryAwaiting, unplaced []*db.Job) ([]*db.Job, []*db.Job, int) {
+		return inventoryAwaiting, unplaced, 0
+
 	}
 	plannerReason := "no offers from providers for gpu=A40"
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, _ []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		return campaign.AutoPlacementPlan{BlockedReasons: map[int64]string{jobID: plannerReason}}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, _ []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		return &campaign.RelaunchResult{}, nil
 	}
 
@@ -2630,7 +2884,7 @@ func TestRunGroupedAutoPilotPass_ExcludesJobsWithOpenPlacementIntent(t *testing.
 	})
 
 	var seenUnplaced []int64
-	autoPilotBuildPlan = func(_ *sql.DB, _ *config.Config, unplaced []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
+	autoPilotBuildPlan = func(_ context.Context, _ *sql.DB, _ *config.Config, unplaced []*db.Job, _ []campaign.InstanceCapacity) (campaign.AutoPlacementPlan, error) {
 		for _, j := range unplaced {
 			if j != nil {
 				seenUnplaced = append(seenUnplaced, j.ID)
@@ -2638,7 +2892,7 @@ func TestRunGroupedAutoPilotPass_ExcludesJobsWithOpenPlacementIntent(t *testing.
 		}
 		return campaign.AutoPlacementPlan{}, nil
 	}
-	autoPilotRelaunch = func(_ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool) (*campaign.RelaunchResult, error) {
+	autoPilotRelaunch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int, _ map[int64]float64, scope []int64, _ string, _ bool, _ bool, _ campaign.NeedsSource) (*campaign.RelaunchResult, error) {
 		return blockedRelaunchResult(scope, "test rental blocker"), nil
 	}
 
@@ -2671,7 +2925,7 @@ func TestSubmitAutoPilotReuseAssignments_SourceTooLargeBlocksWithoutClaiming(t *
 		writeSparseTestFile(t, filepath.Join(dir, fmt.Sprintf("part%d.bin", i)), fileSize)
 	}
 
-	instanceID, err := db.CreateLaunch(database, &db.Launch{
+	instanceID, err := createAutoPilotReusableLaunch(t, database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
 		GPUSpec:  "RTX_3090",
@@ -2826,7 +3080,7 @@ func TestSubmitAutoPilotReuseAssignments_BackoffSkips(t *testing.T) {
 	if len(attempts) != 0 {
 		t.Fatalf("attempt rows = %d, want 0", len(attempts))
 	}
-	ev, err := db.LatestLifecycleEvent(database, db.LifecycleEventFilter{Kind: db.EventReuseSkippedBackoff})
+	ev, err := db.LatestLifecycleEvent(context.Background(), database, db.LifecycleEventFilter{Kind: db.EventReuseSkippedBackoff})
 	if err != nil || ev == nil || ev.JobID != jobID {
 		t.Fatalf("expected reuse.skipped.backoff event for job %d, got %+v err %v", jobID, ev, err)
 	}
@@ -3322,5 +3576,88 @@ func TestFinalizeUnplacedBlockedReasons_SurfacesVerifyListError(t *testing.T) {
 	}
 	if len(unclassified) != 0 {
 		t.Fatalf("unclassified = %v, want none when the re-list failed", unclassified)
+	}
+}
+
+// The survival payload crosses from the planner carrier into the versioned
+// diagnosis only at the survival stage and only with a recorded threshold —
+// a bare stage code or another stage's stats must not fabricate one.
+func TestPlannerDiagnosisSurvivalOnlyAtSurvivalStage(t *testing.T) {
+	survival := plannerDiagnosis(&campaign.BlockDiagnosis{
+		Category:             campaign.PlannerBlockNoOffers,
+		SearchCompleted:      true,
+		FilterStage:          campaign.FilterStageSurvival,
+		SurvivalThreshold:    0.4,
+		SurvivalBestRejected: 0.397,
+	})
+	if survival.Survival == nil {
+		t.Fatal("Survival = nil, want the survival outcome at the survival stage")
+	}
+	if survival.Survival.Threshold != 0.4 || survival.Survival.BestRejected != 0.397 {
+		t.Fatalf("Survival = %+v, want {0.4 0.397}", survival.Survival)
+	}
+
+	vram := plannerDiagnosis(&campaign.BlockDiagnosis{
+		Category:             campaign.PlannerBlockNoOffers,
+		FilterStage:          campaign.FilterStageVRAM,
+		SurvivalThreshold:    0.4,
+		SurvivalBestRejected: 0.397,
+	})
+	if vram.Survival != nil {
+		t.Fatalf("Survival = %+v, want nil: the vram stage emptied the set", vram.Survival)
+	}
+
+	bare := plannerDiagnosis(&campaign.BlockDiagnosis{
+		Category:    campaign.PlannerBlockNoOffers,
+		FilterStage: campaign.FilterStageSurvival,
+	})
+	if bare.Survival != nil {
+		t.Fatalf("Survival = %+v, want nil: no threshold was recorded", bare.Survival)
+	}
+}
+
+func TestSubmitAutoPilotReuseAssignments_DoesNotCountCanceledClaim(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueuedWithGPU(database, "", t.TempDir(), "python train.py", "canceling job", "")
+	if err != nil {
+		t.Fatalf("RecordQueuedWithGPU: %v", err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	instanceID, err := db.CreateLaunch(database, &db.Launch{
+		Status: db.LaunchStatusRunning, Provider: "vastai", DiskGB: 100,
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunch: %v", err)
+	}
+	instance, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatalf("GetLaunch: %v", err)
+	}
+
+	originalSubmit := autoPilotSubmitJobsToInstance
+	t.Cleanup(func() { autoPilotSubmitJobsToInstance = originalSubmit })
+	autoPilotSubmitJobsToInstance = func(context.Context, *sql.DB, *r2.Client, int64, []*db.Job) (campaign.SubmitResult, error) {
+		return campaign.SubmitResult{}, db.ErrJobCanceled
+	}
+
+	placed := submitAutoPilotReuseAssignments(context.Background(), database, nil, []campaign.ReuseAssignment{{
+		Job: job,
+		Instance: campaign.InstanceCapacity{
+			Instance: instance, DiskFreeGB: 100,
+		},
+	}}, &passAccum{})
+	if placed != 0 {
+		t.Fatalf("placed = %d, want 0 for canceled claim", placed)
+	}
+	var successfulEvents int
+	if err := database.QueryRow(`SELECT count(*) FROM lifecycle_events WHERE job_id = ? AND event_kind = ?`,
+		jobID, db.EventReuseSubmitOK).Scan(&successfulEvents); err != nil {
+		t.Fatal(err)
+	}
+	if successfulEvents != 0 {
+		t.Fatalf("reuse.submit_ok events = %d, want 0", successfulEvents)
 	}
 }

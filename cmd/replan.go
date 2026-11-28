@@ -19,8 +19,10 @@ var replanCmd = &cobra.Command{
 	Long: `Cancel a job's current placement and return it to the unplaced queue.
 
 This is explicit replanning: for a rental job, the current instance placement
-is canceled first; for a queued inventory job, the remote queue entry is
-removed and the job becomes unplaced. Terminal jobs should use retry instead.`,
+is canceled first; for a queued inventory job, remote queue removal is requested
+and the job becomes unplaced. Existing placement tags, resources and limits are
+preserved; replanning does not add a rental-only constraint. Terminal jobs
+should use retry instead.`,
 	Args: usageArgs(cobra.MinimumNArgs(1)),
 	RunE: runReplan,
 }
@@ -78,7 +80,9 @@ func replanOneJob(database *sql.DB, jobID int64) error {
 		if job.EffectiveStatus() != db.StatusQueued {
 			return fmt.Errorf("inventory job is %s; kill it first or use retry", job.EffectiveStatus())
 		}
-		result, err := ops.UnplaceQueuedJob(database, job, ops.DefaultOptions())
+		opts := ops.DefaultOptions()
+		opts.UnplaceReason = "manual replan requested"
+		result, err := ops.UnplaceQueuedJob(database, job, opts)
 		if err != nil {
 			return err
 		}

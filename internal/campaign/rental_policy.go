@@ -11,8 +11,6 @@ import (
 type rentalPolicyKey struct {
 	hasMaxHourlyRate bool
 	maxHourlyRate    int
-	hasMaxSpend      bool
-	maxSpend         int
 	hasMaxTime       bool
 	maxTime          int
 	hasGracePeriod   bool
@@ -30,10 +28,6 @@ func rentalPolicyForJob(job *db.Job) rentalPolicyKey {
 	if o.MaxHourlyRateCents != nil {
 		key.hasMaxHourlyRate = true
 		key.maxHourlyRate = *o.MaxHourlyRateCents
-	}
-	if o.MaxSpendCents != nil {
-		key.hasMaxSpend = true
-		key.maxSpend = *o.MaxSpendCents
 	}
 	if o.MaxTimeSeconds != nil {
 		key.hasMaxTime = true
@@ -68,7 +62,8 @@ func applyJobRentalPolicy(opts LaunchOpts, jobs []*db.Job) (LaunchOpts, error) {
 			continue
 		}
 		o := job.CLIResourceOverrides
-		opts.MaxSpendCents = stricterPositiveLimit(opts.MaxSpendCents, o.MaxSpendCents)
+		// Job spend is authorized per physical attempt, never copied to the rental.
+		// MaxTime retains its established rental-wide semantics.
 		opts.MaxTimeSeconds = stricterPositiveLimit(opts.MaxTimeSeconds, o.MaxTimeSeconds)
 		if o.MinSurvival != nil {
 			opts.MinSurvival = *o.MinSurvival

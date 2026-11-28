@@ -292,7 +292,7 @@ func TestMaybeLaunchAutoProbe_RespectsInterval(t *testing.T) {
 			AutoProbeInterval: 1 * time.Hour,
 		},
 	}
-	probeID, err := MaybeLaunchAutoProbe(cfg)
+	probeID, err := MaybeLaunchAutoProbe(t.Context(), cfg)
 	if err != nil {
 		t.Fatalf("MaybeLaunchAutoProbe: %v", err)
 	}
@@ -314,7 +314,7 @@ func TestMaybeLaunchAutoProbe_NoOpWhenBreakerNotTripped(t *testing.T) {
 			AutoProbeInterval: 1 * time.Hour,
 		},
 	}
-	probeID, err := MaybeLaunchAutoProbe(cfg)
+	probeID, err := MaybeLaunchAutoProbe(t.Context(), cfg)
 	if err != nil {
 		t.Fatalf("MaybeLaunchAutoProbe: %v", err)
 	}
@@ -341,7 +341,7 @@ func TestMaybeLaunchAutoProbe_DisabledByZeroInterval(t *testing.T) {
 			AutoProbeInterval: 0, // disabled
 		},
 	}
-	probeID, err := MaybeLaunchAutoProbe(cfg)
+	probeID, err := MaybeLaunchAutoProbe(t.Context(), cfg)
 	if err != nil {
 		t.Fatalf("MaybeLaunchAutoProbe: %v", err)
 	}

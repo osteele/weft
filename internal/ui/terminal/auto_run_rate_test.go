@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"database/sql"
 	"path/filepath"
 	"strings"
@@ -159,7 +160,7 @@ func TestHandleAutoBudgetKeyMenuRouting(t *testing.T) {
 		if eff.StatusText != "Runaway breaker reset" {
 			t.Errorf("status = %q", eff.StatusText)
 		}
-		infos, err := campaign.LookupActiveRunawayBreakers(database)
+		infos, err := campaign.LookupActiveRunawayBreakers(context.Background(), database)
 		if err != nil {
 			t.Fatalf("lookup runaway breakers: %v", err)
 		}

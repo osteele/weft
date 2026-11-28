@@ -3,6 +3,7 @@ package sync
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -89,8 +90,6 @@ func DefaultExcludes() []string {
 		"out", "target", "bin", "*.so", "cache", ".cache",
 		// Job output directories (created by running jobs, not source files)
 		"output", "outputs",
-		// Test data
-		"testdata",
 		// Editor and tool configs
 		".vscode", ".claude", ".env",
 		// AI/dev guidance files
@@ -256,8 +255,11 @@ func parseWeftignorePatterns(localDir string) []string {
 }
 
 // parseIgnoreFilePatterns reads an ignore file in localDir and returns
-// patterns compatible with shouldExclude (basename glob patterns).
-// Negation patterns, path-based patterns, and comments are skipped.
+// patterns compatible with shouldExclude. A pattern without a slash is a
+// basename glob matched at any depth. A pattern with a slash is anchored to
+// localDir, as in .gitignore, and is returned with a leading "/" — the form
+// rsync also reads as anchored to the transfer root. Negation patterns,
+// patterns using "**", and comments are skipped.
 func parseIgnoreFilePatterns(localDir, name string) []string {
 	data, err := os.ReadFile(filepath.Join(localDir, name))
 	if err != nil {
@@ -279,10 +281,13 @@ func parseIgnoreFilePatterns(localDir, name string) []string {
 		if line == "" {
 			continue
 		}
-		// Skip path-based patterns (contain a slash) — shouldExclude
-		// only matches against individual path components / basenames
 		if strings.Contains(line, "/") {
-			continue
+			// filepath.Match has no "**", so such a pattern cannot be
+			// matched faithfully.
+			if strings.Contains(line, "**") {
+				continue
+			}
+			line = "/" + strings.TrimPrefix(line, "/")
 		}
 		patterns = append(patterns, line)
 	}
@@ -291,7 +296,23 @@ func parseIgnoreFilePatterns(localDir, name string) []string {
 
 // SyncSources rsyncs localDir to host:remoteDir with standard excludes.
 // localDir is an absolute local path. remoteDir may contain ~ (rsync expands it).
-func SyncSources(host, localDir, remoteDir string) error {
+//
+// rsync reads live source on the local side, so the transfer runs under an
+// active read publication-use hold bound to jobID (0 for unbound work). A held
+// matching fence refuses before any byte is read.
+func SyncSources(ctx context.Context, database *sql.DB, host, localDir, remoteDir string, jobID int64) error {
+	origin, err := PublicationOriginForDir(localDir)
+	if err != nil {
+		return err
+	}
+	return withPublicationUses(ctx, database, PublicationUseKindRead, []int64{jobID}, []PublicationOrigin{origin}, func() error {
+		return syncSourcesOnce(host, localDir, remoteDir)
+	})
+}
+
+// syncSourcesOnce performs one rsync pass. It runs only under an active read
+// hold acquired by the caller.
+func syncSourcesOnce(host, localDir, remoteDir string) error {
 	excludes := sourceExcludes(localDir)
 	start := time.Now()
 	err := syncFunc(host, localDir, remoteDir, excludes)
@@ -308,10 +329,22 @@ func SyncSources(host, localDir, remoteDir string) error {
 // SyncSourcesWithTimeout rsyncs localDir to host:remoteDir with the supplied
 // process timeout. This is used by background host syncs that can afford longer
 // source transfers than interactive commands.
-func SyncSourcesWithTimeout(host, localDir, remoteDir string, timeout time.Duration) error {
+func SyncSourcesWithTimeout(ctx context.Context, database *sql.DB, host, localDir, remoteDir string, timeout time.Duration, jobID int64) error {
 	if timeout <= 0 {
 		timeout = rsyncTimeout
 	}
+	origin, err := PublicationOriginForDir(localDir)
+	if err != nil {
+		return err
+	}
+	return withPublicationUses(ctx, database, PublicationUseKindRead, []int64{jobID}, []PublicationOrigin{origin}, func() error {
+		return syncSourcesOnceWithTimeout(host, localDir, remoteDir, timeout)
+	})
+}
+
+// syncSourcesOnceWithTimeout performs one rsync pass with a process timeout.
+// It runs only under an active read hold acquired by the caller.
+func syncSourcesOnceWithTimeout(host, localDir, remoteDir string, timeout time.Duration) error {
 	excludes := sourceExcludes(localDir)
 	start := time.Now()
 	var err error
@@ -361,7 +394,11 @@ func localPathIsDir(localPath string) bool {
 // Paths may use ~ (expanded locally via os.UserHomeDir). Each path is synced
 // independently. Unlike SyncSources, --delete is NOT used since the remote
 // directory may contain content from other sources.
-func SyncExtraPaths(host string, paths []string) error {
+//
+// Each path is a positively known external read scope: a read hold naming the
+// resolved regular file is acquired before its rsync, and a path that cannot
+// be inspected fails closed rather than syncing unowned.
+func SyncExtraPaths(ctx context.Context, database *sql.DB, host string, paths []string, jobID int64) error {
 	if len(paths) == 0 {
 		return nil
 	}
@@ -380,14 +417,21 @@ func SyncExtraPaths(host string, paths []string) error {
 			localPath = filepath.Join(home, localPath[2:])
 		}
 
-		start := time.Now()
-		err := extraPathSyncFunc(host, localPath, remotePath, nil)
-		oplog.Log("sync.extra_path",
-			oplog.WithHost(host),
-			oplog.WithDuration(time.Since(start)),
-			oplog.WithDetail(p),
-			oplog.WithError(err),
-		)
+		origin, err := PublicationOriginForFile(localPath)
+		if err != nil {
+			return err
+		}
+		err = withPublicationUses(ctx, database, PublicationUseKindRead, []int64{jobID}, []PublicationOrigin{origin}, func() error {
+			start := time.Now()
+			syncErr := extraPathSyncFunc(host, localPath, remotePath, nil)
+			oplog.Log("sync.extra_path",
+				oplog.WithHost(host),
+				oplog.WithDuration(time.Since(start)),
+				oplog.WithDetail(p),
+				oplog.WithError(syncErr),
+			)
+			return syncErr
+		})
 		if err != nil {
 			return fmt.Errorf("rsync extra path %s to %s: %w", p, host, err)
 		}
@@ -395,17 +439,28 @@ func SyncExtraPaths(host string, paths []string) error {
 	return nil
 }
 
-func SyncLocalInputOverlays(host, remoteDir string, overlays []LocalOverlay) error {
+// SyncLocalInputOverlays rsyncs declared local: inputs into the remote working
+// directory. Each overlay is a positively known external read scope: a file
+// overlay holds its own file scope, a directory overlay holds its own
+// directory-wide scope, each acquired before that overlay's rsync.
+func SyncLocalInputOverlays(ctx context.Context, database *sql.DB, host, remoteDir string, overlays []LocalOverlay, jobID int64) error {
 	for _, overlay := range overlays {
 		remotePath := path.Join(strings.TrimRight(remoteDir, "/"), filepath.ToSlash(overlay.Rel))
-		start := time.Now()
-		err := extraPathSyncFunc(host, overlay.Abs, remotePath, nil)
-		oplog.Log("sync.local_input",
-			oplog.WithHost(host),
-			oplog.WithDuration(time.Since(start)),
-			oplog.WithDetailf("%s -> %s", overlay.Input, remotePath),
-			oplog.WithError(err),
-		)
+		origin, err := publicationOriginForOverlay(overlay)
+		if err != nil {
+			return err
+		}
+		err = withPublicationUses(ctx, database, PublicationUseKindRead, []int64{jobID}, []PublicationOrigin{origin}, func() error {
+			start := time.Now()
+			syncErr := extraPathSyncFunc(host, overlay.Abs, remotePath, nil)
+			oplog.Log("sync.local_input",
+				oplog.WithHost(host),
+				oplog.WithDuration(time.Since(start)),
+				oplog.WithDetailf("%s -> %s", overlay.Input, remotePath),
+				oplog.WithError(syncErr),
+			)
+			return syncErr
+		})
 		if err != nil {
 			return fmt.Errorf("rsync local input %s to %s: %w", overlay.Input, host, err)
 		}
@@ -580,7 +635,22 @@ const extraPathRsyncTimeout = 10 * time.Minute
 // SyncSourcesWithSSH rsyncs localDir to a remote host with a custom SSH command.
 // sshCmd is the full SSH command string (e.g., "ssh -p 12345 -o StrictHostKeyChecking=no").
 // target is "user@host". remoteDir is the destination directory.
-func SyncSourcesWithSSH(target, localDir, remoteDir, sshCmd string) error {
+//
+// Like every other rsync of live source, the transfer runs under an active
+// read publication-use hold bound to jobID (0 for unbound work).
+func SyncSourcesWithSSH(ctx context.Context, database *sql.DB, target, localDir, remoteDir, sshCmd string, jobID int64) error {
+	origin, err := PublicationOriginForDir(localDir)
+	if err != nil {
+		return err
+	}
+	return withPublicationUses(ctx, database, PublicationUseKindRead, []int64{jobID}, []PublicationOrigin{origin}, func() error {
+		return syncSourcesWithSSHOnce(target, localDir, remoteDir, sshCmd)
+	})
+}
+
+// syncSourcesWithSSHOnce performs one custom-SSH rsync pass. It runs only
+// under an active read hold acquired by the caller.
+func syncSourcesWithSSHOnce(target, localDir, remoteDir, sshCmd string) error {
 	excludes := sourceExcludes(localDir)
 
 	args := append(outboundRsyncArchiveArgs(), "--delete", "-e", sshCmd)

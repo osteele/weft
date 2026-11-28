@@ -15,7 +15,7 @@ type agentObjectStore interface {
 	PutObject(context.Context, string, io.Reader, string) error
 }
 
-type agentBuilder func(string, string, string, io.Writer, EnsureAgentProgressFunc) (string, error)
+type agentBuilder func(context.Context, string, string, string, io.Writer, EnsureAgentProgressFunc) (string, error)
 
 // EnsureAgentProgressFunc receives coarse agent upload phase updates.
 // Phases are descriptive labels such as "checking cache", "building agent",
@@ -31,7 +31,21 @@ func EnsureAgentInR2(ctx context.Context, r2Client *r2.Client, version, goos, go
 // EnsureAgentInR2WithProgress uploads the agent binary for the given version to
 // R2 and reports coarse phase changes via onProgress.
 func EnsureAgentInR2WithProgress(ctx context.Context, r2Client *r2.Client, version, goos, goarch string, output io.Writer, onProgress EnsureAgentProgressFunc) (string, error) {
-	return ensureAgentInR2WithProgress(ctx, r2Client, version, goos, goarch, output, onProgress, EnsureBuiltWithProgress)
+	var agent *BuiltAgent
+	defer func() {
+		if agent != nil {
+			_ = agent.Close()
+		}
+	}()
+	return ensureAgentInR2WithProgress(ctx, r2Client, version, goos, goarch, output, onProgress,
+		func(ctx context.Context, version, goos, goarch string, output io.Writer, progress EnsureAgentProgressFunc) (string, error) {
+			var err error
+			agent, err = acquireBuiltWithProgressContext(ctx, version, goos, goarch, output, progress)
+			if err != nil {
+				return "", err
+			}
+			return agent.Path, nil
+		})
 }
 
 func ensureAgentInR2WithProgress(ctx context.Context, store agentObjectStore, version, goos, goarch string, output io.Writer, onProgress EnsureAgentProgressFunc, build agentBuilder) (string, error) {
@@ -50,7 +64,7 @@ func ensureAgentInR2WithProgress(ctx context.Context, store agentObjectStore, ve
 		return key, nil
 	}
 
-	localPath, err := build(version, goos, goarch, output, onProgress)
+	localPath, err := build(ctx, version, goos, goarch, output, onProgress)
 	if err != nil {
 		return "", fmt.Errorf("build exact agent %s for %s/%s: %w", version, goos, goarch, err)
 	}

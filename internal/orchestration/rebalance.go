@@ -184,7 +184,7 @@ func RebalanceQueuedJobsAcrossInstances(ctx context.Context, database *sql.DB, o
 		return QueueRebalanceResult{}, nil
 	}
 	emitRebalanceProgress(opts.Progress, "Loading queue state…")
-	instanceState, err := buildRebalanceInstanceState(database)
+	instanceState, err := buildRebalanceInstanceState(ctx, database)
 	if err != nil {
 		return QueueRebalanceResult{}, err
 	}
@@ -193,7 +193,7 @@ func RebalanceQueuedJobsAcrossInstances(ctx context.Context, database *sql.DB, o
 	}
 	plan := &rebalancePlan{instances: instanceState}
 
-	candidates, err := listRebalanceCandidates(database, opts.JobScope)
+	candidates, err := listRebalanceCandidates(ctx, database, opts.JobScope)
 	if err != nil {
 		return QueueRebalanceResult{}, err
 	}
@@ -395,12 +395,12 @@ func RebalanceQueuedJobsAcrossInstances(ctx context.Context, database *sql.DB, o
 	return result, nil
 }
 
-func buildRebalanceInstanceState(database *sql.DB) (map[int64]*rebalanceInstanceState, error) {
+func buildRebalanceInstanceState(ctx context.Context, database *sql.DB) (map[int64]*rebalanceInstanceState, error) {
 	launches, err := db.ListRunningLaunches(database)
 	if err != nil {
 		return nil, fmt.Errorf("list running launches: %w", err)
 	}
-	reusable, err := campaign.FindReusableInstances(database)
+	reusable, err := campaign.FindReusableInstances(ctx, database)
 	if err != nil {
 		return nil, fmt.Errorf("list reusable move targets: %w", err)
 	}
@@ -461,7 +461,7 @@ func buildRebalanceInstanceState(database *sql.DB) (map[int64]*rebalanceInstance
 	return out, nil
 }
 
-func listRebalanceCandidates(database *sql.DB, jobScope map[int64]struct{}) ([]*db.Job, error) {
+func listRebalanceCandidates(ctx context.Context, database *sql.DB, jobScope map[int64]struct{}) ([]*db.Job, error) {
 	statuses := []string{db.StatusQueued, db.StatusPendingPlacement}
 	jobs, err := db.ListJobsByStatuses(database, statuses, "", "", 0, nil, "")
 	if err != nil {
@@ -480,7 +480,7 @@ func listRebalanceCandidates(database *sql.DB, jobScope map[int64]struct{}) ([]*
 				continue
 			}
 		}
-		if !rebalanceCandidateNeedsReady(database, job) {
+		if !rebalanceCandidateNeedsReady(ctx, database, job) {
 			continue
 		}
 		out = append(out, job)
@@ -489,14 +489,13 @@ func listRebalanceCandidates(database *sql.DB, jobScope map[int64]struct{}) ([]*
 }
 
 // rebalanceCandidateNeedsReady excludes consumers whose --needs producers
-// could not satisfy a cross-instance move yet. It shares the submit path's
-// validator (targetInstanceID = 0: no destination is chosen at candidacy
-// time, so the strict cross-instance rule applies to every producer).
-func rebalanceCandidateNeedsReady(database *sql.DB, job *db.Job) bool {
+// have not completed. Rental delivery is always the producer's published R2
+// artifact, so the same rule applies whichever destination is later chosen.
+func rebalanceCandidateNeedsReady(ctx context.Context, database *sql.DB, job *db.Job) bool {
 	if database == nil || job == nil {
 		return false
 	}
-	err := campaign.ValidateJobNeedsReadyForCloud(database, job, 0)
+	err := campaign.ValidateJobNeedsReadyForCloud(ctx, database, job)
 	if err == nil {
 		return true
 	}
@@ -1021,9 +1020,17 @@ func costRatioWithinCeiling(srcCostCents, dstCostCents int, ceiling float64) (fl
 	return ratio, ratio <= ceiling
 }
 
-func remainingRentalSeconds(launch *db.Launch) int64 {
+// RentalLifetimeEndUnix reports the controller-recorded end of a launch's
+// declared rental lifetime: the launch's declared time budget measured from
+// the provider-running time, falling back to the launch time when the
+// provider start was never recorded. The bool is false when no declared
+// bound or usable anchor exists, so callers can keep "no declared bound"
+// distinct from "the bound has passed". This is the same anchor the
+// rebalance path uses to compare replacement candidates; keep the two
+// agreed.
+func RentalLifetimeEndUnix(launch *db.Launch) (int64, bool) {
 	if launch == nil || launch.MaxTimeSeconds <= 0 {
-		return 0
+		return 0, false
 	}
 	base := int64(0)
 	switch {
@@ -1032,9 +1039,16 @@ func remainingRentalSeconds(launch *db.Launch) int64 {
 	case launch.LaunchedAt != nil && *launch.LaunchedAt > 0:
 		base = *launch.LaunchedAt
 	default:
+		return 0, false
+	}
+	return base + int64(launch.MaxTimeSeconds), true
+}
+
+func remainingRentalSeconds(launch *db.Launch) int64 {
+	endAt, ok := RentalLifetimeEndUnix(launch)
+	if !ok {
 		return 0
 	}
-	endAt := base + int64(launch.MaxTimeSeconds)
 	remain := endAt - time.Now().Unix()
 	if remain < 0 {
 		return 0

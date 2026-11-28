@@ -231,7 +231,7 @@ func resolveInstanceMachineID(database *sql.DB, token string, instanceID int64, 
 	if strings.TrimSpace(machineID) == "" {
 		return "", fmt.Sprintf("could not resolve %s %q: instance has no machine_id", flagName, token), nil
 	}
-	return formatMachineRef(provider, machineID), "", nil
+	return FormatMachineRef(provider, machineID), "", nil
 }
 
 func resolveJobMachineID(database *sql.DB, token string, jobID int64, flagName string) (string, string, error) {
@@ -254,10 +254,13 @@ func resolveJobMachineID(database *sql.DB, token string, jobID int64, flagName s
 	if strings.TrimSpace(machineID) == "" {
 		return "", fmt.Sprintf("could not resolve %s %q: latest job attempt has no machine_id", flagName, token), nil
 	}
-	return formatMachineRef(provider, machineID), "", nil
+	return FormatMachineRef(provider, machineID), "", nil
 }
 
-func formatMachineRef(provider, machineID string) string {
+// FormatMachineRef names a physical machine as provider/machine_id, the form
+// --avoid and --affinity accept, so machine IDs from providers with
+// overlapping namespaces stay distinct.
+func FormatMachineRef(provider, machineID string) string {
 	provider = strings.TrimSpace(provider)
 	machineID = strings.TrimSpace(machineID)
 	if provider == "" {

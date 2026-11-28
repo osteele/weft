@@ -81,9 +81,6 @@ func newProvider(db *sql.DB) (*goose.Provider, error) {
 		&goose.GoFunc{RunDB: applyRepairMoveIntentLaunchConfirmTrigger},
 		&goose.GoFunc{RunDB: dropRepairMoveIntentLaunchConfirmTrigger},
 	)
-	// Go-only: a column add must guard with columnExists so re-applying the
-	// latest migration (e.g. the pre-migration-backup upgrade path) does not
-	// fail on a duplicate column.
 	addResultsVerifyDetail := goose.NewGoMigration(
 		23,
 		&goose.GoFunc{RunDB: applyAddResultsVerifyDetailColumn},
@@ -224,11 +221,56 @@ func newProvider(db *sql.DB) (*goose.Provider, error) {
 		&goose.GoFunc{RunDB: applyAddJobSetupPolicy},
 		&goose.GoFunc{RunDB: dropAddJobSetupPolicy},
 	)
+	addAutopilotLastPassErrorKind := goose.NewGoMigration(
+		72,
+		&goose.GoFunc{RunDB: applyAddAutopilotLastPassErrorKind},
+		&goose.GoFunc{RunDB: dropAddAutopilotLastPassErrorKind},
+	)
+	addLifecycleHookFailedAttempts := goose.NewGoMigration(
+		75,
+		&goose.GoFunc{RunDB: applyAddLifecycleHookFailedAttempts},
+		&goose.GoFunc{RunDB: dropAddLifecycleHookFailedAttempts},
+	)
+	addLaunchGPUProbe := goose.NewGoMigration(
+		77,
+		&goose.GoFunc{RunDB: applyAddLaunchGPUProbeColumn},
+		&goose.GoFunc{RunDB: dropAddLaunchGPUProbeColumn},
+	)
+	refreshHedgeAuthorityViews := goose.NewGoMigration(
+		79,
+		&goose.GoFunc{RunDB: applyRefreshHedgeAuthorityViews},
+		&goose.GoFunc{RunDB: applyRefreshHedgeAuthorityViews},
+	)
+	addHostTelemetry := goose.NewGoMigration(
+		81,
+		&goose.GoFunc{RunDB: applyAddHostTelemetry},
+		&goose.GoFunc{RunDB: dropAddHostTelemetry},
+	)
+	repairWorkerSemanticJobStatus := goose.NewGoMigration(
+		83,
+		&goose.GoFunc{RunDB: applyRepairWorkerSemanticJobStatus},
+		&goose.GoFunc{RunDB: applyRepairWorkerSemanticJobStatus},
+	)
+	addRentalBudgetLedger := goose.NewGoMigration(
+		84,
+		&goose.GoFunc{RunDB: applyRentalBudgetLedger},
+		&goose.GoFunc{RunDB: dropRentalBudgetLedger},
+	)
+	refreshOpenAttemptTargetViews := goose.NewGoMigration(
+		87,
+		&goose.GoFunc{RunDB: recreateAuthoritativeJobStatusView},
+		&goose.GoFunc{RunDB: recreateAuthoritativeJobStatusView},
+	)
+	boundLaunchMembership := goose.NewGoMigration(
+		90,
+		&goose.GoFunc{RunTx: applyBoundLaunchMembership},
+		&goose.GoFunc{RunTx: undoBoundLaunchMembership},
+	)
 	return goose.NewProvider(
 		goose.DialectSQLite3,
 		db,
 		sub,
-		goose.WithGoMigrations(baseline, addProbeSeen, addAbandonedAttempts, addMoveIntentTargetHost, addMoveTargetAttempts, addMoveIntentTargetRequest, repairMoveIntentLaunchConfirmTrigger, addResultsVerifyDetail, addCampaignMachineAntiAffinity, repairCampaignAffinityMachines, addLaunchRunpodCloudType, addCheckpointAssetMetadata, addJobSubmitToken, repairCloudStartingJobStatus, optimizeJobStatusLatestAttempt, addExternalSyncWarning, dropSpeculativeHostRegistry, addLaunchDriverVersion, addAgentProtocol, addLaunchNVLinkBandwidth, addJobProgressChangedAt, addExternalCancelIntent, addCancelRequestedAt, addJobSubmitterSession, addJobProjectRoot, addHFPrewarmTransferMetrics, refreshJobStatusForDependencySkips, addRawTelemetryStorage, addEdgeSubmissionProvenance, addEdgeAuthorizedTargets, addBugRecurrenceColumns, addJobKillAttribution, addJobCPUReserveCores, addJobSetupPolicy),
+		goose.WithGoMigrations(baseline, addProbeSeen, addAbandonedAttempts, addMoveIntentTargetHost, addMoveTargetAttempts, addMoveIntentTargetRequest, repairMoveIntentLaunchConfirmTrigger, addResultsVerifyDetail, addCampaignMachineAntiAffinity, repairCampaignAffinityMachines, addLaunchRunpodCloudType, addCheckpointAssetMetadata, addJobSubmitToken, repairCloudStartingJobStatus, optimizeJobStatusLatestAttempt, addExternalSyncWarning, dropSpeculativeHostRegistry, addLaunchDriverVersion, addAgentProtocol, addLaunchNVLinkBandwidth, addJobProgressChangedAt, addExternalCancelIntent, addCancelRequestedAt, addJobSubmitterSession, addJobProjectRoot, addHFPrewarmTransferMetrics, refreshJobStatusForDependencySkips, addRawTelemetryStorage, addEdgeSubmissionProvenance, addEdgeAuthorizedTargets, addBugRecurrenceColumns, addJobKillAttribution, addJobCPUReserveCores, addJobSetupPolicy, addAutopilotLastPassErrorKind, addLifecycleHookFailedAttempts, addLaunchGPUProbe, refreshHedgeAuthorityViews, addHostTelemetry, repairWorkerSemanticJobStatus, addRentalBudgetLedger, refreshOpenAttemptTargetViews, boundLaunchMembership),
 		goose.WithDisableGlobalRegistry(true),
 	)
 }
@@ -245,6 +287,124 @@ func applyRefreshJobStatusForDependencySkips(ctx context.Context, db *sql.DB) er
 		return fmt.Errorf("refresh authoritative views: %w", err)
 	}
 	return nil
+}
+
+func applyRefreshHedgeAuthorityViews(ctx context.Context, db *sql.DB) error {
+	return recreateAuthoritativeJobStatusView(ctx, db)
+}
+
+func applyRepairWorkerSemanticJobStatus(ctx context.Context, db *sql.DB) error {
+	return recreateAuthoritativeJobStatusView(ctx, db)
+}
+
+func applyRentalBudgetLedger(ctx context.Context, db *sql.DB) error {
+	for _, statement := range []string{
+		`CREATE TABLE rental_budgets (
+			id INTEGER PRIMARY KEY,
+			target_micros INTEGER NOT NULL CHECK (target_micros > 0),
+			billing_slop_micros INTEGER NOT NULL CHECK (billing_slop_micros >= 0),
+			created_at TIMESTAMP NOT NULL
+		)`,
+		`ALTER TABLE launches ADD COLUMN rental_budget_id INTEGER REFERENCES rental_budgets(id)`,
+		`ALTER TABLE jobs ADD COLUMN rental_budget_id INTEGER REFERENCES rental_budgets(id)`,
+		`CREATE INDEX jobs_rental_budget_id_idx ON jobs(rental_budget_id) WHERE rental_budget_id IS NOT NULL`,
+		`CREATE TABLE rental_create_attempts (
+			id INTEGER PRIMARY KEY,
+			budget_id INTEGER REFERENCES rental_budgets(id),
+			launch_id INTEGER NOT NULL,
+			reservation_key TEXT NOT NULL UNIQUE,
+			provider TEXT NOT NULL,
+			label TEXT NOT NULL UNIQUE,
+			provider_instance_id TEXT,
+			reservation_micros INTEGER NOT NULL CHECK (reservation_micros >= 0),
+			hourly_rate_micros INTEGER NOT NULL CHECK (hourly_rate_micros >= 0),
+			created_at TIMESTAMP NOT NULL,
+			dispatched_at TIMESTAMP,
+			destroy_succeeded_at TIMESTAMP,
+			absent_observed_at TIMESTAMP,
+			provisional_micros INTEGER CHECK (provisional_micros >= 0),
+			actual_micros INTEGER,
+			actual_source TEXT,
+			actual_observed_at TIMESTAMP,
+			actual_final BOOLEAN NOT NULL DEFAULT FALSE,
+			last_error TEXT,
+			state TEXT NOT NULL CHECK (state IN ('reserved','unknown','allocated','confirmed_no_allocation','gone')),
+			CHECK (absent_observed_at IS NULL OR (destroy_succeeded_at IS NOT NULL AND absent_observed_at >= destroy_succeeded_at))
+		)`,
+		`CREATE TRIGGER rental_budget_job_scope_update
+			BEFORE UPDATE OF rental_budget_id ON jobs
+			WHEN NEW.rental_budget_id IS NOT OLD.rental_budget_id
+			 AND EXISTS (
+				SELECT 1 FROM job_open_attempts jo
+				JOIN authoritative_job_attempts ja ON ja.id=jo.attempt_id
+				JOIN launches l ON l.id=ja.launch_id
+				WHERE jo.job_id=NEW.id AND ja.end_time IS NULL AND ja.abandoned_at IS NULL
+				  AND ja.launch_id IS NOT NULL
+				  AND COALESCE(l.rental_budget_id,0) != COALESCE(NEW.rental_budget_id,0)
+			 )
+			BEGIN SELECT RAISE(ABORT, 'rental budget scope conflict'); END`,
+		`CREATE TRIGGER rental_budget_launch_scope_update
+			BEFORE UPDATE OF rental_budget_id ON launches
+			WHEN NEW.rental_budget_id IS NOT OLD.rental_budget_id
+			 AND EXISTS (
+				SELECT 1 FROM job_open_attempts jo
+				JOIN authoritative_job_attempts ja ON ja.id=jo.attempt_id
+				JOIN jobs j ON j.id=ja.job_id
+				WHERE ja.launch_id=OLD.id AND ja.end_time IS NULL AND ja.abandoned_at IS NULL
+				  AND COALESCE(j.rental_budget_id,0) != COALESCE(NEW.rental_budget_id,0)
+			 )
+			BEGIN SELECT RAISE(ABORT, 'rental budget scope conflict'); END`,
+		`CREATE TRIGGER rental_budget_attempt_scope_insert
+			BEFORE INSERT ON job_attempts
+			WHEN NEW.launch_id IS NOT NULL
+			 AND COALESCE((SELECT rental_budget_id FROM jobs WHERE id=NEW.job_id),0)
+			     != COALESCE((SELECT rental_budget_id FROM launches WHERE id=NEW.launch_id),0)
+			BEGIN SELECT RAISE(ABORT, 'rental budget scope conflict'); END`,
+		`CREATE TRIGGER rental_budget_attempt_scope_update
+			BEFORE UPDATE OF job_id, launch_id ON job_attempts
+			WHEN NEW.launch_id IS NOT NULL
+			 AND COALESCE((SELECT rental_budget_id FROM jobs WHERE id=NEW.job_id),0)
+			     != COALESCE((SELECT rental_budget_id FROM launches WHERE id=NEW.launch_id),0)
+			BEGIN SELECT RAISE(ABORT, 'rental budget scope conflict'); END`,
+		`CREATE UNIQUE INDEX rental_attempt_provider_instance_unique ON rental_create_attempts(provider,provider_instance_id) WHERE provider_instance_id IS NOT NULL`,
+		`CREATE INDEX rental_attempts_budget_state_idx ON rental_create_attempts(budget_id,state)`,
+		`CREATE INDEX rental_attempts_launch_idx ON rental_create_attempts(launch_id)`,
+	} {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("apply rental budget ledger migration: %w", err)
+		}
+	}
+	return recreateAuthoritativeJobStatusView(ctx, db)
+}
+
+func dropRentalBudgetLedger(ctx context.Context, db *sql.DB) error {
+	var jobStatusSQL string
+	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='view' AND name='job_status'`).Scan(&jobStatusSQL); err != nil {
+		return fmt.Errorf("read job_status before removing rental budget columns: %w", err)
+	}
+	const budgetProjection = "\tj.rental_budget_id,\n"
+	if strings.Count(jobStatusSQL, budgetProjection) != 1 {
+		return fmt.Errorf("job_status has an unexpected rental budget projection")
+	}
+	jobStatusSQL = strings.Replace(jobStatusSQL, budgetProjection, "", 1)
+	for _, statement := range []string{
+		// Keep dependent views valid while ALTER TABLE reparses the schema.
+		`DROP TRIGGER IF EXISTS rental_budget_attempt_scope_update`,
+		`DROP TRIGGER IF EXISTS rental_budget_attempt_scope_insert`,
+		`DROP TRIGGER IF EXISTS rental_budget_launch_scope_update`,
+		`DROP TRIGGER IF EXISTS rental_budget_job_scope_update`,
+		`DROP VIEW job_status; ` + jobStatusSQL,
+		`DROP TABLE rental_create_attempts`,
+		`ALTER TABLE launches DROP COLUMN rental_budget_id`,
+		`DROP INDEX jobs_rental_budget_id_idx`,
+		`ALTER TABLE jobs DROP COLUMN rental_budget_id`,
+		`DROP TABLE rental_budgets`,
+	} {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("revert rental budget ledger migration: %w", err)
+		}
+	}
+	return recreateAuthoritativeJobStatusView(ctx, db)
 }
 
 // applyAddOnStartProbeSeenColumn adds launches.first_onstart_probe_seen_unix
@@ -430,6 +590,29 @@ func applyAddLaunchDriverVersionColumn(ctx context.Context, db *sql.DB) error {
 
 func dropAddLaunchDriverVersionColumn(ctx context.Context, db *sql.DB) error {
 	_, _ = db.ExecContext(ctx, `ALTER TABLE launches DROP COLUMN driver_version`)
+	return nil
+}
+
+// applyAddLaunchGPUProbeColumn records the bootstrap GPU probe (driver, CUDA
+// driver API, model and compute capability per GPU) on each launch. NULL means
+// no probe was recorded. Guarded because SQLite has no ADD COLUMN IF NOT EXISTS
+// and the migration tests replay versions against a schema that has it.
+func applyAddLaunchGPUProbeColumn(ctx context.Context, db *sql.DB) error {
+	exists, err := columnExists(ctx, db, "launches", "gpu_probe_json")
+	if err != nil {
+		return fmt.Errorf("inspect launches.gpu_probe_json: %w", err)
+	}
+	if exists {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE launches ADD COLUMN gpu_probe_json TEXT`); err != nil {
+		return fmt.Errorf("add launches.gpu_probe_json: %w", err)
+	}
+	return nil
+}
+
+func dropAddLaunchGPUProbeColumn(ctx context.Context, db *sql.DB) error {
+	_, _ = db.ExecContext(ctx, `ALTER TABLE launches DROP COLUMN gpu_probe_json`)
 	return nil
 }
 
@@ -1076,10 +1259,37 @@ func recreateAuthoritativeJobStatusView(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("read current authoritative view SQL: %w", err)
 	}
+	viewSQL := string(sqlBytes)
+	rentalBudgetColumnExists, err := columnExists(ctx, db, "jobs", "rental_budget_id")
+	if err != nil {
+		return fmt.Errorf("inspect jobs.rental_budget_id before refreshing views: %w", err)
+	}
+	if !rentalBudgetColumnExists {
+		viewSQL = strings.ReplaceAll(viewSQL, "\tj.rental_budget_id,\n", "")
+	}
+	var hedgeSchemaExists int
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='hedge_attempts')`).Scan(&hedgeSchemaExists); err != nil {
+		return fmt.Errorf("inspect hedge schema before refreshing views: %w", err)
+	}
+	if hedgeSchemaExists != 0 {
+		const previous = "/* HEDGE_AUTHORITY_FILTER */"
+		const hedgeAuthority = `AND (
+      NOT EXISTS (SELECT 1 FROM hedge_attempts ha WHERE ha.attempt_id = ja.id)
+      OR EXISTS (
+          SELECT 1 FROM hedge_job_authority hja
+           WHERE hja.job_id = ja.job_id
+             AND hja.selected_attempt_id = ja.id
+      )
+  )`
+		if strings.Count(viewSQL, previous) != 2 {
+			return fmt.Errorf("authoritative view SQL has unexpected hedge insertion anchors")
+		}
+		viewSQL = strings.ReplaceAll(viewSQL, previous, hedgeAuthority)
+	}
 	for _, stmt := range []string{
 		`DROP VIEW IF EXISTS job_status`,
 		`DROP VIEW IF EXISTS authoritative_job_attempts`,
-		string(sqlBytes),
+		viewSQL,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return err
@@ -1290,6 +1500,51 @@ func dropAddJobSetupPolicy(context.Context, *sql.DB) error {
 	return nil
 }
 
+// applyAddAutopilotLastPassErrorKind classifies the recorded autopilot pass
+// error so a display can tell a provider problem from an internal failure
+// without parsing last_pass_error. A crashed runner records no error; its
+// slot goes stale instead.
+func applyAddAutopilotLastPassErrorKind(ctx context.Context, db *sql.DB) error {
+	exists, err := columnExists(ctx, db, "autopilot_state", "last_pass_error_kind")
+	if err != nil {
+		return fmt.Errorf("inspect autopilot_state.last_pass_error_kind: %w", err)
+	}
+	if exists {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE autopilot_state ADD COLUMN last_pass_error_kind TEXT`); err != nil {
+		return fmt.Errorf("add autopilot_state.last_pass_error_kind: %w", err)
+	}
+	return nil
+}
+
+func dropAddAutopilotLastPassErrorKind(context.Context, *sql.DB) error {
+	return nil
+}
+
+// applyAddLifecycleHookFailedAttempts counts consecutive failed hook
+// invocations separately from total claims. A failure is an invocation that
+// exited nonzero, timed out, or returned no valid acknowledgement; an
+// acknowledged retry resets the count. Existing rows start at zero because
+// their history does not record which attempts failed.
+func applyAddLifecycleHookFailedAttempts(ctx context.Context, db *sql.DB) error {
+	exists, err := columnExists(ctx, db, "lifecycle_hook_deliveries", "failed_attempts")
+	if err != nil {
+		return fmt.Errorf("inspect lifecycle_hook_deliveries.failed_attempts: %w", err)
+	}
+	if exists {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE lifecycle_hook_deliveries ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add lifecycle_hook_deliveries.failed_attempts: %w", err)
+	}
+	return nil
+}
+
+func dropAddLifecycleHookFailedAttempts(context.Context, *sql.DB) error {
+	return nil
+}
+
 // HasPending reports whether any migration has not yet been applied to db.
 func HasPending(ctx context.Context, db *sql.DB) (bool, error) {
 	p, err := newProvider(db)
@@ -1299,23 +1554,28 @@ func HasPending(ctx context.Context, db *sql.DB) (bool, error) {
 	return p.HasPending(ctx)
 }
 
-// Version returns the highest migration version applied to db. It returns 0
-// for a pre-goose database that has no goose version table yet.
-func Version(ctx context.Context, db *sql.DB) int64 {
+// Version returns the highest applied migration version, or zero when no
+// migration has been applied. Read failures are not a known version.
+func Version(ctx context.Context, db *sql.DB) (int64, error) {
+	var hasVersionTable bool
+	if err := db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='goose_db_version')`,
+	).Scan(&hasVersionTable); err != nil {
+		return 0, err
+	}
+	if !hasVersionTable {
+		return 0, nil
+	}
 	p, err := newProvider(db)
 	if err != nil {
-		return 0
+		return 0, err
 	}
-	v, err := p.GetDBVersion(ctx)
-	if err != nil {
-		return 0
-	}
-	return v
+	return p.GetDBVersion(ctx)
 }
 
 // goMigrationVersions enumerates versions implemented as Go migrations.
 // Keep in sync with the goose.WithGoMigrations call in newProvider.
-var goMigrationVersions = []int64{9, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 30, 31, 32, 35, 37, 39, 40, 43, 44, 45, 48, 49, 52, 55, 56, 58, 60, 61, 63, 64, 67, 68}
+var goMigrationVersions = []int64{9, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 30, 31, 32, 35, 37, 39, 40, 43, 44, 45, 48, 49, 52, 55, 56, 58, 60, 61, 63, 64, 67, 68, 72, 75, 77, 79, 81, 83, 84, 87, 90}
 
 // Target returns the highest migration version this binary knows about — the
 // version a fully-migrated database should report. It is the v1 baseline plus
@@ -1358,6 +1618,26 @@ func Up(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	return nil
+}
+
+// UpTo applies pending migrations through the specified version.
+func UpTo(ctx context.Context, db *sql.DB, version int64) error {
+	p, err := newProvider(db)
+	if err != nil {
+		return err
+	}
+	_, err = p.UpTo(ctx, version)
+	return err
+}
+
+// DownTo reverts migrations newer than the specified version.
+func DownTo(ctx context.Context, db *sql.DB, version int64) error {
+	p, err := newProvider(db)
+	if err != nil {
+		return err
+	}
+	_, err = p.DownTo(ctx, version)
+	return err
 }
 
 // applyBaseline creates the entire current schema. It is the v1 migration —
@@ -1541,5 +1821,56 @@ func applyAddCancelRequestedAt(ctx context.Context, db *sql.DB) error {
 
 func dropAddCancelRequestedAt(ctx context.Context, db *sql.DB) error {
 	_, _ = db.ExecContext(ctx, `ALTER TABLE jobs DROP COLUMN cancel_requested_at`)
+	return nil
+}
+
+var hostTelemetryGPUColumns = []struct{ name, kind string }{
+	{"gpu_throttle_reasons_active", "TEXT"},
+	{"gpu_ecc_corrected_volatile", "TEXT"},
+	{"gpu_ecc_uncorrected_volatile", "TEXT"},
+	{"gpu_pcie_replay_counter", "TEXT"},
+	{"gpu_xid_errors_observed", "TEXT"},
+	{"gpu_last_xid", "TEXT"},
+	{"gpu_xid_observed_since_unix_nano", "INTEGER"},
+	{"gpu_observations_json", "TEXT"},
+}
+
+func applyAddHostTelemetry(ctx context.Context, db *sql.DB) error {
+	for _, column := range hostTelemetryGPUColumns {
+		exists, err := columnExists(ctx, db, "job_telemetry_gpus", column.name)
+		if err != nil {
+			return fmt.Errorf("inspect GPU telemetry column %s: %w", column.name, err)
+		}
+		if !exists {
+			if _, err := db.ExecContext(ctx, "ALTER TABLE job_telemetry_gpus ADD COLUMN "+column.name+" "+column.kind); err != nil {
+				return fmt.Errorf("add GPU telemetry column %s: %w", column.name, err)
+			}
+		}
+	}
+	tables, err := fs.ReadFile(sqlMigrations, "sql/host_telemetry.sql")
+	if err != nil {
+		return fmt.Errorf("read host telemetry schema: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, string(tables)); err != nil {
+		return fmt.Errorf("create host telemetry tables: %w", err)
+	}
+	return nil
+}
+
+func dropAddHostTelemetry(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, "DROP TABLE IF EXISTS job_host_telemetry_summaries; DROP TABLE IF EXISTS job_host_telemetry_samples"); err != nil {
+		return err
+	}
+	for _, column := range hostTelemetryGPUColumns {
+		exists, err := columnExists(ctx, db, "job_telemetry_gpus", column.name)
+		if err != nil {
+			return err
+		}
+		if exists {
+			if _, err := db.ExecContext(ctx, "ALTER TABLE job_telemetry_gpus DROP COLUMN "+column.name); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }

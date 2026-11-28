@@ -14,8 +14,13 @@ import (
 var jobDraftCmd = &cobra.Command{
 	Use:   "draft <job-id>...",
 	Short: "Toggle a job between draft and queued status",
-	Long: `Mark a job as draft so it won't run on remote hosts, or queue an
-already-draft job so it can run.
+	Long: `Mark a job as draft so it won't run on remote hosts. Toggling a
+never-run draft queues it.
+
+Finished jobs are held as logical drafts without changing their physical
+attempt history, exit result, or stop attribution. Use weft retry to run one
+again as a fresh attempt. Unresolved physical or control custody refuses
+terminal drafting.
 
 For running jobs, this kills the remote process. For queued jobs, the entry
 is removed from the remote queue. If the host is unreachable, the draft

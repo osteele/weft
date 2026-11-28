@@ -125,42 +125,40 @@ func TestStopJobsStartedAfterCancelRetriesWhenSignalFails(t *testing.T) {
 	}
 }
 
-// A post-cancel start with no instance has no agent polling a marker. It must
-// leave selection so the sweep does not revisit it every pass, and must land as
-// a closed attempt rather than a job reading killed over an open one.
-func TestStopJobsStartedAfterCancelLandsStartWithNoInstance(t *testing.T) {
+// Missing rental identity cannot prove that a positively observed execution
+// ended. Retain the user's cancel and its physical facts across later passes.
+func TestStopJobsStartedAfterCancelRetainsUnknownPhysicalExecution(t *testing.T) {
 	database := db.SetupTestDB(t)
 	cancelAt := time.Now().Add(-10 * time.Minute).Unix()
-	jobID := seedCancelledThenStarted(t, database, cancelAt, cancelAt+60, db.StatusRunning, false)
-
+	startAt := cancelAt + 60
+	jobID := seedCancelledThenStarted(t, database, cancelAt, startAt, db.StatusRunning, false)
+	var runID int64
+	if err := database.QueryRow(`SELECT id FROM job_attempts WHERE job_id = ? AND start_time = ?`, jobID, startAt).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
 	stubSignal(t, func(int64, int64) error {
-		t.Fatal("signalled a start that records no instance")
+		t.Fatal("signalled a start without recorded rental identity")
 		return nil
 	})
-
-	stopped, err := StopJobsStartedAfterCancel(database)
-	if err == nil {
-		t.Fatal("no error reported for a start that could not be signalled")
-	}
-	if stopped != 0 {
-		t.Fatalf("counted %d jobs as stopped without signalling any", stopped)
-	}
-	if selectable(t, database, jobID) {
-		t.Fatalf("job %d still selectable; the sweep would revisit it every pass", jobID)
-	}
-
-	var status string
-	var endTime *int64
-	if err := database.QueryRow(
-		`SELECT status, end_time FROM job_attempts WHERE job_id = ? ORDER BY id DESC LIMIT 1`,
-		jobID).Scan(&status, &endTime); err != nil {
-		t.Fatalf("read attempt: %v", err)
-	}
-	if status != db.StatusKilled {
-		t.Fatalf("attempt status = %q, want %q", status, db.StatusKilled)
-	}
-	if endTime == nil || *endTime == 0 {
-		t.Fatal("attempt left open with no end_time while the job reads killed")
+	for range 2 {
+		stopped, err := StopJobsStartedAfterCancel(database)
+		if err == nil || stopped != 0 {
+			t.Fatalf("unknown delivery reported stopped=%d err=%v", stopped, err)
+		}
+		if !selectable(t, database, jobID) {
+			t.Fatal("unconfirmed stop lost its pending cancel")
+		}
+		var requested, physicalStatus string
+		var recordedCancel, recordedStart int64
+		var endTime, exitCode sql.NullInt64
+		if err := database.QueryRow(`SELECT j.requested_status, j.cancel_requested_at, a.status, a.start_time, a.end_time, a.exit_code
+			FROM jobs j JOIN job_attempts a ON a.job_id = j.id WHERE a.id = ?`, runID).Scan(
+			&requested, &recordedCancel, &physicalStatus, &recordedStart, &endTime, &exitCode); err != nil {
+			t.Fatal(err)
+		}
+		if requested != db.StatusCanceled || recordedCancel != cancelAt || physicalStatus != db.StatusRunning || recordedStart != startAt || endTime.Valid || exitCode.Valid {
+			t.Fatalf("unknown delivery rewrote facts: intent=%s cancel=%d physical=%s start=%d end=%v exit=%v", requested, recordedCancel, physicalStatus, recordedStart, endTime, exitCode)
+		}
 	}
 }
 

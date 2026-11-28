@@ -188,6 +188,28 @@ func TestMarshalUnmarshalDiagnosis(t *testing.T) {
 	}
 }
 
+func TestPreemptionDiagnosisRequiresWholeWordEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		log  string
+		want string
+	}{
+		{"passing test names", "test_missing_native_metadata_is_not_zero_preemptions ... ok\ntest_preemption_corruption_or_count_mismatch_blocks_common_panel ... ok\nTraceback (most recent call last):\nAssertionError: expected no_semantic_milestone", "assert_failure"},
+		{"identifier", "preempted_count=0\nTraceback (most recent call last):\nAssertionError: invalid result", "assert_failure"},
+		{"plural counter", "0 preemptions\nTraceback (most recent call last):\nAssertionError: invalid result", "assert_failure"},
+		{"provider interruption", "runpod spot interruption: preempted with 30 seconds notice\nTraceback (most recent call last):\nAssertionError: interrupted", "preempted"},
+		{"structured outcome", "cloud_outcome=preempted", "preempted"},
+		{"instance event", "Cloud instance was preempted", "preempted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DiagnoseFailedAttemptFromLog(tc.log, "post")
+			if got.Pattern != tc.want {
+				t.Fatalf("diagnosis = %q (%q), want %q", got.Pattern, got.MatchedText, tc.want)
+			}
+		})
+	}
+}
+
 func TestDiagnoseFailedAttemptFromLog_PatternRegistry(t *testing.T) {
 	tests := []struct {
 		name    string

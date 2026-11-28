@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -30,9 +32,12 @@ var errStreamingWriterRejected = errors.New("streaming writer rejected output")
 
 const logStreamTestTimeout = 10 * time.Second
 
-type rejectingStreamingWriter struct{}
+type rejectingStreamingWriter struct {
+	rejected chan struct{}
+}
 
-func (rejectingStreamingWriter) Write([]byte) (int, error) {
+func (w rejectingStreamingWriter) Write([]byte) (int, error) {
+	close(w.rejected)
 	return 0, errStreamingWriterRejected
 }
 
@@ -183,20 +188,47 @@ func TestSnapshotLogsStreamStdoutSeparatelyBeforeProcessExit(t *testing.T) {
 func TestFollowLogsWriterErrorTerminatesProcess(t *testing.T) {
 	binDir := t.TempDir()
 	skyPath := filepath.Join(binDir, "sky")
-	script := "#!/bin/sh\ni=0\nwhile [ $i -lt 200 ]; do printf '0123456789'; i=$((i + 1)); done\nexec sleep 30\n"
-	if err := os.WriteFile(skyPath, []byte(script), 0o755); err != nil {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	if err := os.WriteFile(skyPath, []byte("#!/bin/sh\nprintf '%s' \"$$\" > \"$SKYPILOT_TEST_PID_FILE\"\nprintf '0123456789'\nexec sleep 30\n"), 0o755); err != nil {
 		t.Fatalf("write fake sky: %v", err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	t.Setenv("SKYPILOT_TEST_PID_FILE", pidFile)
+
+	// Cancellation is not triggered by a test deadline: the watchdogs below
+	// only fail a hang, while the writer error must terminate the child.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	started := time.Now()
-	err := (Client{}).FollowLogs(ctx, "42", "task-a", 50, rejectingStreamingWriter{}, io.Discard)
-	if !errors.Is(err, errStreamingWriterRejected) {
-		t.Fatalf("FollowLogs error = %v, want writer rejection", err)
+	rejected := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- (Client{}).FollowLogs(ctx, "42", "task-a", 50, rejectingStreamingWriter{rejected: rejected}, io.Discard)
+	}()
+	select {
+	case <-rejected:
+	case <-time.After(logStreamTestTimeout):
+		t.Fatal("FollowLogs did not write to the rejecting writer")
 	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("writer rejection took %s; child process was not terminated promptly", elapsed)
+	var followErr error
+	select {
+	case followErr = <-done:
+	case <-time.After(logStreamTestTimeout):
+		t.Fatal("FollowLogs did not terminate after writer rejection")
+	}
+	if !errors.Is(followErr, errStreamingWriterRejected) {
+		t.Fatalf("FollowLogs error = %v, want writer rejection", followErr)
+	}
+
+	pidData, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read child PID: %v", err)
+	}
+	pid, err := strconv.Atoi(string(pidData))
+	if err != nil {
+		t.Fatalf("parse child PID %q: %v", pidData, err)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("child process %d still exists after FollowLogs returned (signal 0 error: %v)", pid, err)
 	}
 }
 

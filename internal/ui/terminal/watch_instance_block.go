@@ -118,7 +118,7 @@ func formatWatchInstanceBlockStructured(update campaign.InstanceUpdate, jobProgr
 		if job == nil {
 			continue
 		}
-		if w := len(campaign.JobProjectLabel(job)); w > projectWidth {
+		if w := len(displayProjectName(job)); w > projectWidth {
 			projectWidth = w
 		}
 	}
@@ -142,7 +142,7 @@ func formatWatchInstanceBlockStructured(update campaign.InstanceUpdate, jobProgr
 		if progressText := watchJobProgressText(update, job, displayStatus, jobProgressHWM); progressText != "" {
 			statusText = progressText
 		}
-		projectLabel := campaign.JobProjectLabel(job)
+		projectLabel := displayProjectName(job)
 
 		addJobLine(fmt.Sprintf("    %4d  %s  %-*s  %s",
 			job.ID,

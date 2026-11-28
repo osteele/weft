@@ -290,7 +290,7 @@ func reconcileInstanceJob(t *testing.T, database *sql.DB, r *Reconciler, now *ti
 	// Stale-heartbeat adjudication runs after CheckInstance when the action is
 	// none or display-only, mirroring ReconcileLaunches.
 	if (action.Kind == ActionNone || action.Kind == ActionDisplayOnly) && ci.Status == db.LaunchStatusRunning && m.heartbeatStale(*now) {
-		hbAction := r.checkStaleHeartbeat(nil, ci, inst, *now)
+		hbAction := r.checkStaleHeartbeat(context.Background(), nil, ci, inst, *now)
 		if hbAction.Kind != ActionNone {
 			action = hbAction
 		}
@@ -300,7 +300,7 @@ func reconcileInstanceJob(t *testing.T, database *sql.DB, r *Reconciler, now *ti
 		// Use executeReconcileAction so the model matches production: it syncs
 		// per-job completions from R2 before a terminal transition, preventing
 		// a completed job from being reset to queued/orphaned.
-		reconciled, terminated := executeReconcileAction(database, client, &r2.Client{}, ci, action)
+		reconciled, terminated := executeReconcileAction(context.Background(), database, client, &r2.Client{}, ci, action)
 		if reconciled && action.DestroyProvider {
 			m.destroyObserved = true
 		}
@@ -311,7 +311,7 @@ func reconcileInstanceJob(t *testing.T, database *sql.DB, r *Reconciler, now *ti
 }
 
 func finalizeStuckJobsJob(t *testing.T, database *sql.DB, r *Reconciler, now *time.Time, client *recordingMockClient, m *jobLivenessModel, rng *rand.Rand) {
-	_, _ = FinalizeStuckJobsWithR2Check(database, &r2.Client{})
+	_, _ = FinalizeStuckJobsWithR2Check(t.Context(), database, &r2.Client{})
 }
 
 func waitJobLiveness(t *testing.T, database *sql.DB, r *Reconciler, now *time.Time, client *recordingMockClient, m *jobLivenessModel, rng *rand.Rand) {
@@ -339,6 +339,7 @@ func installJobLivenessMocks(t *testing.T, m *jobLivenessModel, now *time.Time) 
 	origSyncCheckOnStartProbe := syncCheckOnStartProbe
 	origReconcileCheckAndSyncJobComplete := reconcileCheckAndSyncJobComplete
 	origReconcileCheckAndSyncJobCompleteRun := reconcileCheckAndSyncJobCompleteRun
+	origFinalizeCheckAndSyncJobCompleteRun := finalizeCheckAndSyncJobCompleteRun
 
 	t.Cleanup(func() {
 		fetchReconcileHeartbeat = origFetchReconcileHeartbeat
@@ -353,6 +354,7 @@ func installJobLivenessMocks(t *testing.T, m *jobLivenessModel, now *time.Time) 
 		syncCheckOnStartProbe = origSyncCheckOnStartProbe
 		reconcileCheckAndSyncJobComplete = origReconcileCheckAndSyncJobComplete
 		reconcileCheckAndSyncJobCompleteRun = origReconcileCheckAndSyncJobCompleteRun
+		finalizeCheckAndSyncJobCompleteRun = origFinalizeCheckAndSyncJobCompleteRun
 	})
 
 	fetchReconcileHeartbeat = func(_ context.Context, _ *r2.Client, id int64) (*HeartbeatSample, time.Duration) {
@@ -365,7 +367,7 @@ func installJobLivenessMocks(t *testing.T, m *jobLivenessModel, now *time.Time) 
 		return m.heartbeatSample, m.heartbeatAge
 	}
 
-	probeCampaignAgent = func(_ *cloud.Instance, _ time.Duration) (bool, error) {
+	probeCampaignAgent = func(_ context.Context, _ *cloud.Instance, _ time.Duration) (bool, error) {
 		switch m.probeOutcome {
 		case probeOutcomeAlive:
 			return true, nil
@@ -436,16 +438,17 @@ func installJobLivenessMocks(t *testing.T, m *jobLivenessModel, now *time.Time) 
 		return true
 	}
 
-	reconcileCheckAndSyncJobCompleteRun = func(_ context.Context, _ *r2.Client, dbConn *sql.DB, jobID, runID int64) bool {
+	reconcileCheckAndSyncJobCompleteRun = func(_ context.Context, _ *r2.Client, dbConn *sql.DB, jobID, runID int64) (bool, error) {
 		if jobID != m.jobID {
-			return false
+			return false, nil
 		}
 		if m.completeMarkerExitCode == nil {
-			return false
+			return false, nil
 		}
 		recordModelCompletion(dbConn, m)
-		return true
+		return true, nil
 	}
+	finalizeCheckAndSyncJobCompleteRun = reconcileCheckAndSyncJobCompleteRun
 
 	_ = now
 }
@@ -655,7 +658,7 @@ func TestJobLivenessStateMachine_CompletionMarkerOverridesDead(t *testing.T) {
 		db.LaunchStatusCompleted, now.Unix(), db.TerminationReasonUnknown, launchID); err != nil {
 		t.Fatalf("update launch: %v", err)
 	}
-	repaired, err := FinalizeStuckJobsWithR2Check(database, &r2.Client{})
+	repaired, err := FinalizeStuckJobsWithR2Check(t.Context(), database, &r2.Client{})
 	if err != nil {
 		t.Fatalf("FinalizeStuckJobsWithR2Check: %v", err)
 	}
@@ -748,7 +751,7 @@ func TestJobLivenessStateMachine_StuckJobSafetyNetFallsBackToDead(t *testing.T) 
 		t.Fatalf("update launch: %v", err)
 	}
 
-	repaired, err := FinalizeStuckJobsWithR2Check(database, &r2.Client{})
+	repaired, err := FinalizeStuckJobsWithR2Check(t.Context(), database, &r2.Client{})
 	if err != nil {
 		t.Fatalf("FinalizeStuckJobsWithR2Check: %v", err)
 	}

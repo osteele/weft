@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/osteele/weft/internal/blockreason"
@@ -28,6 +29,12 @@ import (
 // to wait for evidence. The exceptions are blockers no local write announces:
 // the rental market moving, and a retry backoff elapsing. blockreason.Recheck
 // tells the two apart, because they deserve different cadences.
+//
+// Underneath both halves sits planning liveness: PlanningLiveness holds the
+// instant by which the next real planning pass is due, anchored to the last
+// one rather than to the start of whichever wait is in progress. Runners that
+// wake for other reasons — the daemon's sync cadence — therefore cannot
+// postpone planning by waking often.
 
 // PassOutcome is the classification of a finished autopilot pass. The string
 // values are also the JSON contract emitted by `weft autopilot run --json`.
@@ -65,14 +72,115 @@ const (
 // pins that relationship, so lengthening the retry schedule prompts a revisit.
 const AutopilotCooldownBackoff = 60 * time.Second
 
-// AutopilotQuietBackstop bounds how long a runner will go without a pass while
-// its change detection reports nothing actionable. Change detection is not
-// provably complete — host inventory lives in YAML outside the database, and a
-// missed filesystem event is silent — so a long backstop converts any such gap
-// from "stuck forever" into "late by at most this much". It is a safety net,
-// not a polling interval; making it short would give back the savings it
-// exists to protect.
+// AutopilotQuietBackstop bounds how long a runner will go without a planning
+// pass while its change detection reports nothing actionable. Change detection
+// is not provably complete — host inventory lives in YAML outside the
+// database, and a missed filesystem event is silent — so a long backstop
+// converts any such gap from "stuck forever" into "late by at most this much".
+// It is a safety net, not a polling interval; making it short would give back
+// the savings it exists to protect.
+//
+// It is measured from the end of the last planning pass (PlanningLiveness),
+// never from the start of the current wait: refresh-only iterations do not
+// look at the queue, so they must not restart it.
 const AutopilotQuietBackstop = 10 * time.Minute
+
+// PassMode is what one runner iteration did with the planner. The daemon
+// alternates between the two; a pass-only runner always plans.
+type PassMode string
+
+const (
+	// PassPlanning is an iteration that asked the gated planner for a pass.
+	// Its outcome decides whether the attempt satisfies the backstop; see
+	// PlanningLiveness.Record.
+	PassPlanning PassMode = "planning"
+	// PassRefreshOnly is an iteration that refreshed state the runner owns —
+	// hook delivery, sync — without asking the planner for anything. However
+	// often it runs, it is not evidence that anyone looked at the queue, so
+	// it never satisfies the backstop.
+	PassRefreshOnly PassMode = "refresh"
+)
+
+// NextPassMode decides what the iteration a wait released should do. An
+// observed change and the planning deadline always plan. A timer wake plans
+// only when TimerRunsPass armed the timer for that purpose; otherwise it was
+// the runner's own refresh cadence, and replanning unchanged state would cost
+// provider calls for the same answer.
+func NextPassMode(reason WakeReason, timerRunsPass bool) PassMode {
+	if reason == WakeTimer && !timerRunsPass {
+		return PassRefreshOnly
+	}
+	return PassPlanning
+}
+
+// PlanningLiveness carries one runner's planning deadline across its
+// iterations. The deadline is the last real planning pass plus the backstop;
+// it moves only forward, and only when a planning attempt finishes, so any
+// number of refresh-only iterations leaves it where it was.
+//
+// A paused autopilot has no planning deadline. Pausing is explicit user
+// intent that no placement happen, so a backstop could only produce a pass
+// that finds the pause again — and a deadline already in the past would end
+// every wait at once. The runner keeps its paused cadence instead; the first
+// planning attempt that finds the autopilot running re-arms the deadline.
+type PlanningLiveness struct {
+	backstop time.Duration
+	anchor   time.Time
+	paused   bool
+}
+
+// NewPlanningLiveness starts a runner's liveness at start. A runner plans on
+// its first iteration, so start only matters if that first attempt is
+// somehow skipped. A non-positive backstop disables the deadline, which
+// should be reserved for tests.
+func NewPlanningLiveness(backstop time.Duration, start time.Time) *PlanningLiveness {
+	return &PlanningLiveness{backstop: backstop, anchor: start}
+}
+
+// Record notes an iteration that finished at finished.
+//
+// Only a planning attempt can move the deadline. Every planning outcome except
+// paused re-arms it from finished: progress, idle and blocked passes looked at
+// the queue; an error pass has its own short retry cooldown; and a busy pass
+// found another runner holding the pass slot, which means a planning pass is
+// in flight. Re-arming on busy and error is also what keeps a deadline that
+// passed during a long or failing attempt from ending every following wait
+// immediately.
+func (l *PlanningLiveness) Record(mode PassMode, outcome PassOutcome, finished time.Time) {
+	if mode != PassPlanning {
+		return
+	}
+	if outcome == OutcomePaused {
+		l.paused = true
+		return
+	}
+	l.paused = false
+	if finished.After(l.anchor) {
+		l.anchor = finished
+	}
+}
+
+// Deadline is the instant by which the next planning pass is due, for
+// InvalidationOptions.PlanningDeadline. It is zero while the autopilot is
+// paused or the backstop is disabled.
+func (l *PlanningLiveness) Deadline() time.Time {
+	if l.backstop <= 0 || l.paused {
+		return time.Time{}
+	}
+	return l.anchor.Add(l.backstop)
+}
+
+// Observe bounds a post-pass wake-state read by the earlier of the next
+// cadence and the planning deadline. A paused runner still has its cadence
+// budget even though placement is disarmed. A failed read leaves the caller's
+// previous baseline intact. Non-positive maxWait cuts the read off immediately.
+func (l *PlanningLiveness) Observe(ctx context.Context, now time.Time, maxWait time.Duration) (context.Context, context.CancelFunc) {
+	deadline := now.Add(maxWait)
+	if planning := l.Deadline(); !planning.IsZero() && planning.Before(deadline) {
+		deadline = planning
+	}
+	return context.WithTimeout(ctx, deadline.Sub(now))
+}
 
 // ClassifyPass turns a finished pass into its outcome and the cooldown to
 // apply before the next one.
@@ -92,7 +200,7 @@ func ClassifyPass(result *GroupedAutoPilotResult, err error, pausedWait time.Dur
 	if result == nil {
 		return OutcomeIdle, AutopilotCooldownIdle
 	}
-	if result.Placed > 0 || result.Launched > 0 || result.Rebalanced > 0 || result.OverloadMoved > 0 {
+	if result.Placed > 0 || result.Launched > 0 || result.Rebalanced > 0 || result.OverloadMoved > 0 || result.PoolRelocated > 0 {
 		return OutcomeProgress, AutopilotCooldownProgress
 	}
 	if AutoPilotBlockedReasonCount(result.BlockedReasons) > 0 {
@@ -189,61 +297,69 @@ type WakeSnapshot struct {
 	// common non-market blocker, so a launch ending wakes the runner even
 	// when no other count moved.
 	RunRateCentsPerHour int
+	// RentalBudgetHeadroom changes when queued work gains or loses create
+	// admission funds, including settlement of an abandoned create.
+	RentalBudgetHeadroom [32]byte
 }
 
-// ReadWakeSnapshot reads the current wake state. A zero snapshot with a nil
-// error is returned for a nil database.
-func ReadWakeSnapshot(database *sql.DB) (WakeSnapshot, error) {
-	var snap WakeSnapshot
+// ReadWakeSnapshot reads the current wake state under ctx. A zero snapshot
+// with a nil error is returned for a nil database.
+//
+// Every statement runs under ctx, so cancellation ends a wait for a pool
+// connection and asks the driver to interrupt an in-flight statement; the
+// read also checks ctx between statements. Its job projection retains one
+// reserved pool connection through statement cleanup. Bounded job-id ranges
+// limit each job_status statement's work and provide cancellation points
+// between chunks (db.ReadWakeJobProjection).
+// Job counts and queued inventory subjects share one canonical job_status
+// pass; launch count and run rate share one launches scan.
+//
+// On any failure, including cancellation, the result is a zero snapshot and
+// a non-nil error: callers keep their previous baseline and apply their
+// existing unknown-state fallback. No field is ever reported from a read that
+// did not complete.
+func ReadWakeSnapshot(ctx context.Context, database *sql.DB) (WakeSnapshot, error) {
 	if database == nil {
-		return snap, nil
+		return WakeSnapshot{}, nil
 	}
-	if err := database.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM lifecycle_events`).Scan(&snap.LifecycleID); err != nil {
-		return snap, err
-	}
-	if err := database.QueryRow(`
-		SELECT COUNT(*)
-		  FROM job_status
-		 WHERE tombstoned = 0
-		   AND effective_target_kind = ?
-		   AND COALESCE(pending_status, status) IN (?, ?)`,
-		string(db.JobTargetUnplaced), db.StatusQueued, db.StatusPendingPlacement,
-	).Scan(&snap.UnplacedJobs); err != nil {
-		return snap, err
-	}
-	if err := database.QueryRow(`
-		SELECT COUNT(*)
-		  FROM job_status
-		 WHERE tombstoned = 0
-		   AND COALESCE(pending_status, status) IN (?, ?)`,
-		db.StatusQueued, db.StatusRunning,
-	).Scan(&snap.ActiveJobs); err != nil {
-		return snap, err
-	}
-	backoff, err := ops.CountQueuedDispatchBackoff(database, time.Now())
+	snap, err := readWakeSnapshot(ctx, database)
 	if err != nil {
-		return snap, err
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = errors.Join(err, ctxErr)
+		}
+		return WakeSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func readWakeSnapshot(ctx context.Context, database *sql.DB) (WakeSnapshot, error) {
+	var snap WakeSnapshot
+	if err := database.QueryRowContext(ctx, `
+		SELECT (SELECT COALESCE(MAX(id), 0) FROM lifecycle_events),
+		       (SELECT COUNT(*) FROM placement_intents WHERE state = 'open'),
+		       (SELECT COUNT(*) FROM move_intents WHERE state = 'open')`,
+	).Scan(&snap.LifecycleID, &snap.OpenPlacementIntents, &snap.OpenMoveIntents); err != nil {
+		return WakeSnapshot{}, fmt.Errorf("wake snapshot lifecycle and intents: %w", err)
+	}
+	jobs, err := db.ReadWakeJobProjection(ctx, database)
+	if err != nil {
+		return WakeSnapshot{}, fmt.Errorf("wake snapshot jobs: %w", err)
+	}
+	snap.UnplacedJobs = jobs.UnplacedJobs
+	snap.ActiveJobs = jobs.ActiveJobs
+	backoff, err := ops.CountQueuedDispatchBackoff(ctx, database, jobs.QueuedInventoryJobs, time.Now())
+	if err != nil {
+		return WakeSnapshot{}, fmt.Errorf("wake snapshot dispatch backoff: %w", err)
 	}
 	snap.DispatchBackoffJobs = backoff
-	if err := database.QueryRow(`
-		SELECT COUNT(*)
-		  FROM launches
-		 WHERE status IN (?, ?, ?, ?)`,
-		db.LaunchStatusLaunching, db.LaunchStatusRunning, db.LaunchStatusPaused, db.LaunchStatusGrace,
-	).Scan(&snap.LiveLaunches); err != nil {
-		return snap, err
-	}
-	if err := database.QueryRow(`SELECT COUNT(*) FROM placement_intents WHERE state = 'open'`).Scan(&snap.OpenPlacementIntents); err != nil {
-		return snap, err
-	}
-	if err := database.QueryRow(`SELECT COUNT(*) FROM move_intents WHERE state = 'open'`).Scan(&snap.OpenMoveIntents); err != nil {
-		return snap, err
-	}
-	rate, err := db.SumActiveLaunchCostPerHourCents(database)
+	snap.LiveLaunches, snap.RunRateCentsPerHour, err = db.LiveLaunchLoad(ctx, database)
 	if err != nil {
-		return snap, err
+		return WakeSnapshot{}, fmt.Errorf("wake snapshot launches: %w", err)
 	}
-	snap.RunRateCentsPerHour = rate
+	snap.RentalBudgetHeadroom, err = db.PendingRentalBudgetFingerprint(ctx, database)
+	if err != nil {
+		return WakeSnapshot{}, fmt.Errorf("wake snapshot rental budget headroom: %w", err)
+	}
 	return snap, nil
 }
 
@@ -269,8 +385,10 @@ const (
 	// wait only when TimerRunsPass said so, while the daemon also uses timer
 	// wakes to refresh sync state without replanning.
 	WakeTimer WakeReason = "timer"
-	// WakeBackstop means AutopilotQuietBackstop elapsed with no observed
-	// change. The caller should run a pass regardless of its timer policy.
+	// WakeBackstop means the planning deadline arrived: AutopilotQuietBackstop
+	// has elapsed since the last planning pass. The caller should run a pass
+	// regardless of its timer policy. It outranks a timer due at the same
+	// instant.
 	WakeBackstop WakeReason = "backstop"
 	// WakeDone means the context was canceled.
 	WakeDone WakeReason = "done"
@@ -289,8 +407,14 @@ type InvalidationOptions struct {
 	// sleep, so a runner with no filesystem watch still makes progress.
 	Waiter ChangeWaiter
 
-	// ReadSnapshot reads current wake state. Required when Waiter is set.
-	ReadSnapshot func() (WakeSnapshot, error)
+	// ReadSnapshot reads current wake state. Required when Waiter is set. Its
+	// context is the wait's, further bounded by the earliest armed deadline
+	// (timer, quiet wait, planning deadline). A read that fails because the
+	// wait's context ended ends the wait with WakeDone; one cut off by the
+	// bound ends it with the reason of the deadline that cut it, keeping the
+	// baseline; any other failure is reported through OnError and ends it
+	// with WakeAction. A failed read never replaces the baseline.
+	ReadSnapshot func(context.Context) (WakeSnapshot, error)
 
 	// Baseline is the snapshot the wait compares against.
 	Baseline WakeSnapshot
@@ -308,10 +432,16 @@ type InvalidationOptions struct {
 	// runs passes leaves it zero.
 	QuietWait time.Duration
 
-	// Backstop bounds the total quiet wait. Zero disables it, which should be
-	// reserved for tests — a runner with no backstop depends on change
-	// detection being complete.
-	Backstop time.Duration
+	// PlanningDeadline is the instant by which the caller owes a planning
+	// pass, normally PlanningLiveness.Deadline(). Reaching it ends the wait
+	// with WakeBackstop. It is absolute rather than a duration from the start
+	// of this wait because a runner that also wakes on its own cadence waits
+	// many times between planning passes, and a per-wait backstop restarts on
+	// each of those waits and never fires. Zero disables it, which is right
+	// only for waits that never plan (the daemon's host-sync worker), a
+	// paused runner, and tests — a planning runner with no deadline depends
+	// on change detection being complete.
+	PlanningDeadline time.Time
 
 	// Debounce is how long to let further changes accumulate after the first
 	// observed one, so a burst of writes produces a single pass.
@@ -321,12 +451,21 @@ type InvalidationOptions struct {
 	// not end the wait. It returns true when it changed observable state
 	// (e.g. a cloud sync that updated rows), which ends the wait with
 	// WakeAction. The headless runner uses it to refresh cloud state without
-	// committing to a replan.
+	// committing to a replan. Its context carries the same bound as
+	// ReadSnapshot's; when that bound ends it, the wait ends with the
+	// bounding deadline's reason and the baseline.
 	OnQuietTimeout func(context.Context) bool
 
 	// OnError reports a snapshot read failure. The wait treats a failed read
 	// as an observed change, since it cannot show that nothing moved.
 	OnError func(error)
+
+	// Wake, when set, ends the wait with WakeAction when it receives. The
+	// runner passes the Wake channel of the campaign.NeedsObserver it owns:
+	// a completed off-pass observation is new planning input that no
+	// database write announces. A signal that arrives while no wait is in
+	// progress stays buffered for the next one. A nil channel never fires.
+	Wake <-chan struct{}
 
 	// Now defaults to time.Now. Tests override it together with a Waiter that
 	// advances the same clock.
@@ -352,50 +491,56 @@ func (o InvalidationOptions) reportError(err error) {
 // A change that leaves the snapshot equal to the baseline is discarded: the
 // database was written, but not in a way that changes what a pass would
 // decide. This is what keeps an unrelated write burst from replanning.
+//
+// No observation the wait makes — a snapshot read, a quiet-timeout probe —
+// can hold it past its earliest armed deadline: each runs under a context
+// bounded by that deadline, so a read stuck behind pool contention cannot
+// postpone the planning pass the caller owes.
 func WaitForInvalidation(ctx context.Context, opts InvalidationOptions) (WakeSnapshot, WakeReason) {
 	if opts.Waiter == nil || opts.ReadSnapshot == nil {
-		if sleepUntilDone(ctx, opts.Wait) {
-			return opts.Baseline, WakeDone
-		}
-		return opts.Baseline, WakeTimer
+		return sleepForInvalidation(ctx, opts)
 	}
 
 	start := opts.now()
-	var timerDeadline, quietDeadline, backstopDeadline, debounceDeadline time.Time
+	deadlines := waitDeadlines{planning: opts.PlanningDeadline}
 	if opts.TimerRunsPass && opts.Wait > 0 {
-		timerDeadline = start.Add(opts.Wait)
+		deadlines.timer = start.Add(opts.Wait)
 	}
 	if opts.QuietWait > 0 {
-		quietDeadline = start.Add(opts.QuietWait)
-	}
-	if opts.Backstop > 0 {
-		backstopDeadline = start.Add(opts.Backstop)
+		deadlines.quiet = start.Add(opts.QuietWait)
 	}
 
 	var pending *WakeSnapshot
+	var debounceDeadline time.Time
 	for {
-		now := opts.now()
-		if reached(timerDeadline, now) || reached(quietDeadline, now) {
-			return opts.Baseline, WakeTimer
+		if ctx.Err() != nil {
+			return opts.Baseline, WakeDone
 		}
-		if reached(backstopDeadline, now) {
-			return opts.Baseline, WakeBackstop
+		now := opts.now()
+		if reason, due := deadlines.due(now); due {
+			return opts.Baseline, reason
 		}
 		if pending != nil && reached(debounceDeadline, now) {
 			return *pending, WakeAction
 		}
+		if opts.woken() {
+			return opts.wakeSnapshot(pending), WakeAction
+		}
 
 		nextWait := opts.Wait
-		for _, deadline := range []time.Time{timerDeadline, quietDeadline, backstopDeadline} {
+		for _, deadline := range []time.Time{deadlines.timer, deadlines.quiet, deadlines.planning} {
 			nextWait = earlier(nextWait, deadline, now)
 		}
 		if pending != nil {
 			nextWait = earlier(nextWait, debounceDeadline, now)
 		}
 
-		changed, err := opts.Waiter.Wait(ctx, nextWait)
+		woke, changed, err := opts.waitForChange(ctx, nextWait)
 		if ctx.Err() != nil {
 			return opts.Baseline, WakeDone
+		}
+		if woke {
+			return opts.wakeSnapshot(pending), WakeAction
 		}
 		if err != nil {
 			// The watch failed, so absence of a notification proves nothing.
@@ -406,10 +551,9 @@ func WaitForInvalidation(ctx context.Context, opts InvalidationOptions) (WakeSna
 		}
 
 		if changed {
-			snap, err := opts.ReadSnapshot()
-			if err != nil {
-				opts.reportError(err)
-				return opts.Baseline, WakeAction
+			snap, reason, ok := opts.observe(ctx, deadlines)
+			if !ok {
+				return opts.Baseline, reason
 			}
 			if snap != opts.Baseline {
 				pendingSnap := snap
@@ -428,33 +572,194 @@ func WaitForInvalidation(ctx context.Context, opts InvalidationOptions) (WakeSna
 		// deadline check has to use the post-wait clock: waiting is what moved
 		// it, so the reading from the top of the loop is stale by exactly the
 		// interval that matters.
-		if pending == nil && opts.OnQuietTimeout != nil && !anyReached(opts.now(), timerDeadline, quietDeadline, backstopDeadline) {
-			if opts.OnQuietTimeout(ctx) {
-				snap, err := opts.ReadSnapshot()
-				if err != nil {
-					opts.reportError(err)
-					return opts.Baseline, WakeAction
-				}
-				return snap, WakeAction
+		if pending == nil && opts.OnQuietTimeout != nil {
+			if _, due := deadlines.due(opts.now()); due {
+				continue
 			}
+			probeCtx, cancel, boundReason := deadlines.bound(ctx, opts.now())
+			refreshed := opts.OnQuietTimeout(probeCtx)
+			cutOff := probeCtx.Err() != nil
+			cancel()
 			if ctx.Err() != nil {
 				return opts.Baseline, WakeDone
 			}
+			if cutOff {
+				// Whatever the probe changed, the deadline that stopped it is
+				// due; the caller re-reads after acting on it.
+				return opts.Baseline, boundReason
+			}
+			if refreshed {
+				snap, reason, ok := opts.observe(ctx, deadlines)
+				if !ok {
+					return opts.Baseline, reason
+				}
+				return snap, WakeAction
+			}
 		}
 	}
+}
+
+// woken consumes a buffered Wake signal without blocking.
+func (o InvalidationOptions) woken() bool {
+	if o.Wake == nil {
+		return false
+	}
+	select {
+	case <-o.Wake:
+		return true
+	default:
+		return false
+	}
+}
+
+// wakeSnapshot is the snapshot a Wake-ended wait reports: an observed but
+// still-debouncing change if there is one, else the baseline.
+func (o InvalidationOptions) wakeSnapshot(pending *WakeSnapshot) WakeSnapshot {
+	if pending != nil {
+		return *pending
+	}
+	return o.Baseline
+}
+
+// waitForChange waits on the change source, cut short by Wake. woke reports
+// that Wake ended it; the waiter's result is then irrelevant, since it was
+// canceled rather than failed. The watching goroutine is joined before
+// return.
+func (o InvalidationOptions) waitForChange(ctx context.Context, maxWait time.Duration) (woke, changed bool, err error) {
+	if o.Wake == nil {
+		changed, err = o.Waiter.Wait(ctx, maxWait)
+		return false, changed, err
+	}
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := make(chan struct{})
+	watched := make(chan bool, 1)
+	go func() {
+		select {
+		case <-o.Wake:
+			cancel()
+			watched <- true
+		case <-stop:
+			watched <- false
+		}
+	}()
+	changed, err = o.Waiter.Wait(waitCtx, maxWait)
+	close(stop)
+	if <-watched {
+		return true, false, nil
+	}
+	return false, changed, err
+}
+
+// observe reads wake state under the wait's bound. When ok is false the wait
+// must end with reason and keep its baseline: a read that did not complete
+// reports no state, never a partial or zero snapshot.
+func (o InvalidationOptions) observe(ctx context.Context, deadlines waitDeadlines) (WakeSnapshot, WakeReason, bool) {
+	readCtx, cancel, boundReason := deadlines.bound(ctx, o.now())
+	defer cancel()
+	snap, err := o.ReadSnapshot(readCtx)
+	if err == nil {
+		return snap, "", true
+	}
+	switch {
+	case ctx.Err() != nil:
+		// The read was abandoned, not failed: nothing is unknown to a
+		// runner that is shutting down.
+		return WakeSnapshot{}, WakeDone, false
+	case readCtx.Err() != nil:
+		// The wait's own deadline cut the read short. The state is unknown,
+		// and the deadline that cut it is due regardless of what the read
+		// would have shown.
+		return WakeSnapshot{}, boundReason, false
+	default:
+		// A failed read cannot show that nothing moved.
+		o.reportError(err)
+		return WakeSnapshot{}, WakeAction, false
+	}
+}
+
+// waitDeadlines are the instants that end a wait without an observed change.
+type waitDeadlines struct {
+	planning time.Time
+	timer    time.Time
+	quiet    time.Time
+}
+
+// due reports the reason a wait ends at now, if any. The planning deadline
+// outranks the timers: when both are due the caller owes a planning pass, and
+// a timer wake the caller treats as refresh-only would only defer it.
+func (d waitDeadlines) due(now time.Time) (WakeReason, bool) {
+	if reached(d.planning, now) {
+		return WakeBackstop, true
+	}
+	if reached(d.timer, now) || reached(d.quiet, now) {
+		return WakeTimer, true
+	}
+	return "", false
+}
+
+// bound limits ctx to the earliest armed deadline, measured on the wait's
+// clock, and names the reason the wait ends with if that limit cuts an
+// observation short. The planning deadline wins a tie. With nothing armed,
+// only ctx bounds the observation.
+func (d waitDeadlines) bound(ctx context.Context, now time.Time) (context.Context, context.CancelFunc, WakeReason) {
+	var earliest time.Time
+	var reason WakeReason
+	for _, candidate := range []struct {
+		at     time.Time
+		reason WakeReason
+	}{
+		{d.planning, WakeBackstop},
+		{d.timer, WakeTimer},
+		{d.quiet, WakeTimer},
+	} {
+		if candidate.at.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || candidate.at.Before(earliest) {
+			earliest, reason = candidate.at, candidate.reason
+		}
+	}
+	if earliest.IsZero() {
+		bounded, cancel := context.WithCancel(ctx)
+		return bounded, cancel, ""
+	}
+	bounded, cancel := context.WithTimeout(ctx, earliest.Sub(now))
+	return bounded, cancel, reason
+}
+
+// sleepForInvalidation is the wait without a change source: a plain sleep for
+// the cooldown, cut short by the planning deadline so that a runner whose
+// watch could not be opened still runs the planning passes it owes.
+func sleepForInvalidation(ctx context.Context, opts InvalidationOptions) (WakeSnapshot, WakeReason) {
+	if ctx.Err() != nil {
+		return opts.Baseline, WakeDone
+	}
+	if opts.woken() {
+		return opts.Baseline, WakeAction
+	}
+	// One clock reading for both decisions: a deadline that is not yet
+	// reached narrows the sleep to a positive duration, never to the zero
+	// that means "until canceled".
+	now := opts.now()
+	if reached(opts.PlanningDeadline, now) {
+		return opts.Baseline, WakeBackstop
+	}
+	done, woke := sleepUntilDoneOrWake(ctx, earlier(opts.Wait, opts.PlanningDeadline, now), opts.Wake)
+	if done {
+		return opts.Baseline, WakeDone
+	}
+	if woke {
+		return opts.Baseline, WakeAction
+	}
+	if reached(opts.PlanningDeadline, opts.now()) {
+		return opts.Baseline, WakeBackstop
+	}
+	return opts.Baseline, WakeTimer
 }
 
 func reached(deadline, now time.Time) bool {
 	return !deadline.IsZero() && !now.Before(deadline)
-}
-
-func anyReached(now time.Time, deadlines ...time.Time) bool {
-	for _, deadline := range deadlines {
-		if reached(deadline, now) {
-			return true
-		}
-	}
-	return false
 }
 
 // earlier narrows a wait to a deadline that falls sooner than it.
@@ -472,17 +777,22 @@ func earlier(wait time.Duration, deadline, now time.Time) time.Duration {
 	return wait
 }
 
-func sleepUntilDone(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		<-ctx.Done()
-		return true
+// sleepUntilDoneOrWake sleeps for d (until canceled when d is not positive),
+// ending early with done when ctx ends or woke when wake receives. A nil
+// wake never fires.
+func sleepUntilDoneOrWake(ctx context.Context, d time.Duration, wake <-chan struct{}) (done, woke bool) {
+	var timeout <-chan time.Time
+	if d > 0 {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		timeout = t.C
 	}
-	t := time.NewTimer(d)
-	defer t.Stop()
 	select {
 	case <-ctx.Done():
-		return true
-	case <-t.C:
-		return false
+		return true, false
+	case <-wake:
+		return false, true
+	case <-timeout:
+		return false, false
 	}
 }

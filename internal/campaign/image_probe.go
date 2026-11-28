@@ -21,7 +21,7 @@ const ImageProbeTimeout = 20 * time.Second
 // rental-bound job. It catches missing images, bad credentials, and registry
 // throttling before a provider starts burning rental attempts on pull failures.
 func ValidateJobImageAvailability(ctx context.Context, cfg *config.Config, localDir, command string) error {
-	image, _, pullSecret := ResolveJobImageSettings(localDir, command)
+	image, _, pullSecret := ResolveJobImageSettings(localDir, command, "", nil)
 	image = placement.NormalizeRuntimeImageAlias(image)
 	image = strings.TrimSpace(image)
 	if image == "" {

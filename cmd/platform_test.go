@@ -36,8 +36,11 @@ func TestRestartPlatformParser(t *testing.T) {
 		{"", "", false},
 		{"amd64", "", true},
 	} {
-		cmd := &cobra.Command{}
-		cmd.Flags().StringVar(&restartPlatform, "platform", "", "")
+		// Parse through the real flag set: a partial fixture would miss the
+		// flags parseRestartOverrides reads (refresh-source, wait/no-wait, ...)
+		// and silently test a parser that cannot run.
+		cmd := &cobra.Command{Use: "restart"}
+		addRestartFlags(cmd)
 		if err := cmd.Flags().Set("platform", tc.raw); err != nil {
 			t.Fatal(err)
 		}
@@ -75,6 +78,9 @@ func TestPlatformRetryRejectsIncompatibleStoredPin(t *testing.T) {
 			if err := db.SetJobCLIResourceOverrides(database, id, &db.CLIResourceOverrides{Platform: "linux/amd64"}); err != nil {
 				t.Fatal(err)
 			}
+			// The retained source closure is complete here: the refusal under
+			// test must be the incompatible stored host, not a missing pin.
+			seedSubmittedSourcePin(t, database, id)
 			before, err := db.GetJobByID(database, id)
 			if err != nil {
 				t.Fatal(err)
@@ -115,6 +121,7 @@ func TestRestartPlatformOverrideReleasesIncompatibleRental(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			seedSubmittedSourcePin(t, database, jobID)
 			launchID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai"})
 			if err != nil {
 				t.Fatal(err)

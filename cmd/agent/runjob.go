@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -71,9 +72,10 @@ func runJob(args []string) {
 		LogDir:     logDir,
 		WorkingDir: workingDir,
 		MaxTime:    maxTime,
+		WallTime:   time.Duration(job.WallTimeSeconds) * time.Second,
 	}
 
-	ei, err := runner.RunSingleJob(cfg)
+	ei, err := runner.RunSingleJob(context.Background(), cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "run-job failed: %v\n", err)
 		os.Exit(1)

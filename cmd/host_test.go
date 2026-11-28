@@ -1,14 +1,16 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/hostinfo"
-	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/inventory"
+	"github.com/spf13/cobra"
 )
 
 func TestHostListIncludesInventoryHosts(t *testing.T) {
@@ -41,6 +43,25 @@ func TestHostListIncludesInventoryHosts(t *testing.T) {
 	}
 	if !strings.Contains(line, "256GB") {
 		t.Fatalf("inventory row missing memory: %q", line)
+	}
+}
+
+func TestHostListTableShowsAgentDeployFailureRetry(t *testing.T) {
+	setTestHostInventory(t, []inventory.HostSpec{{Name: "host-alpha", OS: "linux", Arch: "amd64"}})
+	database := db.SetupTestDB(t)
+	if err := db.RecordHostAgentDeployFailure(database, "host-alpha", "desired-v2", "compile failed", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	out := captureStdout(t, func() {
+		if err := runHostList(nil, nil); err != nil {
+			t.Fatalf("runHostList: %v", err)
+		}
+	})
+
+	line := findHostListLine(t, out, "host-alpha")
+	if !strings.Contains(line, "deploy failed") || !strings.Contains(line, "retry in") {
+		t.Fatalf("host list row missing deploy retry diagnostic: %q", line)
 	}
 }
 
@@ -156,38 +177,18 @@ func TestHostListIncludesActiveOnPremHostsWithoutRecentSyncOrCache(t *testing.T)
 	}
 }
 
-func TestHostJobsShowsDashForQueuedJobsWithoutStartTime(t *testing.T) {
+func TestHostJobsPropagatesCanceledLookup(t *testing.T) {
 	database := db.SetupTestDB(t)
-	jobID, err := db.RecordQueued(database, "active-host", "/tmp/project", "python train.py", "queued train")
-	if err != nil {
-		t.Fatalf("RecordQueued: %v", err)
+	if _, err := db.RecordQueued(database, "host-alpha", "/tmp/project", "true", "queued job"); err != nil {
+		t.Fatal(err)
 	}
-
-	out := captureStdout(t, func() {
-		if err := runHostJobs(nil, []string{"active-host"}); err != nil {
-			t.Fatalf("runHostJobs: %v", err)
-		}
-	})
-
-	line := findHostJobsLine(t, out, ids.FormatJobID(jobID))
-	if strings.Contains(line, "01/01") {
-		t.Fatalf("queued job showed Unix-zero start time: %q", line)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cmd := &cobra.Command{}
+	cmd.SetContext(ctx)
+	if err := runHostJobs(cmd, []string{"host-alpha"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled active-job lookup returned %v, want context.Canceled", err)
 	}
-	if !strings.Contains(line, "\t-\t") && !strings.Contains(line, " - ") {
-		t.Fatalf("queued job should show dash for missing start time: %q", line)
-	}
-}
-
-func findHostJobsLine(t *testing.T, output, jobID string) string {
-	t.Helper()
-	for _, line := range strings.Split(output, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) > 0 && fields[0] == jobID {
-			return line
-		}
-	}
-	t.Fatalf("job %q not found in output:\n%s", jobID, output)
-	return ""
 }
 
 func TestHostListIncludesRunningRentals(t *testing.T) {

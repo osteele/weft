@@ -9,6 +9,7 @@ package r2resolve
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,11 +20,21 @@ import (
 
 	"github.com/osteele/weft/internal/artifacts"
 	"github.com/osteele/weft/internal/dataplane"
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/r2keys"
 )
 
 const objectExistsTimeout = 20 * time.Second
+
+// SameReadyPayload reports whether two declarations identify one ready payload.
+// Callers match their artifact paths and validate attempt attribution separately.
+func SameReadyPayload(a, b *db.AttemptPublicationArtifact) bool {
+	if a.State != db.PublicationStateReady || b.State != db.PublicationStateReady {
+		return false
+	}
+	return a.PayloadKey != "" && a.PayloadKey == b.PayloadKey
+}
 
 // Lister lists R2 objects under a prefix. *r2.Client satisfies it;
 // command-layer fakes can too.
@@ -95,11 +106,21 @@ var ListRunIDsFunc = func(ctx context.Context, client Lister, jobID int64) ([]in
 // artifact files stay under the run that actually ran).
 //
 // Returns an error if no candidate exists.
-func NeedR2Key(ctx context.Context, client Store, jobID int64, latestRunID *int64, relPath string) (string, error) {
+func NeedR2Key(ctx context.Context, client Store, database *sql.DB, jobID int64, latestRunID *int64, relPath string) (string, error) {
+	hedged, err := db.IsHedgedJob(database, jobID)
+	if err != nil {
+		return "", fmt.Errorf("resolve artifact attempt authority: %w", err)
+	}
 	tried := map[int64]struct{}{}
 	runIDs := []int64{0}
 	if latestRunID != nil && *latestRunID > 0 {
 		runIDs = append([]int64{*latestRunID}, runIDs...)
+	}
+	if hedged {
+		if latestRunID == nil || *latestRunID <= 0 {
+			return "", fmt.Errorf("job %d has no selected artifact attempt", jobID)
+		}
+		runIDs = []int64{*latestRunID}
 	}
 	artifactRel := artifacts.LocalRelativePath(relPath)
 	outputRel := path.Clean(strings.TrimPrefix(relPath, "/"))
@@ -134,6 +155,9 @@ func NeedR2Key(ctx context.Context, client Store, jobID int64, latestRunID *int6
 			return key, nil
 		}
 	}
+	if hedged {
+		return "", fmt.Errorf("%w: %q", ErrArtifactMissing, relPath)
+	}
 
 	// Fallback: scan actual runs/ subdirectories. The producer's
 	// supersede/reuse history can leave latest_run_id pointing at an
@@ -141,7 +165,7 @@ func NeedR2Key(ctx context.Context, client Store, jobID int64, latestRunID *int6
 	// discoverable on R2.
 	listCtx, cancel := context.WithTimeout(ctx, objectExistsTimeout)
 	defer cancel()
-	runIDs, err := ListRunIDsFunc(listCtx, client, jobID)
+	runIDs, err = ListRunIDsFunc(listCtx, client, jobID)
 	if err != nil {
 		return "", fmt.Errorf("list runs for job %d: %w", jobID, err)
 	}

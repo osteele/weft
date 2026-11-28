@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -15,7 +16,9 @@ import (
 
 // waitForQueuedJobCompletion waits for a queued job to complete.
 // It handles host offline scenarios by polling until connected.
-func waitForQueuedJobCompletion(database *sql.DB, jobID int64, deferred bool) error {
+// ctx is the owning CLI request context; the status line it prints resolves
+// the job's recorded blocker under that context.
+func waitForQueuedJobCompletion(ctx context.Context, database *sql.DB, jobID int64, deferred bool) error {
 	tracker := newHostConnectionTracker()
 
 	job, err := db.GetJobByID(database, jobID)
@@ -37,22 +40,23 @@ func waitForQueuedJobCompletion(database *sql.DB, jobID int64, deferred bool) er
 	}
 
 	// Report final status
-	printJobStatusLineWithContext(database, finalJob)
+	printJobStatusLineWithContext(ctx, database, finalJob)
 
 	// Exit with appropriate code based on job result
 	if finalJob.ExitCode != nil && *finalJob.ExitCode == 0 {
-		os.Exit(ExitSuccess)
+		exitCLI(ExitSuccess)
 	}
 	if finalJob.Status == db.StatusCompleted {
-		os.Exit(ExitSuccess)
+		exitCLI(ExitSuccess)
 	}
-	os.Exit(ExitFailed)
+	exitCLI(ExitFailed)
 	return nil // unreachable
 }
 
 // followQueuedJob follows a queued job's logs, waiting for the job to start first.
 // It handles host offline scenarios by polling until connected.
-func followQueuedJob(database *sql.DB, jobID int64, host string, deferred bool) error {
+// ctx is the owning CLI request context, observed by the status-line reads.
+func followQueuedJob(ctx context.Context, database *sql.DB, jobID int64, host string, deferred bool) error {
 	tracker := newHostConnectionTracker()
 
 	if deferred {
@@ -60,7 +64,7 @@ func followQueuedJob(database *sql.DB, jobID int64, host string, deferred bool) 
 	}
 
 	// Wait until job is running (or terminal)
-	job, err := waitUntilJobRunning(database, jobID, tracker)
+	job, err := waitUntilJobRunning(ctx, database, jobID, tracker)
 	if err != nil {
 		return err
 	}
@@ -89,13 +93,16 @@ func followQueuedJob(database *sql.DB, jobID int64, host string, deferred bool) 
 }
 
 // waitUntilJobRunning polls until the job reaches running or terminal state.
-func waitUntilJobRunning(database *sql.DB, jobID int64, tracker *hostConnectionTracker) (*db.Job, error) {
+func waitUntilJobRunning(ctx context.Context, database *sql.DB, jobID int64, tracker *hostConnectionTracker) (*db.Job, error) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 
 	lastStatus := ""
 
 	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		job, err := db.GetJobByID(database, jobID)
 		if err != nil {
 			return nil, err
@@ -106,7 +113,7 @@ func waitUntilJobRunning(database *sql.DB, jobID int64, tracker *hostConnectionT
 
 		// Report status changes
 		if job.Status != lastStatus {
-			printJobStatusLineWithContext(database, job)
+			printJobStatusLineWithContext(ctx, database, job)
 			lastStatus = job.Status
 		}
 

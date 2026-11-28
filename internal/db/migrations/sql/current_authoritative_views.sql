@@ -5,7 +5,8 @@ WHERE ja.abandoned_at IS NULL
       SELECT 1 FROM move_intents mi
        WHERE mi.state = 'open'
          AND mi.id = ja.move_intent_id
-  );
+  )
+  /* HEDGE_AUTHORITY_FILTER */;
 
 CREATE VIEW job_status AS
 SELECT
@@ -26,7 +27,7 @@ SELECT
 	j.created_at,
 	la.queued_at,
 	la.start_time,
-	la.end_time,
+	NULLIF(la.end_time, 0) AS end_time,
 	la.exit_code,
 	CASE
 		WHEN j.requested_status = 'skipped' THEN 'skipped'
@@ -38,7 +39,8 @@ SELECT
 			     WHEN j.requested_status IS NOT NULL THEN j.requested_status
 			     ELSE 'draft'
 			END
-		WHEN la.end_time IS NOT NULL THEN
+		WHEN la.end_time IS NOT NULL
+		     AND (la.end_time != 0 OR la.status IN ('completed', 'dead', 'failed', 'killed', 'canceled', 'skipped', 'draft')) THEN
 			CASE
 				WHEN j.requested_status = 'queued'
 				     AND (
@@ -50,10 +52,10 @@ SELECT
 				          )
 				     )
 				     THEN 'queued'
+				WHEN la.status = 'failed' THEN 'failed'
 				WHEN la.exit_code = 0 THEN 'completed'
 				WHEN la.exit_code IS NOT NULL THEN 'failed'
 				WHEN la.status = 'completed' THEN 'completed'
-				WHEN la.status = 'failed' THEN 'failed'
 				WHEN l.termination_reason = 'job_failure' THEN 'failed'
 				WHEN l.status IN ('failed','canceled') THEN 'orphaned'
 				WHEN la.status = 'dead' THEN 'dead'
@@ -110,7 +112,9 @@ SELECT
 	j.cli_overrides,
 	j.placement_blocked,
 	j.edge_authorized_targets,
+	j.rental_budget_id,
 	CASE WHEN la.end_time IS NOT NULL
+	          AND (la.end_time != 0 OR la.status IN ('completed', 'dead', 'failed', 'killed', 'canceled', 'skipped', 'draft'))
 	          AND COALESCE(la.cloud_outcome, '') IN ('orphaned', 'canceled')
 	     THEN NULL ELSE COALESCE(et.launch_id, la.launch_id) END AS launch_id,
 	j.campaign_job_index,
@@ -119,6 +123,7 @@ SELECT
 		WHEN COALESCE(la.backend, j.backend) = 'skypilot'
 		THEN 'external_executor'
 		WHEN la.end_time IS NOT NULL
+		     AND (la.end_time != 0 OR la.status IN ('completed', 'dead', 'failed', 'killed', 'canceled', 'skipped', 'draft'))
 		     AND COALESCE(la.cloud_outcome, '') IN ('orphaned', 'canceled')
 		THEN 'unplaced'
 		WHEN et.kind = 'rental_instance'
@@ -132,8 +137,10 @@ SELECT
 		WHEN COALESCE(la.host, '') != ''
 		     AND COALESCE(la.host, '') NOT LIKE 'vastai:%'
 		     AND COALESCE(la.host, '') NOT LIKE 'runpod:%'
+		     AND COALESCE(la.host, '') NOT LIKE 'rental:%'
 		THEN 'inventory_host'
 		WHEN COALESCE(la.host, '') LIKE 'vastai:%' OR COALESCE(la.host, '') LIKE 'runpod:%'
+		     OR COALESCE(la.host, '') LIKE 'rental:%'
 		THEN 'rental_instance'
 		ELSE 'unplaced'
 	END AS effective_target_kind
@@ -153,6 +160,7 @@ LEFT JOIN job_attempts la ON la.id = (
 	       WHERE mi.state = 'open'
 	         AND mi.id = ja.move_intent_id
 	  )
+	  /* HEDGE_AUTHORITY_FILTER */
 	ORDER BY ja.attempt_number DESC, ja.id DESC
 	LIMIT 1
 )

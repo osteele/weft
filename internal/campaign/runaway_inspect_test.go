@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"time"
@@ -35,7 +36,7 @@ func TestRunawayBreakerAttributionExcludesPlacedJobs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("get job: %v", err)
 		}
-		info, err := LookupRunawayBreakerForJob(database, job)
+		info, err := LookupRunawayBreakerForJob(context.Background(), database, job)
 		if err != nil {
 			t.Fatalf("lookup: %v", err)
 		}
@@ -48,7 +49,7 @@ func TestRunawayBreakerAttributionExcludesPlacedJobs(t *testing.T) {
 		t.Fatalf("job assigned to studio: breaker attributed (%s), want none", info.ScopeLabel())
 	}
 
-	infos, err := LookupActiveRunawayBreakers(database)
+	infos, err := LookupActiveRunawayBreakers(context.Background(), database)
 	if err != nil || len(infos) != 1 {
 		t.Fatalf("active breakers = %v (err %v), want 1", infos, err)
 	}

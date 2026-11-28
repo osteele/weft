@@ -6,36 +6,26 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
+	"net/http"
 	"os/exec"
-	"regexp"
+	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
-	"github.com/osteele/weft/internal/inventory"
-	"github.com/osteele/weft/internal/placement"
 )
 
 // ErrPerPodStartupUnsupported is returned when a per-pod startup command is
 // specified without a template.
 var ErrPerPodStartupUnsupported = errors.New("runpod pods do not support per-pod startup commands")
 
-// cliTimeout is the maximum time to wait for a runpodctl CLI command to complete.
+// cliTimeout bounds short provider HTTP operations.
 const cliTimeout = 30 * time.Second
 
-var fetchGPUTypesFunc = fetchGPUTypes
-
-// CloudClient implements cloud.Client via the runpodctl CLI.
+// CloudClient implements cloud.Client using the direct RunPod API.
 type CloudClient struct {
-	cliPath         string
-	runner          *cliRunner
 	runLocalCommand func(context.Context, string) ([]byte, error)
 	cloudType       string
-
-	capsMu sync.Mutex
-	caps   *cliCapabilities
 }
 
 var _ cloud.Client = (*CloudClient)(nil)
@@ -44,7 +34,7 @@ var _ cloud.Client = (*CloudClient)(nil)
 // reliably provisions the same base image with SSH wiring.
 const officialRunpodUbuntuTemplateID = "runpod-ubuntu-2204"
 
-// NewCloudClient creates a CloudClient that uses runpodctl from PATH.
+// NewCloudClient creates a direct API CloudClient.
 func NewCloudClient() *CloudClient {
 	return NewCloudClientWithCloudType(cloud.DefaultRunpodCloudType)
 }
@@ -56,23 +46,8 @@ func NewCloudClientWithCloudType(cloudType string) *CloudClient {
 	if err != nil {
 		normalized = cloud.DefaultRunpodCloudType
 	}
-	cliPath := "runpodctl"
 	return &CloudClient{
-		cliPath:   cliPath,
-		runner:    newCLIRunner(cliPath),
 		cloudType: normalized,
-		runLocalCommand: func(ctx context.Context, command string) ([]byte, error) {
-			cmd := exec.CommandContext(ctx, "/bin/sh", "-lc", command)
-			return cmd.CombinedOutput()
-		},
-	}
-}
-
-func newCloudClientForTests(runner *cliRunner) *CloudClient {
-	return &CloudClient{
-		cliPath:   runner.cliPath,
-		runner:    runner,
-		cloudType: cloud.DefaultRunpodCloudType,
 		runLocalCommand: func(ctx context.Context, command string) ([]byte, error) {
 			cmd := exec.CommandContext(ctx, "/bin/sh", "-lc", command)
 			return cmd.CombinedOutput()
@@ -88,14 +63,7 @@ func (c *CloudClient) Available() error {
 	ctx, cancel := context.WithTimeout(context.Background(), cliTimeout)
 	defer cancel()
 
-	caps, err := c.capabilities(ctx)
-	if err != nil {
-		return err
-	}
-	if err := c.checkAuth(ctx, caps); err != nil {
-		return err
-	}
-	return nil
+	return c.checkAuth(ctx)
 }
 
 func (c *CloudClient) SearchOffers(constraints cloud.OfferConstraints) ([]cloud.Offer, error) {
@@ -108,37 +76,22 @@ func (c *CloudClient) SearchOffers(constraints cloud.OfferConstraints) ([]cloud.
 	}
 	constraints.RunpodCloudType = cloudType
 
-	// runpodctl gpu list no longer returns pricing fields, so we fetch GPU
-	// types with pricing via the RunPod GraphQL API directly.
-	gpuTypes, err := fetchGPUTypesFunc(ctx, cloudType)
+	gpuTypes, err := fetchCatalogGPUs(ctx, cloudType, constraints.NumGPUs, constraints.MinCUDAVersion)
 	if err != nil {
 		return nil, fmt.Errorf("search offers: %w", err)
 	}
-	offers, err := buildOffersFromGraphQL(gpuTypes, constraints)
+	offers, err := offersFromCatalog(gpuTypes, constraints)
 	if err != nil {
 		return nil, err
 	}
 	return offers, nil
 }
 
-// ShowUser returns the authenticated RunPod account balance/spend summary.
-func (c *CloudClient) ShowUser() (*User, error) {
+// CheckAPIKey validates the account key without assuming v2 exposes a balance.
+func (c *CloudClient) CheckAPIKey() error {
 	ctx, cancel := context.WithTimeout(context.Background(), cliTimeout)
 	defer cancel()
-
-	caps, err := c.capabilities(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out, err := c.runner.runOutput(ctx, caps.path, "user")
-	if err != nil {
-		return nil, fmt.Errorf("read RunPod account: %w", err)
-	}
-	var user User
-	if err := json.Unmarshal(out, &user); err != nil {
-		return nil, fmt.Errorf("parse runpod user: %w", err)
-	}
-	return &user, nil
+	return c.checkAuth(ctx)
 }
 
 func (c *CloudClient) CreateInstance(offerID string, opts cloud.CreateOpts) (*cloud.Instance, error) {
@@ -147,44 +100,60 @@ func (c *CloudClient) CreateInstance(offerID string, opts cloud.CreateOpts) (*cl
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	caps, err := c.capabilities(ctx)
+	if opts.RunpodCloudType == "" {
+		opts.RunpodCloudType = c.cloudType
+	}
+	body, err := buildCreatePodBody(offerID, opts)
 	if err != nil {
-		return nil, err
+		return nil, &cloud.CreateError{Disposition: cloud.CreateAllocationNone, Err: err}
 	}
 	if opts.RegistryAuth != nil && opts.RunpodRegistryID == "" {
 		id, err := ensureRegistryAuth(ctx, opts.RegistryAuth)
 		if err != nil {
-			return nil, fmt.Errorf("runpod registry auth: %w", err)
+			return nil, &cloud.CreateError{Disposition: cloud.CreateAllocationNone, Err: fmt.Errorf("runpod registry auth: %w", err)}
 		}
-		opts.RunpodRegistryID = id
+		body.Registry = id
 	}
 	if opts.SSHPublicKeyFile != "" {
-		if err := ensureSSHKey(ctx, c.runner, caps.path, opts.SSHPublicKeyFile); err != nil {
-			return nil, fmt.Errorf("runpod ssh key: %w", err)
+		if err := ensureSSHKeyV2(ctx, opts.SSHPublicKeyFile); err != nil {
+			return nil, &cloud.CreateError{Disposition: cloud.CreateAllocationNone, Err: fmt.Errorf("runpod ssh key: %w", err)}
 		}
 	}
-	if opts.RunpodCloudType == "" {
-		opts.RunpodCloudType = c.cloudType
+	var pod struct {
+		ID string `json:"id"`
 	}
-	args, err := buildCreatePodArgs(offerID, opts)
+	err = v2Request(ctx, "POST", "pods", body, &pod)
 	if err != nil {
-		return nil, err
-	}
-	slog.Debug("runpod CreateInstance", "args", args, "offerID", offerID, "image", opts.Image)
-	out, err := c.runner.runOutput(ctx, caps.path, args...)
-	if err != nil {
+		var problem *v2Problem
+		// POST /v2/pods documents 402 as insufficient balance. Do not
+		// classify other failures by guessing from their human-readable detail.
+		if errors.As(err, &problem) && problem.Status == http.StatusPaymentRequired {
+			return nil, &cloud.CreateError{Disposition: cloud.CreateAllocationNone, Err: fmt.Errorf("%w: %v", cloud.ErrAccountCreditExhausted, err)}
+		}
+		if errors.As(err, &problem) && problem.Status >= 400 && problem.Status < 500 && problem.Status != http.StatusRequestTimeout {
+			// The versioned API answered the create request itself with a typed
+			// RFC 9457 problem document: the POST was refused synchronously and
+			// no pod id was returned, so no allocation exists. A 408 remains
+			// ambiguous because the server may still have processed the request,
+			// so it keeps the unknown disposition. Keep the offer-unavailable
+			// retry sentinel when the provider text matches, and preserve the
+			// distinction from post-create conflicts, which never produce a
+			// create-POST problem envelope.
+			if isOfferUnavailableError(err) {
+				return nil, &cloud.CreateError{Disposition: cloud.CreateAllocationNone, Err: fmt.Errorf("%w: %v", cloud.ErrOfferUnavailable, err)}
+			}
+			return nil, &cloud.CreateError{Disposition: cloud.CreateAllocationNone, Err: fmt.Errorf("create pod: %w", err)}
+		}
 		if isOfferUnavailableError(err) {
 			return nil, fmt.Errorf("%w: %v", cloud.ErrOfferUnavailable, err)
 		}
 		return nil, fmt.Errorf("create pod: %w", err)
 	}
-
-	podID, err := parseCreatedResourceID(out)
-	if err != nil {
-		return nil, err
+	if pod.ID == "" {
+		return nil, fmt.Errorf("create pod: response missing id")
 	}
 	return &cloud.Instance{
-		ProviderID: podID,
+		ProviderID: pod.ID,
 		Provider:   cloud.ProviderRunpod,
 		Status:     cloud.ProviderStatusCreating,
 	}, nil
@@ -198,38 +167,6 @@ func (c *CloudClient) resolveCloudType(override string) (string, error) {
 		return cloud.NormalizeRunpodCloudType(c.cloudType)
 	}
 	return cloud.DefaultRunpodCloudType, nil
-}
-
-func ensureSSHKey(ctx context.Context, runner *cliRunner, cliPath, publicKeyFile string) error {
-	keyBytes, err := os.ReadFile(publicKeyFile)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", publicKeyFile, err)
-	}
-	key := strings.TrimSpace(string(keyBytes))
-	if key == "" {
-		return fmt.Errorf("%s is empty", publicKeyFile)
-	}
-	out, err := runner.runOutput(ctx, cliPath, "ssh", "list-keys")
-	if err != nil {
-		return fmt.Errorf("list keys: %w", err)
-	}
-	var payload struct {
-		Keys []struct {
-			Key string `json:"key"`
-		} `json:"keys"`
-	}
-	if err := json.Unmarshal(out, &payload); err != nil {
-		return fmt.Errorf("parse keys: %w", err)
-	}
-	for _, existing := range payload.Keys {
-		if strings.TrimSpace(existing.Key) == key {
-			return nil
-		}
-	}
-	if _, err := runner.runOutput(ctx, cliPath, "ssh", "add-key", "--key-file", publicKeyFile); err != nil {
-		return fmt.Errorf("add key: %w", err)
-	}
-	return nil
 }
 
 func (c *CloudClient) CreateInstanceWithProgress(offerID string, opts cloud.CreateOpts, progress cloud.ProgressFunc) (*cloud.Instance, error) {
@@ -274,29 +211,21 @@ func (c *CloudClient) ListAllInstances() ([]cloud.Instance, error) {
 // absence from this list to classify active launches, so it can safely use the
 // faster batch API that reconciliation avoids.
 func (c *CloudClient) ListInstancesForCleanup() ([]cloud.Instance, error) {
-	return c.listAllInstancesViaCLI()
-}
-
-func (c *CloudClient) listAllInstancesViaCLI() ([]cloud.Instance, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), cliTimeout)
 	defer cancel()
-
-	caps, err := c.capabilities(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out, err := c.runner.runOutput(ctx, caps.path, caps.podListCommand...)
+	// A partial inventory is never proof of absence. v2Pages discards every
+	// collected page if any subsequent page or cursor fails.
+	rows, err := v2Pages(ctx, "pods", "pods")
 	if err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
-
-	pods, err := parsePods(out)
-	if err != nil {
-		return nil, fmt.Errorf("parse pods: %w", err)
-	}
-	result := make([]cloud.Instance, len(pods))
-	for i, pod := range pods {
-		result[i] = podToInstance(pod)
+	result := make([]cloud.Instance, 0, len(rows))
+	for _, row := range rows {
+		pod := podFromV2(row)
+		if strings.TrimSpace(pod.ID) == "" {
+			return nil, fmt.Errorf("list pods: response row missing id")
+		}
+		result = append(result, podToInstance(pod))
 	}
 	return result, nil
 }
@@ -305,34 +234,9 @@ func (c *CloudClient) ShowInstance(instanceID string) (*cloud.Instance, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), cliTimeout)
 	defer cancel()
 
-	caps, err := c.capabilities(ctx)
+	pod, err := fetchPodDetailFunc(ctx, instanceID)
 	if err != nil {
-		return nil, err
-	}
-	args := append(append([]string{}, caps.podGetCommand...), instanceID)
-	out, err := c.runner.runOutput(ctx, caps.path, args...)
-	if err != nil {
-		slog.Debug("runpod ShowInstance cli error", "id", instanceID, "err", err)
-		// Map "pod not found" (HTTP 404) to the standard not-found error
-		// so reconcile sweeps can treat destroyed pods as expected rather
-		// than retrying forever.
-		msg := err.Error()
-		if strings.Contains(msg, "pod not found") || strings.Contains(msg, "status 404") {
-			return nil, fmt.Errorf("%w: pod %s", cloud.ErrInstanceNotFound, instanceID)
-		}
 		return nil, fmt.Errorf("get pod %s: %w", instanceID, err)
-	}
-
-	pod, err := parsePod(out)
-	if err != nil {
-		return nil, fmt.Errorf("parse pod response: %w", err)
-	}
-	if pod.MachineID == "" || pod.DataCenter == "" {
-		if detail, detailErr := fetchPodDetailFunc(ctx, instanceID); detailErr == nil {
-			mergePodProviderMetadata(pod, detail)
-		} else {
-			slog.Debug("runpod pod detail unavailable", "id", instanceID, "err", detailErr)
-		}
 	}
 	inst := podToInstance(*pod)
 	slog.Debug("runpod ShowInstance ok", "id", instanceID, "status", inst.Status, "providerID", inst.ProviderID)
@@ -360,7 +264,7 @@ func (c *CloudClient) waitReady(instanceID string, timeout, poll time.Duration) 
 		if inst.Status == cloud.ProviderStatusRunning {
 			return inst, nil
 		}
-		if inst.Status == cloud.ProviderStatusExited || inst.Status == cloud.ProviderStatusError {
+		if inst.Status == cloud.ProviderStatusExited || inst.Status == cloud.ProviderStatusError || inst.Status == cloud.ProviderStatusTerminated {
 			return inst, fmt.Errorf("pod %s entered state %q", instanceID, inst.Status)
 		}
 		time.Sleep(poll)
@@ -372,18 +276,12 @@ func (c *CloudClient) DestroyInstance(instanceID string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), cliTimeout)
 	defer cancel()
 
-	caps, err := c.capabilities(ctx)
-	if err != nil {
-		return err
+	err := v2Request(ctx, "DELETE", v2ResourcePath("pods", instanceID), nil, nil)
+	var problem *v2Problem
+	if errors.As(err, &problem) && problem.Status == 404 {
+		return fmt.Errorf("%w: pod %s", cloud.ErrInstanceNotFound, instanceID)
 	}
-	args := append(append([]string{}, caps.podDeleteCommand...), instanceID)
-	if _, err := c.runner.runOutput(ctx, caps.path, args...); err != nil {
-		// "pod not found to terminate" means it's already gone — treat as success
-		// so the reconciler stops retrying every pass.
-		msg := err.Error()
-		if strings.Contains(msg, "pod not found") || strings.Contains(msg, "status 404") {
-			return nil
-		}
+	if err != nil {
 		return fmt.Errorf("remove pod %s: %w", instanceID, err)
 	}
 	return nil
@@ -393,166 +291,78 @@ func (c *CloudClient) CopyBetweenInstances(_, _ string, _, _ string) error {
 	return fmt.Errorf("RunPod does not support inter-instance copy")
 }
 
-func (c *CloudClient) SelfDestructCmd(providerInstanceID string) string {
-	return `runpodctl pod delete "${RUNPOD_POD_ID:-` + providerInstanceID + `}"`
+func (c *CloudClient) SelfDestructCmd(providerInstanceID, _ string) string {
+	return `curl --fail --show-error --silent -X DELETE -H "Authorization: Bearer ${RUNPOD_API_KEY:-}" "https://api.runpod.io/v2/pods/${RUNPOD_POD_ID:-` + providerInstanceID + `}"`
 }
 
-func (c *CloudClient) capabilities(ctx context.Context) (*cliCapabilities, error) {
-	c.capsMu.Lock()
-	if c.caps != nil {
-		caps := c.caps
-		c.capsMu.Unlock()
-		return caps, nil
+func (c *CloudClient) checkAuth(ctx context.Context) error {
+	var keys struct {
+		Keys []string `json:"keys"`
 	}
-	c.capsMu.Unlock()
-
-	caps, err := c.runner.detectCapabilities(ctx)
-	if err != nil {
-		return nil, err
+	if err := v2Request(ctx, "GET", "account/ssh-keys", nil, &keys); err != nil {
+		return fmt.Errorf("runpod API key check failed: %w", err)
 	}
-
-	c.capsMu.Lock()
-	if c.caps == nil {
-		c.caps = caps
-	}
-	caps = c.caps
-	c.capsMu.Unlock()
-	return caps, nil
-}
-
-func (c *CloudClient) checkAuth(ctx context.Context, caps *cliCapabilities) error {
-	if _, err := c.runner.runOutput(ctx, caps.path, "user"); err != nil {
-		return fmt.Errorf("runpodctl auth check failed: %w", err)
+	if keys.Keys == nil {
+		return fmt.Errorf("runpod API key check: missing keys")
 	}
 	return nil
 }
 
-func (c *CloudClient) listTemplates(ctx context.Context, caps *cliCapabilities) ([]*TemplateInfo, error) {
-	if len(caps.templateListCommand) == 0 || len(caps.templateGetCommand) == 0 {
-		return nil, fmt.Errorf("runpodctl template commands are unavailable")
-	}
-	out, err := c.runner.runOutput(ctx, caps.path, caps.templateListCommand...)
+func (c *CloudClient) listTemplates(ctx context.Context) ([]*TemplateInfo, error) {
+	items, err := v2Pages(ctx, "templates", "templates")
 	if err != nil {
 		return nil, fmt.Errorf("list templates: %w", err)
 	}
-	items, err := decodeJSONArray(out)
-	if err != nil {
-		return nil, fmt.Errorf("parse template list: %w", err)
-	}
 	templates := make([]*TemplateInfo, 0, len(items))
 	for _, item := range items {
-		id := firstString(item, "id", "templateId")
-		if id == "" {
-			continue
-		}
-		tmpl, err := c.getTemplate(ctx, caps, id)
-		if err != nil {
-			return nil, err
+		tmpl := templateInfoFromMap(item)
+		if tmpl.ID == "" {
+			return nil, fmt.Errorf("list templates: response row missing id")
 		}
 		templates = append(templates, tmpl)
 	}
 	return templates, nil
 }
 
-func (c *CloudClient) getTemplate(ctx context.Context, caps *cliCapabilities, id string) (*TemplateInfo, error) {
-	if len(caps.templateGetCommand) == 0 {
-		return nil, fmt.Errorf("runpodctl template get is unavailable")
+func (c *CloudClient) getTemplate(ctx context.Context, id string) (*TemplateInfo, error) {
+	var obj map[string]any
+	err := v2Request(ctx, "GET", v2ResourcePath("templates", id), nil, &obj)
+	var problem *v2Problem
+	if errors.As(err, &problem) && problem.Status == 404 {
+		return nil, fmt.Errorf("%w: %s", ErrTemplateNotFound, id)
 	}
-	args := append(append([]string{}, caps.templateGetCommand...), id)
-	out, err := c.runner.runOutput(ctx, caps.path, args...)
 	if err != nil {
-		msg := strings.ToLower(err.Error())
-		if strings.Contains(msg, "not found") {
-			return nil, fmt.Errorf("%w: %s", ErrTemplateNotFound, id)
-		}
 		return nil, fmt.Errorf("get template %s: %w", id, err)
 	}
-	obj, err := decodeJSONObject(out)
-	if err != nil {
-		return nil, fmt.Errorf("parse template %s: %w", id, err)
+	tmpl := templateInfoFromMap(obj)
+	if tmpl == nil || tmpl.ID == "" {
+		return nil, fmt.Errorf("get template %s: response missing id", id)
 	}
-	return templateInfoFromMap(obj), nil
+	return tmpl, nil
 }
 
-func (c *CloudClient) createTemplate(ctx context.Context, caps *cliCapabilities, spec BootstrapTemplateSpec) (*TemplateInfo, error) {
-	if len(caps.templateCreateCommand) == 0 {
-		return nil, fmt.Errorf("runpodctl template create is unavailable")
+func (c *CloudClient) createTemplate(ctx context.Context, spec BootstrapTemplateSpec) (*TemplateInfo, error) {
+	// v2 ContainerConfig.cmd is an argv array, not the CLI's comma-separated flag.
+	if !strings.HasPrefix(spec.StartCommand, "bash -lc ") || strings.TrimSpace(strings.TrimPrefix(spec.StartCommand, "bash -lc ")) == "" {
+		return nil, fmt.Errorf("create template: expected bash -lc startup command")
 	}
-	startArg, err := encodeTemplateStartCommandArg(spec.StartCommand)
-	if err != nil {
-		return nil, fmt.Errorf("encode template start command: %w", err)
-	}
-	args := append(append([]string{}, caps.templateCreateCommand...),
-		"--name", spec.Name,
-		"--image", spec.Image,
-		"--docker-start-cmd", startArg,
-		"--readme", spec.Readme,
-	)
-	out, err := c.runner.runOutput(ctx, caps.path, args...)
-	if err != nil {
+	body := struct {
+		Name         string   `json:"name"`
+		Image        string   `json:"image"`
+		Cmd          []string `json:"cmd"`
+		Ports        []string `json:"ports"`
+		StartSSH     bool     `json:"startSsh"`
+		StartJupyter bool     `json:"startJupyter"`
+	}{spec.Name, spec.Image, []string{"bash", "-lc", strings.TrimPrefix(spec.StartCommand, "bash -lc ")}, []string{"22/tcp"}, true, false}
+	var obj map[string]any
+	if err := v2Request(ctx, "POST", "templates", body, &obj); err != nil {
 		return nil, fmt.Errorf("create template: %w", err)
 	}
-	id, err := parseCreatedResourceID(out)
-	if err != nil {
-		return nil, err
+	tmpl := templateInfoFromMap(obj)
+	if tmpl == nil || tmpl.ID == "" {
+		return nil, fmt.Errorf("create template: response missing id")
 	}
-	return c.getTemplate(ctx, caps, id)
-}
-
-func buildCreatePodArgs(offerID string, opts cloud.CreateOpts) ([]string, error) {
-	gpuCount := opts.GPUCount
-	if gpuCount <= 0 {
-		gpuCount = 1
-	}
-	cloudType, err := cloud.NormalizeRunpodCloudType(opts.RunpodCloudType)
-	if err != nil {
-		return nil, err
-	}
-	args := []string{"pod", "create",
-		"--gpu-id", offerID,
-		"--gpu-count", fmt.Sprintf("%d", gpuCount),
-		"--cloud-type", strings.ToUpper(cloudType),
-	}
-	switch {
-	case opts.TemplateID != "":
-		args = append(args, "--template-id", opts.TemplateID)
-		if opts.OnStartCmd != "" {
-			return nil, fmt.Errorf("runpod templates manage startup commands; remove OnStartCmd when using template %q", opts.TemplateID)
-		}
-		if opts.Image != "" {
-			args = append(args, "--image", opts.Image)
-		}
-	case opts.OnStartCmd != "":
-		return nil, fmt.Errorf("%w; configure runpod.bootstrap_template_id or run `weft runpod setup`", ErrPerPodStartupUnsupported)
-	case opts.Image != "":
-		if opts.Image == cloud.DefaultRunpodImage {
-			// Prefer RunPod's official template for the default base image.
-			// Direct --image creates have been intermittently flaky, while the
-			// official template path has been consistently SSH-ready.
-			args = append(args, "--template-id", officialRunpodUbuntuTemplateID)
-		} else {
-			args = append(args, "--image", opts.Image)
-		}
-	default:
-		return nil, fmt.Errorf("runpod create requires either TemplateID or Image")
-	}
-	if opts.DiskGB > 0 {
-		args = append(args, "--volume-in-gb", fmt.Sprintf("%d", opts.DiskGB))
-	}
-	if opts.Label != "" {
-		args = append(args, "--name", opts.Label)
-	}
-	if opts.RunpodRegistryID != "" {
-		args = append(args, "--registry-auth-id", opts.RunpodRegistryID)
-	}
-	if len(opts.EnvVars) > 0 {
-		data, err := jsonMarshal(opts.EnvVars)
-		if err != nil {
-			return nil, fmt.Errorf("encode runpod env vars: %w", err)
-		}
-		args = append(args, "--env", string(data))
-	}
-	return args, nil
+	return tmpl, nil
 }
 
 func parseCreatedResourceID(out []byte) (string, error) {
@@ -605,6 +415,16 @@ func (c *CloudClient) ProbeDriverVersion(ctx context.Context, podID string) (str
 // BootstrapFromR2WithProgress is BootstrapFromR2 with phase callbacks for UIs
 // that need to distinguish SSH readiness from the remote bootstrap command.
 func (c *CloudClient) BootstrapFromR2WithProgress(ctx context.Context, podID, bucket, bootstrapKey string, progress cloud.ProgressFunc) error {
+	return c.BootstrapFromR2WithEnv(ctx, podID, bucket, bootstrapKey, nil, progress)
+}
+
+// BootstrapFromR2WithEnv is BootstrapFromR2WithProgress with extra
+// environment variables exported for the remote bootstrap command. The SSH
+// session does not reliably inherit the pod's provider-injected environment,
+// so launch-time configuration the bootstrap needs (e.g. the startup trace
+// destination) is supplied explicitly. Values are single-quote escaped; keys
+// must be valid shell variable names.
+func (c *CloudClient) BootstrapFromR2WithEnv(ctx context.Context, podID, bucket, bootstrapKey string, env map[string]string, progress cloud.ProgressFunc) error {
 	if progress == nil {
 		progress = func(string) {}
 	}
@@ -617,6 +437,16 @@ func (c *CloudClient) BootstrapFromR2WithProgress(ctx context.Context, podID, bu
 	if strings.TrimSpace(bootstrapKey) == "" {
 		return fmt.Errorf("bootstrap key is required")
 	}
+	var envPrefix strings.Builder
+	if env != nil {
+		fmt.Fprintf(&envPrefix, "export RUNPOD_POD_ID='%s'; ", shellEscapeSingle(podID))
+	}
+	for _, k := range sortedEnvKeys(env) {
+		if !validShellEnvName(k) {
+			return fmt.Errorf("invalid bootstrap env name %q", k)
+		}
+		fmt.Fprintf(&envPrefix, "export %s='%s'; ", k, shellEscapeSingle(env[k]))
+	}
 	progress("waiting for SSH")
 	sshCmd, err := c.waitForSSHCommand(ctx, podID)
 	if err != nil {
@@ -624,7 +454,18 @@ func (c *CloudClient) BootstrapFromR2WithProgress(ctx context.Context, podID, bu
 	}
 	progress("SSH ready")
 	sshCmd = injectNonInteractiveSSHOptions(sshCmd)
-	remoteCmd := fmt.Sprintf(`set -euo pipefail; rclone cat 'r2:%s/%s' > /tmp/bootstrap.sh && bash /tmp/bootstrap.sh`, shellEscapeSingle(bucket), shellEscapeSingle(bootstrapKey))
+	remoteCmd := fmt.Sprintf(`set -euo pipefail; %srclone cat 'r2:%s/%s' > /tmp/bootstrap.sh && bash /tmp/bootstrap.sh`, envPrefix.String(), shellEscapeSingle(bucket), shellEscapeSingle(bootstrapKey))
+	if env != nil {
+		remoteCmd = fmt.Sprintf(`set -euo pipefail; %s%s
+_weft_trace_init
+if _weft_trace_run bootstrap-fetch - rclone cat 'r2:%s/%s' > /tmp/bootstrap.sh; then
+  bash /tmp/bootstrap.sh
+else
+  rc=$?
+  _weft_trace_flush terminal
+  exit "$rc"
+fi`, envPrefix.String(), cloud.StartupTraceShellHelpers(), shellEscapeSingle(bucket), shellEscapeSingle(bootstrapKey))
+	}
 	wrapped := fmt.Sprintf("%s %s", sshCmd, shellQuoteSingle(remoteCmd))
 	progress("running bootstrap script")
 	out, runErr := c.runLocalCommand(ctx, wrapped)
@@ -633,6 +474,33 @@ func (c *CloudClient) BootstrapFromR2WithProgress(ctx context.Context, podID, bu
 	}
 	progress("bootstrap script finished")
 	return nil
+}
+
+// sortedEnvKeys returns the env keys in sorted order so the generated
+// remote command is deterministic.
+func sortedEnvKeys(env map[string]string) []string {
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// validShellEnvName reports whether k is a valid shell variable name.
+func validShellEnvName(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i, r := range k {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r == '_':
+		case r >= '0' && r <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (c *CloudClient) waitForSSHCommand(ctx context.Context, podID string) (string, error) {
@@ -679,15 +547,22 @@ func waitForSSHCommandTimeoutErr(podID string, lastErr error, ctx context.Contex
 }
 
 func (c *CloudClient) fetchSSHCommand(ctx context.Context, podID string) (string, error) {
-	caps, err := c.capabilities(ctx)
-	if err != nil {
-		return "", err
+	var pod struct {
+		SSH struct {
+			Direct *struct {
+				Command string `json:"command"`
+			} `json:"direct"`
+		} `json:"ssh"`
 	}
-	out, err := c.runner.runOutput(ctx, caps.path, "ssh", "info", podID)
-	if err != nil {
+	if err := v2Request(ctx, "GET", v2ResourcePath("pods", podID), nil, &pod); err != nil {
 		return "", fmt.Errorf("fetch RunPod SSH command for pod %s: %w", podID, err)
 	}
-	return parseSSHInfoCommand(out)
+	// The proxy only supports interactive shells; bootstrap, driver probes,
+	// and file transfers require the direct 22/tcp connection.
+	if pod.SSH.Direct == nil || strings.TrimSpace(pod.SSH.Direct.Command) == "" {
+		return "", fmt.Errorf("pod not ready: direct SSH unavailable")
+	}
+	return pod.SSH.Direct.Command, nil
 }
 
 // injectNonInteractiveSSHOptions inserts options after the leading "ssh" token
@@ -823,43 +698,20 @@ func sshOptionName(opt string) string {
 	return strings.ToLower(strings.TrimSpace(opt))
 }
 
-var sshCommandPattern = regexp.MustCompile(`(?m)(ssh\s+-[^\n]+|ssh\s+[^\n]+)$`)
-
-func parseSSHInfoCommand(out []byte) (string, error) {
-	obj, err := decodeJSONObject(out)
-	if err == nil && obj != nil {
-		if msg := strings.TrimSpace(firstString(obj, "error", "message")); msg != "" {
-			return "", errors.New(msg)
-		}
-		cmd := strings.TrimSpace(firstString(obj, "command", "sshCommand", "ssh_command", "ssh"))
-		if cmd != "" {
-			return cmd, nil
-		}
-	}
-	text := strings.TrimSpace(string(out))
-	if text == "" {
-		return "", fmt.Errorf("empty ssh info response")
-	}
-	if strings.HasPrefix(text, "ssh ") {
-		return text, nil
-	}
-	if m := sshCommandPattern.FindString(text); strings.TrimSpace(m) != "" {
-		return strings.TrimSpace(m), nil
-	}
-	return "", fmt.Errorf("ssh info did not include a command")
-}
-
 func isPodNotReadyError(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	// Treat transient runpodctl network errors as "not ready" so we keep
-	// polling instead of bailing. Runpod's HTTP API is occasionally flaky.
-	if strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "client.timeout exceeded") || strings.Contains(msg, "tls handshake") || strings.Contains(msg, "no such host") || strings.Contains(msg, "connection reset") || strings.Contains(msg, "eof") || strings.Contains(msg, "server closed") || strings.Contains(msg, "502 bad gateway") || strings.Contains(msg, "503 service unavailable") || strings.Contains(msg, "failed to get pods") {
+	var problem *v2Problem
+	if errors.As(err, &problem) && (problem.Status == 502 || problem.Status == 503 || problem.Status == 504) {
 		return true
 	}
-	return strings.Contains(msg, "not ready") || strings.Contains(msg, "pod not ready") || strings.Contains(msg, "ssh info did not include a command")
+	msg := strings.ToLower(err.Error())
+	// Treat transient network errors as "not ready" so we keep polling.
+	if strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "client.timeout exceeded") || strings.Contains(msg, "tls handshake") || strings.Contains(msg, "no such host") || strings.Contains(msg, "connection reset") || strings.Contains(msg, "eof") || strings.Contains(msg, "server closed") || strings.Contains(msg, "502 bad gateway") || strings.Contains(msg, "503 service unavailable") {
+		return true
+	}
+	return strings.Contains(msg, "not ready") || strings.Contains(msg, "pod not ready")
 }
 
 func shellQuoteSingle(s string) string {
@@ -871,178 +723,6 @@ func shellQuoteSingle(s string) string {
 // single-quoted shell word. It does not add the surrounding quotes.
 func shellEscapeSingle(s string) string {
 	return strings.ReplaceAll(s, "'", `'\''`)
-}
-
-func parseGPUTypeOutput(data []byte, constraints cloud.OfferConstraints) ([]cloud.Offer, error) {
-	return parseSearchOutput(data, constraints)
-}
-
-func buildOffersFromGraphQL(gpuTypes []gqlGPUType, constraints cloud.OfferConstraints) ([]cloud.Offer, error) {
-	cloudType, err := cloud.NormalizeRunpodCloudType(constraints.RunpodCloudType)
-	if err != nil {
-		return nil, err
-	}
-	var offers []cloud.Offer
-	var constraint placement.GPUConstraint
-	if constraints.GPUClass != "" {
-		constraint = placement.ParseGPUConstraint(constraints.GPUClass)
-	}
-	numGPUs := constraints.NumGPUs
-	if numGPUs == 0 {
-		numGPUs = 1
-	}
-	for _, gt := range gpuTypes {
-		if strings.TrimSpace(gt.ID) == "" {
-			return nil, fmt.Errorf("parse GPU offers: provider returned GPU type without an id")
-		}
-		if !runpodGPUTypeSupportsCloudType(gt.SecureCloud, gt.CommunityCloud, cloudType) {
-			continue
-		}
-		if constraints.MinGPUMemGB > 0 && gt.MemoryInGb < constraints.MinGPUMemGB {
-			continue
-		}
-		if gt.MaxGPUCount > 0 && gt.MaxGPUCount < numGPUs {
-			continue
-		}
-		name := gt.DisplayName
-		if name == "" {
-			name = gt.ID
-		}
-		// RunPod's displayName is terse (e.g. "A100 SXM"), while the gpuId
-		// carries the precise model (e.g. "NVIDIA A100-SXM4-80GB"). Match
-		// constraints against both so job classes like "a100-sxm4-80gb" resolve.
-		if constraints.GPUClass != "" {
-			matched := constraint.MatchesGPUFullName(name) ||
-				constraint.MatchesGPU(inventory.NormalizeGPUClass(name)) ||
-				constraint.MatchesGPUFullName(gt.ID) ||
-				constraint.MatchesGPU(inventory.NormalizeGPUClass(gt.ID))
-			if !matched {
-				continue
-			}
-		}
-		if gt.LowestPrice == nil {
-			continue
-		}
-		// Skip GPU types with no stock — pod create will fail.
-		if gt.LowestPrice.StockStatus == nil || *gt.LowestPrice.StockStatus == "" {
-			continue
-		}
-		var price float64
-		if gt.LowestPrice.UninterruptablePrice != nil && *gt.LowestPrice.UninterruptablePrice > 0 {
-			price = *gt.LowestPrice.UninterruptablePrice
-		} else if gt.LowestPrice.MinimumBidPrice != nil && *gt.LowestPrice.MinimumBidPrice > 0 {
-			price = *gt.LowestPrice.MinimumBidPrice
-		}
-		if price <= 0 {
-			continue
-		}
-		price *= float64(numGPUs)
-		offers = append(offers, cloud.Offer{
-			ProviderID:  gt.ID,
-			Provider:    cloud.ProviderRunpod,
-			GPUName:     name,
-			NumGPUs:     numGPUs,
-			GPUMemGB:    float64(gt.MemoryInGb),
-			CostPerHour: price,
-			Verified:    gt.SecureCloud,
-			StockStatus: *gt.LowestPrice.StockStatus,
-		})
-	}
-	return offers, nil
-}
-
-func parseSearchOutput(data []byte, constraints cloud.OfferConstraints) ([]cloud.Offer, error) {
-	cloudType, err := cloud.NormalizeRunpodCloudType(constraints.RunpodCloudType)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := decodeJSONArray(data)
-	if err != nil {
-		return nil, fmt.Errorf("parse GPU offers: %w", err)
-	}
-	var offers []cloud.Offer
-	var constraint placement.GPUConstraint
-	if constraints.GPUClass != "" {
-		constraint = placement.ParseGPUConstraint(constraints.GPUClass)
-	}
-	for _, row := range rows {
-		if !runpodGPUTypeSupportsCloudType(firstBool(row, "secureCloud"), firstBool(row, "communityCloud"), cloudType) {
-			continue
-		}
-		memGB := firstInt(row, "memoryInGb", "gpuMemoryInGb", "gpuMemoryGb", "memory")
-		if constraints.MinGPUMemGB > 0 && memGB < constraints.MinGPUMemGB {
-			continue
-		}
-
-		maxGPUs := firstInt(row, "maxGpuCount", "gpuCount", "availableGpuCount")
-		numGPUs := constraints.NumGPUs
-		if numGPUs == 0 {
-			numGPUs = 1
-		}
-		if maxGPUs > 0 && maxGPUs < numGPUs {
-			continue
-		}
-
-		name := firstString(row, "displayName", "gpuType", "gpuName", "name", "id")
-		if constraints.GPUClass != "" && !constraint.MatchesGPUFullName(name) && !constraint.MatchesGPU(inventory.NormalizeGPUClass(name)) {
-			continue
-		}
-
-		price := runpodSearchRowPrice(row, cloudType)
-		if price <= 0 {
-			price = firstFloat(row, "uninterruptablePrice")
-		}
-		if price <= 0 {
-			continue
-		}
-		price *= float64(numGPUs)
-
-		offerID := firstString(row, "id", "gpuTypeId", "gpuId", "displayName")
-		if offerID == "" {
-			continue
-		}
-		secure := firstBool(row, "secureCloud", "verified")
-		reliability := CommunityCloudReliability
-		if secure {
-			reliability = SecureCloudReliability
-		}
-		if constraints.MinReliability > 0 && reliability < constraints.MinReliability {
-			continue
-		}
-		offers = append(offers, cloud.Offer{
-			ProviderID:  offerID,
-			Provider:    cloud.ProviderRunpod,
-			GPUName:     name,
-			NumGPUs:     numGPUs,
-			GPUMemGB:    float64(memGB),
-			CostPerHour: price,
-			Verified:    secure,
-			Reliability: reliability,
-			DataCenter:  firstString(row, "dataCenterId", "dataCenter"),
-			DiskSpaceGB: firstFloat(row, "diskGb", "diskSpaceGb"),
-			StockStatus: firstString(row, "stockStatus"),
-		})
-	}
-	return offers, nil
-}
-
-func runpodGPUTypeSupportsCloudType(secure, community bool, cloudType string) bool {
-	if !secure && !community {
-		return true
-	}
-	switch cloudType {
-	case cloud.RunpodCloudTypeSecure:
-		return secure
-	default:
-		return community
-	}
-}
-
-func runpodSearchRowPrice(row map[string]any, cloudType string) float64 {
-	if cloudType == cloud.RunpodCloudTypeSecure {
-		return firstFloat(row, "securePrice", "costPerHr", "price", "communityPrice")
-	}
-	return firstFloat(row, "communityPrice", "costPerHr", "price", "securePrice")
 }
 
 func parsePods(data []byte) ([]Pod, error) {
@@ -1144,38 +824,22 @@ func templateInfoFromMap(row map[string]any) *TemplateInfo {
 	if row == nil {
 		return nil
 	}
+	cmd := firstString(row, "args")
+	if argv, ok := row["cmd"].([]any); ok && len(argv) == 3 && argv[0] == "bash" && argv[1] == "-lc" {
+		if script, ok := argv[2].(string); ok {
+			cmd = "bash -lc " + script
+		}
+	}
 	return &TemplateInfo{
-		ID:             firstString(row, "id", "templateId"),
+		ID:             firstString(row, "id"),
 		Name:           firstString(row, "name"),
-		Image:          firstString(row, "imageName", "image"),
-		DockerStartCmd: firstString(row, "dockerStartCmd", "dockerStartCommand", "startCommand"),
-		Readme:         firstString(row, "readme", "README"),
+		Image:          firstString(row, "image"),
+		DockerStartCmd: cmd,
 	}
 }
 
 func jsonMarshal(v any) ([]byte, error) {
 	return json.Marshal(v)
-}
-
-func encodeTemplateStartCommandArg(startCommand string) (string, error) {
-	startCommand = strings.TrimSpace(startCommand)
-	if startCommand == "" {
-		return "", fmt.Errorf("start command is empty")
-	}
-	if strings.HasPrefix(startCommand, "bash,-lc,") {
-		return startCommand, nil
-	}
-	if !strings.HasPrefix(startCommand, "bash -lc ") {
-		return "", fmt.Errorf("expected exec-form start command prefixed with %q", "bash -lc ")
-	}
-	script := strings.TrimPrefix(startCommand, "bash -lc ")
-	if strings.TrimSpace(script) == "" {
-		return "", fmt.Errorf("missing shell payload after %q", "bash -lc ")
-	}
-	if strings.Contains(script, ",") {
-		return "", fmt.Errorf("command contains comma; runpodctl expects comma-separated argv for --docker-start-cmd")
-	}
-	return "bash,-lc," + script, nil
 }
 
 // RunPod publishes no reliability score. It does distinguish Secure Cloud —

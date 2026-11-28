@@ -1,6 +1,7 @@
 package placement
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -45,7 +46,7 @@ func DefaultHostLoadOptions() HostLoadOptions {
 	}
 }
 
-func AssessHostLoad(database *sql.DB, host string, metrics *HostMetrics, opts HostLoadOptions) HostLoadAssessment {
+func AssessHostLoad(ctx context.Context, database *sql.DB, host string, metrics *HostMetrics, opts HostLoadOptions) HostLoadAssessment {
 	if opts.BusyGPUPct <= 0 {
 		opts = DefaultHostLoadOptions()
 	}
@@ -62,7 +63,7 @@ func AssessHostLoad(database *sql.DB, host string, metrics *HostMetrics, opts Ho
 	if database == nil || host == "" {
 		return assessment
 	}
-	recentState, recentReason := recentHostLoadState(database, host, opts)
+	recentState, recentReason, _ := recentHostLoadState(ctx, database, host, opts)
 	if moreSevereLoadState(recentState, assessment.State) {
 		assessment.State = recentState
 		assessment.Reason = recentReason
@@ -70,10 +71,10 @@ func AssessHostLoad(database *sql.DB, host string, metrics *HostMetrics, opts Ho
 	return assessment
 }
 
-func AssessHostsLoad(database *sql.DB, metrics map[string]*HostMetrics, opts HostLoadOptions) map[string]HostLoadAssessment {
+func AssessHostsLoad(ctx context.Context, database *sql.DB, metrics map[string]*HostMetrics, opts HostLoadOptions) map[string]HostLoadAssessment {
 	out := make(map[string]HostLoadAssessment, len(metrics))
 	for host, m := range metrics {
-		assessment := AssessHostLoad(database, host, m, opts)
+		assessment := AssessHostLoad(ctx, database, host, m, opts)
 		if assessment.State != HostLoadNormal {
 			out[host] = assessment
 		}
@@ -81,11 +82,11 @@ func AssessHostsLoad(database *sql.DB, metrics map[string]*HostMetrics, opts Hos
 	return out
 }
 
-func OverloadedHostsFromRecent(database *sql.DB, hosts []string) map[string]HostLoadAssessment {
+func OverloadedHostsFromRecent(ctx context.Context, database *sql.DB, hosts []string) map[string]HostLoadAssessment {
 	out := map[string]HostLoadAssessment{}
 	opts := DefaultHostLoadOptions()
 	for _, host := range hosts {
-		assessment := AssessHostLoad(database, host, nil, opts)
+		assessment := AssessHostLoad(ctx, database, host, nil, opts)
 		if assessment.State == HostLoadOverloaded {
 			out[host] = assessment
 		}
@@ -118,7 +119,10 @@ func classifyHostMetrics(m *HostMetrics, opts HostLoadOptions) (HostLoadState, s
 	return HostLoadNormal, ""
 }
 
-func recentHostLoadState(database *sql.DB, host string, opts HostLoadOptions) (HostLoadState, string) {
+func recentHostLoadState(ctx context.Context, database *sql.DB, host string, opts HostLoadOptions) (HostLoadState, string, bool) {
+	if database == nil {
+		return HostLoadNormal, "", false
+	}
 	if opts.RecentSamples <= 0 {
 		opts.RecentSamples = 1
 	}
@@ -126,14 +130,14 @@ func recentHostLoadState(database *sql.DB, host string, opts HostLoadOptions) (H
 		opts.RecentWindow = 10 * time.Minute
 	}
 	cutoff := time.Now().Add(-opts.RecentWindow).Unix()
-	rows, err := database.Query(`
+	rows, err := database.QueryContext(ctx, `
 		SELECT gpu_pct, cpu_pct
 		  FROM host_contention_obs
 		 WHERE host = ? AND observed_at >= ?
 		 ORDER BY observed_at DESC
 		 LIMIT ?`, host, cutoff, opts.RecentSamples)
 	if err != nil {
-		return HostLoadNormal, ""
+		return HostLoadNormal, "", false
 	}
 	defer rows.Close()
 
@@ -143,7 +147,7 @@ func recentHostLoadState(database *sql.DB, host string, opts HostLoadOptions) (H
 	for rows.Next() {
 		var gpuPct, cpuPct sql.NullInt64
 		if err := rows.Scan(&gpuPct, &cpuPct); err != nil {
-			return HostLoadNormal, ""
+			return HostLoadNormal, "", false
 		}
 		count++
 		if gpuPct.Valid && int(gpuPct.Int64) >= opts.OverloadedGPUPct {
@@ -154,15 +158,15 @@ func recentHostLoadState(database *sql.DB, host string, opts HostLoadOptions) (H
 		}
 	}
 	if count < opts.RecentSamples {
-		return HostLoadNormal, ""
+		return HostLoadNormal, "", count > 0
 	}
 	switch {
 	case gpuOver == count:
-		return HostLoadOverloaded, fmt.Sprintf("GPU >=%d%% for %d samples", opts.OverloadedGPUPct, count)
+		return HostLoadOverloaded, fmt.Sprintf("GPU >=%d%% for %d samples", opts.OverloadedGPUPct, count), true
 	case cpuOver == count:
-		return HostLoadOverloaded, fmt.Sprintf("CPU >=%d%% for %d samples", opts.OverloadedCPUPct, count)
+		return HostLoadOverloaded, fmt.Sprintf("CPU >=%d%% for %d samples", opts.OverloadedCPUPct, count), true
 	default:
-		return HostLoadNormal, ""
+		return HostLoadNormal, "", true
 	}
 }
 
@@ -179,4 +183,12 @@ func hostLoadRank(s HostLoadState) int {
 	default:
 		return 0
 	}
+}
+
+func hostLoadEvidenceKnown(ctx context.Context, database *sql.DB, host string, metrics *HostMetrics) bool {
+	if metrics != nil {
+		return true
+	}
+	_, _, known := recentHostLoadState(ctx, database, host, DefaultHostLoadOptions())
+	return known
 }

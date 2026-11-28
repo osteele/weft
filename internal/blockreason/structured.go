@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/osteele/weft/internal/blockkind"
 	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/db"
 )
@@ -58,6 +59,11 @@ type Structured struct {
 	// LastAttempt carries optional positive-evidence context about the most
 	// recent instance. Empty when no caller has authoritative attempt context.
 	LastAttempt string `json:"last_attempt,omitempty"`
+	// Diagnosis is the versioned machine-readable placement diagnosis
+	// (schema-tagged, code-valued) for display clients. Unlike the prose
+	// fields above it is a cross-process contract; see Diagnosis. Absent
+	// when no construction site could classify the blocker.
+	Diagnosis *Diagnosis `json:"diagnosis,omitempty"`
 }
 
 // IsPlacementFailure reports whether the reason has the launch/reuse structure
@@ -207,7 +213,12 @@ func ForJob(job *db.Job) *Structured {
 	if job == nil {
 		return nil
 	}
-	return Parse(job.PlacementBlockedJSON)
+	s := Parse(job.PlacementBlockedJSON)
+	if s != nil && blockkind.IsJobDependencyReason(s.Summary) &&
+		strings.TrimSpace(job.QueueBlockedReason) != strings.TrimSpace(s.Summary) {
+		return nil
+	}
+	return s
 }
 
 // Parse decodes a jobs.placement_blocked column value. It returns nil for an

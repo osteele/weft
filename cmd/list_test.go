@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/logcache"
@@ -20,6 +21,70 @@ import (
 	"github.com/osteele/weft/internal/ssh"
 	"github.com/osteele/weft/internal/ui/terminal"
 )
+
+func TestCollectActiveJobsPreservesCanonicalAndPendingStates(t *testing.T) {
+	restoreListFlags(t)
+	listAll, listAllHosts, listActive = true, true, true
+	listLimit = 0
+	database := db.SetupTestDB(t)
+	var want []int64
+	for _, tc := range []struct {
+		status  string
+		pending string
+		closed  bool
+		include bool
+	}{
+		{status: db.StatusQueued, include: true},
+		{status: db.StatusDraft, include: true},
+		{status: db.StatusUnresolved, include: true},
+		{status: db.StatusQueued, pending: db.StatusKilled},
+		{status: db.StatusCompleted, pending: db.StatusQueued, closed: true},
+		{status: db.StatusFailed, closed: true},
+		{status: db.StatusDead, closed: true},
+		{status: db.StatusKilled, closed: true},
+		{status: db.StatusCanceled, closed: true},
+		{status: db.StatusSkipped, closed: true},
+	} {
+		id, err := db.RecordQueued(database, "host-alpha", "/tmp", "true", tc.status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requested := db.StatusQueued
+		if tc.status == db.StatusDraft || tc.status == db.StatusSkipped {
+			requested = tc.status
+		}
+		attemptStatus := tc.status
+		if tc.status == db.StatusSkipped {
+			attemptStatus = db.StatusQueued
+		}
+		if _, err := database.Exec("UPDATE jobs SET requested_status = ? WHERE id = ?", requested, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.Exec(`UPDATE job_attempts
+			SET status = ?, pending_status = NULLIF(?, ''),
+			    end_time = CASE WHEN ? THEN 1 ELSE NULL END,
+			    exit_code = CASE WHEN ? THEN 0 ELSE NULL END
+			WHERE job_id = ?`, attemptStatus, tc.pending, tc.closed, tc.status == db.StatusCompleted, id); err != nil {
+			t.Fatal(err)
+		}
+		if tc.include {
+			want = append(want, id)
+		}
+	}
+	jobs, err := collectJobsForList(database, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, job := range jobs {
+		got = append(got, job.ID)
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("active job IDs = %v, want %v", got, want)
+	}
+}
 
 func TestFilterJobsByEffectiveStatusExcludesHostlessRunningFromRunning(t *testing.T) {
 	jobs := []*db.Job{
@@ -682,10 +747,10 @@ func TestPrintJobsGroupedStatus(t *testing.T) {
 		}
 	})
 
-	if !strings.Contains(out, "Running (1):") {
+	if !strings.Contains(out, "Running (1)") {
 		t.Fatalf("expected grouped running section, got:\n%s", out)
 	}
-	if !strings.Contains(out, "Queued (1):") {
+	if !strings.Contains(out, "Queued (1)") {
 		t.Fatalf("expected grouped queued section, got:\n%s", out)
 	}
 }
@@ -749,8 +814,8 @@ func TestPrintJobsGroupedStatusUnprocessedExcludesCanceledKeepsKilled(t *testing
 		}
 	})
 
-	if !strings.Contains(out, "Killed/Canceled (1):") {
-		t.Fatalf("expected grouped killed/canceled section with one job, got:\n%s", out)
+	if !strings.Contains(out, "Killed (1)") {
+		t.Fatalf("expected grouped killed section with one job, got:\n%s", out)
 	}
 	if !strings.Contains(out, "killed") {
 		t.Fatalf("expected killed job line, got:\n%s", out)
@@ -763,24 +828,27 @@ func TestPrintJobsGroupedStatusUnprocessedExcludesCanceledKeepsKilled(t *testing
 func captureStdout(t *testing.T, fn func()) string {
 	t.Helper()
 
-	oldStdout := os.Stdout
-	r, w, err := os.Pipe()
+	output, err := os.CreateTemp(t.TempDir(), "stdout-")
 	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
+		t.Fatalf("create stdout capture: %v", err)
 	}
-	os.Stdout = w
+	oldStdout := os.Stdout
+	os.Stdout = output
 	defer func() {
 		os.Stdout = oldStdout
+		if err := output.Close(); err != nil {
+			t.Errorf("close stdout capture: %v", err)
+		}
 	}()
 
 	fn()
 
-	if err := w.Close(); err != nil {
-		t.Fatalf("close pipe writer: %v", err)
+	if _, err := output.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("seek stdout capture: %v", err)
 	}
-	data, err := io.ReadAll(r)
+	data, err := io.ReadAll(output)
 	if err != nil {
-		t.Fatalf("read pipe: %v", err)
+		t.Fatalf("read stdout capture: %v", err)
 	}
 	return string(data)
 }
@@ -814,6 +882,7 @@ func restoreListFlags(t *testing.T) {
 	origAll := listAll
 	origTags := listTags
 	origExcludeTags := listExcludeTags
+	origAttrs := listAttrs
 	origProject := listProject
 	origProcessed := listProcessed
 	origUnprocessed := listUnprocessed
@@ -844,6 +913,7 @@ func restoreListFlags(t *testing.T) {
 		listAll = origAll
 		listTags = origTags
 		listExcludeTags = origExcludeTags
+		listAttrs = origAttrs
 		listProject = origProject
 		listProcessed = origProcessed
 		listUnprocessed = origUnprocessed
@@ -868,12 +938,13 @@ func restoreListFlags(t *testing.T) {
 	listActive = false
 	listAllHosts = false
 	listSearch = ""
-	listLimit = 50
+	listLimit = defaultListLimit
 	listSync = false
 	listNoSync = false
 	listAll = false
 	listTags = nil
 	listExcludeTags = nil
+	listAttrs = nil
 	listProject = ""
 	listProcessed = false
 	listUnprocessed = false
@@ -891,7 +962,7 @@ func restoreListFlags(t *testing.T) {
 // the new job ID. The DB and temp file are cleaned up via t.Cleanup.
 func recordFailedJob(t *testing.T, namePrefix string) (*sql.DB, int64) {
 	t.Helper()
-	tmpfile, err := os.CreateTemp("", namePrefix+"-*.db")
+	tmpfile, err := os.CreateTemp(t.TempDir(), namePrefix+"-*.db")
 	if err != nil {
 		t.Fatalf("create temp db: %v", err)
 	}
@@ -1001,11 +1072,14 @@ func TestShowJob_LogCacheFallback(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	database, jobID := recordFailedJob(t, "showjob-fallback")
 
-	logPath := logcache.CachePath(jobID)
-	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
-		t.Fatalf("mkdir cache: %v", err)
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := logcache.Write(jobID, "torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 4.70 GiB.\n"); err != nil {
+	if job.LatestRunID == nil {
+		t.Fatal("failed job has no attempt identity")
+	}
+	if err := logcache.WriteForRun(jobID, *job.LatestRunID, "torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 4.70 GiB.\n"); err != nil {
 		t.Fatalf("write log cache: %v", err)
 	}
 
@@ -1349,5 +1423,118 @@ func TestCollectJobsForListLeavesSharedCallersOrdered(t *testing.T) {
 		if j.ID == newestID {
 			t.Fatalf("shared callers should keep active-first ordering; newest job %d surfaced", newestID)
 		}
+	}
+}
+
+func TestFilterJobsByListProjectMatchesShortAndRealName(t *testing.T) {
+	restoreListFlags(t)
+	database := db.SetupTestDB(t)
+
+	jobID, err := db.RecordQueued(database, "studio", "/tmp/augur", "echo hi", "")
+	if err != nil {
+		t.Fatalf("record job: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET project = 'llm-performance-models' WHERE id = ?`, jobID); err != nil {
+		t.Fatalf("set project: %v", err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+	jobs := []*db.Job{job}
+
+	terminal.InstallProjectShortNames(&config.Config{
+		ProjectShortNames: map[string]string{"llm-performance-models": "augur"},
+	}, nil)
+	t.Cleanup(func() { terminal.InstallProjectShortNames(nil, nil) })
+
+	listProject = "augur"
+	got, err := filterJobsByListProject(database, jobs)
+	if err != nil {
+		t.Fatalf("filterJobsByListProject: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("--project augur matched %d jobs, want 1", len(got))
+	}
+
+	listProject = "llm-performance-models"
+	got, err = filterJobsByListProject(database, jobs)
+	if err != nil {
+		t.Fatalf("filterJobsByListProject: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("--project llm-performance-models matched %d jobs, want 1", len(got))
+	}
+
+	listProject = "other-project"
+	got, err = filterJobsByListProject(database, jobs)
+	if err != nil {
+		t.Fatalf("filterJobsByListProject: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("--project other-project matched %d jobs, want 0", len(got))
+	}
+}
+
+// Every --project consumer agrees with the list: a short name matches in the
+// job-ID list path and in instance-launch scoping, not only in the default list.
+func TestProjectFilterShortNameAcrossEntryPoints(t *testing.T) {
+	jobs := []*db.Job{
+		{ID: 1, Project: "llm-performance-models", Status: db.StatusQueued},
+		{ID: 2, Project: "other", Status: db.StatusQueued},
+	}
+	terminal.InstallProjectShortNames(&config.Config{
+		ProjectShortNames: map[string]string{"llm-performance-models": "augur"},
+	}, nil)
+	t.Cleanup(func() { terminal.InstallProjectShortNames(nil, nil) })
+
+	prevList, prevLaunch := listProject, instanceLaunchProject
+	t.Cleanup(func() { listProject, instanceLaunchProject = prevList, prevLaunch })
+
+	listProject = "augur"
+	if got := filterJobsForListArgs(jobs, "", "", false, false, false); len(got) != 1 || got[0].ID != 1 {
+		t.Fatalf("job-ID list --project augur = %v, want job 1", got)
+	}
+	if got := filterLaunchJobsForScope(jobs, "augur"); len(got) != 1 || got[0].ID != 1 {
+		t.Fatalf("launch scope augur = %v, want job 1", got)
+	}
+	instanceLaunchProject = "augur"
+	if got := filterLaunchJobsByProject(jobs); len(got) != 1 || got[0].ID != 1 {
+		t.Fatalf("instance launch --project augur = %v, want job 1", got)
+	}
+}
+
+// collectJobsForList is the entry for the table, the TUI, and project
+// commands, and it applies --project during collection. A fresh process must
+// match a configured short name there without any earlier install.
+func TestCollectJobsForListInstallsShortNamesBeforeFiltering(t *testing.T) {
+	database := db.SetupTestDB(t)
+	path := config.ConfigPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("[project_short_names]\nllm-performance-models = \"augur\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(path) })
+	id, err := db.RecordQueued(database, "studio", "/tmp/augur", "echo hi", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobProject(database, id, "llm-performance-models"); err != nil {
+		t.Fatal(err)
+	}
+	terminal.InstallProjectShortNames(nil, nil) // a fresh process: no resolver yet
+	t.Cleanup(func() { terminal.InstallProjectShortNames(nil, nil) })
+	prev := listProject
+	t.Cleanup(func() { listProject = prev })
+
+	listProject = "augur"
+	jobs, err := collectJobsForList(database, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].ID != id {
+		t.Fatalf("collectJobsForList --project augur = %d jobs, want job %d", len(jobs), id)
 	}
 }

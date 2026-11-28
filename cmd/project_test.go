@@ -45,7 +45,7 @@ func testIntPtr(v int) *int {
 }
 
 func TestErrNoJobsForProjectWording(t *testing.T) {
-	tmpfile, err := os.CreateTemp("", "errnojobs-*.db")
+	tmpfile, err := os.CreateTemp(t.TempDir(), "errnojobs-*.db")
 	if err != nil {
 		t.Fatalf("create temp db: %v", err)
 	}

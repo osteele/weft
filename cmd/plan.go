@@ -203,7 +203,7 @@ func scheduleExecutionPlan(database *sql.DB, execPlan *plan.ExecutionPlan, start
 				fmt.Printf("Job %s recorded as %d on %s (host unreachable, will sync later)\n", label, jobID, resolved.Host)
 			} else {
 				fmt.Printf("Job %s queued as %d on %s\n", label, jobID, resolved.Host)
-				maybeStartQueueRunner(resolved.Host, startedQueues)
+				maybeStartQueueRunner(database, resolved.Host, startedQueues)
 			}
 			scheduled = append(scheduled, scheduledPlanJob{
 				Label:   label,
@@ -353,7 +353,7 @@ func scheduleSingleJob(database *sql.DB, job resolvedPlanJob, startedQueues map[
 			fmt.Printf("Job %s recorded as %d on %s (host unreachable, will sync later)\n", label, jobID, job.Host)
 		} else {
 			fmt.Printf("Job %s queued as %d on %s\n", label, jobID, job.Host)
-			maybeStartQueueRunner(job.Host, startedQueues)
+			maybeStartQueueRunner(database, job.Host, startedQueues)
 		}
 		return scheduledPlanJob{Label: label, Command: job.Command, Host: job.Host, JobID: jobID}, nil
 	}
@@ -382,7 +382,7 @@ func jobLabel(job resolvedPlanJob) string {
 	return job.Command
 }
 
-func maybeStartQueueRunner(host string, started map[string]bool) {
+func maybeStartQueueRunner(database *sql.DB, host string, started map[string]bool) {
 	if planNoQueueStart {
 		return
 	}
@@ -391,7 +391,7 @@ func maybeStartQueueRunner(host string, started map[string]bool) {
 		return
 	}
 	started[key] = true
-	_, err := ensureQueueRunnerStarted(host)
+	_, err := ensureQueueRunnerStartedWithDatabase(database, host)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: failed to start queue runner on %s: %v\n", host, err)
 		return

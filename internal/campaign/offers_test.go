@@ -293,6 +293,7 @@ func TestBuildProfilePlansFromSplitRaw_ReusesCandidateOfferSearchesAcrossProfile
 	}
 
 	plans := BuildProfilePlansFromSplitRaw(
+		t.Context(),
 		nil,
 		[]cloud.Client{client},
 		[]InstanceGroup{splitGroup},
@@ -899,28 +900,27 @@ func TestJob545Through549_FullPipeline(t *testing.T) {
 	t.Logf("grouped score=%.3f, parallel score=%.3f (%.1fx improvement)", groupedScore, parallelScore, groupedScore/parallelScore)
 }
 
-func TestOfferConstraints_UsesOnlyMinGPUMemGB(t *testing.T) {
+func TestOfferConstraints_PreservesMaxGPUMemGB(t *testing.T) {
 	group := InstanceGroup{
 		GPUClass:    "NVIDIA",
 		GPUMemGB:    8,
 		MaxGPUMemGB: 12,
 	}
 	c := offerConstraintsForGroup(group, 0.95)
-	if c.MaxGPUMemGB != 0 {
-		t.Errorf("MaxGPUMemGB should not be passed to search constraints (got %d)", c.MaxGPUMemGB)
+	if c.MaxGPUMemGB != 12 {
+		t.Errorf("MaxGPUMemGB = %d, want 12", c.MaxGPUMemGB)
 	}
 	if c.MinGPUMemGB != 8 {
 		t.Errorf("MinGPUMemGB = %d, want 8", c.MinGPUMemGB)
 	}
 }
 
-func TestRankOffer_NoHardVRAMCeiling(t *testing.T) {
-	// Legacy MaxGPUMemGB values are not a hard filter. All offers meeting the
-	// minimum should be eligible; cheapest wins.
+func TestRankOffer_EnforcesHardVRAMCeiling(t *testing.T) {
+	// MaxGPUMemGB is a hard filter: offers exceeding the ceiling are excluded.
 	group := InstanceGroup{
 		GPUClass:    "NVIDIA",
 		GPUMemGB:    18,
-		MaxGPUMemGB: 18,
+		MaxGPUMemGB: 24,
 		Jobs:        []*db.Job{{ID: 1}},
 	}
 	offers := []cloud.Offer{
@@ -933,10 +933,9 @@ func TestRankOffer_NoHardVRAMCeiling(t *testing.T) {
 	if got.Offer == nil {
 		t.Fatal("expected an offer, got nil")
 	}
-	// 11GB is below minimum (18), so excluded. Both 24GB and 48GB pass the
-	// minimum filter; cheapest (24gb at $0.05) wins.
+	// 11GB is below minimum (18), 48GB is above maximum (24). 24gb passes and wins.
 	if got.Offer.ProviderID != "24gb" {
-		t.Fatalf("picked offer %q, want %q (cheapest above minimum)", got.Offer.ProviderID, "24gb")
+		t.Fatalf("picked offer %q, want %q", got.Offer.ProviderID, "24gb")
 	}
 }
 
@@ -1161,11 +1160,11 @@ func TestRankOffer_ReportsRateSurvivalTradeoff(t *testing.T) {
 	}
 }
 
-func TestSplitToParallel_UsesOnlyPerJobMinimumMemory(t *testing.T) {
+func TestSplitToParallel_PreservesPerJobMaxMemory(t *testing.T) {
 	group := InstanceGroup{
 		GPUClass:    "NVIDIA",
 		GPUMemGB:    20, // supremum
-		MaxGPUMemGB: 24, // legacy metadata ignored
+		MaxGPUMemGB: 24,
 		Jobs: []*db.Job{
 			{ID: 1, GPUMemGB: intPtr(20)},
 			{ID: 2, GPUMemGB: intPtr(8)},
@@ -1177,10 +1176,14 @@ func TestSplitToParallel_UsesOnlyPerJobMinimumMemory(t *testing.T) {
 		t.Fatalf("expected 3 groups, got %d", len(result))
 	}
 
-	for _, g := range result {
-		if g.MaxGPUMemGB != 0 {
-			t.Errorf("group with GPUMemGB=%d has MaxGPUMemGB=%d, want 0", g.GPUMemGB, g.MaxGPUMemGB)
-		}
+	if result[0].MaxGPUMemGB != 24 {
+		t.Errorf("group 0 MaxGPUMemGB = %d, want 24", result[0].MaxGPUMemGB)
+	}
+	if result[1].MaxGPUMemGB != 24 {
+		t.Errorf("group 1 MaxGPUMemGB = %d, want 24", result[1].MaxGPUMemGB)
+	}
+	if result[2].MaxGPUMemGB != 16 {
+		t.Errorf("group 2 MaxGPUMemGB = %d, want 16", result[2].MaxGPUMemGB)
 	}
 }
 
@@ -1952,5 +1955,18 @@ func TestOfferFilterStatsKeptCount(t *testing.T) {
 				t.Fatalf("KeptCount() = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPhysicalGPUFloorFiltersOffersWithoutInflatingWorkloadReservation(t *testing.T) {
+	group := InstanceGroup{GPUClass: "NVIDIA", GPUCapacityGB: 24, GPUMemGB: 10}
+	query := offerConstraintsForGroup(group, 0)
+	if query.MinGPUMemGB != 24 {
+		t.Fatalf("provider search floor = %d, want physical 24", query.MinGPUMemGB)
+	}
+	offers := []cloud.Offer{{GPUName: "RTX 3090", GPUMemGB: 24, NumGPUs: 1}, {GPUName: "RTX 4060 Ti", GPUMemGB: 16, NumGPUs: 1}}
+	kept, _ := filterOffersByVRAMReq(offers, group)
+	if len(kept) != 1 || kept[0].GPUMemGB != 24 {
+		t.Fatalf("physical capacity filtering selected %+v", kept)
 	}
 }

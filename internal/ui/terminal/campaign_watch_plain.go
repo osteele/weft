@@ -38,6 +38,7 @@ func watchInstancesPlain(database *sql.DB, mode watchMode, instanceIDs []int64, 
 	defer cancel()
 
 	cfg, _ := config.Load()
+	InstallProjectShortNames(cfg, nil)
 	r2Client, _ := buildR2Client(cfg)
 	cloudClients, _ := buildCloudClients(cfg)
 
@@ -61,7 +62,7 @@ func watchInstancesPlain(database *sql.DB, mode watchMode, instanceIDs []int64, 
 	}
 
 	// Load initial unplaced jobs
-	unplacedJobs, _ := db.ListUnplacedJobs(database)
+	unplacedJobs, _ := db.ListUnplacedJobs(context.Background(), database)
 	unplacedJobs = filterInstanceModeUnplacedJobs(unplacedJobs, projectFilter)
 
 	var wg sync.WaitGroup
@@ -106,7 +107,7 @@ func watchInstancesPlain(database *sql.DB, mode watchMode, instanceIDs []int64, 
 			case <-ticker.C:
 				_ = syncCloudStateForTUI(database, false)
 				_ = syncCloudStateForTUI(database, true)
-				if refreshed, err := db.ListUnplacedJobs(database); err == nil {
+				if refreshed, err := db.ListUnplacedJobs(context.Background(), database); err == nil {
 					mu.Lock()
 					unplacedJobs = filterInstanceModeUnplacedJobs(refreshed, projectFilter)
 					mu.Unlock()
@@ -151,7 +152,15 @@ func watchInstancesPlain(database *sql.DB, mode watchMode, instanceIDs []int64, 
 
 				// Auto-relaunch on retryable infrastructure failure with backoff
 				ci := update.Launch
-				if ci != nil && db.IsRetryableTermination(ci) {
+				retryable := ci != nil && db.IsRetryableTermination(ci)
+				if retryable {
+					reserved, err := db.IsHedgedLaunch(database, ci.ID)
+					if err != nil {
+						fmt.Printf("instance %s: retry eligibility unknown: %v\n", ids.FormatInstanceID(instanceID), err)
+					}
+					retryable = err == nil && !reserved
+				}
+				if retryable {
 					retryMu.Lock()
 					shouldRetry := !retryDone
 					if shouldRetry {
@@ -171,7 +180,9 @@ func watchInstancesPlain(database *sql.DB, mode watchMode, instanceIDs []int64, 
 								fmt.Printf("instance %s: retryable failure (%s), attempting relaunch (attempt %d/%d)...\n",
 									ids.FormatInstanceID(instanceID), ci.DisplayTerminationReason(), attempt+1, maxAttempts)
 								scopeJobIDs := rentalScopedUnplacedJobIDs(unplacedJobs)
-								outcome, err := attemptRelaunchOrphanedJobs(database, cfg, 0, nil, scopeJobIDs, projectFilter, false, false)
+								// This retry runs on its own goroutine and reports its
+								// own outcome, so it classifies --needs inline.
+								outcome, err := attemptRelaunchOrphanedJobs(ctx, database, cfg, 0, nil, scopeJobIDs, projectFilter, false, false, campaign.AwaitNeeds())
 								if err != nil {
 									fmt.Printf("instance %s: relaunch failed: %v\n", ids.FormatInstanceID(instanceID), err)
 									return

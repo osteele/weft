@@ -1,6 +1,7 @@
 package queuerunner
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strconv"
 	"strings"
@@ -18,6 +19,9 @@ type StatusInfo struct {
 	QueueProtocolVersion int
 	StateUpdatedAt       int64
 	QueuedJobCount       int
+	ActiveJobCount       int
+	PreparingJobCount    int
+	ActivityKnown        bool
 	CurrentJob           string
 	StopPending          bool
 	BlockedReasons       map[int64]string
@@ -33,13 +37,16 @@ func StatusCommand() string {
 		`PATH="$HOME/.local/bin:$PATH" jq -r '.updated_at // 0' ~/.cache/weft/queue/default.state.json 2>/dev/null | sed 's/^/STATE_UPDATED:/' || echo "STATE_UPDATED:0"; ` +
 		`PATH="$HOME/.local/bin:$PATH" jq -r '.current // ""' ~/.cache/weft/queue/default.state.json 2>/dev/null | sed 's/^/CURRENT:/' || echo "CURRENT:"; ` +
 		`PATH="$HOME/.local/bin:$PATH" jq -r '.pending | length // 0' ~/.cache/weft/queue/default.state.json 2>/dev/null | sed 's/^/DEPTH:/' || echo "DEPTH:0"; ` +
-		`PATH="$HOME/.local/bin:$PATH" jq -r '(.pending_reasons // {}) as $reasons | (.pending // [])[]? as $job | ($reasons[($job|tostring)] // empty) | select(length > 0) | "BLOCKED:\($job):\(.)"' ~/.cache/weft/queue/default.state.json 2>/dev/null || true; ` +
+		`PATH="$HOME/.local/bin:$PATH" jq -r '(.running // {}) | length' ~/.cache/weft/queue/default.state.json 2>/dev/null | sed 's/^/ACTIVE:/' || true; ` +
+		`PATH="$HOME/.local/bin:$PATH" jq -r '(.preparing // {}) | length' ~/.cache/weft/queue/default.state.json 2>/dev/null | sed 's/^/PREPARING:/' || true; ` +
+		`PATH="$HOME/.local/bin:$PATH" jq -r '(.pending_reasons // {}) as $reasons | (.pending // [])[]? as $job | ($reasons[($job|tostring)] // empty) | select(length > 0) | "BLOCKED_B64:\($job):\(.|@base64)"' ~/.cache/weft/queue/default.state.json 2>/dev/null || true; ` +
 		`test -f ~/.cache/weft/queue/default.stop && echo "STOP:yes" || echo "STOP:no"`
 }
 
 // ParseStatus parses the output of StatusCommand into a StatusInfo struct.
 func ParseStatus(output string) *StatusInfo {
 	info := &StatusInfo{}
+	activeSeen, preparingSeen := false, false
 	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -63,6 +70,14 @@ func ParseStatus(output string) *StatusInfo {
 				fmt.Sscanf(value, "%d", &info.StateUpdatedAt)
 			case "CURRENT":
 				info.CurrentJob = value
+			case "ACTIVE":
+				if n, err := strconv.Atoi(value); err == nil {
+					info.ActiveJobCount, activeSeen = n, true
+				}
+			case "PREPARING":
+				if n, err := strconv.Atoi(value); err == nil {
+					info.PreparingJobCount, preparingSeen = n, true
+				}
 			case "DEPTH":
 				if value == "" {
 					value = "0"
@@ -72,7 +87,8 @@ func ParseStatus(output string) *StatusInfo {
 				info.QueuedJobCount = depth
 			case "STOP":
 				info.StopPending = value == "yes"
-			case "BLOCKED":
+			case "BLOCKED", "BLOCKED_B64":
+				encoded := key == "BLOCKED_B64"
 				parts := strings.SplitN(value, ":", 2)
 				if len(parts) != 2 {
 					continue
@@ -82,6 +98,13 @@ func ParseStatus(output string) *StatusInfo {
 					continue
 				}
 				reason := strings.TrimSpace(parts[1])
+				if encoded {
+					reasonBytes, err := base64.StdEncoding.DecodeString(reason)
+					if err != nil {
+						continue
+					}
+					reason = string(reasonBytes)
+				}
 				if reason == "" {
 					continue
 				}
@@ -92,7 +115,17 @@ func ParseStatus(output string) *StatusInfo {
 			}
 		}
 	}
+	info.ActivityKnown = info.StateReadable && activeSeen && preparingSeen
 	return info
+}
+
+// ActiveOrPreparingCount returns activity only when both counts came from a
+// readable, fresh runner-state snapshot. Unknown/stale evidence is not idle.
+func ActiveOrPreparingCount(info *StatusInfo, now time.Time) (int, bool) {
+	if info == nil || !info.ActivityKnown || !info.StateReadable || info.StateUpdatedAt <= 0 || now.Unix()-info.StateUpdatedAt > 30 || info.StateUpdatedAt-now.Unix() > 30 {
+		return 0, false
+	}
+	return info.ActiveJobCount + info.PreparingJobCount, true
 }
 
 // FetchStatus queries the remote host for queue status information.

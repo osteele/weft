@@ -1,16 +1,21 @@
 package narrate
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/osteele/weft/internal/blockreason"
 	"github.com/osteele/weft/internal/campaign"
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/explain"
 	"github.com/osteele/weft/internal/jobview"
+	"github.com/osteele/weft/internal/projectname"
 	"github.com/osteele/weft/internal/status"
 )
 
@@ -20,40 +25,65 @@ type Snapshot struct {
 	Jobs      map[int64]JobView      `json:"jobs"`
 	Instances map[int64]InstanceView `json:"instances"`
 	Autopilot AutopilotView          `json:"autopilot"`
+	// Hosts holds sync freshness for each inventory host that is the target
+	// of an active job. Omitted when the sync record could not be read.
+	Hosts map[string]HostView `json:"hosts,omitempty"`
+}
+
+// HostView is how current this daemon's view of one inventory host is.
+type HostView struct {
+	// LastSyncedAt is the Unix time of the host's last full job-status sync,
+	// or 0 when no full sync is recorded. A queued job's status on this host
+	// is no fresher than this.
+	LastSyncedAt int64 `json:"last_synced_at"`
 }
 
 // JobView is the bounded job projection shared by activity subscriptions and
 // the operations narrator. Large blob manifests and storage keys stay out of
 // this view so subscription snapshots and prompts remain bounded.
 type JobView struct {
-	ID                 int64          `json:"id"`
-	Status             string         `json:"status"` // stored database status
-	EffectiveStatus    string         `json:"effective_status"`
-	Host               string         `json:"host,omitempty"`
-	Project            string         `json:"project,omitempty"`
-	Description        string         `json:"description,omitempty"`
-	Command            string         `json:"command,omitempty"`      // compatibility summary, capped at 200 bytes
-	CommandFull        string         `json:"command_full,omitempty"` // complete effective command
-	ExitCode           *int           `json:"exit_code,omitempty"`
-	StartTime          int64          `json:"start_time,omitempty"` // authoritative execution-start time
-	EndTime            *int64         `json:"end_time,omitempty"`
-	StateSince         int64          `json:"state_since,omitempty"`
-	LaunchID           *int64         `json:"instance_id,omitempty"`
-	Tags               []string       `json:"tags,omitempty"`
-	GPU                string         `json:"gpu,omitempty"`
-	GPUClass           string         `json:"gpu_class,omitempty"`
-	GPUMemGB           *int           `json:"gpu_mem_gb,omitempty"`
-	Source             *JobSourceView `json:"source,omitempty"`
-	PlacementBucket    string         `json:"placement_bucket,omitempty"`
-	PlacementAt        int64          `json:"placement_at,omitempty"`         // start of the current placement condition only
-	PlacementReasons   []string       `json:"placement_reasons,omitempty"`    // why this job is currently unplaced (if any)
-	QueueBlockedReason string         `json:"queue_blocked_reason,omitempty"` // transient queue-gate reason
-	Explanation        string         `json:"explanation,omitempty"`          // normalized current-state explanation
-	SuggestedAction    string         `json:"suggested_action,omitempty"`     // wait/replan/retry/etc. when known
-	FailureReason      string         `json:"failure_reason,omitempty"`       // normalized failure reason (e.g. "timeout", "oom")
-	ErrorMessage       string         `json:"error_message,omitempty"`
-	ProgressPct        int            `json:"progress_pct,omitempty"`   // 0-100, -1 if unavailable
-	ProgressPhase      int            `json:"progress_phase,omitempty"` // 1-based phase number, 0 if unknown/single-phase
+	ID              int64  `json:"id"`
+	Status          string `json:"status"` // stored database status
+	EffectiveStatus string `json:"effective_status"`
+	Host            string `json:"host,omitempty"`
+	Project         string `json:"project,omitempty"`
+	// ProjectDisplayName is the project's short display name from the user
+	// config or the project's .weft.toml; omitted when it has none. Display
+	// only: consumers fall back to Project and filter and act on Project.
+	ProjectDisplayName string   `json:"project_display_name,omitempty"`
+	SubmitterSession   string   `json:"submitter_session,omitempty"`
+	Description        string   `json:"description,omitempty"`
+	Command            string   `json:"command,omitempty"`      // compatibility summary, capped at 200 bytes
+	CommandFull        string   `json:"command_full,omitempty"` // complete effective command
+	ExitCode           *int     `json:"exit_code,omitempty"`
+	StartTime          int64    `json:"start_time,omitempty"` // authoritative execution-start time
+	EndTime            *int64   `json:"end_time,omitempty"`
+	StateSince         int64    `json:"state_since,omitempty"`
+	LaunchID           *int64   `json:"instance_id,omitempty"`
+	Tags               []string `json:"tags,omitempty"`
+	// Attributes is the job's opaque client key/value metadata (set at
+	// submission via --attr). Display only: weft never attaches behaviour to
+	// any attribute key.
+	Attributes         map[string]string      `json:"attributes,omitempty"`
+	GPU                string                 `json:"gpu,omitempty"`
+	GPUClass           string                 `json:"gpu_class,omitempty"`
+	GPUMemGB           *int                   `json:"gpu_mem_gb,omitempty"`
+	Source             *JobSourceView         `json:"source,omitempty"`
+	PlacementBucket    string                 `json:"placement_bucket,omitempty"`
+	PlacementAt        int64                  `json:"placement_at,omitempty"`         // start of the current placement condition only
+	PlacementReasons   []string               `json:"placement_reasons,omitempty"`    // why this job is currently unplaced (if any)
+	PlacementDiagnosis *blockreason.Diagnosis `json:"placement_diagnosis,omitempty"`  // versioned structured blocker (schema 1); omitted when unknown, never guessed
+	QueueBlockedReason string                 `json:"queue_blocked_reason,omitempty"` // transient queue-gate reason
+	// QueueWait names what a job that has not started is waiting for:
+	// "unplaced", "target_gated", "awaiting_dispatch", "awaiting_start" or
+	// "external" (jobview.QueueWait). Omitted for jobs not waiting to start.
+	QueueWait       string `json:"queue_wait,omitempty"`
+	Explanation     string `json:"explanation,omitempty"`      // normalized current-state explanation
+	SuggestedAction string `json:"suggested_action,omitempty"` // wait/replan/retry/etc. when known
+	FailureReason   string `json:"failure_reason,omitempty"`   // normalized failure reason (e.g. "timeout", "oom")
+	ErrorMessage    string `json:"error_message,omitempty"`
+	ProgressPct     int    `json:"progress_pct,omitempty"`   // 0-100, -1 if unavailable
+	ProgressPhase   int    `json:"progress_phase,omitempty"` // 1-based phase number, 0 if unknown/single-phase
 }
 
 // JobSourceView is the bounded source-provenance projection exposed by the
@@ -111,6 +141,13 @@ type AutopilotView struct {
 	PassAgeSeconds int64  `json:"pass_age_seconds,omitempty"`
 	LastSummary    string `json:"last_summary,omitempty"`
 	LastError      string `json:"last_error,omitempty"`
+	// LastErrorKind classifies LastError: "provider_unavailable",
+	// "canceled" or "error". A crashed runner records no error; its state
+	// reads "stale".
+	LastErrorKind string `json:"last_error_kind,omitempty"`
+	// ConsecutiveFailedPasses counts passes in a row that returned an error,
+	// including the latest; 0 after a pass that returned none.
+	ConsecutiveFailedPasses int `json:"consecutive_failed_passes,omitempty"`
 }
 
 // SnapshotOptions narrows the snapshot to a project.
@@ -130,7 +167,7 @@ var activeJobStatuses = []string{
 //   - all non-completed instances
 //   - all active campaigns
 //   - autopilot state
-func BuildSnapshot(database *sql.DB, opts SnapshotOptions) (*Snapshot, error) {
+func BuildSnapshot(ctx context.Context, database *sql.DB, opts SnapshotOptions) (*Snapshot, error) {
 	now := time.Now()
 	snap := &Snapshot{
 		Time:      now,
@@ -141,6 +178,9 @@ func BuildSnapshot(database *sql.DB, opts SnapshotOptions) (*Snapshot, error) {
 	jobs, err := db.ListJobsByStatuses(database, activeJobStatuses, "", opts.Project, 0, nil, "unprocessed")
 	if err != nil {
 		return nil, fmt.Errorf("list jobs: %w", err)
+	}
+	if err := db.PopulateSubmitterSessions(database, jobs); err != nil {
+		return nil, fmt.Errorf("load submitter sessions: %w", err)
 	}
 	instances, err := db.ListNonTerminalLaunches(database)
 	if err != nil {
@@ -169,13 +209,28 @@ func BuildSnapshot(database *sql.DB, opts SnapshotOptions) (*Snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load placement status: %w", err)
 	}
+	namer := newDisplayNamer(database, jobs)
+	admissionsKnown, gateUnknown, held := applyRecordedQueueAdmissions(database, jobs)
 	for _, j := range jobs {
-		snap.Jobs[j.ID] = jobToView(database, j, liveByLaunch, placementStatusByJob[j.ID])
+		view := jobToView(ctx, database, j, liveByLaunch, placementStatusByJob[j.ID], namer)
+		if (!admissionsKnown || gateUnknown[j.ID]) && (view.QueueWait == string(jobview.QueueWaitAwaitingDispatch) || view.QueueWait == string(jobview.QueueWaitAwaitingStart)) {
+			// Without a known gate observation, "not gated" is unknown.
+			view.QueueWait = ""
+		}
+		if view.QueueWait == string(jobview.QueueWaitAwaitingStart) && !held[j.ID] {
+			// Assignment, or a queued status set when the request was
+			// published, does not show the target holds the job; only an
+			// observation of the current attempt on the target does.
+			view.QueueWait = string(jobview.QueueWaitAwaitingDispatch)
+		}
+		snap.Jobs[j.ID] = view
 	}
 
 	for _, inst := range instances {
 		snap.Instances[inst.ID] = instanceToView(inst, liveByLaunch[inst.ID])
 	}
+
+	snap.Hosts = activeInventoryHostViews(database, jobs)
 
 	apState, err := db.LoadAutopilotState(database)
 	if err != nil {
@@ -186,7 +241,63 @@ func BuildSnapshot(database *sql.DB, opts SnapshotOptions) (*Snapshot, error) {
 	return snap, nil
 }
 
-func jobToView(database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiveState, placementStatus jobview.PlacementStatus) JobView {
+// applyRecordedQueueAdmissions sets each queued job's gate reason from the
+// latest queue observation of its current attempt, as recorded by host sync.
+// It reports false when the records could not be read.
+func applyRecordedQueueAdmissions(database *sql.DB, jobs []*db.Job) (known bool, gateUnknown, held map[int64]bool) {
+	admissions, err := db.LoadQueueAdmissions(database)
+	if err != nil {
+		slog.Warn("load queue admissions for activity snapshot", "component", "narrate", "error", err)
+		return false, nil, nil
+	}
+	gateUnknown = map[int64]bool{}
+	held = map[int64]bool{}
+	for _, j := range jobs {
+		if j == nil || j.LatestRunID == nil || j.QueueBlockedReason != "" {
+			continue
+		}
+		admission, ok := admissions[j.ID]
+		if !ok || admission.RunID != *j.LatestRunID {
+			continue
+		}
+		held[j.ID] = true
+		if !admission.Known {
+			gateUnknown[j.ID] = true
+			continue
+		}
+		j.QueueBlockedReason = admission.Reason
+	}
+	return true, gateUnknown, held
+}
+
+// activeInventoryHostViews reports, for the inventory hosts targeted by the
+// snapshot's jobs, when every active-job status on the host was last
+// observed. A failed read returns nil, which consumers treat as unknown rather
+// than as fresh.
+func activeInventoryHostViews(database *sql.DB, jobs []*db.Job) map[string]HostView {
+	hosts := map[string]HostView{}
+	for _, j := range jobs {
+		if j != nil && j.TargetKind() == db.JobTargetInventoryHost && j.Host != "" {
+			hosts[j.Host] = HostView{}
+		}
+	}
+	if len(hosts) == 0 {
+		return nil
+	}
+	syncTimes, err := db.LoadHostStatusSyncTimes(database)
+	if err != nil {
+		slog.Warn("load host status sync times for activity snapshot", "component", "narrate", "error", err)
+		return nil
+	}
+	for host := range hosts {
+		if syncedAt, ok := syncTimes[host]; ok && !syncedAt.IsZero() {
+			hosts[host] = HostView{LastSyncedAt: syncedAt.Unix()}
+		}
+	}
+	return hosts
+}
+
+func jobToView(ctx context.Context, database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiveState, placementStatus jobview.PlacementStatus, namer *projectname.Namer) JobView {
 	bucket := placementStatus.Bucket
 	if bucket == "" {
 		bucket = jobview.ClassifyBucket(j, jobview.ClassifyInput{})
@@ -197,6 +308,7 @@ func jobToView(database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiv
 		EffectiveStatus:    j.EffectiveStatus(),
 		Host:               j.Host,
 		Project:            j.Project,
+		SubmitterSession:   j.SubmitterSession,
 		Description:        j.EffectiveDescription(),
 		Command:            truncateCommand(j.Command),
 		CommandFull:        j.EffectiveCommand(),
@@ -206,6 +318,7 @@ func jobToView(database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiv
 		StateSince:         jobStateSince(j, bucket, placementStatus.DisplayAt),
 		LaunchID:           j.LaunchID,
 		Tags:               append([]string(nil), j.Tags...),
+		Attributes:         db.CloneJobAttributes(jobAttributeMap(j)),
 		GPU:                jobGPUDisplay(j),
 		GPUClass:           j.GPUClass,
 		GPUMemGB:           cloneIntPtr(j.GPUMemGB),
@@ -214,11 +327,15 @@ func jobToView(database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiv
 		PlacementAt:        placementStatus.DisplayAt,
 		PlacementReasons:   append([]string(nil), j.PlacementReasons...),
 		QueueBlockedReason: j.QueueBlockedReason,
+		QueueWait:          string(jobview.QueueWaitFor(j)),
 		FailureReason:      j.FailureReason,
 		ErrorMessage:       j.ErrorMessage,
 		ProgressPct:        -1,
 	}
-	x := explain.ForJob(database, j, time.Now())
+	if s := blockreason.ForJob(j); s != nil {
+		view.PlacementDiagnosis = s.Diagnosis
+	}
+	x := explain.ForJob(ctx, database, j, time.Now())
 	view.Explanation = explain.SummaryLine(x)
 	view.SuggestedAction = x.SuggestedAction
 	if j.LaunchID != nil && liveByLaunch != nil {
@@ -227,7 +344,38 @@ func jobToView(database *sql.DB, j *db.Job, liveByLaunch map[int64]*db.LaunchLiv
 			view.ProgressPhase = live.JobProgressPhase
 		}
 	}
+	if namer != nil {
+		if name := namer.Name(j); name != "" && name != projectname.RealLabel(j) {
+			view.ProjectDisplayName = name
+		}
+	}
 	return view
+}
+
+// newDisplayNamer resolves project display names for one snapshot or listing.
+// The daemon is long-running and the user may edit the config while it runs,
+// so the config is read here, per call, and each project root once per call.
+// A failed read degrades to no display names; it never fails the snapshot.
+func newDisplayNamer(database *sql.DB, jobs []*db.Job) *projectname.Namer {
+	if err := db.PopulateProjectRoots(database, jobs); err != nil {
+		slog.Warn("load project roots for display names", "component", "narrate", "error", err)
+	}
+	var userNames map[string]string
+	cfg, err := config.Load()
+	if err != nil {
+		slog.Warn("load user config for project display names", "component", "narrate", "error", err)
+	} else if cfg != nil {
+		userNames = cfg.ProjectShortNames
+	}
+	return projectname.NewNamer(userNames, config.ProjectShortName)
+}
+
+// jobAttributeMap returns the job's stored opaque client attributes, or nil.
+func jobAttributeMap(j *db.Job) map[string]string {
+	if j == nil || j.Metadata == nil {
+		return nil
+	}
+	return j.Metadata.Attributes
 }
 
 func jobGPUDisplay(j *db.Job) string {
@@ -344,6 +492,8 @@ func autopilotToView(s *db.AutopilotState, now time.Time) AutopilotView {
 	v.PausedReason = s.PausedReason
 	v.LastSummary = s.LastPassSummary
 	v.LastError = s.LastPassError
+	v.LastErrorKind = s.LastPassErrorKind
+	v.ConsecutiveFailedPasses = s.ConsecutiveFailedPasses
 	const staleAfter = 5 * time.Minute
 	switch {
 	case s.Paused:
@@ -437,7 +587,10 @@ func (d *Delta) ResolveRemovedInstances(database *sql.DB) error {
 // JobView entries (JobFinished) by querying the DB for each removed job's
 // current row. Use this so the model sees terminal status transitions
 // (e.g. "completed" / "failed") rather than an opaque "removed from active".
-func (d *Delta) ResolveRemovedJobs(database *sql.DB) error {
+// ctx is the owning subscription's build context: the resolved views re-run
+// the per-job explanation, which reads producer declarations, so the
+// resolution must stop when the build is canceled.
+func (d *Delta) ResolveRemovedJobs(ctx context.Context, database *sql.DB) error {
 	if len(d.JobRemoved) == 0 {
 		return nil
 	}
@@ -445,9 +598,17 @@ func (d *Delta) ResolveRemovedJobs(database *sql.DB) error {
 	if err != nil {
 		return err
 	}
+	jobRows := make([]*db.Job, 0, len(jobs))
+	for _, job := range jobs {
+		jobRows = append(jobRows, job)
+	}
+	if err := db.PopulateSubmitterSessions(database, jobRows); err != nil {
+		return fmt.Errorf("load submitter sessions: %w", err)
+	}
+	namer := newDisplayNamer(database, jobRows)
 	for _, id := range d.JobRemoved {
 		if j, ok := jobs[id]; ok {
-			d.JobFinished = append(d.JobFinished, jobToView(database, j, nil, jobview.PlacementStatus{}))
+			d.JobFinished = append(d.JobFinished, jobToView(ctx, database, j, nil, jobview.PlacementStatus{}, namer))
 		}
 	}
 	d.JobRemoved = nil
@@ -456,8 +617,9 @@ func (d *Delta) ResolveRemovedJobs(database *sql.DB) error {
 
 // AddRecentTerminalJobs adds terminal jobs that appeared since prev.Time but
 // were not present in either snapshot. This catches short-lived jobs that start
-// and finish between activity ticks.
-func (d *Delta) AddRecentTerminalJobs(database *sql.DB, prev *Snapshot, project string) error {
+// and finish between activity ticks. ctx is the owning subscription's build
+// context and is observed by the underlying reads.
+func (d *Delta) AddRecentTerminalJobs(ctx context.Context, database *sql.DB, prev *Snapshot, project string) error {
 	if d == nil || prev == nil || prev.Time.IsZero() {
 		return nil
 	}
@@ -469,6 +631,10 @@ func (d *Delta) AddRecentTerminalJobs(database *sql.DB, prev *Snapshot, project 
 		jobs = db.FilterJobsByProject(jobs, project)
 	}
 	jobs = db.FilterJobsByTags(jobs, nil, "unprocessed")
+	if err := db.PopulateSubmitterSessions(database, jobs); err != nil {
+		return fmt.Errorf("load submitter sessions: %w", err)
+	}
+	namer := newDisplayNamer(database, jobs)
 	seen := make(map[int64]struct{}, len(d.JobFinished)+len(d.JobChanged))
 	for _, job := range d.JobFinished {
 		seen[job.ID] = struct{}{}
@@ -486,7 +652,7 @@ func (d *Delta) AddRecentTerminalJobs(database *sql.DB, prev *Snapshot, project 
 		if _, ok := seen[job.ID]; ok {
 			continue
 		}
-		d.JobFinished = append(d.JobFinished, jobToView(database, job, nil, jobview.PlacementStatus{}))
+		d.JobFinished = append(d.JobFinished, jobToView(ctx, database, job, nil, jobview.PlacementStatus{}, namer))
 		seen[job.ID] = struct{}{}
 	}
 	sortDelta(d)
@@ -549,6 +715,9 @@ func jobChanged(a, b JobView) bool {
 		return true
 	}
 	if a.Host != b.Host {
+		return true
+	}
+	if a.SubmitterSession != b.SubmitterSession {
 		return true
 	}
 	if !equalIntPtr(a.ExitCode, b.ExitCode) {

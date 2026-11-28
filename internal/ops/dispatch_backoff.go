@@ -1,7 +1,9 @@
 package ops
 
 import (
+	"context"
 	"database/sql"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -56,7 +58,7 @@ func signalDispatchNotProgressing(database *sql.DB, job *db.Job, now time.Time) 
 	if database == nil || job == nil || !job.HasInventoryHost() || job.EffectiveStatus() != db.StatusQueued {
 		return
 	}
-	run, ok := db.LatestDispatchAttemptRun(database, job.ID, db.DispatchRunFloor(job), now)
+	run, ok := db.LatestDispatchAttemptRun(context.Background(), database, job.ID, db.DispatchRunFloor(job), now)
 	if !ok || now.Sub(run.FirstOccurredAt) <= DispatchNotProgressingAfter {
 		return
 	}
@@ -129,12 +131,19 @@ func dispatchBackoffRemaining(database *sql.DB, job *db.Job, now time.Time) (tim
 		return 0, false
 	}
 	floor := db.DispatchRunFloor(job)
-	run, ok := db.LatestDispatchAttemptRun(database, job.ID, floor, now)
+	run, ok := db.LatestDispatchAttemptRun(context.Background(), database, job.ID, floor, now)
 	if !ok {
 		return 0, false
 	}
+	return dispatchBackoffRemainingForRun(job.ID, run, now)
+}
+
+// dispatchBackoffRemainingForRun applies the jittered schedule to a job's
+// current dispatch-attempt run. The dispatch gate and the wake snapshot share
+// it so they cannot disagree about who is backing off.
+func dispatchBackoffRemainingForRun(jobID int64, run db.DispatchRun, now time.Time) (time.Duration, bool) {
 	age := now.Sub(run.FirstOccurredAt)
-	delay := dispatchBackoffDelay(job.ID, age)
+	delay := dispatchBackoffDelay(jobID, age)
 	if delay <= 0 {
 		return 0, false
 	}
@@ -145,24 +154,29 @@ func dispatchBackoffRemaining(database *sql.DB, job *db.Job, now time.Time) (tim
 	return eligibleAt.Sub(now), true
 }
 
-// CountQueuedDispatchBackoff returns how many inventory-host queued jobs are
-// currently inside their dispatch backoff window, across all hosts. Used by
-// orchestration.ReadWakeSnapshot so a job that cannot be attempted this pass
-// is not counted as work in flight for Quiet().
-func CountQueuedDispatchBackoff(database *sql.DB, now time.Time) (int, error) {
-	if database == nil {
-		return 0, nil
-	}
-	jobs, err := db.ListAllQueued(database)
-	if err != nil {
-		return 0, err
-	}
+// CountQueuedDispatchBackoff returns how many of the given queued
+// inventory-host jobs (db.WakeJobProjection.QueuedInventoryJobs) are currently
+// inside their dispatch backoff window. Used by orchestration.ReadWakeSnapshot
+// so a job that cannot be attempted this pass is not counted as work in flight
+// for Quiet().
+//
+// Every history read runs under ctx, and a history that cannot be read is an
+// error: counting it as "not backing off" would report a number the database
+// did not show.
+func CountQueuedDispatchBackoff(ctx context.Context, database *sql.DB, queued []db.DispatchRunSubject, now time.Time) (int, error) {
 	n := 0
-	for _, job := range jobs {
-		if job == nil || !job.HasInventoryHost() {
+	for _, subject := range queued {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		run, ok := db.LatestDispatchAttemptRun(ctx, database, subject.JobID, subject.Floor, now)
+		if run.LookupError != nil {
+			return 0, fmt.Errorf("job %d dispatch backoff: %w", subject.JobID, run.LookupError)
+		}
+		if !ok {
 			continue
 		}
-		if _, inBackoff := dispatchBackoffRemaining(database, job, now); inBackoff {
+		if _, inBackoff := dispatchBackoffRemainingForRun(subject.JobID, run, now); inBackoff {
 			n++
 		}
 	}

@@ -50,7 +50,7 @@ func (m watchModel) handleWatchUpdate(msg watchUpdateMsg) (tea.Model, tea.Cmd) {
 		delete(m.preservedJobAttachment, msg.instanceID)
 	}
 	updateWatchJobProgressHWM(m.jobProgressHWM, prev, msg.update)
-	orchestration.HydrateCloudQueuedRetryBlockedReasons(m.database, msg.update.Jobs)
+	orchestration.HydrateCloudQueuedRetryBlockedReasons(m.ctx, m.database, msg.update.Jobs)
 	m.updates[msg.instanceID] = msg.update
 
 	// Auto-relaunch on retryable infrastructure failure (instance-based modes)
@@ -104,14 +104,14 @@ func (m watchModel) handleCheckDoneResult(msg watchCheckDoneResultMsg) (tea.Mode
 		if m.retrying {
 			return m, m.scheduleCheckDone()
 		}
-		return m, refreshWatchInstancesFromDB(m.database, m.instanceIDs, true)
+		return m, refreshWatchInstancesFromDB(m.ctx, m.database, m.instanceIDs, true)
 	case m.mode == watchModeSystem:
 		// System mode: also check on-prem and unplaced
 		if len(m.onPremHosts) > 0 || len(m.unplacedJobs) > 0 {
 			return m, m.scheduleCheckDone()
 		}
 		// All empty — trigger final refresh and quit
-		return m, refreshWatchInstancesFromDB(m.database, m.instanceIDs, true)
+		return m, refreshWatchInstancesFromDB(m.ctx, m.database, m.instanceIDs, true)
 	}
 	return m, nil
 }
@@ -146,7 +146,7 @@ func (m watchModel) handleUnplaceDone(msg watchUnplaceDoneMsg) (tea.Model, tea.C
 		}
 		flashCmd := m.flash.Set(msg.message, false)
 		m.refreshing = true
-		return m, tea.Batch(flashCmd, refreshWatchSystem(m.database, m.appConfig, m.cloudInstances))
+		return m, tea.Batch(flashCmd, refreshWatchSystem(m.ctx, m.database, m.appConfig, m.cloudInstances))
 	}
 	if m.mode == watchModeProject {
 		return m, tea.Batch(m.flash.Set(msg.message, false), m.reloadProjectGroups())
@@ -165,7 +165,7 @@ func (m watchModel) handleActionDone(verb, message string, err error) (tea.Model
 	}
 	return m, tea.Batch(
 		m.flash.Set(message, false),
-		refreshWatchOnPrem(m.database),
+		refreshWatchOnPrem(m.ctx, m.database),
 	)
 }
 
@@ -182,7 +182,7 @@ func (m watchModel) handleSubmitDone(msg watchSubmitDoneMsg) (tea.Model, tea.Cmd
 	m.clampCursor()
 	if m.mode == watchModeSystem {
 		m.refreshing = true
-		return m, tea.Batch(flashCmd, refreshWatchSystem(m.database, m.appConfig, m.cloudInstances))
+		return m, tea.Batch(flashCmd, refreshWatchSystem(m.ctx, m.database, m.appConfig, m.cloudInstances))
 	}
 	return m, flashCmd
 }
@@ -297,13 +297,13 @@ func (m watchModel) handleMoveExecuteDone(msg moveExecuteDoneMsg) (tea.Model, te
 	flashCmd := m.flash.Set(message, false)
 	if m.mode == watchModeSystem {
 		m.refreshing = true
-		return m, tea.Batch(flashCmd, refreshWatchSystem(m.database, m.appConfig, m.cloudInstances))
+		return m, tea.Batch(flashCmd, refreshWatchSystem(m.ctx, m.database, m.appConfig, m.cloudInstances))
 	}
 	return m, flashCmd
 }
 
 // ---------------------------------------------------------------------------
-// Update handlers: auto-pilot
+// Update handlers: autopilot
 // ---------------------------------------------------------------------------
 
 func (m watchModel) handleAutoPlaceDone(msg autoPlaceDoneMsg) (tea.Model, tea.Cmd) {
@@ -332,7 +332,7 @@ func (m watchModel) handleAutoPlaceDone(msg autoPlaceDoneMsg) (tea.Model, tea.Cm
 		}
 		if m.mode == watchModeSystem {
 			m.refreshing = true
-			cmds = append(cmds, refreshWatchSystem(m.database, m.appConfig, m.cloudInstances))
+			cmds = append(cmds, refreshWatchSystem(m.ctx, m.database, m.appConfig, m.cloudInstances))
 		}
 		return m, tea.Batch(cmds...)
 	}
@@ -457,7 +457,7 @@ func (m watchModel) handleInstanceSyncTick() (tea.Model, tea.Cmd) {
 			_ = syncCloudStateTwoPhaseForTUI(m.database)
 			return watchSyncDoneMsg{}
 		},
-		refreshWatchOnPrem(m.database),
+		refreshWatchOnPrem(m.ctx, m.database),
 		m.scheduleSyncTick(),
 	)
 }
@@ -473,7 +473,7 @@ func (m watchModel) handleInstanceSyncDone() (tea.Model, tea.Cmd) {
 	if len(terminalIDs) == 0 {
 		return m, nil
 	}
-	return m, refreshWatchInstancesFromDB(m.database, terminalIDs, false)
+	return m, refreshWatchInstancesFromDB(m.ctx, m.database, terminalIDs, false)
 }
 
 func (m watchModel) handleJobsRefreshed(msg watchJobsRefreshedMsg) (tea.Model, tea.Cmd) {
@@ -652,7 +652,7 @@ func (m watchModel) handleSystemTick() (tea.Model, tea.Cmd) {
 	}
 	m.refreshing = true
 	return m, tea.Batch(
-		refreshWatchSystem(m.database, m.appConfig, m.cloudInstances),
+		refreshWatchSystem(m.ctx, m.database, m.appConfig, m.cloudInstances),
 		m.scheduleWatchAllTick(),
 	)
 }
@@ -688,7 +688,7 @@ func (m watchModel) handleSystemRefreshed(msg watchAllRefreshedMsg) (tea.Model, 
 	}
 	m.clampCursor()
 
-	// Trigger an auto-pilot pass; runAutoPilot self-gates on the global state.
+	// Trigger an autopilot pass; runAutoPilot self-gates on the global state.
 	if cmd := m.runAutoPilot(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
@@ -713,7 +713,7 @@ func (m watchModel) handleProjectLoaded(msg watchProjectLoadedMsg) (tea.Model, t
 	m.clampCursor()
 	m.adjustProjectOffset()
 
-	// Trigger an auto-pilot pass; runAutoPilot self-gates on the global state.
+	// Trigger an autopilot pass; runAutoPilot self-gates on the global state.
 	if cmd := m.runAutoPilot(); cmd != nil {
 		return m, cmd
 	}

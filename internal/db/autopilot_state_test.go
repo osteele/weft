@@ -1,7 +1,9 @@
 package db
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -164,7 +166,7 @@ func TestAutopilotState_ReleaseRecordsSummary(t *testing.T) {
 	if _, _, _, err := TryClaimAutopilotPass(database, 100, "list-tui", "host-a", 30*time.Second, BinaryIdentity{}); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	if err := ReleaseAutopilotPass(database, 100, 1500*time.Millisecond, "placed=2 launched=1", nil); err != nil {
+	if err := ReleaseAutopilotPass(database, 100, 1500*time.Millisecond, "placed=2 launched=1", nil, ""); err != nil {
 		t.Fatalf("release: %v", err)
 	}
 	state, err := LoadAutopilotState(database)
@@ -218,5 +220,188 @@ func TestAutopilotState_IsActiveAndIsStale(t *testing.T) {
 				t.Errorf("IsStale = %v, want %v", got, tc.isStale)
 			}
 		})
+	}
+}
+
+func TestAutopilotState_ReleaseRecordsErrorKindAndClaimClearsIt(t *testing.T) {
+	database := setupTestDB(t)
+	if _, _, _, err := TryClaimAutopilotPass(database, 100, "daemon", "host-a", 30*time.Second, BinaryIdentity{}); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := ReleaseAutopilotPass(database, 100, time.Second, "blocked=4", errors.New("cloud provider checks timed out"), AutopilotPassErrorProviderUnavailable); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	state, err := LoadAutopilotState(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.LastPassErrorKind != AutopilotPassErrorProviderUnavailable {
+		t.Fatalf("kind = %q", state.LastPassErrorKind)
+	}
+	if _, _, _, err := TryClaimAutopilotPass(database, 101, "daemon", "host-a", 30*time.Second, BinaryIdentity{}); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if state, err = LoadAutopilotState(database); err != nil || state.LastPassError != "" || state.LastPassErrorKind != "" {
+		t.Fatalf("claim left error %q kind %q (err %v)", state.LastPassError, state.LastPassErrorKind, err)
+	}
+}
+
+// The failed-pass count grows with each pass that returns an error, survives
+// the next claim (a pass in flight has not succeeded yet), and resets only when
+// a pass returns no error.
+func TestAutopilotState_ConsecutiveFailedPasses(t *testing.T) {
+	database := setupTestDB(t)
+	pass := func(pid int, passErr error, kind string) {
+		t.Helper()
+		if _, _, _, err := TryClaimAutopilotPass(database, pid, "daemon", "host-a", 30*time.Second, BinaryIdentity{}); err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		if err := ReleaseAutopilotPass(database, pid, time.Second, "", passErr, kind); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+	}
+	count := func() int {
+		t.Helper()
+		state, err := LoadAutopilotState(database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state.ConsecutiveFailedPasses
+	}
+	deadline := errors.New("prepare placement offers: context deadline exceeded")
+	pass(100, deadline, AutopilotPassErrorCanceled)
+	pass(101, errors.New("boom"), AutopilotPassErrorInternal)
+	if got := count(); got != 2 {
+		t.Fatalf("after two failed passes count = %d, want 2", got)
+	}
+	if _, _, _, err := TryClaimAutopilotPass(database, 102, "daemon", "host-a", 30*time.Second, BinaryIdentity{}); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if got := count(); got != 2 {
+		t.Fatalf("claim changed count to %d, want 2", got)
+	}
+	if err := ReleaseAutopilotPass(database, 102, time.Second, "placed=1", nil, ""); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if got := count(); got != 0 {
+		t.Fatalf("after a successful pass count = %d, want 0", got)
+	}
+	pass(103, deadline, AutopilotPassErrorCanceled)
+	if got := count(); got != 1 {
+		t.Fatalf("after a new failure count = %d, want 1", got)
+	}
+}
+
+// The full pass-slot lifecycle must work end to end on one reserved
+// connection — claim, heartbeat, loss detection, release — with the busy
+// handler disabled while reserved and restored before the connection returns
+// to the pool.
+func TestReserveAutopilotConnPassSlotLifecycle(t *testing.T) {
+	database := SetupTestDBWithOpen(t) // production Open path: busy_timeout(30000)
+
+	conn, restore, err := ReserveAutopilotConn(context.Background(), database)
+	if err != nil {
+		t.Fatalf("ReserveAutopilotConn: %v", err)
+	}
+	var reserved int
+	if err := conn.QueryRowContext(context.Background(), "PRAGMA busy_timeout").Scan(&reserved); err != nil {
+		t.Fatalf("read reserved busy_timeout: %v", err)
+	}
+	if reserved != 0 {
+		t.Fatalf("reserved connection busy_timeout = %d, want 0", reserved)
+	}
+
+	ctx := context.Background()
+	claimed, paused, _, err := TryClaimAutopilotPassOnConn(ctx, conn, 100, "reserved", "host-a", 30*time.Second, BinaryIdentity{}, AutopilotClaimOptions{})
+	if err != nil || !claimed || paused {
+		t.Fatalf("claim on reserved connection: claimed=%v paused=%v err=%v", claimed, paused, err)
+	}
+	// The claim on the reserved connection must be visible to ordinary pool
+	// readers: it targets the caller's database, not an unrelated handle.
+	claimedState, err := LoadAutopilotState(database)
+	if err != nil {
+		t.Fatalf("pool read of reserved-conn claim: %v", err)
+	}
+	if claimedState.ActiveRunnerPID != 100 {
+		t.Fatalf("pool read of reserved-conn claim = pid %d, want 100", claimedState.ActiveRunnerPID)
+	}
+
+	if err := HeartbeatAutopilotPassOnConn(ctx, conn, 100); err != nil {
+		t.Fatalf("heartbeat on reserved connection: %v", err)
+	}
+	if err := HeartbeatAutopilotPassOnConn(ctx, conn, 999); !errors.Is(err, ErrAutopilotPassLost) {
+		t.Fatalf("non-owner heartbeat = %v, want ErrAutopilotPassLost", err)
+	}
+	if err := ReleaseAutopilotPassOnConn(ctx, conn, 100, 1500*time.Millisecond, "reserved pass", nil, ""); err != nil {
+		t.Fatalf("release on reserved connection: %v", err)
+	}
+	state, err := LoadAutopilotState(database)
+	if err != nil {
+		t.Fatalf("LoadAutopilotState: %v", err)
+	}
+	if state.ActiveRunnerPID != 0 || !state.PassStartedAt.IsZero() || state.LastPassDurationMS != 1500 || state.LastPassSummary != "reserved pass" {
+		t.Fatalf("release state = pid=%d started=%v duration=%d summary=%q",
+			state.ActiveRunnerPID, state.PassStartedAt, state.LastPassDurationMS, state.LastPassSummary)
+	}
+
+	if err := restore(); err != nil {
+		t.Fatalf("restore busy timeout: %v", err)
+	}
+	var busy int
+	if err := conn.QueryRowContext(context.Background(), "PRAGMA busy_timeout").Scan(&busy); err != nil {
+		t.Fatalf("read restored busy_timeout: %v", err)
+	}
+	if busy != 30000 {
+		t.Fatalf("restored connection busy_timeout = %d, want 30000", busy)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close reserved connection: %v", err)
+	}
+}
+
+// On a reserved connection the busy handler is disabled, so a claim held
+// behind a genuine SQLite writer returns SQLITE_BUSY immediately and the
+// context bounds the total wait — it can neither hang nor wait on the
+// per-connection busy handler.
+func TestAutopilotClaimOnConnBoundedWhenWriterHeld(t *testing.T) {
+	database := setupTestDB(t)
+	UseWALWriterForTest(t, database)
+	var busyCount atomic.Int64
+	claimant := OpenSQLiteBusyObserverForTest(t, database, 0, func() { busyCount.Add(1) })
+
+	tx, err := database.Begin()
+	if err != nil {
+		t.Fatalf("hold writer: %v", err)
+	}
+	if _, err := tx.Exec(`UPDATE autopilot_state SET paused = paused WHERE id = 1`); err != nil {
+		t.Fatalf("take writer: %v", err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	if err := CheckSQLiteWriterHeld(); err != nil {
+		t.Fatalf("writer lock not held: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	conn, restore, err := ReserveAutopilotConn(ctx, claimant)
+	if err != nil {
+		t.Fatalf("ReserveAutopilotConn: %v", err)
+	}
+	defer func() {
+		_ = restore()
+		_ = conn.Close()
+	}()
+
+	started := time.Now()
+	_, _, _, err = TryClaimAutopilotPassOnConn(ctx, conn, 100, "bounded", "host-a", 30*time.Second, BinaryIdentity{}, AutopilotClaimOptions{})
+	elapsed := time.Since(started)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("claim under sustained writer = %v, want deadline exceeded", err)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("claim waited %s; want bounded lock wait", elapsed)
+	}
+	if busyCount.Load() == 0 {
+		t.Fatal("claim never observed SQLITE_BUSY; the writer lock was not exercised")
 	}
 }

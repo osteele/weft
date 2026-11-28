@@ -56,7 +56,7 @@ func (s *fakeGraceStore) DeleteObject(_ context.Context, key string) error {
 	return nil
 }
 
-func TestSendGraceExtendWaitsForAckAndDeletesAck(t *testing.T) {
+func TestSendGraceExtendWaitsForDurableAck(t *testing.T) {
 	store := &fakeGraceStore{}
 	store.autoAck = func(key string, _ []byte) (string, []byte) {
 		requestID := strings.TrimSuffix(strings.TrimPrefix(key, GraceExtendPrefix(42)), ".txt")
@@ -78,8 +78,8 @@ func TestSendGraceExtendWaitsForAckAndDeletesAck(t *testing.T) {
 	if ack == nil || !ack.Accepted {
 		t.Fatalf("ack = %+v, want accepted", ack)
 	}
-	if _, err := store.GetObject(context.Background(), GraceCommandAckKey(42, ack.RequestID)); err == nil {
-		t.Fatalf("ack key %q should be deleted after read", GraceCommandAckKey(42, ack.RequestID))
+	if _, err := store.GetObject(context.Background(), GraceCommandAckKey(42, ack.RequestID)); err != nil {
+		t.Fatalf("receiver decision is unavailable after controller observation: %v", err)
 	}
 }
 
@@ -142,7 +142,7 @@ func TestSendSuccessHandoffWritesDurableLease(t *testing.T) {
 	}
 }
 
-func TestCheckGraceCommandAckReadsAndDeletesAck(t *testing.T) {
+func TestCheckGraceCommandAckRetainsReceiverDecision(t *testing.T) {
 	store := &fakeGraceStore{objects: make(map[string][]byte)}
 	const (
 		instanceID = int64(15)
@@ -159,8 +159,8 @@ func TestCheckGraceCommandAckReadsAndDeletesAck(t *testing.T) {
 	if !found || got == nil || got.RequestID != requestID {
 		t.Fatalf("ack = %+v, found=%v; want request %q", got, found, requestID)
 	}
-	if _, err := store.GetObject(context.Background(), GraceCommandAckKey(instanceID, requestID)); err == nil {
-		t.Fatal("ack should be deleted after read")
+	if _, err := store.GetObject(context.Background(), GraceCommandAckKey(instanceID, requestID)); err != nil {
+		t.Fatalf("receiver decision is unavailable after controller observation: %v", err)
 	}
 }
 

@@ -7,16 +7,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/osteele/weft/internal/controlplane"
 )
-
-const sourceBlobCopyTimeout = 20 * time.Minute
 
 type cachedSourceBlob struct {
 	blob      controlplane.SourceBlob
@@ -28,7 +24,11 @@ func sourceBlobCachePath(hash string) string {
 	return filepath.Join(sourceCacheDir(), "blobs", strings.ToLower(hash))
 }
 
-func ensureSourceBlobsCached(bucket string, blobs []controlplane.SourceBlob) error {
+// ensureSourceBlobsCached downloads every missing blob into the verified
+// content-addressed cache. Downloads have no elapsed-time limit (see
+// runRcloneDownload); ending ctx stops the in-flight transfer, skips the
+// individual-copy fallback, and leaves the cache without unverified bytes.
+func ensureSourceBlobsCached(ctx context.Context, bucket string, blobs []controlplane.SourceBlob) error {
 	validated, err := validateSourceBlobs(blobs)
 	if err != nil {
 		return err
@@ -70,13 +70,16 @@ func ensureSourceBlobsCached(bucket string, blobs []controlplane.SourceBlob) err
 	if err := os.WriteFile(listPath, []byte(strings.Join(keys, "\n")+"\n"), 0o600); err != nil {
 		return fmt.Errorf("write blob batch list: %w", err)
 	}
-	if err := runSourceBlobBatchCopy(bucket, listPath, downloadDir); err != nil {
+	if err := runSourceBlobBatchCopy(ctx, bucket, listPath, downloadDir); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("download source blobs: %w (batch copy: %v)", contextStopError(ctx), err)
+		}
 		for _, item := range missing {
 			downloadPath := filepath.Join(downloadDir, filepath.FromSlash(item.blob.R2Key))
 			if err := os.MkdirAll(filepath.Dir(downloadPath), 0o755); err != nil {
 				return fmt.Errorf("prepare individual blob %s (%s): %w", item.blob.R2Key, item.blob.RelPath, err)
 			}
-			if err := runSourceBlobCopyTo(bucket, item.blob.R2Key, downloadPath); err != nil {
+			if err := runSourceBlobCopyTo(ctx, bucket, item.blob.R2Key, downloadPath); err != nil {
 				return fmt.Errorf("download blob %s for %s after batch failure: %w", item.blob.R2Key, item.blob.RelPath, err)
 			}
 		}
@@ -149,20 +152,12 @@ func normalizeSHA256(value string) (string, error) {
 	return strings.ToLower(value), nil
 }
 
-func runSourceBlobBatchCopy(bucket, listPath, downloadDir string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), sourceBlobCopyTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "rclone", "copy", fmt.Sprintf("r2:%s", bucket), downloadDir, "--files-from", listPath)
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+func runSourceBlobBatchCopy(ctx context.Context, bucket, listPath, downloadDir string) error {
+	return runRcloneDownload(ctx, "copy", fmt.Sprintf("r2:%s", bucket), downloadDir, "--files-from", listPath)
 }
 
-func runSourceBlobCopyTo(bucket, r2Key, downloadPath string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), sourceBlobCopyTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "rclone", "copyto", fmt.Sprintf("r2:%s/%s", bucket, r2Key), downloadPath)
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+func runSourceBlobCopyTo(ctx context.Context, bucket, r2Key, downloadPath string) error {
+	return runRcloneDownload(ctx, "copyto", fmt.Sprintf("r2:%s/%s", bucket, r2Key), downloadPath)
 }
 
 func fileMatchesSHA256(filename, expected string) (bool, error) {

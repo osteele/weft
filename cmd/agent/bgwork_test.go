@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/osteele/weft/internal/artifacts"
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/runner"
 )
@@ -38,9 +42,9 @@ func TestBGWorkManager_BoundsWorkersAndPrioritizesDiagnostics(t *testing.T) {
 		return work.stage == publicationFinalize
 	}
 
-	m.StartPostJobWork(postJobWork{jobID: 1, runID: 1, workDir: "/tmp/priority-a"})
+	m.StartPostJobWork(context.Background(), postJobWork{jobID: 1, runID: 1, workDir: "/tmp/priority-a"})
 	<-firstStarted
-	m.StartPostJobWork(postJobWork{jobID: 2, runID: 2, workDir: "/tmp/priority-b"})
+	m.StartPostJobWork(context.Background(), postJobWork{jobID: 2, runID: 2, workDir: "/tmp/priority-b"})
 	close(releaseFirst)
 	m.Barrier()
 
@@ -72,11 +76,11 @@ func TestBGWorkManager_QueueCapacityBackpressuresAdmission(t *testing.T) {
 		return true
 	}
 
-	m.StartPostJobWork(postJobWork{jobID: 1, runID: 1, workDir: "/tmp/cap-a"})
+	m.StartPostJobWork(context.Background(), postJobWork{jobID: 1, runID: 1, workDir: "/tmp/cap-a"})
 	<-started
 	admitted := make(chan struct{})
 	go func() {
-		m.StartPostJobWork(postJobWork{jobID: 2, runID: 2, workDir: "/tmp/cap-b"})
+		m.StartPostJobWork(context.Background(), postJobWork{jobID: 2, runID: 2, workDir: "/tmp/cap-b"})
 		close(admitted)
 	}()
 	select {
@@ -126,11 +130,11 @@ func TestBGWorkManager_RetainedByteLimitBackpressuresAdmission(t *testing.T) {
 		<-release
 		return true
 	}
-	m.StartPostJobWork(postJobWork{jobID: 1, runID: 1, workDir: workA, logSnapshot: logsA})
+	m.StartPostJobWork(context.Background(), postJobWork{jobID: 1, runID: 1, workDir: workA, logSnapshot: logsA})
 	<-started
 	admitted := make(chan struct{})
 	go func() {
-		m.StartPostJobWork(postJobWork{jobID: 2, runID: 2, workDir: workB, logSnapshot: logsB})
+		m.StartPostJobWork(context.Background(), postJobWork{jobID: 2, runID: 2, workDir: workB, logSnapshot: logsB})
 		close(admitted)
 	}()
 	select {
@@ -150,7 +154,7 @@ func TestBGWorkManager_RetainedByteLimitBackpressuresAdmission(t *testing.T) {
 func TestBGWorkManager_RecoversPersistedDescriptor(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	scope := "test-recovery"
-	m1 := newBGWorkManagerForScope(nil, true, 1, 4, nil, scope)
+	m1 := newBGWorkManagerForScope(nil, true, 1, 4, nil, scope, true)
 	blocked := make(chan struct{})
 	started := make(chan struct{})
 	m1.stageRunner = func(*queuedPostJobWork) bool {
@@ -159,7 +163,7 @@ func TestBGWorkManager_RecoversPersistedDescriptor(t *testing.T) {
 		return true
 	}
 	outputFiles := []runner.OutputFile{{RelPath: ".agent-execution/results/model-call-10.json", SizeBytes: 88}}
-	m1.StartPostJobWork(postJobWork{
+	m1.StartPostJobWork(context.Background(), postJobWork{
 		jobID: 41, runID: 9, workDir: "/tmp/recover",
 		outputWindowStartUnix: 100, outputWindowEndUnix: 200, outputFiles: outputFiles,
 	})
@@ -195,6 +199,164 @@ func TestBGWorkManager_RecoversPersistedDescriptor(t *testing.T) {
 	close(blocked)
 	m1.Barrier()
 	m1.Close()
+}
+
+// Exercise recovered cutoff persistence, exact rclone selection, and the
+// independent publication of logs and declared artifacts.
+func TestInventoryPublicationRecoveryUploadWindow(t *testing.T) {
+	if _, err := exec.LookPath("rclone"); err != nil {
+		t.Skip("rclone is required for the local upload integration test")
+	}
+	start := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
+	end := start.Add(time.Minute + 500*time.Millisecond)
+	for _, tc := range []struct {
+		name        string
+		start       int64
+		end         time.Time
+		skipOutputs bool
+		wantPrior   bool
+		wantOwn     bool
+		wantLater   bool
+	}{
+		{name: "bounded-recovery", start: start.Unix(), end: end, wantOwn: true},
+		{name: "unknown-recovery", skipOutputs: true},
+		{name: "normal-unbounded-end", start: start.Unix(), wantOwn: true, wantLater: true},
+		{name: "restaged-unbounded", wantPrior: true, wantOwn: true, wantLater: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("TMPDIR", t.TempDir())
+			remote := t.TempDir()
+			t.Setenv("RCLONE_CONFIG", filepath.Join(t.TempDir(), "rclone.conf"))
+			t.Setenv("RCLONE_CONFIG_R2_TYPE", "alias")
+			t.Setenv("RCLONE_CONFIG_R2_REMOTE", remote)
+			const jobID, runID = int64(134), int64(7)
+			const bucket = "test-bucket"
+			workDir, logDir := t.TempDir(), t.TempDir()
+			outputDir := filepath.Join(workDir, "output")
+			if err := os.MkdirAll(outputDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range []struct {
+				name string
+				when time.Time
+			}{
+				{"prior.json", start.Add(-time.Minute)},
+				{"own.json", end},
+				{"later.json", end.Add(10 * time.Millisecond)},
+			} {
+				path := filepath.Join(outputDir, file.name)
+				if err := os.WriteFile(path, []byte(file.name), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, file.when, file.when); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reportPath := filepath.Join(workDir, "report.json")
+			if err := os.WriteFile(reportPath, []byte("required"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// Declared artifacts obey the attempt-end fence; keep the fixture
+			// timestamp within that bound so recovery publishes its required bytes.
+			if err := os.Chtimes(reportPath, start.Add(time.Second), start.Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			manifest := artifacts.Manifest{JobID: jobID, Artifacts: []artifacts.ArtifactSpec{
+				{Name: "report", Path: "report.json"},
+			}}
+			if err := artifacts.WriteManifestFile(runner.ExpandTilde(artifacts.RemoteManifestPath(jobID)), manifest); err != nil {
+				t.Fatal(err)
+			}
+			paths := runner.NewJobPaths(logDir, jobID)
+			if err := os.WriteFile(paths.Log, []byte("diagnostic log"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := runner.WriteCompletionRecord(paths, runner.ExitInfo{}, runner.RunningJobState{RunID: runID}, "", "", start.Unix(), end.Unix(), nil); err != nil {
+				t.Fatal(err)
+			}
+
+			const scope = "inventory-window-recovery"
+			first := newBGWorkManagerForScope(nil, true, 1, 4, nil, scope, true)
+			blocked, started := make(chan struct{}), make(chan struct{})
+			first.stageRunner = func(*queuedPostJobWork) bool {
+				close(started)
+				<-blocked
+				return true
+			}
+			defer func() {
+				close(blocked)
+				first.Barrier()
+				first.Close()
+			}()
+			manager := &inventoryPostJobManager{r2Bucket: bucket, bgm: first}
+			manager.StartPostJob(context.Background(), runner.PostJobCapture{
+				JobID: jobID, RunID: runID, WorkDir: workDir, LogDir: logDir,
+				ExitCode: 0, StartTime: tc.start, OutputWindowEnd: tc.end, SkipOutputs: tc.skipOutputs,
+			})
+			<-started
+			restarted := newBGWorkManagerForScope(nil, true, 1, 4, nil, scope, true)
+			defer restarted.Close()
+			restarted.Barrier()
+			if len(restarted.errors) != 0 {
+				t.Fatalf("recovered publication failed: %+v", restarted.errors)
+			}
+
+			for name, want := range map[string]bool{
+				"prior.json": tc.wantPrior, "own.json": tc.wantOwn, "later.json": tc.wantLater,
+			} {
+				path := filepath.Join(remote, bucket, r2keys.JobAttemptOutputDir(jobID, runID, "output"), name)
+				data, err := os.ReadFile(path)
+				if want {
+					if err != nil || string(data) != name {
+						t.Errorf("uploaded %s = %q, %v", name, data, err)
+					}
+				} else if !os.IsNotExist(err) {
+					t.Errorf("unattributed %s reached recovered attempt prefix: %q, %v", name, data, err)
+				}
+			}
+			for key, want := range map[string]string{
+				r2keys.JobAttemptResultsPrefix(jobID, runID) + filepath.Base(paths.Log): "diagnostic log",
+				r2keys.JobAttemptArtifactFilesPrefix(jobID, runID) + "report.json":      "required",
+			} {
+				data, err := os.ReadFile(filepath.Join(remote, bucket, key))
+				if err != nil || string(data) != want {
+					t.Errorf("publication %s = %q, %v; want %q", key, data, err, want)
+				}
+			}
+			markerData, err := os.ReadFile(filepath.Join(remote, bucket, r2keys.JobAttemptComplete(jobID, runID)))
+			if err != nil {
+				t.Fatalf("completion marker not published: %v", err)
+			}
+			marker, err := db.ParseJobCompletionMarker(markerData)
+			if err != nil {
+				t.Fatalf("parse completion marker: %v", err)
+			}
+			if marker.ExitCode != 0 || marker.RunID != runID {
+				t.Fatalf("completion marker = %+v, want successful run %d", marker, runID)
+			}
+			completion, err := os.ReadFile(filepath.Join(remote, bucket, r2keys.JobAttemptResultsPrefix(jobID, runID), filepath.Base(paths.Completion)))
+			if err != nil {
+				t.Fatalf("completion record not published: %v", err)
+			}
+			var record runner.CompletionRecord
+			if err := json.Unmarshal(completion, &record); err != nil {
+				t.Fatal(err)
+			}
+			if record.RunID != runID || record.Publication == nil || record.Publication.Facets.DrainState != runner.PublicationReady {
+				t.Fatalf("attempt completion was not finalized: %+v", record)
+			}
+			wantFiles := 1
+			for _, included := range []bool{tc.wantPrior, tc.wantOwn, tc.wantLater} {
+				if included {
+					wantFiles++
+				}
+			}
+			if record.OutputUpload == nil || record.OutputUpload.FileCount != wantFiles {
+				t.Fatalf("published upload count = %+v, want %d", record.OutputUpload, wantFiles)
+			}
+		})
+	}
 }
 
 func TestArtifactPublicationReportPreservesPendingFailedAndReady(t *testing.T) {
@@ -263,28 +425,31 @@ func TestRepairR2MarkersTreatsAlreadyAbsentLiveKeysAsSuccess(t *testing.T) {
 		r2PutForAgent = previousPut
 		r2DeleteForAgent = previousDelete
 	})
+	logDir := t.TempDir()
+	paths := runner.NewJobPaths(logDir, 42)
+	if err := runner.WriteCompletionRecord(paths, runner.ExitInfo{}, runner.RunningJobState{RunID: 7}, "", "", 100, 200, nil); err != nil {
+		t.Fatal(err)
+	}
+	pw := postJobWork{r2Bucket: "bucket", jobID: 42, runID: 7, exitCode: 0, logSnapshot: logDir}
 
-	var deleteCalls int
 	r2PutForAgent = func(_, _, _ string) error { return nil }
 	r2DeleteForAgent = func(_, _ string) error {
-		deleteCalls++
 		return errors.New("object not found")
 	}
-	if err := repairR2Markers(postJobWork{r2Bucket: "bucket", jobID: 42, runID: 7}); err != nil {
+	if err := repairR2Markers(pw); err != nil {
 		t.Fatalf("repairR2Markers returned cleanup error: %v", err)
-	}
-	if deleteCalls != 3 {
-		t.Fatalf("delete calls = %d, want 3", deleteCalls)
 	}
 
 	markerErr := errors.New("completion marker upload failed")
-	deleteCalls = 0
+	hostKey := r2keys.JobAttemptLiveHostTelemetry(42, 7)
+	live := map[string]bool{hostKey: true}
+	r2DeleteForAgent = func(_, key string) error { delete(live, key); return nil }
 	r2PutForAgent = func(_, _, _ string) error { return markerErr }
-	if err := repairR2Markers(postJobWork{r2Bucket: "bucket", jobID: 42, runID: 7}); !errors.Is(err, markerErr) {
+	if err := repairR2Markers(pw); !errors.Is(err, markerErr) {
 		t.Fatalf("repairR2Markers error = %v, want %v", err, markerErr)
 	}
-	if deleteCalls != 0 {
-		t.Fatalf("delete calls after marker failure = %d, want 0", deleteCalls)
+	if !live[hostKey] {
+		t.Fatal("failed completion publication discarded the host telemetry checkpoint")
 	}
 }
 
@@ -339,6 +504,45 @@ func TestPublicationReportSnapshotExcludesTerminalReportingChain(t *testing.T) {
 	}
 }
 
+func TestPublicationReportSnapshotIsCoherentDuringCustodyRefresh(t *testing.T) {
+	remaining, workdirBytes, snapshotBytes := int64(1), int64(1), int64(0)
+	work := &queuedPostJobWork{
+		pw:             postJobWork{jobID: 77, runID: 3, workDir: "/tmp/reporting-chain"},
+		estimatedBytes: &remaining,
+		workdirBytes:   &workdirBytes,
+		snapshotBytes:  &snapshotBytes,
+	}
+	m := &bgWorkManager{
+		state:  &publicationState{},
+		active: map[string]*queuedPostJobWork{work.key(): work},
+	}
+	start, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		<-start
+		for i := range 10000 {
+			remaining, workdirBytes := int64(i%2+1), int64(i%2+1)
+			m.mu.Lock()
+			work.pw = postJobWork{jobID: 77, runID: 3, workDir: "/tmp/reporting-chain"}
+			work.estimatedBytes = &remaining
+			work.workdirBytes = &workdirBytes
+			m.mu.Unlock()
+		}
+	}()
+	defer func() { <-done }()
+	close(start)
+	for range 10000 {
+		got := m.runnerPublicationSnapshot(time.Now(), nil)
+		if got.InflightBytes == nil || got.RetainedBytes == nil {
+			t.Fatal("known custody sizes became unknown")
+		}
+		if *got.InflightBytes != *got.RetainedBytes {
+			t.Fatalf("mixed custody generations: inflight=%d retained=%d",
+				*got.InflightBytes, *got.RetainedBytes)
+		}
+	}
+}
+
 func TestBGWorkManager_RegisterNewJobs(t *testing.T) {
 	m := newBGWorkManager(nil, true)
 	defer m.Close()
@@ -370,7 +574,7 @@ func TestBGWorkManager_CleanupDeletesOnlyAtEnd(t *testing.T) {
 	// Simulate the post-job background work completing for the only job.
 	// Under the old refcount logic this would have spawned os.RemoveAll(dir);
 	// under the new logic the dir must survive until CleanupWorkdirs.
-	m.StartPostJobWork(postJobWork{jobID: 1, runID: 1, workDir: dir})
+	m.StartPostJobWork(context.Background(), postJobWork{jobID: 1, runID: 1, workDir: dir})
 	m.Barrier()
 
 	if _, err := os.Stat(marker); err != nil {
@@ -434,7 +638,7 @@ func TestBGWorkManager_WaitForUploadsInWorkdir_BlocksUntilSameWorkdirUploadFinis
 		m.completeUpload(dir)
 	}()
 
-	m.WaitForUploadsInWorkdir(dir)
+	waitUploadsFinished(t, m, dir)
 	if !released.Load() {
 		t.Fatalf("WaitForUploadsInWorkdir returned before upload completed")
 	}
@@ -449,7 +653,7 @@ func TestBGWorkManager_WaitForUploadsInWorkdir_DifferentWorkdirsDoNotBlock(t *te
 
 	doneB := make(chan struct{})
 	go func() {
-		m.WaitForUploadsInWorkdir(dirB)
+		waitUploadsFinished(t, m, dirB)
 		close(doneB)
 	}()
 
@@ -464,7 +668,7 @@ func TestBGWorkManager_WaitForUploadsInWorkdir_NoUploadsReturnsImmediately(t *te
 	m := newBGWorkManager(nil, true)
 	done := make(chan struct{})
 	go func() {
-		m.WaitForUploadsInWorkdir("/tmp/no-uploads-here")
+		waitUploadsFinished(t, m, "/tmp/no-uploads-here")
 		close(done)
 	}()
 	select {
@@ -572,12 +776,15 @@ type errForTest string
 
 func (e errForTest) Error() string { return string(e) }
 
-// TestWaitForUploadsInWorkdir_BlocksAcrossConcurrentRegistration pins the
-// SharedWorkdirUploadBarrierBeforeNextJob invariant (specs/job-lifecycle.allium):
-// a waiter must not return while any upload for the workdir is pending,
-// including one registered after the waiter parked. The previous
-// sync.WaitGroup implementation made that registration an Add-after-Wait
-// misuse, which could let the barrier release early.
+// waitUploadsFinished runs WaitForUploadsInWorkdir and fails if the wait
+// returns a bounded admission refusal instead of a completed drain.
+func waitUploadsFinished(t *testing.T, m *bgWorkManager, workdir string) {
+	t.Helper()
+	if err := m.WaitForUploadsInWorkdir(workdir); err != nil {
+		t.Errorf("WaitForUploadsInWorkdir(%q) refused: %v", workdir, err)
+	}
+}
+
 func TestWaitForUploadsInWorkdir_BlocksAcrossConcurrentRegistration(t *testing.T) {
 	m := newBGWorkManager(nil, true)
 	defer m.Close()
@@ -586,8 +793,9 @@ func TestWaitForUploadsInWorkdir_BlocksAcrossConcurrentRegistration(t *testing.T
 	m.registerUpload(dir)
 
 	returned := make(chan struct{})
+	var waitErr error
 	go func() {
-		m.WaitForUploadsInWorkdir(dir)
+		waitErr = m.WaitForUploadsInWorkdir(dir)
 		close(returned)
 	}()
 
@@ -618,18 +826,19 @@ func TestWaitForUploadsInWorkdir_BlocksAcrossConcurrentRegistration(t *testing.T
 	case <-time.After(5 * time.Second):
 		t.Fatal("waiter did not return after all uploads completed")
 	}
+	if waitErr != nil {
+		t.Fatalf("waiter refused after uploads completed: %v", waitErr)
+	}
 }
 
-// TestWaitForUploadsInWorkdir_UnregisteredDirReturnsImmediately pins the
-// empty-workdir fast paths: no registration, no blocking.
 func TestWaitForUploadsInWorkdir_UnregisteredDirReturnsImmediately(t *testing.T) {
 	m := newBGWorkManager(nil, true)
 	defer m.Close()
 
 	done := make(chan struct{})
 	go func() {
-		m.WaitForUploadsInWorkdir("")
-		m.WaitForUploadsInWorkdir("/tmp/never-registered")
+		waitUploadsFinished(t, m, "")
+		waitUploadsFinished(t, m, "/tmp/never-registered")
 		close(done)
 	}()
 	select {

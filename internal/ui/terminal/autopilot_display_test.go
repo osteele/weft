@@ -41,11 +41,52 @@ func TestAutopilotStatusLineBlockedUsesBlockedWording(t *testing.T) {
 		blockedJobs:    2,
 		unplaced:       2,
 	})
-	if !strings.Contains(line, "Auto-pilot: blocked — no offers from providers (2 jobs)") {
-		t.Fatalf("status line = %q, want blocked wording with count", line)
+	if !strings.Contains(line, "Autopilot: blocked — no offers from providers") {
+		t.Fatalf("status line = %q, want blocked wording", line)
 	}
 	if strings.Contains(line, "paused") {
 		t.Fatalf("status line = %q, blocked state must not say paused", line)
+	}
+}
+
+// The job count must appear exactly once on the blocked line. The summary
+// from AutoPilotBlockSummaryWithCount already embeds it in both shapes
+// ("2 jobs blocked" for many reasons, "<reason> (2 jobs)" for one shared
+// reason); the formatter must not append "(%d jobs)" again.
+func TestAutopilotStatusLineBlockedMultiReasonPrintsCountOnce(t *testing.T) {
+	line := autopilotStatusLine(autopilotDisplayInput{
+		blockedSummary: "2 jobs blocked",
+		blockedJobs:    2,
+		summaryCounted: true,
+		unplaced:       2,
+	})
+	if line != "Autopilot: blocked — 2 jobs blocked" {
+		t.Fatalf("status line = %q, want count exactly once", line)
+	}
+}
+
+func TestAutopilotStatusLineBlockedSharedReasonPrintsCountOnce(t *testing.T) {
+	line := autopilotStatusLine(autopilotDisplayInput{
+		blockedSummary: "no offers from providers (2 jobs)",
+		blockedJobs:    2,
+		summaryCounted: true,
+		unplaced:       2,
+	})
+	if strings.Count(line, "(2 jobs)") != 1 {
+		t.Fatalf("status line = %q, want shared-reason count exactly once", line)
+	}
+}
+
+// The watch TUI supplies raw reasons with no count of their own; the line
+// must still say how many jobs are blocked.
+func TestAutopilotStatusLineBlockedUncountedReasonGetsCount(t *testing.T) {
+	line := autopilotStatusLine(autopilotDisplayInput{
+		blockedSummary: "no eligible relaunch candidates",
+		blockedJobs:    3,
+		unplaced:       3,
+	})
+	if line != "Autopilot: blocked — no eligible relaunch candidates (3 jobs)" {
+		t.Fatalf("status line = %q, want the count appended once", line)
 	}
 }
 
@@ -56,10 +97,10 @@ func TestAutopilotStatusLineMixedBlockedAndWaitingKeepsMonitoring(t *testing.T) 
 		unplaced:       6,
 		running:        2,
 	})
-	if strings.Contains(line, "Auto-pilot: blocked") {
+	if strings.Contains(line, "Autopilot: blocked") {
 		t.Fatalf("status line = %q, want mixed blocked/waiting jobs to keep monitoring", line)
 	}
-	if !strings.Contains(line, "Auto-pilot: monitoring") || !strings.Contains(line, "6 unplaced") {
+	if !strings.Contains(line, "Autopilot: monitoring") || !strings.Contains(line, "6 unplaced") {
 		t.Fatalf("status line = %q, want monitoring with unplaced count", line)
 	}
 }
@@ -80,7 +121,7 @@ func TestAutopilotStatusLineCanSuppressTarget(t *testing.T) {
 		targetCents:    350,
 		suppressTarget: true,
 	})
-	if line != "Auto-pilot: syncing cool30, studio..." {
+	if line != "Autopilot: syncing cool30, studio..." {
 		t.Fatalf("status line = %q, want target omitted", line)
 	}
 	if strings.Contains(line, "target") {
@@ -89,11 +130,11 @@ func TestAutopilotStatusLineCanSuppressTarget(t *testing.T) {
 }
 
 func TestAutopilotFooterState(t *testing.T) {
-	if got := autopilotFooterState(false); got != "ON" {
-		t.Fatalf("autopilotFooterState(false) = %q, want ON", got)
+	if got := autopilotFooterState(false); got != "on" {
+		t.Fatalf("autopilotFooterState(false) = %q, want on", got)
 	}
-	if got := autopilotFooterState(true); got != "OFF" {
-		t.Fatalf("autopilotFooterState(true) = %q, want OFF", got)
+	if got := autopilotFooterState(true); got != "off" {
+		t.Fatalf("autopilotFooterState(true) = %q, want off", got)
 	}
 }
 

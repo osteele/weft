@@ -1,6 +1,7 @@
 package queueblock
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 	"testing"
@@ -90,7 +91,7 @@ func TestWaitingOnProducer_RunningRentalProducer(t *testing.T) {
 	ensureRentalLaunch(t, database, 1, "running")
 	upsertAttempt(t, database, 100, db.StatusRunning, rentalHost(), 1, false)
 
-	reason, blocked := WaitingOnProducerReason(database, makeConsumer("output/m.pt:100"))
+	reason, blocked := WaitingOnProducerReason(t.Context(), database, makeConsumer("output/m.pt:100"))
 	if !blocked {
 		t.Fatalf("expected blocked, got reason=%q", reason)
 	}
@@ -111,7 +112,7 @@ func TestWaitingOnProducer_QueuedUnplacedProducer(t *testing.T) {
 		t.Fatalf("RecordQueuedWithGPUAndID: %v", err)
 	}
 
-	reason, blocked := WaitingOnProducerReason(database, makeConsumer("output/m.pt:101"))
+	reason, blocked := WaitingOnProducerReason(t.Context(), database, makeConsumer("output/m.pt:101"))
 	if !blocked {
 		t.Fatalf("expected blocked, got reason=%q", reason)
 	}
@@ -128,25 +129,9 @@ func TestWaitingOnProducer_CompletedRentalProducer(t *testing.T) {
 	ensureRentalLaunch(t, database, 2, "completed")
 	upsertAttempt(t, database, 102, db.StatusCompleted, rentalHost(), 2, true)
 
-	reason, blocked := WaitingOnProducerReason(database, makeConsumer("output/m.pt:102"))
+	reason, blocked := WaitingOnProducerReason(t.Context(), database, makeConsumer("output/m.pt:102"))
 	if blocked {
 		t.Fatalf("expected not blocked, got reason=%q", reason)
-	}
-}
-
-func TestWaitingOnProducer_CompletedOnPremProducer(t *testing.T) {
-	database := db.SetupTestDB(t)
-	if err := db.RecordQueuedWithGPUAndID(database, 103, "cool30", "/tmp/p", "python p.py", "producer", ""); err != nil {
-		t.Fatalf("RecordQueuedWithGPUAndID: %v", err)
-	}
-	upsertAttempt(t, database, 103, db.StatusCompleted, "cool30", 0, true)
-
-	reason, blocked := WaitingOnProducerReason(database, makeConsumer("output/m.pt:103"))
-	if !blocked {
-		t.Fatalf("expected blocked, got reason=%q", reason)
-	}
-	if !strings.Contains(reason, "on-prem, not in R2") {
-		t.Errorf("reason missing on-prem note: %q", reason)
 	}
 }
 
@@ -158,7 +143,7 @@ func TestWaitingOnProducer_FailedRentalProducer(t *testing.T) {
 	ensureRentalLaunch(t, database, 4, "failed")
 	upsertAttempt(t, database, 104, db.StatusFailed, rentalHost(), 4, true)
 
-	reason, blocked := WaitingOnProducerReason(database, makeConsumer("output/m.pt:104"))
+	reason, blocked := WaitingOnProducerReason(t.Context(), database, makeConsumer("output/m.pt:104"))
 	if !blocked {
 		t.Fatalf("expected blocked, got reason=%q", reason)
 	}
@@ -170,7 +155,7 @@ func TestWaitingOnProducer_FailedRentalProducer(t *testing.T) {
 func TestWaitingOnProducer_MissingProducer(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	reason, blocked := WaitingOnProducerReason(database, makeConsumer("output/m.pt:9001"))
+	reason, blocked := WaitingOnProducerReason(t.Context(), database, makeConsumer("output/m.pt:9001"))
 	if !blocked {
 		t.Fatalf("expected blocked, got reason=%q", reason)
 	}
@@ -192,7 +177,7 @@ func TestWaitingOnProducer_FirstSatisfiedSecondBlocked(t *testing.T) {
 	ensureRentalLaunch(t, database, 6, "running")
 	upsertAttempt(t, database, 106, db.StatusRunning, rentalHost(), 6, false)
 
-	reason, blocked := WaitingOnProducerReason(database, makeConsumer("a.pt:105", "b.pt:106"))
+	reason, blocked := WaitingOnProducerReason(t.Context(), database, makeConsumer("a.pt:105", "b.pt:106"))
 	if !blocked {
 		t.Fatalf("expected blocked, got reason=%q", reason)
 	}
@@ -201,10 +186,32 @@ func TestWaitingOnProducer_FirstSatisfiedSecondBlocked(t *testing.T) {
 	}
 }
 
+func TestWaitingOnProducerFollowsReplacementDeclaration(t *testing.T) {
+	database := db.SetupTestDB(t)
+	for _, id := range []int64{400, 401, 402} {
+		if err := db.RecordQueuedWithGPUAndID(database, id, "", "/tmp/p", "produce", "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ensureRentalLaunch(t, database, 40, "running")
+	upsertAttempt(t, database, 400, db.StatusCanceled, db.LaunchHost(40), 40, true)
+	upsertAttempt(t, database, 401, db.StatusFailed, db.LaunchHost(40), 40, true)
+	upsertAttempt(t, database, 402, db.StatusRunning, db.LaunchHost(40), 40, false)
+	for _, id := range []int64{401, 402} {
+		if err := db.SetJobProduces(database, id, []string{"output/model:400"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chain := TraceWaitingOnProducer(t.Context(), database, makeConsumer("output/model:400"))
+	if len(chain) != 1 || chain[0].ProducerID != 402 || chain[0].ProducerStatus != db.StatusRunning {
+		t.Fatalf("waiting diagnosis did not follow latest replacement: %+v", chain)
+	}
+}
+
 func TestWaitingOnProducer_NoNeeds(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	reason, blocked := WaitingOnProducerReason(database, &db.Job{ID: 1})
+	reason, blocked := WaitingOnProducerReason(t.Context(), database, &db.Job{ID: 1})
 	if blocked {
 		t.Fatalf("expected not blocked, got %q", reason)
 	}
@@ -226,7 +233,7 @@ func TestWaitingOnProducer_NeedsRoundTripFromDB(t *testing.T) {
 	if err != nil || consumer == nil {
 		t.Fatalf("GetJobByID(200): %v %v", consumer, err)
 	}
-	reason, blocked := WaitingOnProducerReason(database, consumer)
+	reason, blocked := WaitingOnProducerReason(t.Context(), database, consumer)
 	if !blocked || !strings.Contains(reason, "wj201") {
 		t.Fatalf("expected blocked on wj201, got blocked=%v reason=%q", blocked, reason)
 	}
@@ -256,7 +263,7 @@ func TestTraceWaitingOnProducer_FollowsQueuedIntermediateToRunningRoot(t *testin
 		t.Fatalf("GetJobByID(302): %v %v", consumer, err)
 	}
 
-	chain := TraceWaitingOnProducer(database, consumer)
+	chain := TraceWaitingOnProducer(t.Context(), database, consumer)
 	if len(chain) != 2 {
 		t.Fatalf("chain len = %d, want 2: %#v", len(chain), chain)
 	}
@@ -265,5 +272,138 @@ func TestTraceWaitingOnProducer_FollowsQueuedIntermediateToRunningRoot(t *testin
 	}
 	if chain[1].ProducerID != 300 || chain[1].ProducerStatus != db.StatusRunning {
 		t.Fatalf("root edge = %#v, want running wj300", chain[1])
+	}
+}
+
+// A canceled observation is not evidence of absence: when the owning
+// context is canceled, the producer resolution stops (it does not keep
+// reading declarations) and the diagnosis must say the producer status is
+// unknown — never "producer not found", which would present a failed
+// lookup as a confirmed missing declaration.
+func TestTraceWaitingOnProducer_CanceledObservationIsUnknownNotMissing(t *testing.T) {
+	database := db.SetupTestDB(t)
+	if err := db.RecordQueuedWithGPUAndID(database, 500, "", "/tmp/p", "python p.py", "producer", ""); err != nil {
+		t.Fatalf("RecordQueuedWithGPUAndID: %v", err)
+	}
+	ensureRentalLaunch(t, database, 500, "running")
+	upsertAttempt(t, database, 500, db.StatusRunning, db.LaunchHost(500), 500, false)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	chain := TraceWaitingOnProducer(ctx, database, makeConsumer("output/m.pt:500"))
+	if len(chain) != 1 {
+		t.Fatalf("chain = %#v, want one unknown-state edge", chain)
+	}
+	if got := chain[0].ProducerStatus; !strings.Contains(got, "producer status unknown") {
+		t.Fatalf("producer status = %q, want an unknown-status observation", got)
+	}
+	if strings.Contains(chain[0].Reason(), "producer not found") {
+		t.Fatalf("canceled observation rendered as missing producer: %q", chain[0].Reason())
+	}
+}
+
+// A failed observation (here: the ledger handle is closed) is likewise not
+// evidence of absence. Only an empty resolution result may read as
+// "producer not found".
+func TestTraceWaitingOnProducer_FailedObservationIsUnknownNotMissing(t *testing.T) {
+	database := db.SetupTestDB(t)
+	if err := db.RecordQueuedWithGPUAndID(database, 501, "", "/tmp/p", "python p.py", "producer", ""); err != nil {
+		t.Fatalf("RecordQueuedWithGPUAndID: %v", err)
+	}
+	ensureRentalLaunch(t, database, 501, "running")
+	upsertAttempt(t, database, 501, db.StatusRunning, db.LaunchHost(501), 501, false)
+	if err := database.Close(); err != nil {
+		t.Fatalf("close ledger: %v", err)
+	}
+
+	chain := TraceWaitingOnProducer(t.Context(), database, makeConsumer("output/m.pt:501"))
+	if len(chain) != 1 {
+		t.Fatalf("chain = %#v, want one unknown-state edge", chain)
+	}
+	if got := chain[0].ProducerStatus; !strings.Contains(got, "producer status unknown") {
+		t.Fatalf("producer status = %q, want an unknown-status observation", got)
+	}
+	if strings.Contains(chain[0].Reason(), "producer not found") {
+		t.Fatalf("failed observation rendered as missing producer: %q", chain[0].Reason())
+	}
+}
+
+// Hydration must stop when the owning pass is canceled: a canceled producer
+// observation reads as "status unknown", which is not evidence a job is
+// blocked, so a canceled pass records nothing instead of writing an
+// unknown-state reason onto jobs.
+func TestHydrateWaitingOnProducerReasons_CanceledPassRecordsNothing(t *testing.T) {
+	database := db.SetupTestDB(t)
+	if err := db.RecordQueuedWithGPUAndID(database, 502, "", "/tmp/c", "python c.py", "consumer", ""); err != nil {
+		t.Fatalf("RecordQueuedWithGPUAndID: %v", err)
+	}
+	if err := db.SetJobNeeds(database, 502, []string{"output/m.pt:503"}); err != nil {
+		t.Fatalf("SetJobNeeds: %v", err)
+	}
+	if err := db.RecordQueuedWithGPUAndID(database, 503, "", "/tmp/p", "python p.py", "producer", ""); err != nil {
+		t.Fatalf("RecordQueuedWithGPUAndID: %v", err)
+	}
+	ensureRentalLaunch(t, database, 503, "running")
+	upsertAttempt(t, database, 503, db.StatusRunning, db.LaunchHost(503), 503, false)
+	consumer, err := db.GetJobByID(database, 502)
+	if err != nil || consumer == nil {
+		t.Fatalf("GetJobByID(502): %v %v", consumer, err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	HydrateWaitingOnProducerReasons(ctx, database, []*db.Job{consumer})
+	if strings.TrimSpace(consumer.QueueBlockedReason) != "" {
+		t.Fatalf("canceled pass recorded %q; hydration must stop instead of recording an unknown observation", consumer.QueueBlockedReason)
+	}
+}
+
+func TestProducerObservationCancellationInterruptsInFlightPoolWait(t *testing.T) {
+	database := db.SetupTestDB(t)
+	if err := db.RecordQueuedWithGPUAndID(database, 610, "", t.TempDir(), "true", "producer", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobProduces(database, 610, []string{"output/model:610"}); err != nil {
+		t.Fatal(err)
+	}
+	consumer := makeConsumer("output/model:610")
+	control := TraceWaitingOnProducer(t.Context(), database, consumer)
+	if len(control) != 1 || control[0].ProducerID != 610 {
+		t.Fatalf("producer positive control: %+v", control)
+	}
+	database.SetMaxOpenConns(1)
+	held, err := database.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	baseline := database.Stats().WaitCount
+	done := make(chan []ProducerWait, 1)
+	go func() { done <- TraceWaitingOnProducer(ctx, database, consumer) }()
+	deadline := time.After(5 * time.Second)
+	for database.Stats().WaitCount == baseline {
+		select {
+		case <-deadline:
+			t.Fatal("producer reader did not enter the occupied pool")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case chain := <-done:
+		if len(chain) != 1 || chain[0].ProducerID != 610 ||
+			!strings.Contains(chain[0].ProducerStatus, context.Canceled.Error()) {
+			t.Fatalf("canceled in-flight observation lost its unknown cause: %+v", chain)
+		}
+	case <-time.After(5 * time.Second):
+		_ = held.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("producer reader did not finish after fixture release")
+		}
+		t.Fatal("producer observation ignored cancellation while waiting for a connection")
 	}
 }

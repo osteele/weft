@@ -2,71 +2,37 @@ package runpod
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
-	"time"
 
 	"github.com/osteele/weft/internal/cloud"
 )
 
-const restEndpoint = "https://rest.runpod.io/v1"
-
-var restEndpointURL = restEndpoint
-
 var fetchPodDetailFunc = fetchPodDetail
 
-// FetchPodDetail fetches a RunPod pod through REST with machine metadata
-// included when RunPod still exposes the pod.
+// FetchPodDetail fetches a v2 pod. The v2 Pod schema does not expose a physical machine ID.
 func FetchPodDetail(ctx context.Context, podID string) (*Pod, error) {
 	return fetchPodDetail(ctx, podID)
 }
 
 func fetchPodDetail(ctx context.Context, podID string) (*Pod, error) {
-	apiKey, err := readAPIKey()
+	var obj map[string]any
+	err := v2RequestTo(ctx, v2EndpointURL, http.MethodGet, v2ResourcePath("pods", podID), nil, &obj)
 	if err != nil {
+		var problem *v2Problem
+		if errors.As(err, &problem) && problem.Status == http.StatusNotFound {
+			return nil, fmt.Errorf("%w: runpod pod %s", cloud.ErrInstanceNotFound, podID)
+		}
 		return nil, err
 	}
-	u, err := url.Parse(restEndpointURL + "/pods/" + url.PathEscape(podID))
-	if err != nil {
-		return nil, err
+	if obj == nil {
+		return nil, fmt.Errorf("runpod pod decode: response is null")
 	}
-	q := u.Query()
-	q.Set("includeMachine", "true")
-	u.RawQuery = q.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("runpod rest pod: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("%w: runpod rest pod %s", cloud.ErrInstanceNotFound, podID)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("runpod rest pod %s: status %d", podID, resp.StatusCode)
-	}
-
-	var raw any
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		return nil, fmt.Errorf("runpod rest pod decode: %w", err)
-	}
-	obj, ok := raw.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("runpod rest pod decode: expected object")
-	}
-	pod := podFromMap(unwrapPodObject(obj))
+	pod := podFromV2(obj)
 	if strings.TrimSpace(pod.ID) == "" {
-		return nil, fmt.Errorf("runpod rest pod decode: response missing id")
+		return nil, fmt.Errorf("runpod pod decode: response missing id")
 	}
 	return &pod, nil
 }

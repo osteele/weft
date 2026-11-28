@@ -3,10 +3,12 @@ package cmd
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/osteele/weft/internal/inventory"
+	"github.com/osteele/weft/internal/queuerunner"
 	"github.com/spf13/cobra"
 )
 
@@ -134,5 +136,29 @@ func TestReportQueueUpdateOutcomesAllConvergedReturnsNil(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "failed") || strings.Contains(out.String(), "unreachable") {
 		t.Errorf("clean run should not mention failure:\n%s", out.String())
+	}
+}
+
+func TestQueueUpdateSupervisorHandoverDoesNotWaitForIdle(t *testing.T) {
+	oldEnsure := ensureQueueRunnerSupervisorForUpdateFunc
+	t.Cleanup(func() { ensureQueueRunnerSupervisorForUpdateFunc = oldEnsure })
+	for _, active := range []int{0, 2} {
+		t.Run(fmt.Sprintf("%d active jobs", active), func(t *testing.T) {
+			calls := 0
+			ensureQueueRunnerSupervisorForUpdateFunc = func(_ string, _ *inventory.HostSpec, check queuerunner.SupervisorCheck, tmux bool) (queuerunner.SupervisorCheck, bool, error) {
+				calls++
+				if check.State != "not-installed" || !tmux {
+					t.Fatalf("ensure args: state=%s tmux=%v", check.State, tmux)
+				}
+				return queuerunner.SupervisorCheck{Supported: true, Loaded: true, State: "loaded-current"}, false, nil
+			}
+			result, err := updateQueueRunnerSupervisor("host-alpha", nil, queuerunner.SupervisorCheck{Supported: true, State: "not-installed"}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls != 1 || result.updated.State != "loaded-current" || result.fallbackStart {
+				t.Fatalf("result=%+v ensure calls=%d active jobs=%d", result, calls, active)
+			}
+		})
 	}
 }

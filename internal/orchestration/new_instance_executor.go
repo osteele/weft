@@ -62,6 +62,17 @@ func executeNewInstanceLaunchWithMoveIntents(opts newInstanceLaunchExecutionOpti
 	if err != nil {
 		return nil, err
 	}
+	for _, group := range opts.Groups {
+		for _, job := range group.Jobs {
+			if job == nil || intentIDs[job.ID] <= 0 {
+				continue
+			}
+			if err := requireMoveSourceReceiver(opts.Database, intentIDs[job.ID]); err != nil {
+				resolveMoveIntentIDs(opts.Database, intentIDs, db.MoveIntentStateCanceled, "inventory source receiver is not move-compatible")
+				return nil, fmt.Errorf("move source for job %s: %w", ids.FormatJobID(job.ID), err)
+			}
+		}
+	}
 	launch := opts.LaunchCampaign
 	if launch == nil {
 		launch = campaign.LaunchCampaign
@@ -123,6 +134,10 @@ func openMoveIntentsForNewInstanceGroups(database *sql.DB, groups []campaign.Ins
 		for _, job := range group.Jobs {
 			if job == nil || job.ID <= 0 {
 				continue
+			}
+			if err := requirePoolIntentAllowsMove(job, Option{IsNew: true}); err != nil {
+				resolveMoveIntentIDs(database, intentIDs, db.MoveIntentStateCanceled, "pool-bound job cannot move to a rental")
+				return nil, err
 			}
 			if err := supersedeOpenPlacementForMove(database, job.ID); err != nil {
 				resolveMoveIntentIDs(database, intentIDs, db.MoveIntentStateCanceled, "new instance planning failed")

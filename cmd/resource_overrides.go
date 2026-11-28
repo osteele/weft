@@ -38,6 +38,10 @@ func cloneCLIResourceOverrides(source *db.CLIResourceOverrides) *db.CLIResourceO
 		v := *source.GPUMemGB
 		clone.GPUMemGB = &v
 	}
+	if source.GPUMemMaxGB != nil {
+		v := *source.GPUMemMaxGB
+		clone.GPUMemMaxGB = &v
+	}
 	if source.GPUMemStrict != nil {
 		v := *source.GPUMemStrict
 		clone.GPUMemStrict = &v
@@ -86,12 +90,22 @@ func cloneCLIResourceOverrides(source *db.CLIResourceOverrides) *db.CLIResourceO
 		v := *source.CPUMemStrict
 		clone.CPUMemStrict = &v
 	}
+	if source.GPUCapacityGB != nil {
+		v := *source.GPUCapacityGB
+		clone.GPUCapacityGB = &v
+	}
+	if source.HostMemGB != nil {
+		v := *source.HostMemGB
+		clone.HostMemGB = &v
+	}
 	return &clone
 }
 
 func setJobCLIGPUOverride(database restartExecer, job *db.Job, gpu string) error {
 	return updateJobCLIResourceOverrides(database, job, func(snap *db.CLIResourceOverrides) {
 		snap.GPU = gpu
+		clear := 0
+		snap.GPUCapacityGB = &clear
 		if gpu != "" {
 			snap.GPUClass = ""
 		}
@@ -101,6 +115,8 @@ func setJobCLIGPUOverride(database restartExecer, job *db.Job, gpu string) error
 func setJobCLIGPUClassOverride(database restartExecer, job *db.Job, gpuClass string) error {
 	return updateJobCLIResourceOverrides(database, job, func(snap *db.CLIResourceOverrides) {
 		snap.GPUClass = gpuClass
+		clear := 0
+		snap.GPUCapacityGB = &clear
 		if gpuClass != "" {
 			snap.GPU = ""
 		}
@@ -111,6 +127,8 @@ func setJobCLIGPUMemOverride(database restartExecer, job *db.Job, gpuMemGB *int)
 	return updateJobCLIResourceOverrides(database, job, func(snap *db.CLIResourceOverrides) {
 		snap.GPUMemGB = cloneGPUMemPtr(gpuMemGB)
 		if gpuMemGB == nil {
+			zero := 0
+			snap.GPUMemGB = &zero
 			snap.GPUMemStrict = nil
 			return
 		}
@@ -119,6 +137,19 @@ func setJobCLIGPUMemOverride(database restartExecer, job *db.Job, gpuMemGB *int)
 		// headroom again on every later retry.
 		strict := true
 		snap.GPUMemStrict = &strict
+	})
+}
+
+func setJobCLIGPUMemMaxOverride(database restartExecer, job *db.Job, gpuMemMaxGB *int) error {
+	return updateJobCLIResourceOverrides(database, job, func(snap *db.CLIResourceOverrides) {
+		// Clearing the persisted metadata ceiling is an explicit override: keep
+		// zero distinct from an absent override so script metadata cannot restore it.
+		if gpuMemMaxGB == nil {
+			clear := 0
+			snap.GPUMemMaxGB = &clear
+			return
+		}
+		snap.GPUMemMaxGB = cloneGPUMemPtr(gpuMemMaxGB)
 	})
 }
 
@@ -131,6 +162,16 @@ func setJobCLICPUCoresOverride(database restartExecer, job *db.Job, cpuCores *in
 func setJobCLICPUMemOverride(database restartExecer, job *db.Job, cpuMemGB *int) error {
 	return updateJobCLIResourceOverrides(database, job, func(snap *db.CLIResourceOverrides) {
 		snap.CPUMemGB = cloneIntPtr(cpuMemGB)
+	})
+}
+
+func setJobCLIHostMemOverride(database restartExecer, job *db.Job, hostMemGB *int) error {
+	if hostMemGB == nil {
+		clear := 0
+		hostMemGB = &clear
+	}
+	return updateJobCLIResourceOverrides(database, job, func(snap *db.CLIResourceOverrides) {
+		snap.HostMemGB = cloneIntPtr(hostMemGB)
 	})
 }
 

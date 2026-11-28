@@ -1,13 +1,17 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/osteele/weft/internal/agentenv"
 	"github.com/osteele/weft/internal/artifacts"
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/opsqueue"
 	"github.com/osteele/weft/internal/runner"
 )
@@ -23,13 +27,16 @@ const agentUsageText = `usage: weft-agent <subcommand> [args]
 
 subcommands:
   version | --version   print the agent version and exit
-  run-queue             run the queue runner (tmux-managed)
+  run-queue             run the queue runner
   run-job               run a single queued job
   run-instance          run a cloud instance worker (run-campaign is an alias)
   grace-wait            poll R2 for control messages during the grace period
   r2                    host-side R2 content helpers (content-info, put-content)
   heartbeat-sidecar     upload instance heartbeats to R2
   batch-status          print compact status for job ids
+  artifact-custody       resolve retained artifact sources for a job/run (JSON v1)
+  queue-source-inspect  inspect one stored queue descriptor (JSON v1)
+  runtime-retire        verify (and with --apply remove) an archived legacy per-job runtime root
 `
 
 func main() {
@@ -83,6 +90,27 @@ func runAgentSubcommand(name string, rest []string) int {
 		runHeartbeatSidecar(rest)
 		return 0
 
+	case "artifact-custody":
+		if err := runArtifactCustody(rest, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "artifact-custody: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "runtime-retire":
+		if err := runRuntimeRetire(rest, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "runtime-retire: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "queue-source-inspect":
+		if err := runQueueSourceInspect(rest, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "queue-source-inspect: %v\n", err)
+			return 1
+		}
+		return 0
+
 	case "batch-status":
 		jobIDs, err := parseBatchStatusArgs(rest)
 		if err != nil {
@@ -99,14 +127,33 @@ func runAgentSubcommand(name string, rest []string) int {
 }
 
 func runQueue(args []string) {
+	inheritedChildren := runner.SnapshotDirectChildren()
+	cfg := runner.DefaultConfig()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	acquired, err := runner.AcquireQueueLockWithCancel(cfg.QueueDir, sigCh)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run-queue: acquire runner lock: %v\n", err)
+		os.Exit(1)
+	}
+	if !acquired {
+		return
+	}
 	agentenv.EnsureToolPath()
 	parsed, err := parseRunQueueArgs(args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "run-queue: %v\n", err)
 		os.Exit(2)
 	}
-	cfg := runner.DefaultConfig()
 	cfg.SetupTimeout = parsed.SetupTimeout
+	if hostConfig, configErr := config.Load(); configErr != nil {
+		fmt.Fprintf(os.Stderr, "run-queue: warning: load with-limits configuration: %v\n", configErr)
+	} else {
+		cfg.WithLimitsPath = hostConfig.Runner.WithLimits
+		cfg.WithLimitsEnabled = hostConfig.Runner.WithLimitsEnabled
+	}
+	cfg.InheritedChildren = inheritedChildren
 	r := runner.New(cfg)
 	r.AgentVersion = version
 	if parsed.R2Bucket != "" {
@@ -114,22 +161,29 @@ func runQueue(args []string) {
 		// Wire the Layer D R2-isolated source fallback: when the dispatcher
 		// queues a job with SourceR2Key set, the runner asks us to fetch
 		// the content-addressed tarball and extract it into a per-job dir.
+		// The runner calls these hooks on its preparation workers and
+		// cancels ctx when the attempt is cancelled or replaced or the
+		// runner stops; each transfer observes it.
 		bucket := parsed.R2Bucket
-		r.EnsureSourceFromR2 = func(_ int64, r2Key, perJobDir string) error {
-			return fetchSourceTarballToDir(bucket, r2Key, perJobDir)
+		r.EnsureSourceFromR2 = func(ctx context.Context, _ int64, r2Key, perJobDir string) error {
+			return fetchSourceTarballToDir(ctx, bucket, r2Key, perJobDir)
 		}
-		r.EnsureSourceManifestFromR2 = func(_ int64, manifest opsqueue.SourceManifest, perJobRoot string) (string, error) {
-			return fetchSourceManifestToDir(bucket, manifest, perJobRoot)
+		r.EnsureSourceManifestFromR2 = func(ctx context.Context, _ int64, manifest opsqueue.SourceManifest, perJobRoot string) (string, error) {
+			return fetchSourceManifestToDir(ctx, bucket, manifest, perJobRoot)
 		}
-		r.EnsurePayloadsFromR2 = func(jobID int64, payloads []opsqueue.Payload) (string, error) {
+		r.EnsurePayloadsFromR2 = func(ctx context.Context, jobID int64, payloads []opsqueue.Payload) (string, error) {
 			return artifacts.StagePayloads(jobID, payloads, func(key, destination string) error {
-				return copyCloudNeedFromR2(bucket, key, destination)
+				return copyCloudNeedFromR2(ctx, bucket, key, destination)
 			})
 		}
-		r.EnsureArtifactNeedsFromR2 = func(jobID int64, workDir string, needs []opsqueue.ArtifactNeed) error {
-			return stageArtifactNeeds(bucket, jobID, workDir, needs)
+		r.EnsureArtifactNeedsFromR2 = func(ctx context.Context, jobID int64, workDir string, needs []opsqueue.ArtifactNeed) error {
+			return stageArtifactNeeds(ctx, bucket, jobID, workDir, needs)
 		}
+		stopSourceCacheEviction := startSourceCacheEviction(sourceCacheRetention, sourceCacheEvictionInterval)
+		defer stopSourceCacheEviction()
 	}
+	stopSettledRuntimeRetirement := startSettledRuntimeRetirement(cfg.QueueDir, settledRuntimeRetirementInterval)
+	defer stopSettledRuntimeRetirement()
 	if r.EnsurePayloadsFromR2 != nil {
 		r.Capabilities = append(r.Capabilities, opsqueue.CapabilityJobPayloadV1)
 	}
@@ -145,7 +199,7 @@ func runQueue(args []string) {
 		stop := startInventoryQueueR2(parsed.R2Bucket, parsed.R2QueueHost, cfg.QueueDir, version)
 		defer stop()
 	}
-	if err := r.Run(); err != nil {
+	if err := r.RunWithSignals(sigCh); err != nil {
 		fmt.Fprintf(os.Stderr, "runner error: %v\n", err)
 		os.Exit(1)
 	}

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -35,7 +36,7 @@ func TestJobPayloadIsJobScopedAndCascades(t *testing.T) {
 	if err := DeleteJob(database, jobID); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := ListJobPayloads(database, jobID); err != nil || len(rows) != 0 {
+	if rows, err := ListJobPayloads(context.Background(), database, jobID); err != nil || len(rows) != 0 {
 		t.Fatalf("payloads after delete = %+v, %v", rows, err)
 	}
 }

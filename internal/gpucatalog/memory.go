@@ -40,6 +40,16 @@ func MemorySizesGB(class string) ([]int, bool) {
 			return slices.Clone(sizes), true
 		}
 	}
+	if trimmed := trimNormalizedMemorySuffix(norm); trimmed != "" && trimmed != norm {
+		if sizes, ok := memorySizesCache[trimmed]; ok {
+			return slices.Clone(sizes), true
+		}
+		if !strings.HasPrefix(trimmed, "rtx") {
+			if sizes, ok := memorySizesCache["rtx"+trimmed]; ok {
+				return slices.Clone(sizes), true
+			}
+		}
+	}
 	return nil, false
 }
 

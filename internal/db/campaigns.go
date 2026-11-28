@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"strings"
@@ -40,14 +41,16 @@ func CreateCampaign(db *sql.DB, c *Campaign) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	result, err := db.Exec(
-		`INSERT INTO campaigns (status, created_at, estimated_cost_cents, distinct_machines, avoid_machines, affinity_machines) VALUES (?, ?, ?, ?, ?, ?)`,
-		c.Status, now, c.EstimatedCostCents, boolToInt(c.DistinctMachines), avoidMachinesJSON, affinityMachinesJSON,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.LastInsertId()
+	return RetryOnDatabaseLockedValue(context.Background(), "create campaign", func() (int64, error) {
+		result, err := db.Exec(
+			`INSERT INTO campaigns (status, created_at, estimated_cost_cents, distinct_machines, avoid_machines, affinity_machines) VALUES (?, ?, ?, ?, ?, ?)`,
+			c.Status, now, c.EstimatedCostCents, boolToInt(c.DistinctMachines), avoidMachinesJSON, affinityMachinesJSON,
+		)
+		if err != nil {
+			return 0, err
+		}
+		return result.LastInsertId()
+	})
 }
 
 // GetCampaign retrieves a campaign by ID.

@@ -33,10 +33,10 @@ func TestPrepareNewInstanceLaunchPlan_MergesCompatibleSplitGroupsWithDisjointHF(
 	// two $1.00/hr instances running in parallel), forcing the planner to
 	// pick "merged" over "split". The split candidate's per-group offer
 	// comes from the MockClient below.
-	fetchCandidateGroupingsForPlanning = func(_ *offerSearchSession, splitGroups []InstanceGroup, diskEstimator func(InstanceGroup) int) []GroupingCandidate {
+	fetchCandidateGroupingsForPlanning = func(_ *offerSearchSession, splitGroups []InstanceGroup, diskEstimator GroupDiskEstimatorFunc) ([]GroupingCandidate, error) {
 		// Reproduce the production candidate set (split + merged + parallel)
 		// but with controlled raw offers.
-		mergedGroups := MergeCompatibleGroupsWithDisk(splitGroups, diskEstimator)
+		mergedGroups, mergeErr := MergeCompatibleGroupsWithDisk(splitGroups, diskEstimator)
 		makeRaw := func(groups []InstanceGroup, cost float64, providerID string) []GroupRawOffers {
 			raw := make([]GroupRawOffers, len(groups))
 			for i, g := range groups {
@@ -57,7 +57,7 @@ func TestPrepareNewInstanceLaunchPlan_MergesCompatibleSplitGroupsWithDisjointHF(
 				Label: "merged", Groups: mergedGroups, Raw: makeRaw(mergedGroups, 0.50, "merged"),
 			})
 		}
-		return candidates
+		return candidates, mergeErr
 	}
 
 	mockClient := &cloud.MockClient{
@@ -98,6 +98,7 @@ func TestPrepareNewInstanceLaunchPlan_MergesCompatibleSplitGroupsWithDisjointHF(
 	}
 
 	prep, err := PrepareNewInstanceLaunchPlan(
+		t.Context(),
 		nil,
 		[]cloud.Client{mockClient},
 		nil,
@@ -148,6 +149,7 @@ func TestPrepareNewInstanceLaunchPlanDistinctMachinesSplitsJobs(t *testing.T) {
 	}}
 
 	prep, err := PrepareNewInstanceLaunchPlanWithOptions(
+		t.Context(),
 		nil,
 		[]cloud.Client{mockClient},
 		nil,
@@ -224,6 +226,7 @@ func TestPrepareNewInstanceLaunchPlan_SkipsReuseEvaluation(t *testing.T) {
 	}}
 
 	prep, err := PrepareNewInstanceLaunchPlan(
+		t.Context(),
 		database,
 		[]cloud.Client{mockClient},
 		nil,

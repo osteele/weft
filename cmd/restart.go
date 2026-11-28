@@ -34,13 +34,36 @@ var restartCmd = &cobra.Command{
 
 The previous run is archived and the job is reset to queued status.
 
+Retries retain the submitted immutable source, command and project metadata.
+Use --refresh-source to capture the current working tree and re-read project
+and script defaults. Explicit retry resource flags apply in either mode.
+
+A donor-source retry queues a new attempt of the SAME logical job with the
+complete immutable source closure recorded for another job's physical
+attempt:
+
+  weft job restart 17060 --source-of 17059 --source-attempt 6
+
+The donor attempt's exact pin, all of its sibling root archives, and its
+blobs are verified against R2 before anything is written; a missing,
+incomplete, hash-mismatched or unknown lookup is an error with no fallback to
+the current tree or a newer attempt. The borrower keeps its command, project,
+environment, constraints, tags and full attempt history; prior attempts keep
+their own recorded sources; the new attempt records the donor origin via the
+shared reused_from provenance and starts unverified for execution. Spend,
+time and attempt limits stay cumulative under the same job ID: prior attempts
+are never superseded and no retry budget is reset. --refresh-source cannot be
+combined with --source-of.
+
 Examples:
   weft restart 42
   weft retry 42
   weft restart 42 43 44
   weft retry --unplaced
   weft retry 42 --from-scratch
-  weft retry 42 --checkpointed`,
+  weft retry 42 --checkpointed
+  weft retry 42 --refresh-source
+  weft job restart 17060 --source-of 17059 --source-attempt 6`,
 	Args: usageArgs(cobra.ArbitraryArgs),
 	RunE: runRestart,
 }
@@ -51,6 +74,8 @@ var (
 	restartPlatform      string
 	restartProvider      string
 	restartGPUMem        int
+	restartGPUMemMax     int
+	restartHostMem       int
 	restartDiskGB        int
 	restartDiskMaxGB     int
 	restartRuntimeDiskGB int
@@ -73,11 +98,17 @@ type restartOverrides struct {
 	Platform            *string
 	Provider            *string
 	GPUMemGB            *int
+	RawGPUMemGB         *int
+	GPUMemMaxGB         *int
 	GPUMemStrict        bool
 	GPUMemHardwareFloor bool
+	GPUCapacityGB       int
 	HasAny              bool
 	HasGPUMem           bool
+	HasGPUMemMax        bool
 	HasGPUMemStrict     bool
+	HasHostMem          bool
+	HostMemGB           *int
 	HasProvider         bool
 	HasDisk             bool
 	DiskGB              *int
@@ -89,6 +120,7 @@ type restartOverrides struct {
 	MinSurvival         float64
 	HasMaxSpend         bool
 	MaxSpendCents       *int
+	RefreshSource       bool
 }
 
 func init() {
@@ -104,6 +136,12 @@ func runRestartWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingC
 	overrides, err := parseRestartOverrides(cmd)
 	if err != nil {
 		return err
+	}
+	if err := parseRestartSourceOfFlags(); err != nil {
+		return err
+	}
+	if restartSourceOf > 0 {
+		return runRestartSourceOfRoute(args, overrides, spendCeilingCents)
 	}
 	if activeEdgeSubmit != nil {
 		if restartUnplaced {
@@ -212,7 +250,9 @@ func addRestartFlags(command *cobra.Command) {
 	command.Flags().StringVar(&restartGPUClass, "gpu-class", "", "GPU class or generation override (e.g., a100, ampere, ampere+); '+' means that generation or newer")
 	command.Flags().StringVar(&restartPlatform, "platform", "", "Required workload OS/architecture override (empty clears)")
 	command.Flags().StringVar(&restartProvider, "provider", "", "Cloud provider override for rental placement (vastai or runpod)")
-	command.Flags().IntVar(&restartGPUMem, "gpu-mem", 0, "GPU memory reservation override in GB per device (0 clears)")
+	command.Flags().IntVar(&restartGPUMem, "gpu-mem", 0, "Workload GPU VRAM reservation in GiB (0 clears); combine with --gpu 'nvidia>=24GB' for an independent capacity floor")
+	command.Flags().IntVar(&restartGPUMemMax, "gpu-mem-max", 0, "Maximum GPU memory override in GB per device (0 clears)")
+	command.Flags().IntVar(&restartHostMem, "host-mem", 0, "Reported host RAM capacity floor override in GiB (0 clears)")
 	command.Flags().IntVar(&restartDiskGB, "disk", 0, "Rental instance disk floor override in GB (0 clears)")
 	command.Flags().IntVar(&restartRuntimeDiskGB, "runtime-disk", 0, "Extra rental scratch/cache disk headroom override in GB (0 clears)")
 	command.Flags().IntVar(&restartDiskMaxGB, "disk-max", 0, "Cap the estimated rental disk at this many GB, lowering it below the estimate if needed (0 clears)")
@@ -221,10 +261,12 @@ func addRestartFlags(command *cobra.Command) {
 	command.Flags().BoolVar(&restartUnplaced, "unplaced", false, "Retry all queued unplaced jobs")
 	command.Flags().BoolVar(&restartFromScratch, "from-scratch", false, "Force a fresh attempt and ignore checkpoint/resume assumptions")
 	command.Flags().BoolVar(&restartCheckpointed, "checkpointed", false, "Retry expecting the command to resume from existing checkpoints")
+	command.Flags().Bool("refresh-source", false, "Capture current source and refresh project/script metadata instead of retaining the submitted artifact")
 	command.Flags().BoolVar(&restartWait, "wait", false, "Block until the dispatch daemon is refreshed onto the current binary (shows progress)")
 	command.Flags().BoolVar(&restartNoWait, "no-wait", false, "Return immediately after requeuing without refreshing the dispatch daemon (default)")
 	command.MarkFlagsMutuallyExclusive("from-scratch", "checkpointed")
 	command.MarkFlagsMutuallyExclusive("wait", "no-wait")
+	addRestartSourceOfFlags(command)
 }
 
 func resolveRestartTargetJobIDs(database *sql.DB, args []string) ([]int64, error) {
@@ -232,7 +274,7 @@ func resolveRestartTargetJobIDs(database *sql.DB, args []string) ([]int64, error
 		if len(args) > 0 {
 			return nil, usageErrorf("cannot combine job IDs with --unplaced")
 		}
-		jobs, err := db.ListUnplacedJobs(database)
+		jobs, err := db.ListUnplacedJobs(context.Background(), database)
 		if err != nil {
 			return nil, fmt.Errorf("list unplaced jobs: %w", err)
 		}
@@ -255,11 +297,19 @@ func resolveRestartTargetJobIDs(database *sql.DB, args []string) ([]int64, error
 }
 
 func restartPlacementConstraints(job *db.Job, overrides restartOverrides) placement.Constraints {
-	constraints := placement.ConstraintsFromJob(job)
+	prospective := *job
+	prospective.CLIResourceOverrides = ensureQueueCLIOverrides(cloneCLIResourceOverrides(job.CLIResourceOverrides))
 	if overrides.Platform != nil {
-		constraints.Platform = *overrides.Platform
+		prospective.CLIResourceOverrides.Platform = *overrides.Platform
 	}
-	return constraints
+	if overrides.HasHostMem {
+		mem := 0
+		if overrides.HostMemGB != nil {
+			mem = *overrides.HostMemGB
+		}
+		prospective.CLIResourceOverrides.HostMemGB = &mem
+	}
+	return placement.ConstraintsFromJob(&prospective)
 }
 
 func parseRestartOverrides(cmd *cobra.Command) (restartOverrides, error) {
@@ -267,22 +317,34 @@ func parseRestartOverrides(cmd *cobra.Command) (restartOverrides, error) {
 	if restartFromScratch && restartCheckpointed {
 		return out, fmt.Errorf("--from-scratch and --checkpointed are mutually exclusive")
 	}
+	refreshSource, err := cmd.Flags().GetBool("refresh-source")
+	if err != nil {
+		return out, err
+	}
+	out.RefreshSource = refreshSource
 	gpuValue := restartGPU
 	gpuClassValue := restartGPUClass
 	hasGPUMem := cmd.Flags().Changed("gpu-mem")
+	hasGPUMemMax := cmd.Flags().Changed("gpu-mem-max")
 	hasGPUMemStrict := cmd.Flags().Changed("gpu-mem-strict")
 	hasProvider := cmd.Flags().Changed("provider")
 	hasDisk := cmd.Flags().Changed("disk")
 	hasRuntimeDisk := cmd.Flags().Changed("runtime-disk")
 	hasDiskMax := cmd.Flags().Changed("disk-max")
+	hasHostMem := cmd.Flags().Changed("host-mem")
 	hasMinSurvival := cmd.Flags().Changed("min-survival")
+	if hasHostMem && restartHostMem < 0 {
+		return out, fmt.Errorf("--host-mem must be >= 0")
+	}
 	out.HasGPUMem = hasGPUMem
+	out.HasGPUMemMax = hasGPUMemMax
 	out.HasGPUMemStrict = hasGPUMemStrict
 	out.GPUMemStrict = restartGPUMemStrict
 	out.HasProvider = hasProvider
 	out.HasDisk = hasDisk
 	out.HasRuntimeDisk = hasRuntimeDisk
 	out.HasDiskMax = hasDiskMax
+	out.HasHostMem = hasHostMem
 	out.HasMinSurvival = hasMinSurvival
 	if cmd.Flags().Changed("platform") {
 		normalized, err := compat.NormalizePlatform(restartPlatform)
@@ -295,6 +357,12 @@ func parseRestartOverrides(cmd *cobra.Command) (restartOverrides, error) {
 	if gpuValue != "" && gpuClassValue != "" {
 		return out, fmt.Errorf("--gpu and --gpu-class cannot be used together")
 	}
+	if err := rejectCPUSelectorEdit("--gpu", gpuValue); err != nil {
+		return out, err
+	}
+	if err := rejectCPUSelectorEdit("--gpu-class", gpuClassValue); err != nil {
+		return out, err
+	}
 	if gpuValue != "" && !isNumericGPU(gpuValue) {
 		parsedClass, parsedMem, err := parseGPUFlag(gpuValue)
 		if err != nil {
@@ -303,24 +371,34 @@ func parseRestartOverrides(cmd *cobra.Command) (restartOverrides, error) {
 		gpuClassValue = parsedClass
 		if parsedMem > 0 {
 			if hasGPUMem {
-				return out, fmt.Errorf("--gpu with >=NGB and --gpu-mem cannot be used together")
+				out.GPUCapacityGB = parsedMem
+			} else {
+				restartGPUMem = parsedMem
+				hasGPUMem = true
+				out.HasGPUMem = true
+				out.GPUMemHardwareFloor = true
 			}
-			restartGPUMem = parsedMem
-			hasGPUMem = true
-			out.HasGPUMem = true
-			out.GPUMemHardwareFloor = true
 		}
 		gpuValue = ""
 	}
 
 	if hasGPUMem {
 		mem := restartGPUMem
+		out.RawGPUMemGB = &mem
 		if mem > 0 {
 			out.GPUMemHardwareFloor = out.GPUMemHardwareFloor || explicitGPUMemHardwareFloor(gpuClassValue, mem)
 			effective := applyGPUMemHeadroom(mem, true, out.GPUMemStrict, out.GPUMemHardwareFloor, gpuClassValue)
 			out.GPUMemGB = &effective
 		} else {
 			out.GPUMemGB = nil
+		}
+	}
+	if hasGPUMemMax {
+		mem := restartGPUMemMax
+		if mem > 0 {
+			out.GPUMemMaxGB = &mem
+		} else {
+			out.GPUMemMaxGB = nil
 		}
 	}
 	if hasProvider {
@@ -349,25 +427,46 @@ func parseRestartOverrides(cmd *cobra.Command) (restartOverrides, error) {
 		out.MinSurvival = restartMinSurvival
 	}
 	out.GPU = gpuValue
+	if hasHostMem {
+		mem := restartHostMem
+		out.HostMemGB = &mem
+	}
 	out.GPUClass = gpuClassValue
-	out.HasAny = out.Platform != nil || out.GPU != "" || out.GPUClass != "" || hasGPUMem || hasGPUMemStrict || hasProvider || hasDisk || hasRuntimeDisk || hasMinSurvival
+	out.HasAny = out.Platform != nil || out.GPU != "" || out.GPUClass != "" || hasGPUMem || hasGPUMemMax || hasGPUMemStrict || hasHostMem || hasProvider || hasDisk || hasRuntimeDisk || hasMinSurvival
 	return out, nil
 }
 
 func applyRestartOverrides(database restartExecer, job *db.Job, overrides restartOverrides) ([]string, error) {
-	var strictOverride *bool
-	if overrides.HasGPUMemStrict {
-		strictOverride = &overrides.GPUMemStrict
+	if cliOverridesSelectCPU(job.CLIResourceOverrides) && overrides.GPU == "" && overrides.GPUClass == "" {
+		// Without a new selector the recorded CPU intent stays in effect, so a
+		// retry-time GPU memory requirement contradicts it.
+		memGB, memMaxGB := overrides.GPUCapacityGB, 0
+		if overrides.HasGPUMem && overrides.GPUMemGB != nil {
+			memGB = max(memGB, *overrides.GPUMemGB)
+		}
+		if overrides.HasGPUMemMax && overrides.GPUMemMaxGB != nil {
+			memMaxGB = *overrides.GPUMemMaxGB
+		}
+		if err := validateCPUOnlyRequest(0, memGB, memMaxGB, ""); err != nil {
+			return nil, err
+		}
 	}
-	updates, err := applyScriptGPUDefaults(database, job, strictOverride)
-	if err != nil {
-		return nil, err
+	var updates []string
+	if overrides.RefreshSource {
+		var strictOverride *bool
+		if overrides.HasGPUMemStrict {
+			strictOverride = &overrides.GPUMemStrict
+		}
+		scriptUpdates, err := applyScriptGPUDefaults(database, job, strictOverride)
+		if err != nil {
+			return nil, err
+		}
+		diskUpdates, err := applyScriptDiskDefaults(database, job)
+		if err != nil {
+			return nil, err
+		}
+		updates = append(scriptUpdates, diskUpdates...)
 	}
-	diskUpdates, err := applyScriptDiskDefaults(database, job)
-	if err != nil {
-		return nil, err
-	}
-	updates = append(updates, diskUpdates...)
 
 	if !overrides.HasAny {
 		return updates, nil
@@ -379,6 +478,18 @@ func applyRestartOverrides(database restartExecer, job *db.Job, overrides restar
 			return nil, fmt.Errorf("update platform: %w", err)
 		}
 		updates = append(updates, "platform: "+*overrides.Platform)
+	}
+	if overrides.HasHostMem {
+		if err := updateJobCLIResourceOverrides(database, job, func(current *db.CLIResourceOverrides) {
+			current.HostMemGB = cloneIntPtr(overrides.HostMemGB)
+		}); err != nil {
+			return nil, fmt.Errorf("update host-mem override: %w", err)
+		}
+		if overrides.HostMemGB == nil || *overrides.HostMemGB == 0 {
+			updates = append(updates, "host-mem: cleared")
+		} else {
+			updates = append(updates, fmt.Sprintf("host-mem: %d GiB", *overrides.HostMemGB))
+		}
 	}
 	if overrides.HasMaxSpend {
 		if err := updateJobCLIResourceOverrides(database, job, func(current *db.CLIResourceOverrides) {
@@ -420,24 +531,65 @@ func applyRestartOverrides(database restartExecer, job *db.Job, overrides restar
 		}
 		updates = append(updates, fmt.Sprintf("gpu-class: %s", overrides.GPUClass))
 	}
+	if overrides.GPUCapacityGB > 0 {
+		capacity := overrides.GPUCapacityGB
+		if err := updateJobCLIResourceOverrides(database, job, func(o *db.CLIResourceOverrides) { o.GPUCapacityGB = &capacity }); err != nil {
+			return nil, fmt.Errorf("update GPU capacity: %w", err)
+		}
+		updates = append(updates, fmt.Sprintf("gpu capacity: %d GB", capacity))
+	}
 	if overrides.HasGPUMem {
+		if overrides.GPUMemGB == nil {
+			zero := 0
+			overrides.GPUMemGB = &zero
+		}
 		if err := db.SetJobGPUMemGB(database, job.ID, overrides.GPUMemGB); err != nil {
 			return nil, fmt.Errorf("update gpu-mem: %w", err)
 		}
 		job.GPUMemGB = overrides.GPUMemGB
-		if err := setJobCLIGPUMemOverride(database, job, overrides.GPUMemGB); err != nil {
+		if overrides.RawGPUMemGB != nil && !overrides.GPUMemHardwareFloor {
+			if err := updateJobCLIResourceOverrides(database, job, func(intent *db.CLIResourceOverrides) {
+				intent.GPUMemGB = cloneGPUMemPtr(overrides.RawGPUMemGB)
+				strict := overrides.GPUMemStrict
+				intent.GPUMemStrict = &strict
+			}); err != nil {
+				return nil, fmt.Errorf("update gpu-mem intent: %w", err)
+			}
+		} else if err := setJobCLIGPUMemOverride(database, job, overrides.GPUMemGB); err != nil {
 			return nil, fmt.Errorf("update gpu-mem override: %w", err)
 		}
-		if overrides.GPUMemGB == nil {
+		if *overrides.GPUMemGB == 0 {
 			updates = append(updates, "gpu-mem: cleared")
 		} else {
 			updates = append(updates, fmt.Sprintf("gpu-mem: %d GB", *overrides.GPUMemGB))
+		}
+	}
+	if overrides.HasGPUMemMax {
+		if err := db.SetJobGPUMemMaxGB(database, job.ID, overrides.GPUMemMaxGB); err != nil {
+			return nil, fmt.Errorf("update gpu-mem-max: %w", err)
+		}
+		job.GPUMemMaxGB = overrides.GPUMemMaxGB
+		if err := setJobCLIGPUMemMaxOverride(database, job, overrides.GPUMemMaxGB); err != nil {
+			return nil, fmt.Errorf("update gpu-mem-max override: %w", err)
+		}
+		if overrides.GPUMemMaxGB == nil {
+			updates = append(updates, "gpu-mem-max: cleared")
+		} else {
+			updates = append(updates, fmt.Sprintf("gpu-mem-max: %d GB", *overrides.GPUMemMaxGB))
 		}
 	}
 	if overrides.HasGPUMemStrict && !overrides.HasGPUMem {
 		if err := setJobCLIGPUMemStrictOverride(database, job, overrides.GPUMemStrict); err != nil {
 			return nil, fmt.Errorf("update gpu-mem-strict override: %w", err)
 		}
+		// A standalone strict flip changes the reservation itself, not just a
+		// recorded flag: recompute the effective memory from the persisted raw
+		// CLI intent so the stored value and the strict flag agree.
+		strictUpdates, err := applyStandaloneGPUMemStrictIntent(database, job, overrides.GPUMemStrict)
+		if err != nil {
+			return nil, err
+		}
+		updates = append(updates, strictUpdates...)
 	}
 	if overrides.HasProvider {
 		normalizedProvider := ""
@@ -513,6 +665,43 @@ func applyRestartOverrides(database restartExecer, job *db.Job, overrides restar
 	return updates, nil
 }
 
+// applyStandaloneGPUMemStrictIntent recomputes the job's effective GPU memory
+// reservation from the persisted raw CLI memory intent after a standalone
+// --gpu-mem-strict retry flag. It deliberately never reads or scans the working
+// tree: a retained retry must apply strict matching even when the local
+// checkout is gone, and --refresh-source retries already merge script metadata
+// through applyScriptGPUDefaults. Jobs without a persisted positive raw memory
+// intent keep their current reservation; the recorded strict flag still
+// governs the next dispatch-time resolution for those.
+func applyStandaloneGPUMemStrictIntent(database restartExecer, job *db.Job, strict bool) ([]string, error) {
+	if cliOverridesSelectCPU(job.CLIResourceOverrides) {
+		// Without a new selector the recorded CPU intent stays in effect, so a
+		// retry-time GPU memory change would contradict it.
+		return nil, nil
+	}
+	if job.CLIResourceOverrides == nil || job.CLIResourceOverrides.GPUMemGB == nil || *job.CLIResourceOverrides.GPUMemGB <= 0 {
+		return nil, nil
+	}
+	if job.GPUMemGB == nil {
+		// No effective reservation to re-derive; strict only shapes headroom on
+		// an existing one.
+		return nil, nil
+	}
+	raw := *job.CLIResourceOverrides.GPUMemGB
+	effective := applyGPUMemHeadroom(raw, true, strict, explicitGPUMemHardwareFloor(job.GPUClass, raw), job.GPUClass)
+	if *job.GPUMemGB == effective {
+		return nil, nil
+	}
+	if err := db.SetJobGPUMemGB(database, job.ID, &effective); err != nil {
+		return nil, fmt.Errorf("update gpu-mem: %w", err)
+	}
+	job.GPUMemGB = &effective
+	if strict {
+		return []string{fmt.Sprintf("gpu-mem: %d GB (strict)", effective)}, nil
+	}
+	return []string{fmt.Sprintf("gpu-mem: %d GB (+%dGB headroom)", effective, defaultGPUMemHeadroomGB)}, nil
+}
+
 func applyScriptGPUDefaults(database restartExecer, job *db.Job, strictOverride *bool) ([]string, error) {
 	localDir := workdir.ResolveLocal(job.WorkingDir)
 	meta, err := dataloc.ScanScriptMeta(localDir, job.Command)
@@ -528,7 +717,7 @@ func applyScriptGPUDefaults(database restartExecer, job *db.Job, strictOverride 
 		return nil, nil
 	}
 
-	metaGPU, metaGPUClass, metaGPUMem, metaMemHardware, err := expandGPUFlag(meta.GPU, meta.GPUClass, meta.GPUMemGB)
+	metaGPU, metaGPUClass, metaGPUMem, metaCapacity, metaMemHardware, err := expandGPUFlag(meta.GPU, meta.GPUClass, meta.GPUMemGB, meta.GPUMemGB > 0)
 	if err != nil {
 		return nil, fmt.Errorf("parse script metadata gpu: %w", err)
 	}
@@ -541,9 +730,11 @@ func applyScriptGPUDefaults(database restartExecer, job *db.Job, strictOverride 
 
 	cliGPU, cliGPUClass, cliGPUMem := "", "", 0
 	cliMemHardware := false
+	cliCapacity := 0
 	cliGPUMemSet, cliStrict, cliStrictSet := false, false, false
 	if o := job.CLIResourceOverrides; o != nil {
 		cliGPU, cliGPUClass = o.GPU, o.GPUClass
+		var err error
 		if o.GPUMemGB != nil {
 			cliGPUMem = *o.GPUMemGB
 			cliGPUMemSet = true
@@ -552,14 +743,35 @@ func applyScriptGPUDefaults(database restartExecer, job *db.Job, strictOverride 
 			cliStrict = *o.GPUMemStrict
 			cliStrictSet = true
 		}
-		var err error
-		cliGPU, cliGPUClass, cliGPUMem, cliMemHardware, err = expandGPUFlag(cliGPU, cliGPUClass, cliGPUMem)
+		cliGPU, cliGPUClass, cliGPUMem, cliCapacity, cliMemHardware, err = expandGPUFlag(cliGPU, cliGPUClass, cliGPUMem, cliGPUMemSet)
+		if o.GPUCapacityGB != nil {
+			cliCapacity = *o.GPUCapacityGB
+		}
 		if err != nil {
 			return nil, fmt.Errorf("parse cli gpu override: %w", err)
 		}
 		if cliGPUMem > 0 {
 			cliGPUMemSet = true
 		}
+	}
+
+	// Recorded CPU intent outranks every script GPU requirement; a script's own
+	// CPU selection applies only when the submission named no selector.
+	cpuOnly := cliOverridesSelectCPU(job.CLIResourceOverrides)
+	if !cpuOnly && cliGPU == "" && cliGPUClass == "" {
+		cpuOnly, err = scriptMetaCPUSelection(meta)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if cpuOnly {
+		if err := validateCPUOnlyRequest(0, cliGPUMem, 0, cliGPU); err != nil {
+			return nil, err
+		}
+		cliGPU, cliGPUClass, metaGPU, metaGPUClass = "", "", "", ""
+		cliGPUMem, cliGPUMemSet, metaGPUMem = 0, false, 0
+		cliCapacity, metaCapacity = 0, 0
+		cliMemHardware, metaMemHardware = false, false
 	}
 
 	// Precedence: strictOverride (retry-time flag) > CLI intent > script meta.
@@ -591,6 +803,17 @@ func applyScriptGPUDefaults(database restartExecer, job *db.Job, strictOverride 
 		effGPUMemRaw = metaGPUMem
 		effMemHardware = metaMemHardware
 	}
+	effCapacity := metaCapacity
+	// A persisted script-derived capacity is a snapshot, not a CLI selector.
+	// Only an explicit CLI GPU/class selection pins that physical requirement
+	// across script edits. An explicit zero from --gpu-class still clears it.
+	if job.CLIResourceOverrides != nil && (job.CLIResourceOverrides.GPU != "" || job.CLIResourceOverrides.GPUClass != "") {
+		effCapacity = cliCapacity
+	}
+	if effCapacity > 0 && effGPUMemRaw == effCapacity && (cliMemHardware || metaMemHardware) && (job.CLIResourceOverrides == nil || job.CLIResourceOverrides.GPUCapacityGB == nil) {
+		// A lone >= selector keeps its historical effective reservation.
+		effCapacity = 0
+	}
 	if effGPUMemRaw > 0 {
 		effMemHardware = effMemHardware || explicitGPUMemHardwareFloor(effGPUClass, effGPUMemRaw)
 	}
@@ -598,6 +821,12 @@ func applyScriptGPUDefaults(database restartExecer, job *db.Job, strictOverride 
 	// metadata is not an error when the CLI overrides it.
 	if err := validateGPUSKUMemory(effGPUClass); err != nil {
 		return nil, err
+	}
+	if effCapacity != job.RequestedGPUCapacityGB() {
+		capacity := effCapacity
+		if err := updateJobCLIResourceOverrides(database, job, func(o *db.CLIResourceOverrides) { o.GPUCapacityGB = &capacity }); err != nil {
+			return nil, fmt.Errorf("update gpu capacity: %w", err)
+		}
 	}
 
 	var updates []string
@@ -626,7 +855,7 @@ func applyScriptGPUDefaults(database restartExecer, job *db.Job, strictOverride 
 	}
 
 	var effMem *int
-	if effGPUMemRaw > 0 {
+	if effGPUMemRaw > 0 || (cliGPUMemSet && cliGPUMem == 0) {
 		m := applyGPUMemHeadroom(effGPUMemRaw, true, effStrict, effMemHardware, effGPUClass)
 		effMem = &m
 	}
@@ -767,7 +996,6 @@ func setJobDiskMetadata(database restartExecer, job *db.Job, disk *db.JobDiskMet
 		meta = &db.JobMetadata{}
 	}
 	meta.Disk = disk
-	meta = persistentOrNonEmptyJobMetadata(meta)
 	if err := db.SetJobMetadata(database, job.ID, meta); err != nil {
 		return err
 	}
@@ -794,26 +1022,38 @@ func cloneJobMetadata(source *db.JobMetadata) *db.JobMetadata {
 		reconciliation := *source.Reconciliation
 		clone.Reconciliation = &reconciliation
 	}
+	clone.Attributes = db.CloneJobAttributes(source.Attributes)
 	return &clone
 }
 
-func refreshPinnedRetrySource(job *db.Job, workingDir string, inputs []string, command string) (bool, error) {
-	if job.Metadata == nil || job.Metadata.Source == nil || job.Metadata.Source.Pin == nil {
-		return false, nil
-	}
-	source, err := pinRunSourceSnapshotFunc(
+func refreshRetrySource(database *sql.DB, job *db.Job, workingDir string, inputs []string, command string) (*db.PublicationAdmissionMetadata, error) {
+	source, publication, err := pinRunSourceSnapshotFunc(
 		context.Background(),
+		database,
 		workdir.ResolveLocal(workingDir),
 		inputs,
 		[]string{command},
 	)
 	if err != nil {
-		return false, fmt.Errorf("refresh source closure: %w", err)
+		return nil, fmt.Errorf("refresh source closure: %w", err)
+	}
+	if source == nil || source.Pin == nil || source.Pin.Hash == "" || len(source.Pin.Roots) == 0 {
+		return nil, fmt.Errorf("refresh source closure: capture did not produce an immutable closure")
 	}
 	meta := cloneJobMetadata(job.Metadata)
+	if meta == nil {
+		meta = &db.JobMetadata{}
+	}
 	meta.Source = source
+	// The refreshed closure's evidence is the fresh capture's sealed
+	// references — genuinely minted by this capture, never the old origins
+	// relabeled. Carrying them on the job metadata here means the retry's
+	// metadata writer records exactly this capture's custody, and the ended
+	// attempt keeps its own recorded history because the metadata writer
+	// publishes only after the successor is admitted.
+	meta.Publication = publication
 	job.Metadata = meta
-	return true, nil
+	return publication, nil
 }
 
 func retrySourceCommand(job *db.Job) string {
@@ -837,28 +1077,80 @@ type retryProjectSourcePreparation struct {
 	command    string
 	inputs     []string
 	source     *db.JobSourceMetadata
+	// publication is the refreshed capture's sealed original-origin evidence.
+	// A retained retry keeps the recorded closure and its admission evidence
+	// untouched; only a re-read closure replaces it.
+	publication *db.PublicationAdmissionMetadata
+	retained    bool
 }
 
-func prepareRetryProjectAndSource(job *db.Job) (*retryProjectSourcePreparation, error) {
+func validateRetainedRetrySource(job *db.Job) error {
+	if job.Backend == db.BackendSlurm {
+		return fmt.Errorf("Slurm cannot execute a retained immutable closure; use --refresh-source for its live-source compatibility path")
+	}
+	if job.Metadata == nil || job.Metadata.Source == nil || job.Metadata.Source.Pin == nil ||
+		job.Metadata.Source.Pin.Hash == "" || len(job.Metadata.Source.Pin.Roots) == 0 {
+		return fmt.Errorf("job has no recorded immutable source closure; use --refresh-source to capture current source explicitly")
+	}
+	// A retained retry materializes the recorded closure without the submitter's
+	// working tree, so every root must already carry the identity cloud dispatch
+	// needs. validatePinnedRoots is the shared check source inspection and cloud
+	// dispatch apply (present R2 keys, safe unique mount basenames); the
+	// per-root content hash is the remaining retained-retry requirement.
+	if err := validatePinnedRoots(job.Metadata.Source.Pin); err != nil {
+		return fmt.Errorf("job has an incomplete immutable source closure: %w; use --refresh-source to capture current source explicitly", err)
+	}
+	for i, root := range job.Metadata.Source.Pin.Roots {
+		if strings.TrimSpace(root.Hash) == "" {
+			return fmt.Errorf("job has an incomplete immutable source closure: pinned source root %d (%s) has no recorded hash; use --refresh-source to capture current source explicitly", i, root.MountBasename)
+		}
+	}
+	return nil
+}
+
+func prepareRetryProjectAndSource(database *sql.DB, job *db.Job, refreshSource bool) (*retryProjectSourcePreparation, error) {
+	if !refreshSource {
+		if err := validateRetainedRetrySource(job); err != nil {
+			return nil, err
+		}
+		return &retryProjectSourcePreparation{retained: true}, nil
+	}
 	prepared := *job
 	prepared.Command = retrySourceCommand(job)
-	ops.ApplyProjectDerivedMetadata(&prepared, ops.ComputeProjectDerivedMetadata(&prepared))
-	refreshed, err := refreshPinnedRetrySource(&prepared, prepared.WorkingDir, prepared.Inputs, prepared.Command)
+	derived, err := ops.ComputeProjectDerivedMetadata(&prepared)
 	if err != nil {
 		return nil, err
 	}
-	result := &retryProjectSourcePreparation{}
-	if refreshed {
-		result.workingDir = prepared.WorkingDir
-		result.command = prepared.Command
-		result.inputs = append([]string(nil), prepared.Inputs...)
-		result.source = prepared.Metadata.Source
+	ops.ApplyProjectDerivedMetadata(&prepared, derived)
+	publication, err := refreshRetrySource(database, &prepared, prepared.WorkingDir, prepared.Inputs, prepared.Command)
+	if err != nil {
+		return nil, err
 	}
-	return result, nil
+	return &retryProjectSourcePreparation{
+		workingDir:  prepared.WorkingDir,
+		command:     prepared.Command,
+		inputs:      append([]string(nil), prepared.Inputs...),
+		source:      prepared.Metadata.Source,
+		publication: publication,
+	}, nil
 }
 
+// persistPreparedRetryProject writes the prepared project refresh and — for a
+// re-read closure — the refreshed submitted source. Callers creating a fresh
+// retry attempt must invoke it only after the new attempt exists inside the
+// same transaction: these writes land on the latest attempt row, so calling
+// them earlier would replace an ended attempt's recorded source history. A
+// caller refreshing the live queued attempt in place (no new attempt) may call
+// it directly.
 func persistPreparedRetryProject(tx *sql.Tx, job *db.Job, prepared *retryProjectSourcePreparation) error {
-	ops.ApplyProjectDerivedMetadata(job, ops.ComputeProjectDerivedMetadata(job))
+	if prepared.retained {
+		return nil
+	}
+	derived, err := ops.ComputeProjectDerivedMetadata(job)
+	if err != nil {
+		return err
+	}
+	ops.ApplyProjectDerivedMetadata(job, derived)
 	if prepared.source != nil {
 		if job.WorkingDir != prepared.workingDir || job.Command != prepared.command || !slices.Equal(job.Inputs, prepared.inputs) {
 			return fmt.Errorf("retry source inputs changed while preparing the transaction")
@@ -868,6 +1160,7 @@ func persistPreparedRetryProject(tx *sql.Tx, job *db.Job, prepared *retryProject
 			meta = &db.JobMetadata{}
 		}
 		meta.Source = prepared.source
+		meta.Publication = prepared.publication
 		job.Metadata = meta
 	}
 	return ops.PersistProjectDerivedMetadata(tx, job)
@@ -895,7 +1188,30 @@ func persistentAttemptMetadata(meta *db.JobMetadata) *db.JobMetadata {
 		source.Execution = nil
 		out.Source = &source
 	}
+	// The publication admission evidence is a submission fact like the source
+	// identity it proves: a retained retry carries the recorded closure's
+	// exact custody evidence, and a refreshed retry's writer has already
+	// replaced it with the fresh capture's sealed references. Dropping it
+	// here would erase admitted origins from the successor attempt.
+	out.Publication = meta.Publication
+	// Attributes are submission facts, like the constraints above: a retry is
+	// the same client submission, so its attributes survive unchanged.
+	out.Attributes = db.CloneJobAttributes(meta.Attributes)
+	out.Agent = meta.Agent
+	out.BestEffortInputs = meta.BestEffortInputs
 	out.WallTimeSeconds = meta.WallTimeSeconds
+	// The recorded --input replacement is equally a submission fact: without
+	// it, the fresh attempt's metadata refresh would resurrect the script
+	// inputs the submission replaced.
+	out.InputsReplacedByCLI = meta.InputsReplacedByCLI
+	// The recorded --no-auto-inputs suppression is equally a submission
+	// fact: without it, the fresh attempt's metadata refresh would resurrect
+	// the scanned refs the submission declined.
+	out.AutoInputsSuppressed = meta.AutoInputsSuppressed
+	// The job's own duplicate-run-risk policy is a submission fact: a
+	// restarted job keeps its policy rather than falling back to the global
+	// setting.
+	out.DuplicateRunRisk = meta.DuplicateRunRisk
 	if meta.GPUIdleTimeoutSeconds != nil {
 		v := *meta.GPUIdleTimeoutSeconds
 		out.GPUIdleTimeoutSeconds = &v
@@ -904,17 +1220,9 @@ func persistentAttemptMetadata(meta *db.JobMetadata) *db.JobMetadata {
 		v := *meta.StdoutSilenceTimeoutSeconds
 		out.StdoutSilenceTimeoutSeconds = &v
 	}
-	return persistentOrNonEmptyJobMetadata(out)
-}
-
-func persistentOrNonEmptyJobMetadata(meta *db.JobMetadata) *db.JobMetadata {
-	if meta == nil {
-		return nil
-	}
-	if meta.CPU == nil && meta.Resource == nil && meta.Telemetry == nil && meta.Dependencies == nil && meta.Disk == nil && meta.Source == nil && meta.Agent == nil && meta.Reconciliation == nil && meta.SubmissionNonce == "" && len(meta.BestEffortInputs) == 0 && meta.WallTimeSeconds == 0 && meta.GPUIdleTimeoutSeconds == nil && meta.StdoutSilenceTimeoutSeconds == nil {
-		return nil
-	}
-	return meta
+	// An empty object keeps a cleared wall-time limit authoritative over the
+	// submission fallback.
+	return out
 }
 
 func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error {
@@ -932,17 +1240,7 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 		jobRef := ids.FormatJobID(jobID)
 		return fmt.Errorf("job %s has malformed --needs: %w; fix with `weft edit %s --needs ...` or clear with `weft edit %s --clear-needs`", jobRef, err, jobRef, jobRef)
 	}
-	retryJob := job
-	if overrides.Platform != nil {
-		prospective := *job
-		intent := db.CLIResourceOverrides{}
-		if job.CLIResourceOverrides != nil {
-			intent = *job.CLIResourceOverrides
-		}
-		intent.Platform = *overrides.Platform
-		prospective.CLIResourceOverrides = &intent
-		retryJob = &prospective
-	}
+	retryJob := prospectiveRetryJob(job, overrides)
 
 	effectiveStatus := job.EffectiveStatus()
 	oldStatus := job.Status
@@ -965,7 +1263,7 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 				return err
 			}
 		}
-		preparedRetry, err := prepareRetryProjectAndSource(job)
+		preparedRetry, err := prepareRetryProjectAndSource(database, job, overrides.RefreshSource)
 		if err != nil {
 			return err
 		}
@@ -980,10 +1278,15 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 			if err := validatePinnedHostQueueGate(retryHost, placement.ConstraintsFromJob(job)); err != nil {
 				return err
 			}
-			if err := persistPreparedRetryProject(tx, job, preparedRetry); err != nil {
-				return err
+			if !shouldForceFreshAttempt {
+				// The live queued attempt is the retry target: refresh its
+				// submission metadata in place without adding a duplicate
+				// attempt.
+				if err := persistPreparedRetryProject(tx, job, preparedRetry); err != nil {
+					return err
+				}
 			}
-			if len(updates) > 0 {
+			if len(updates) > 0 || overrides.RefreshSource {
 				if err := db.SetJobPlacementReasons(tx, job.ID, nil); err != nil {
 					return fmt.Errorf("clear stale placement reasons: %w", err)
 				}
@@ -1004,6 +1307,12 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 				if err := db.RequeueFreshAttemptByTargetTx(tx, jobID, retryHost, retryLaunchID); err != nil {
 					return fmt.Errorf("create fresh queued attempt: %w", err)
 				}
+				// Persist only after the fresh attempt exists: the refreshed
+				// closure is authoritative for the new attempt and must never
+				// replace the ended attempt's recorded source history.
+				if err := persistPreparedRetryProject(tx, job, preparedRetry); err != nil {
+					return err
+				}
 				if err := db.SetJobMetadata(tx, jobID, persistentAttemptMetadata(job.Metadata)); err != nil {
 					return fmt.Errorf("carry retry metadata: %w", err)
 				}
@@ -1014,7 +1323,11 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 		}
 
 		if !shouldForceFreshAttempt && len(updates) == 0 {
-			fmt.Printf("Job %s is already queued; metadata refreshed, changed sources will be re-synced on dispatch\n", ids.FormatJobID(jobID))
+			if !overrides.RefreshSource {
+				fmt.Printf("Job %s is already queued; submitted source and input metadata retained\n", ids.FormatJobID(jobID))
+			} else {
+				fmt.Printf("Job %s is already queued; metadata refreshed, changed sources will be re-synced on dispatch\n", ids.FormatJobID(jobID))
+			}
 			tryResumeRunawayBreaker(database, job)
 			return nil
 		}
@@ -1023,7 +1336,11 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 			_ = logcache.Delete(jobID)
 			fmt.Printf("Restarted queued job %s (fresh retry attempt)\n", ids.FormatJobID(jobID))
 			fmt.Printf("  Retry budget reset\n")
-			fmt.Printf("  Source metadata refreshed; changed sources will be re-synced on dispatch\n")
+			if !overrides.RefreshSource {
+				fmt.Printf("  Submitted source and input metadata retained\n")
+			} else {
+				fmt.Printf("  Source metadata refreshed; changed sources will be re-synced on dispatch\n")
+			}
 			printRestartModeLine()
 			for _, update := range updates {
 				fmt.Printf("  %s\n", update)
@@ -1049,7 +1366,7 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 	if err := validatePinnedHostQueueGate(job.Host, restartPlacementConstraints(job, overrides)); err != nil {
 		return err
 	}
-	preparedRetry, err := prepareRetryProjectAndSource(job)
+	preparedRetry, err := prepareRetryProjectAndSource(database, job, overrides.RefreshSource)
 	if err != nil {
 		return err
 	}
@@ -1071,9 +1388,6 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 			if err := validatePinnedHostQueueGate(retryHost, placement.ConstraintsFromJob(job)); err != nil {
 				return err
 			}
-			if err := persistPreparedRetryProject(tx, job, preparedRetry); err != nil {
-				return err
-			}
 			if job.HasTag(db.ProcessedTag) {
 				if err := removeJobTagFromLoaded(tx, job, db.ProcessedTag); err != nil {
 					return fmt.Errorf("remove processed tag: %w", err)
@@ -1084,6 +1398,12 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 					return fmt.Errorf("create fresh queued attempt: %w", err)
 				}
 			} else if err := db.ResetJobToUnplacedTx(tx, jobID, job); err != nil {
+				return err
+			}
+			// Persist only after the fresh attempt exists: the refreshed
+			// closure is authoritative for the new attempt and must never
+			// replace the ended attempt's recorded source history.
+			if err := persistPreparedRetryProject(tx, job, preparedRetry); err != nil {
 				return err
 			}
 			if err := db.SetJobMetadata(tx, jobID, persistentAttemptMetadata(job.Metadata)); err != nil {
@@ -1116,15 +1436,18 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 			if err := validatePinnedHostQueueGate(retryHost, placement.ConstraintsFromJob(job)); err != nil {
 				return err
 			}
-			if err := persistPreparedRetryProject(tx, job, preparedRetry); err != nil {
-				return err
-			}
 			if job.HasTag(db.ProcessedTag) {
 				if err := removeJobTagFromLoaded(tx, job, db.ProcessedTag); err != nil {
 					return fmt.Errorf("remove processed tag: %w", err)
 				}
 			}
 			if err := db.ResetJobToUnplacedTx(tx, jobID, job); err != nil {
+				return err
+			}
+			// Persist only after the fresh attempt exists: the refreshed
+			// closure is authoritative for the new attempt and must never
+			// replace the ended attempt's recorded source history.
+			if err := persistPreparedRetryProject(tx, job, preparedRetry); err != nil {
 				return err
 			}
 			if err := db.SetJobMetadata(tx, jobID, persistentAttemptMetadata(job.Metadata)); err != nil {
@@ -1142,8 +1465,12 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 	}
 
 	// Requeue with same ID (archives the previous run)
-	if !requeueableStatuses[effectiveStatus] {
-		return fmt.Errorf("cannot retry job with status '%s'; only unresolved or terminal jobs can be retried", effectiveStatus)
+	canRetry, err := canRetryJob(database, job)
+	if err != nil {
+		return fmt.Errorf("check retry eligibility: %w", err)
+	}
+	if !canRetry {
+		return fmt.Errorf("cannot retry job with status '%s'; only unresolved, terminal, or held-outcome draft jobs can be retried", effectiveStatus)
 	}
 
 	if retryHost != "" || retryLaunchID != nil {
@@ -1157,9 +1484,6 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 			if err := validatePinnedHostQueueGate(retryHost, placement.ConstraintsFromJob(job)); err != nil {
 				return err
 			}
-			if err := persistPreparedRetryProject(tx, job, preparedRetry); err != nil {
-				return err
-			}
 			if job.HasTag(db.ProcessedTag) {
 				if err := removeJobTagFromLoaded(tx, job, db.ProcessedTag); err != nil {
 					return fmt.Errorf("remove processed tag: %w", err)
@@ -1167,6 +1491,12 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 			}
 			if err := db.RequeueFreshAttemptByTargetTx(tx, jobID, retryHost, retryLaunchID); err != nil {
 				return fmt.Errorf("create fresh queued attempt: %w", err)
+			}
+			// Persist only after the fresh attempt exists: the refreshed
+			// closure is authoritative for the new attempt and must never
+			// replace the ended attempt's recorded source history.
+			if err := persistPreparedRetryProject(tx, job, preparedRetry); err != nil {
+				return err
 			}
 			if err := db.SetJobMetadata(tx, jobID, persistentAttemptMetadata(job.Metadata)); err != nil {
 				return fmt.Errorf("carry retry metadata: %w", err)
@@ -1201,9 +1531,6 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 			if err := validatePinnedHostQueueGate(retryHost, placement.ConstraintsFromJob(job)); err != nil {
 				return err
 			}
-			if err := persistPreparedRetryProject(tx, job, preparedRetry); err != nil {
-				return err
-			}
 			if job.HasTag(db.ProcessedTag) {
 				if err := removeJobTagFromLoaded(tx, job, db.ProcessedTag); err != nil {
 					return fmt.Errorf("remove processed tag: %w", err)
@@ -1211,6 +1538,12 @@ func restartJob(database *sql.DB, jobID int64, overrides restartOverrides) error
 			}
 			if err := db.RequeueByIDTx(tx, jobID); err != nil {
 				return fmt.Errorf("update status to queued: %w", err)
+			}
+			// Persist only after the fresh attempt exists: the refreshed
+			// closure is authoritative for the new attempt and must never
+			// replace the ended attempt's recorded source history.
+			if err := persistPreparedRetryProject(tx, job, preparedRetry); err != nil {
+				return err
 			}
 			if err := db.SetJobMetadata(tx, jobID, persistentAttemptMetadata(job.Metadata)); err != nil {
 				return fmt.Errorf("carry retry metadata: %w", err)
@@ -1294,6 +1627,10 @@ func retryDriverFloorNote(database *sql.DB, job *db.Job) string {
 	}
 	switch job.FailureReason {
 	case db.FailureReasonCUDADriverTooOld, db.FailureReasonInfraTorchPreflightFailed:
+	case db.FailureReasonTorchPreflightPlacementDefect:
+		// Positive driver/architecture incompatibility calls for a compatible
+		// target, not advice that another target meeting the floor cannot help.
+		return ""
 	default:
 		return ""
 	}
@@ -1305,6 +1642,26 @@ func retryDriverFloorNote(database *sql.DB, job *db.Job) string {
 		"        floor, so a replacement selected against the same floor can fail the\n"+
 		"        same way. Raise the floor, or pin torch to a build the drivers you\n"+
 		"        rent can run.\n", machine)
+}
+
+func prospectiveRetryJob(job *db.Job, overrides restartOverrides) *db.Job {
+	if overrides.Platform == nil && !overrides.HasHostMem {
+		return job
+	}
+	prospective := *job
+	intent := ensureQueueCLIOverrides(cloneCLIResourceOverrides(job.CLIResourceOverrides))
+	if overrides.Platform != nil {
+		intent.Platform = *overrides.Platform
+	}
+	if overrides.HasHostMem {
+		mem := 0
+		if overrides.HostMemGB != nil {
+			mem = *overrides.HostMemGB
+		}
+		intent.HostMemGB = &mem
+	}
+	prospective.CLIResourceOverrides = intent
+	return &prospective
 }
 
 func resolveRetryTarget(database *sql.DB, job *db.Job) (string, *int64, error) {

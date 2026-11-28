@@ -3,6 +3,8 @@ package sync
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
+	"database/sql"
 	"fmt"
 	"io"
 	"os"
@@ -36,14 +38,34 @@ type SnapshotInspection struct {
 }
 
 // InspectSnapshot measures the local source snapshot using the same exclude
-// rules as source sync and campaign tarballs.
-func InspectSnapshot(localDir string, topFiles, topDirs int) (*SnapshotInspection, error) {
+// rules as source sync and campaign tarballs. The exclude rules themselves
+// are read from the project's ignore files and config, and the walk and the
+// canonical tarball hash read live source, so everything runs under an active
+// read publication-use hold acquired from metadata-only identity before the
+// first original read (unbound work; a held matching fence refuses).
+func InspectSnapshot(ctx context.Context, database *sql.DB, localDir string, topFiles, topDirs int) (*SnapshotInspection, error) {
 	resolvedDir, err := filepath.Abs(localDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", localDir, err)
 	}
 
-	excludes := sourceExcludes(resolvedDir)
+	origin, err := PublicationOriginForDir(resolvedDir)
+	if err != nil {
+		return nil, err
+	}
+	var result *SnapshotInspection
+	err = withPublicationUses(ctx, database, PublicationUseKindRead, nil, []PublicationOrigin{origin}, func() error {
+		var err error
+		result, err = inspectSnapshotUnderHold(resolvedDir, sourceExcludes(resolvedDir), topFiles, topDirs)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func inspectSnapshotUnderHold(resolvedDir string, excludes []string, topFiles, topDirs int) (*SnapshotInspection, error) {
 	fileItems := []SnapshotItem{}
 	topLevelBytes := map[string]int64{}
 	topLevelApproxCompressed := map[string]int64{}
@@ -53,7 +75,7 @@ func InspectSnapshot(localDir string, topFiles, topDirs int) (*SnapshotInspectio
 		LimitBytes: MaxSourceTarballBytes,
 	}
 
-	err = filepath.Walk(resolvedDir, func(path string, info os.FileInfo, walkErr error) error {
+	err := walkSourceRoot(resolvedDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -135,7 +157,7 @@ func estimateCompressedContributions(localDir string, excludes []string) (map[st
 	tw := tar.NewWriter(gw)
 	contributions := map[string]int64{}
 
-	err := filepath.Walk(localDir, func(path string, info os.FileInfo, walkErr error) error {
+	err := walkSourceRoot(localDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -265,14 +287,16 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 
 // InspectSnapshotWithInputs measures the snapshot as it would actually be
 // uploaded to R2 — with declared local: inputs overlaid on top of the base
-// snapshot. This shows the user what the rental instance will receive.
-func InspectSnapshotWithInputs(localDir string, inputs []string, topFiles, topDirs int) (*SnapshotInspection, error) {
+// snapshot. This shows the user what the rental instance will receive. Live
+// source is read only while BuildSourceSnapshot captures it under its capture
+// holds; everything after that walks the private snapshot tree.
+func InspectSnapshotWithInputs(ctx context.Context, database *sql.DB, localDir string, inputs []string, topFiles, topDirs int) (*SnapshotInspection, error) {
 	resolvedDir, err := filepath.Abs(localDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", localDir, err)
 	}
 
-	snap, err := BuildSourceSnapshot(resolvedDir, inputs)
+	snap, err := BuildSourceSnapshot(ctx, database, resolvedDir, inputs)
 	if err != nil {
 		return nil, fmt.Errorf("build source snapshot: %w", err)
 	}
@@ -343,23 +367,45 @@ func InspectSnapshotWithInputs(localDir string, inputs []string, topFiles, topDi
 // working tree under source-sync excludes, plus any declared local: input
 // overlays (which deliberately bypass excludes). It walks without staging
 // copies, so callers can run it BEFORE claiming a job — a deterministic
-// over-limit answer must not cost an attempt row. Returns the total bytes
-// and the overlaid input names.
-func EstimateSnapshotBytesWithInputs(localDir string, inputs []string) (int64, []string, error) {
-	return estimateSnapshotBytesWithInputs(localDir, inputs, 0)
+// over-limit answer must not cost an attempt row. The walk, the ignore-rule
+// reads, and the content behind out-of-root symlinks are original reads, so
+// they run under a whole-root read publication-use hold acquired from
+// metadata-only identity (unbound work; a held matching fence refuses).
+// Returns the total bytes and the overlaid input names.
+func EstimateSnapshotBytesWithInputs(ctx context.Context, database *sql.DB, localDir string, inputs []string) (int64, []string, error) {
+	return estimateSnapshotBytesWithInputs(ctx, database, localDir, inputs, nil, 0)
 }
 
 // EstimateCloudSourceTarballBytesWithInputs estimates only the residual
-// tarball bytes after large-file diversion.
-func EstimateCloudSourceTarballBytesWithInputs(localDir string, inputs []string) (int64, []string, error) {
-	return estimateSnapshotBytesWithInputs(localDir, inputs, LargeSourceBlobThresholdBytes)
+// tarball bytes after large-file diversion. jobIDs identifies owning admitted
+// jobs; nil or empty IDs designate unbound work.
+func EstimateCloudSourceTarballBytesWithInputs(ctx context.Context, database *sql.DB, localDir string, inputs []string, jobIDs []int64) (int64, []string, error) {
+	return estimateSnapshotBytesWithInputs(ctx, database, localDir, inputs, jobIDs, LargeSourceBlobThresholdBytes)
 }
 
-func estimateSnapshotBytesWithInputs(localDir string, inputs []string, divertAtBytes int64) (int64, []string, error) {
+func estimateSnapshotBytesWithInputs(ctx context.Context, database *sql.DB, localDir string, inputs []string, jobIDs []int64, divertAtBytes int64) (int64, []string, error) {
 	resolvedDir, err := filepath.Abs(localDir)
 	if err != nil {
 		return 0, nil, fmt.Errorf("resolve %s: %w", localDir, err)
 	}
+	origin, err := PublicationOriginForDir(resolvedDir)
+	if err != nil {
+		return 0, nil, err
+	}
+	var total int64
+	var names []string
+	err = withPublicationUses(ctx, database, PublicationUseKindRead, jobIDs, []PublicationOrigin{origin}, func() error {
+		var bodyErr error
+		total, names, bodyErr = measureSnapshotBytes(resolvedDir, inputs, divertAtBytes)
+		return bodyErr
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	return total, names, nil
+}
+
+func measureSnapshotBytes(resolvedDir string, inputs []string, divertAtBytes int64) (int64, []string, error) {
 	overlays, err := LocalInputOverlays(resolvedDir, inputs, RequireLocalInput)
 	if err != nil {
 		return 0, nil, err
@@ -373,7 +419,7 @@ func estimateSnapshotBytesWithInputs(localDir string, inputs []string, divertAtB
 
 	excludes := sourceExcludes(resolvedDir)
 	var total int64
-	err = filepath.Walk(resolvedDir, func(path string, info os.FileInfo, walkErr error) error {
+	err = walkSourceRoot(resolvedDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			// Mirror createSourceTarballWithOverlays: an unreadable entry is
 			// skipped, not fatal — the pre-claim estimate must not reject a

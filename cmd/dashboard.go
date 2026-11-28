@@ -63,7 +63,7 @@ func runDashboard(cmd *cobra.Command, args []string) error {
 			opts.StartCycle = d
 		}
 	}
-	return terminal.RunDashboardTUI(database, cfg, opts)
+	return terminal.RunDashboardTUI(cmd.Context(), database, cfg, opts)
 }
 
 func parseStartTab(s string) int {

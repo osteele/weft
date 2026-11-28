@@ -36,6 +36,8 @@ func TestTerminationReasonConstantsMatchSchema(t *testing.T) {
 		TerminationReasonUploadStall:            {},
 		TerminationReasonAccountCreditExhausted: {},
 		TerminationReasonInvalidRequest:         {},
+		TerminationReasonOfferUnavailable:       {},
+		TerminationReasonSpendCapReached:        {},
 	}
 
 	database := setupTestDB(t)

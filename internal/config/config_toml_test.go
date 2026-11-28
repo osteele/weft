@@ -153,7 +153,7 @@ func TestBugTrackerDefaultAndOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Unconfigured weft files against the shared agent-issues ledger, which
+	// Unconfigured weft files against the shared issue-ledger, which
 	// owns weft's issue history since the 2026-09-17 migration.
 	if tracker != BugTrackerIssues {
 		t.Fatalf("default bug tracker = %q, want %q", tracker, BugTrackerIssues)
@@ -327,6 +327,30 @@ slack_min_interval_seconds = 300
 	}
 	if cfg.NarrateSlackMinInterval() != 5*time.Minute {
 		t.Fatalf("slack interval = %s", cfg.NarrateSlackMinInterval())
+	}
+}
+
+func TestLoadTOMLDecodesRunnerWithLimitsSettings(t *testing.T) {
+	dir := t.TempDir()
+	tomlPath := filepath.Join(dir, "config.toml")
+	content := `[runner]
+with_limits = "/custom/bin/with-limits"
+with_limits_enabled = false
+`
+	if err := os.WriteFile(tomlPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	restore := SetConfigPathsForTesting(tomlPath, filepath.Join(dir, "config.yaml"))
+	defer restore()
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Runner.WithLimits != "/custom/bin/with-limits" {
+		t.Fatalf("with_limits = %q", cfg.Runner.WithLimits)
+	}
+	if cfg.Runner.WithLimitsEnabled == nil || *cfg.Runner.WithLimitsEnabled {
+		t.Fatalf("with_limits_enabled = %v, want false", cfg.Runner.WithLimitsEnabled)
 	}
 }
 
@@ -730,5 +754,46 @@ max_retained_bytes = 1048576
 	p := cfg.Cloud.Publication
 	if p.Workers != 2 || p.QueueCapacity != 7 || p.MaxRetainedBytes != 1048576 {
 		t.Errorf("publication = %+v, want workers=2 queue_capacity=7 max_retained_bytes=1048576", p)
+	}
+}
+
+func TestLoadParsesProjectShortNames(t *testing.T) {
+	dir := t.TempDir()
+	tomlPath := filepath.Join(dir, "config.toml")
+	content := "[project_short_names]\nllm-performance-models = \"augur\"\n"
+	if err := os.WriteFile(tomlPath, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	origPath := configPath
+	configPath = tomlPath
+	defer func() { configPath = origPath }()
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.ProjectShortNames["llm-performance-models"]; got != "augur" {
+		t.Fatalf("ProjectShortNames[llm-performance-models] = %q, want augur", got)
+	}
+}
+
+func TestLoadProjectShortNamesUnsetByDefault(t *testing.T) {
+	dir := t.TempDir()
+	tomlPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(tomlPath, []byte("[sync]\nexclude_dirs = [\"lab-notebook\"]\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	origPath := configPath
+	configPath = tomlPath
+	defer func() { configPath = origPath }()
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.ProjectShortNames) != 0 {
+		t.Fatalf("ProjectShortNames = %v, want empty", cfg.ProjectShortNames)
 	}
 }

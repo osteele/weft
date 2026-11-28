@@ -39,8 +39,28 @@ func TestExtractRunID(t *testing.T) {
 	}
 }
 
+func TestHedgeAttemptKeysAreAttemptScoped(t *testing.T) {
+	if got, want := HedgeExecutionStarted(71, 902), "hedge/attempts/902/jobs/71/execution-started.json"; got != want {
+		t.Fatalf("HedgeExecutionStarted = %q, want %q", got, want)
+	}
+	if got, want := HedgeExecutionGrant(902), "hedge/attempts/902/execution-grant.json"; got != want {
+		t.Fatalf("HedgeExecutionGrant = %q, want %q", got, want)
+	}
+	if got, want := HedgePublicationGrant(902), "hedge/attempts/902/publication-grant.json"; got != want {
+		t.Fatalf("HedgePublicationGrant = %q, want %q", got, want)
+	}
+}
+
 func TestInstanceObservabilityKeys(t *testing.T) {
 	if got := InstanceAgentDied(42); got != "instance/42/agent-died.json" {
 		t.Fatalf("InstanceAgentDied = %q", got)
+	}
+}
+func TestHostTelemetryKeysAreAttemptScoped(t *testing.T) {
+	if got, want := JobAttemptLiveHostTelemetry(441, 123), "jobs/441/runs/123/host-telemetry.jsonl"; got != want {
+		t.Fatalf("live host telemetry key = %q, want %q", got, want)
+	}
+	if got, want := JobAttemptRawHostTelemetry(441, 123), "jobs/441/runs/123/raw-host-telemetry.jsonl"; got != want {
+		t.Fatalf("raw host telemetry key = %q, want %q", got, want)
 	}
 }

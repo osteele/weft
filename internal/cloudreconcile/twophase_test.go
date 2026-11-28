@@ -14,7 +14,7 @@ import (
 
 func setupReconcileDB(t *testing.T) *sql.DB {
 	t.Helper()
-	tmpFile, err := os.CreateTemp("", "weft-cloudreconcile-*.db")
+	tmpFile, err := os.CreateTemp(t.TempDir(), "weft-cloudreconcile-*.db")
 	if err != nil {
 		t.Fatalf("CreateTemp: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestRunTwoPhasePass_OrderAndUpdates(t *testing.T) {
 func TestRunTwoPhasePass_LeaseContentionSkipsBothPhases(t *testing.T) {
 	database := setupReconcileDB(t)
 
-	ok, err := db.AcquireAutoLease(database, DefaultLeaseScope, "other-owner", time.Minute)
+	ok, err := db.AcquireAutoLease(t.Context(), database, DefaultLeaseScope, "other-owner", time.Minute)
 	if err != nil {
 		t.Fatalf("AcquireAutoLease: %v", err)
 	}

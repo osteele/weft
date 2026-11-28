@@ -316,7 +316,7 @@ func TestNarrateAddsTerminalJobsCompletedBetweenTicks(t *testing.T) {
 		Jobs:      map[int64]narrate.JobView{},
 		Instances: map[int64]narrate.InstanceView{},
 	}
-	if err := delta.AddRecentTerminalJobs(database, prev, ""); err != nil {
+	if err := delta.AddRecentTerminalJobs(t.Context(), database, prev, ""); err != nil {
 		t.Fatalf("AddRecentTerminalJobs: %v", err)
 	}
 	if len(delta.JobFinished) != 1 {

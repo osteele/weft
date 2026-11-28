@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -11,8 +12,10 @@ import (
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/controlplane"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/placement"
 	"github.com/osteele/weft/internal/r2"
+	"github.com/osteele/weft/internal/r2resolve"
 	weftsync "github.com/osteele/weft/internal/sync"
 )
 
@@ -32,7 +35,7 @@ func TestPreferredInstanceIDsFromNeeds_CollectsLiveProducerInstances(t *testing.
 	}
 
 	needs := []string{fmt.Sprintf("output/x.pt:%d", producerID)}
-	got := PreferredInstanceIDsFromNeeds(database, needs)
+	got := PreferredInstanceIDsFromNeeds(context.Background(), database, needs)
 	if len(got) != 1 || got[0] != launchID {
 		t.Fatalf("got %v, want [%d]", got, launchID)
 	}
@@ -45,7 +48,7 @@ func TestPreferredInstanceIDsFromNeeds_SkipsUnplacedProducers(t *testing.T) {
 		t.Fatalf("create producer: %v", err)
 	}
 	needs := []string{fmt.Sprintf("output/x.pt:%d", producerID)}
-	got := PreferredInstanceIDsFromNeeds(database, needs)
+	got := PreferredInstanceIDsFromNeeds(context.Background(), database, needs)
 	if len(got) != 0 {
 		t.Fatalf("got %v, want empty (producer not yet on a launch)", got)
 	}
@@ -71,7 +74,7 @@ func TestPreferredInstanceIDsFromNeeds_DeduplicatesAndIgnoresMalformed(t *testin
 		"malformed_no_version",                    // ignored
 		"output/missing.pt:99999999",              // unknown producer, ignored
 	}
-	got := PreferredInstanceIDsFromNeeds(database, needs)
+	got := PreferredInstanceIDsFromNeeds(context.Background(), database, needs)
 	if len(got) != 1 || got[0] != launchID {
 		t.Fatalf("got %v, want [%d]", got, launchID)
 	}
@@ -79,7 +82,7 @@ func TestPreferredInstanceIDsFromNeeds_DeduplicatesAndIgnoresMalformed(t *testin
 
 func TestReuseSourceCollect_LongQueueRemainsCandidateAndPreferenceLowersWait(t *testing.T) {
 	database := db.SetupTestDB(t)
-	launchID, err := db.CreateLaunch(database, &db.Launch{
+	launchID, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:          db.LaunchStatusRunning,
 		Provider:        "vastai",
 		GPUClass:        "NVIDIA",
@@ -102,7 +105,7 @@ func TestReuseSourceCollect_LongQueueRemainsCandidateAndPreferenceLowersWait(t *
 	}
 
 	source := &ReuseSource{}
-	withoutPreference, err := source.Collect(database, placement.Constraints{GPUClass: "nvidia"}, nil)
+	withoutPreference, err := source.Collect(t.Context(), database, placement.Constraints{GPUClass: "nvidia"}, nil)
 	if err != nil {
 		t.Fatalf("Collect without preference: %v", err)
 	}
@@ -110,7 +113,7 @@ func TestReuseSourceCollect_LongQueueRemainsCandidateAndPreferenceLowersWait(t *
 		t.Fatalf("without preference candidates = %+v, want long-queue instance %d", withoutPreference, launchID)
 	}
 
-	withPreference, err := source.Collect(database, placement.Constraints{
+	withPreference, err := source.Collect(t.Context(), database, placement.Constraints{
 		GPUClass:             "nvidia",
 		PreferredInstanceIDs: []int64{launchID},
 	}, nil)
@@ -141,7 +144,7 @@ func TestTryPlaceOntoExistingInstances_NoopWhenR2Unconfigured(t *testing.T) {
 		Database: database,
 		// R2Cfg intentionally empty
 	}
-	got := tryPlaceOntoExistingInstances(cfg, []*db.Job{job}, DefaultMaxCloudAttempts)
+	got := tryPlaceOntoExistingInstances(context.Background(), cfg, []*db.Job{job}, DefaultMaxCloudAttempts)
 	if len(got) != 1 || got[0].ID != jobID {
 		t.Fatalf("expected the original job to be returned, got %v", got)
 	}
@@ -159,81 +162,122 @@ func TestTryPlaceOntoExistingInstances_PassesThroughWhenNoReuseCandidate(t *test
 
 	// Stub R2 config so we exercise the post-credential branch. The
 	// placement evaluator returns Unplaced when no instances exist.
-	got := tryPlaceOntoExistingInstances(reusePassStubCfg(database), []*db.Job{job}, DefaultMaxCloudAttempts)
+	got := tryPlaceOntoExistingInstances(context.Background(), reusePassStubCfg(database), []*db.Job{job}, DefaultMaxCloudAttempts)
 	if len(got) != 1 || got[0].ID != jobID {
 		t.Fatalf("expected job to fall through unchanged, got %v", got)
 	}
 }
 
-func TestTryPlaceOntoExistingInstances_CoLocatesConsumerWithRunningProducer(t *testing.T) {
-	database := db.SetupTestDB(t)
-	sourceDir := t.TempDir()
-	launchID, err := db.CreateLaunch(database, &db.Launch{
-		Status:          db.LaunchStatusRunning,
-		Provider:        "vastai",
-		GPUClass:        "nvidia",
-		ResolvedGPUName: "RTX 4090",
-		GPUMemGB:        24,
-		NumGPUs:         1,
-		DiskGB:          120,
-	})
-	if err != nil {
-		t.Fatalf("create launch: %v", err)
-	}
-	producerID, err := db.RecordQueuedWithGPU(database, "", sourceDir, "echo producer", "producer", "nvidia")
-	if err != nil {
-		t.Fatalf("create producer: %v", err)
-	}
-	if err := db.SetJobLaunchID(database, producerID, launchID); err != nil {
-		t.Fatalf("SetJobLaunchID producer: %v", err)
-	}
-	if err := db.UpdateQueuedToRunning(database, producerID); err != nil {
-		t.Fatalf("UpdateQueuedToRunning producer: %v", err)
-	}
-	consumerID, err := db.RecordQueuedWithGPU(database, "", sourceDir, "echo consumer", "consumer", "nvidia")
-	if err != nil {
-		t.Fatalf("create consumer: %v", err)
-	}
-	needsSpec := fmt.Sprintf("output/model.pt:%d", producerID)
-	if err := db.SetJobNeeds(database, consumerID, []string{needsSpec}); err != nil {
-		t.Fatalf("SetJobNeeds consumer: %v", err)
-	}
-	consumer, err := db.GetJobByID(database, consumerID)
-	if err != nil {
-		t.Fatalf("GetJobByID consumer: %v", err)
-	}
+// A consumer stays unplaced until its producer's exact attempt publishes,
+// whether the producer runs on inventory or a rental. Admission delivers
+// the exact published R2 key to the consumer's reusable rental.
+func TestTryPlaceOntoExistingInstances_ConsumerWaitsForProducerPublication(t *testing.T) {
+	inventory.UseTestHosts(t)
+	for _, producerHost := range []string{"", "host-alpha"} {
+		t.Run("producer_host="+producerHost, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			sourceDir := testProjectDir(t)
+			launchID, err := createReusableTestLaunch(t, database, &db.Launch{
+				Status:          db.LaunchStatusRunning,
+				Provider:        "vastai",
+				GPUClass:        "nvidia",
+				ResolvedGPUName: "RTX 4090",
+				GPUMemGB:        24,
+				NumGPUs:         1,
+				DiskGB:          120,
+			})
+			if err != nil {
+				t.Fatalf("create launch: %v", err)
+			}
+			producerID := recordQueuedFixtureJob(t, database, sourceDir, "echo producer", "producer", "nvidia")
+			if producerHost == "" {
+				if err := db.SetJobLaunchID(database, producerID, launchID); err != nil {
+					t.Fatalf("SetJobLaunchID producer: %v", err)
+				}
+			} else {
+				// Rental placement above claims custody by creating the
+				// attempt bound to the launch; production grants an
+				// inventory-host producer the same attempt custody, bound to
+				// the host's execution target, at placement time. Without it
+				// the producer has no authoritative attempt to run and
+				// publish from, and every attempt-scoped transition no-ops.
+				if _, err := db.CreateAttempt(database, producerID, producerHost, nil, db.StatusQueued); err != nil {
+					t.Fatalf("CreateAttempt producer on %s: %v", producerHost, err)
+				}
+			}
+			if err := db.UpdateQueuedToRunning(database, producerID); err != nil {
+				t.Fatalf("UpdateQueuedToRunning producer: %v", err)
+			}
+			consumerID := recordQueuedFixtureJob(t, database, sourceDir, "echo consumer", "consumer", "nvidia")
+			needsSpec := fmt.Sprintf("output/model.pt:%d", producerID)
+			if err := db.SetJobNeeds(database, consumerID, []string{needsSpec}); err != nil {
+				t.Fatalf("SetJobNeeds consumer: %v", err)
+			}
+			consumer := mustJob(t, database, consumerID)
 
-	prevUpload := uploadSourceToR2
-	prevSendNoAck := sendGraceJobPayloadNoAck
-	t.Cleanup(func() {
-		uploadSourceToR2 = prevUpload
-		sendGraceJobPayloadNoAck = prevSendNoAck
-	})
-	uploadSourceToR2 = func(_ context.Context, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
-		return testSourceUploadResult(sourceDir, "sources/test.tar.gz"), nil
-	}
-	var gotPayload controlplane.GraceJobsRequest
-	sendGraceJobPayloadNoAck = func(_ context.Context, _ controlplane.GraceStore, _ int64, payload controlplane.GraceJobsRequest) (string, error) {
-		gotPayload = payload
-		return "req-test", nil
-	}
+			prevUpload := uploadSourceToR2
+			prevPut := putGraceJobPayload
+			t.Cleanup(func() {
+				uploadSourceToR2 = prevUpload
+				putGraceJobPayload = prevPut
+			})
+			uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
+				return testSourceUploadResult(sourceDir, "sources/test.tar.gz"), nil
+			}
+			var gotPayload controlplane.GraceJobsRequest
+			payloads := 0
+			putGraceJobPayload = func(_ context.Context, _ controlplane.GraceStore, _ int64, _ string, payload controlplane.GraceJobsRequest) error {
+				payloads++
+				gotPayload = payload
+				return nil
+			}
+			objects := stubPublishedObjects(t)
 
-	remaining := tryPlaceOntoExistingInstances(reusePassStubCfg(database), []*db.Job{consumer}, DefaultMaxCloudAttempts)
-	if len(remaining) != 0 {
-		t.Fatalf("remaining = %v, want consumer placed on producer instance", remaining)
-	}
-	if len(gotPayload.Jobs) != 1 || gotPayload.Jobs[0].ID != consumerID {
-		t.Fatalf("payload jobs = %#v, want consumer %d", gotPayload.Jobs, consumerID)
-	}
-	if len(gotPayload.Jobs[0].CloudAfter) != 1 || gotPayload.Jobs[0].CloudAfter[0].JobID != producerID {
-		t.Fatalf("cloud_after = %#v, want producer %d", gotPayload.Jobs[0].CloudAfter, producerID)
+			assertWaiting := func(stage string) {
+				t.Helper()
+				remaining := tryPlaceOntoExistingInstances(context.Background(), reusePassStubCfg(database), []*db.Job{mustJob(t, database, consumerID)}, DefaultMaxCloudAttempts)
+				if len(remaining) != 1 || remaining[0].ID != consumerID || payloads != 0 {
+					t.Fatalf("%s: remaining = %v payloads=%d, want consumer left unplaced", stage, remaining, payloads)
+				}
+				assertConsumerWaitsUnplaced(t, database, consumerID)
+			}
+			assertWaiting("producer running")
+
+			completeProducer(t, database, producerID)
+			_, key := recordProducerPublication(t, database, producerID, "output/model.pt", db.PublicationExecutionComplete, db.PublicationStatePending)
+			objects.put(key)
+			assertWaiting("completed producer still publishing")
+
+			recordProducerPublication(t, database, producerID, "output/model.pt", db.PublicationExecutionComplete, db.PublicationStateReady)
+			exists := r2resolve.ObjectExistsFunc
+			r2resolve.ObjectExistsFunc = func(_ context.Context, _ r2resolve.Store, _ string) (bool, error) {
+				return false, context.DeadlineExceeded
+			}
+			assertWaiting("exact payload observation unknown")
+			r2resolve.ObjectExistsFunc = exists
+
+			remaining := tryPlaceOntoExistingInstances(context.Background(), reusePassStubCfg(database), []*db.Job{consumer}, DefaultMaxCloudAttempts)
+			if len(remaining) != 0 || payloads != 1 {
+				t.Fatalf("remaining = %v payloads=%d, want consumer admitted after publication", remaining, payloads)
+			}
+			if placed := mustJob(t, database, consumerID); placed.LaunchID == nil || *placed.LaunchID != launchID {
+				t.Fatalf("consumer launch = %v, want reusable instance %d", placed.LaunchID, launchID)
+			}
+			if len(gotPayload.Jobs) != 1 || gotPayload.Jobs[0].ID != consumerID {
+				t.Fatalf("payload jobs = %#v, want consumer %d", gotPayload.Jobs, consumerID)
+			}
+			want := []cloud.CloudNeed{{Spec: needsSpec, Path: "output/model.pt", R2Key: key}}
+			if !reflect.DeepEqual(gotPayload.Jobs[0].CloudNeeds, want) {
+				t.Fatalf("cloud_needs = %#v, want exact attempt backing %#v", gotPayload.Jobs[0].CloudNeeds, want)
+			}
+		})
 	}
 }
 
 func dependencyReusePassFixture(t *testing.T, database *sql.DB, depSpecSuffix string, finishProducer func(int64)) (*db.Job, *int) {
 	t.Helper()
 
-	if _, err := db.CreateLaunch(database, &db.Launch{
+	if _, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:          db.LaunchStatusRunning,
 		Provider:        "vastai",
 		GPUClass:        "nvidia",
@@ -270,9 +314,13 @@ func dependencyReusePassFixture(t *testing.T, database *sql.DB, depSpecSuffix st
 		submitJobsToInstanceForReusePass = prevSubmit
 	})
 	submitted := 0
-	submitJobsToInstanceForReusePass = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ int64, jobs []*db.Job) error {
+	submitJobsToInstanceForReusePass = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ int64, jobs []*db.Job) (SubmitResult, error) {
 		submitted += len(jobs)
-		return nil
+		var submittedIDs []int64
+		for _, job := range jobs {
+			submittedIDs = append(submittedIDs, job.ID)
+		}
+		return SubmitResult{SubmittedJobIDs: submittedIDs}, nil
 	}
 
 	return consumer, &submitted
@@ -282,7 +330,7 @@ func TestTryPlaceOntoExistingInstances_AfterDependencyRunningProducerSkipsReuse(
 	database := db.SetupTestDB(t)
 	consumer, submitted := dependencyReusePassFixture(t, database, "", nil)
 
-	remaining := tryPlaceOntoExistingInstances(reusePassStubCfg(database), []*db.Job{consumer}, DefaultMaxCloudAttempts)
+	remaining := tryPlaceOntoExistingInstances(context.Background(), reusePassStubCfg(database), []*db.Job{consumer}, DefaultMaxCloudAttempts)
 	if *submitted != 0 {
 		t.Fatalf("submitted = %d, want 0 while dependency is running", *submitted)
 	}
@@ -307,12 +355,31 @@ func TestTryPlaceOntoExistingInstances_AfterDependencySuccessfulProducerPlaces(t
 		}
 	})
 
-	remaining := tryPlaceOntoExistingInstances(reusePassStubCfg(database), []*db.Job{consumer}, DefaultMaxCloudAttempts)
+	remaining := tryPlaceOntoExistingInstances(context.Background(), reusePassStubCfg(database), []*db.Job{consumer}, DefaultMaxCloudAttempts)
 	if len(remaining) != 0 {
 		t.Fatalf("remaining = %v, want consumer placed after successful dependency", remaining)
 	}
 	if *submitted != 1 {
 		t.Fatalf("submitted = %d, want 1 after successful dependency", *submitted)
+	}
+}
+
+func TestTryPlaceOntoExistingInstances_CanceledClaimIsSkipped(t *testing.T) {
+	database := db.SetupTestDB(t)
+	consumer, _ := dependencyReusePassFixture(t, database, "", func(producerID int64) {
+		exitCode := 0
+		if err := db.CloseAttempt(database, producerID, db.StatusCompleted, &exitCode, time.Now().Unix()); err != nil {
+			t.Fatalf("CloseAttempt producer: %v", err)
+		}
+	})
+	previous := submitJobsToInstanceForReusePass
+	t.Cleanup(func() { submitJobsToInstanceForReusePass = previous })
+	submitJobsToInstanceForReusePass = func(context.Context, *sql.DB, *r2.Client, int64, []*db.Job) (SubmitResult, error) {
+		return SubmitResult{}, db.ErrJobCanceled
+	}
+	remaining := tryPlaceOntoExistingInstances(context.Background(), reusePassStubCfg(database), []*db.Job{consumer}, DefaultMaxCloudAttempts)
+	if len(remaining) != 0 {
+		t.Fatalf("remaining = %v, want canceled claim skipped rather than re-placed", remaining)
 	}
 }
 
@@ -325,7 +392,7 @@ func TestTryPlaceOntoExistingInstances_StrictAfterFailedProducerSkipsReuse(t *te
 		}
 	})
 
-	remaining := tryPlaceOntoExistingInstances(reusePassStubCfg(database), []*db.Job{consumer}, DefaultMaxCloudAttempts)
+	remaining := tryPlaceOntoExistingInstances(context.Background(), reusePassStubCfg(database), []*db.Job{consumer}, DefaultMaxCloudAttempts)
 	if *submitted != 0 {
 		t.Fatalf("submitted = %d, want 0 after non-zero strict dependency", *submitted)
 	}
@@ -343,7 +410,7 @@ func TestTryPlaceOntoExistingInstances_AfterAnyFailedProducerPlaces(t *testing.T
 		}
 	})
 
-	remaining := tryPlaceOntoExistingInstances(reusePassStubCfg(database), []*db.Job{consumer}, DefaultMaxCloudAttempts)
+	remaining := tryPlaceOntoExistingInstances(context.Background(), reusePassStubCfg(database), []*db.Job{consumer}, DefaultMaxCloudAttempts)
 	if len(remaining) != 0 {
 		t.Fatalf("remaining = %v, want --after-any consumer placed after terminal dependency", remaining)
 	}
@@ -359,9 +426,9 @@ func TestTryPlaceOntoExistingInstances_AfterAnyFailedProducerPlaces(t *testing.T
 // of jobs submitted to the instance.
 func reusePassRetryFixture(t *testing.T, database *sql.DB, attempts int, lastEnd time.Time) (*db.Job, *int) {
 	t.Helper()
-	sourceDir := t.TempDir()
+	sourceDir := testProjectDir(t)
 
-	if _, err := db.CreateLaunch(database, &db.Launch{
+	if _, err := createReusableTestLaunch(t, database, &db.Launch{
 		Status:          db.LaunchStatusRunning,
 		Provider:        "vastai",
 		GPUClass:        "nvidia",
@@ -382,10 +449,7 @@ func reusePassRetryFixture(t *testing.T, database *sql.DB, attempts int, lastEnd
 		t.Fatalf("create failed launch: %v", err)
 	}
 
-	jobID, err := db.RecordQueuedWithGPU(database, "", sourceDir, "echo retry", "retry", "nvidia")
-	if err != nil {
-		t.Fatalf("create job: %v", err)
-	}
+	jobID := recordQueuedFixtureJob(t, database, sourceDir, "echo retry", "retry", "nvidia")
 	for i := 0; i < attempts; i++ {
 		end := lastEnd.Unix()
 		start := end - 60
@@ -403,23 +467,23 @@ func reusePassRetryFixture(t *testing.T, database *sql.DB, attempts int, lastEnd
 	}
 
 	prevUpload := uploadSourceToR2
-	prevSendNoAck := sendGraceJobPayloadNoAck
+	prevPut := putGraceJobPayload
 	prevResolveResume := resolveResumeCloudNeedsFunc
 	t.Cleanup(func() {
 		uploadSourceToR2 = prevUpload
-		sendGraceJobPayloadNoAck = prevSendNoAck
+		putGraceJobPayload = prevPut
 		resolveResumeCloudNeedsFunc = prevResolveResume
 	})
-	uploadSourceToR2 = func(_ context.Context, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
+	uploadSourceToR2 = func(_ context.Context, _ *sql.DB, _ []int64, _ *r2.Client, sourceDir string, _ []string) (weftsync.SourceUploadResult, error) {
 		return testSourceUploadResult(sourceDir, "sources/test.tar.gz"), nil
 	}
 	resolveResumeCloudNeedsFunc = func(_ context.Context, _ *sql.DB, _ *r2.Client, _ *db.Job) ([]cloud.CloudNeed, error) {
 		return nil, nil
 	}
 	submitted := 0
-	sendGraceJobPayloadNoAck = func(_ context.Context, _ controlplane.GraceStore, _ int64, payload controlplane.GraceJobsRequest) (string, error) {
+	putGraceJobPayload = func(_ context.Context, _ controlplane.GraceStore, _ int64, _ string, payload controlplane.GraceJobsRequest) error {
 		submitted += len(payload.Jobs)
-		return "req-test", nil
+		return nil
 	}
 	return job, &submitted
 }
@@ -444,7 +508,7 @@ func TestTryPlaceOntoExistingInstances_PastBackoffPlaces(t *testing.T) {
 	database := db.SetupTestDB(t)
 	job, submitted := reusePassRetryFixture(t, database, 1, time.Now().Add(-10*time.Minute))
 
-	remaining := tryPlaceOntoExistingInstances(reusePassStubCfg(database), []*db.Job{job}, DefaultMaxCloudAttempts)
+	remaining := tryPlaceOntoExistingInstances(context.Background(), reusePassStubCfg(database), []*db.Job{job}, DefaultMaxCloudAttempts)
 	if len(remaining) != 0 {
 		t.Fatalf("remaining = %v, want job placed onto the reusable instance", remaining)
 	}
@@ -462,7 +526,7 @@ func TestTryPlaceOntoExistingInstances_MaxAttemptsSkipsReuse(t *testing.T) {
 	database := db.SetupTestDB(t)
 	job, submitted := reusePassRetryFixture(t, database, DefaultMaxCloudAttempts, time.Now().Add(-10*time.Minute))
 
-	remaining := tryPlaceOntoExistingInstances(reusePassStubCfg(database), []*db.Job{job}, DefaultMaxCloudAttempts)
+	remaining := tryPlaceOntoExistingInstances(context.Background(), reusePassStubCfg(database), []*db.Job{job}, DefaultMaxCloudAttempts)
 	if len(remaining) != 1 || remaining[0].ID != job.ID {
 		t.Fatalf("remaining = %v, want job passed through for the eligibility loop to record the skip", remaining)
 	}
@@ -477,7 +541,7 @@ func TestTryPlaceOntoExistingInstances_BackoffSkipsReuse(t *testing.T) {
 	database := db.SetupTestDB(t)
 	job, submitted := reusePassRetryFixture(t, database, 1, time.Now())
 
-	remaining := tryPlaceOntoExistingInstances(reusePassStubCfg(database), []*db.Job{job}, DefaultMaxCloudAttempts)
+	remaining := tryPlaceOntoExistingInstances(context.Background(), reusePassStubCfg(database), []*db.Job{job}, DefaultMaxCloudAttempts)
 	if len(remaining) != 1 || remaining[0].ID != job.ID {
 		t.Fatalf("remaining = %v, want job passed through while in backoff", remaining)
 	}

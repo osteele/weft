@@ -1,16 +1,10 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"math"
-	"runtime"
-	"slices"
-	"sort"
-	"strings"
-	"sync"
-	"time"
-
 	"github.com/osteele/weft/internal/bidding"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/dataloc"
@@ -19,6 +13,14 @@ import (
 	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/placement"
 	"github.com/osteele/weft/internal/predictor"
+	"log/slog"
+	"math"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
 )
 
 var resolvePredictBatch = predictor.ResolvePredictBatch
@@ -41,9 +43,10 @@ type StrategyPlan struct {
 	ActualEstimates  []CostEstimate
 	NewCandidate     *CandidateResult
 	ReuseAssignments []ReuseAssignment
+	preparationErr   error
 }
 
-// PlanOptions configures scoring behavior for launch planning.
+// PlanOptions configures scoring and local preparation for launch planning.
 type PlanOptions struct {
 	OpportunityCostWeight  float64
 	PreferReuse            bool
@@ -53,6 +56,7 @@ type PlanOptions struct {
 	RawOffers              []GroupRawOffers
 	CachedOffersOnly       bool
 	MinReliability         float64
+	preparationTimeout     time.Duration
 }
 
 func defaultPlanOptions() PlanOptions {
@@ -131,12 +135,14 @@ type groupingEvaluation struct {
 }
 
 type planEvaluator struct {
-	database      *sql.DB
-	predCfg       *predictor.Config
-	overheadModel *estimate.OverheadModel
-	survivalModel *bidding.SurvivalModel
-	minSurvival   float64
-	setupFactory  SetupOverheadFactory
+	requestCtx         context.Context
+	database           *sql.DB
+	predCfg            *predictor.Config
+	overheadModel      *estimate.OverheadModel
+	survivalModel      *bidding.SurvivalModel
+	minSurvival        float64
+	setupFactory       SetupOverheadFactory
+	preparationTimeout time.Duration
 
 	rawMu        sync.Mutex
 	rawEvalCache map[string]map[int]map[string]offerRuntimePrediction
@@ -166,6 +172,7 @@ type reuseEstimateCacheEntry struct {
 }
 
 func newPlanEvaluator(
+	requestCtx context.Context,
 	database *sql.DB,
 	predCfg *predictor.Config,
 	overheadModel *estimate.OverheadModel,
@@ -177,12 +184,14 @@ func newPlanEvaluator(
 		options.OpportunityCostWeight = defaultPlanOptions().OpportunityCostWeight
 	}
 	return &planEvaluator{
+		requestCtx:             requestCtx,
 		database:               database,
 		predCfg:                predCfg,
 		overheadModel:          overheadModel,
 		survivalModel:          survivalModel,
 		minSurvival:            minSurvival,
-		setupFactory:           OfferSetupOverheadFactory(database, overheadModel),
+		setupFactory:           OfferSetupOverheadFactory(requestCtx, database, overheadModel),
+		preparationTimeout:     options.preparationTimeout,
 		rawEvalCache:           make(map[string]map[int]map[string]offerRuntimePrediction),
 		estimateCache:          make(map[string][]CostEstimate),
 		reuseEstimates:         make(map[string]reuseEstimateCacheEntry),
@@ -199,6 +208,7 @@ func newPlanEvaluator(
 // BuildStrategyPlans builds a reusable/new-instance launch plan for each
 // strategy. The split groups are the original launch groups shown in the UI.
 func BuildStrategyPlans(
+	ctx context.Context,
 	database *sql.DB,
 	clients []cloud.Client,
 	splitGroups []InstanceGroup,
@@ -214,6 +224,7 @@ func BuildStrategyPlans(
 		profiles = append(profiles, strategy.Profile())
 	}
 	profilePlans, splitRaw := BuildProfilePlans(
+		ctx,
 		database,
 		clients,
 		splitGroups,
@@ -240,6 +251,7 @@ func BuildStrategyPlans(
 // BuildProfilePlans builds reusable/new-instance launch plans for arbitrary
 // score profiles, keyed by profile ID.
 func BuildProfilePlans(
+	ctx context.Context,
 	database *sql.DB,
 	clients []cloud.Client,
 	splitGroups []InstanceGroup,
@@ -252,6 +264,7 @@ func BuildProfilePlans(
 	minSurvival float64,
 ) (map[string]StrategyPlan, []GroupRawOffers) {
 	return BuildProfilePlansWithProgress(
+		ctx,
 		database,
 		clients,
 		splitGroups,
@@ -267,6 +280,7 @@ func BuildProfilePlans(
 }
 
 func BuildProfilePlansWithProgress(
+	ctx context.Context,
 	database *sql.DB,
 	clients []cloud.Client,
 	splitGroups []InstanceGroup,
@@ -280,6 +294,7 @@ func BuildProfilePlansWithProgress(
 	onProgress PlanProgressFunc,
 ) (map[string]StrategyPlan, []GroupRawOffers) {
 	return BuildProfilePlansWithProgressAndOptions(
+		ctx,
 		database,
 		clients,
 		splitGroups,
@@ -296,6 +311,7 @@ func BuildProfilePlansWithProgress(
 }
 
 func BuildProfilePlansWithProgressAndOptions(
+	ctx context.Context,
 	database *sql.DB,
 	clients []cloud.Client,
 	splitGroups []InstanceGroup,
@@ -315,7 +331,7 @@ func BuildProfilePlansWithProgressAndOptions(
 	}
 
 	if reusable == nil && database != nil {
-		if caps, err := FindReusableInstances(database); err == nil {
+		if caps, err := FindReusableInstances(ctx, database); err == nil {
 			reusable = caps
 		}
 	}
@@ -332,9 +348,10 @@ func BuildProfilePlansWithProgressAndOptions(
 		offerSession = newOfferSearchSession(clients, minReliability)
 		splitRaw = offerSession.fetchGroupRawOffers(splitGroups)
 	}
-	splitRaw = applyPlanningOfferBlocks(database, splitRaw)
+	splitRaw = applyPlanningOfferBlocks(ctx, database, splitRaw)
 
 	return buildProfilePlansFromSplitRawWithSession(
+		ctx,
 		database,
 		splitGroups,
 		splitRaw,
@@ -354,6 +371,7 @@ func BuildProfilePlansWithProgressAndOptions(
 // pre-fetched split-group raw offers. This lets callers stage the initial
 // offer search separately from the more expensive plan construction work.
 func BuildProfilePlansFromSplitRaw(
+	ctx context.Context,
 	database *sql.DB,
 	clients []cloud.Client,
 	splitGroups []InstanceGroup,
@@ -367,6 +385,7 @@ func BuildProfilePlansFromSplitRaw(
 	minSurvival float64,
 ) map[string]StrategyPlan {
 	return BuildProfilePlansFromSplitRawWithProgress(
+		ctx,
 		database,
 		clients,
 		splitGroups,
@@ -383,6 +402,7 @@ func BuildProfilePlansFromSplitRaw(
 }
 
 func BuildProfilePlansFromSplitRawWithProgress(
+	ctx context.Context,
 	database *sql.DB,
 	clients []cloud.Client,
 	splitGroups []InstanceGroup,
@@ -397,6 +417,7 @@ func BuildProfilePlansFromSplitRawWithProgress(
 	onProgress PlanProgressFunc,
 ) map[string]StrategyPlan {
 	return BuildProfilePlansFromSplitRawWithPlanSpecsAndOptions(
+		ctx,
 		database,
 		clients,
 		splitGroups,
@@ -417,6 +438,7 @@ func BuildProfilePlansFromSplitRawWithProgress(
 // launch plans from pre-fetched split-group raw offers using explicit
 // per-profile candidate search modes.
 func BuildProfilePlansFromSplitRawWithPlanSpecs(
+	ctx context.Context,
 	database *sql.DB,
 	clients []cloud.Client,
 	splitGroups []InstanceGroup,
@@ -431,6 +453,7 @@ func BuildProfilePlansFromSplitRawWithPlanSpecs(
 	onProgress PlanProgressFunc,
 ) map[string]StrategyPlan {
 	return BuildProfilePlansFromSplitRawWithPlanSpecsAndOptions(
+		ctx,
 		database,
 		clients,
 		splitGroups,
@@ -451,6 +474,7 @@ func BuildProfilePlansFromSplitRawWithPlanSpecs(
 // launch plans from pre-fetched split-group raw offers using explicit
 // per-profile candidate search modes and score options.
 func BuildProfilePlansFromSplitRawWithPlanSpecsAndOptions(
+	ctx context.Context,
 	database *sql.DB,
 	clients []cloud.Client,
 	splitGroups []InstanceGroup,
@@ -473,21 +497,19 @@ func BuildProfilePlansFromSplitRawWithPlanSpecsAndOptions(
 	case len(clients) > 0 || options.CachedOffersOnly:
 		offerSession = newOfferSearchSessionWithOptions(clients, minReliability, !options.CachedOffersOnly)
 		offerSession.SeedRawOffers(splitRaw)
-		if len(splitRaw) == len(splitGroups) {
-			splitRaw = applyPlanningOfferBlocks(database, splitRaw)
-		} else {
-			splitRaw = offerSession.fetchGroupRawOffers(splitGroups)
-			splitRaw = applyPlanningOfferBlocks(database, splitRaw)
-		}
+		// Preparation deduplicates search keys; its order and membership need
+		// not match the current groups, even when their counts are equal.
+		splitRaw = offerSession.fetchGroupRawOffers(splitGroups)
 	case len(splitRaw) != len(splitGroups):
 		splitRaw = make([]GroupRawOffers, len(splitGroups))
 		for i, g := range splitGroups {
 			splitRaw[i] = GroupRawOffers{Group: g}
 		}
 	}
-	splitRaw = applyPlanningOfferBlocks(database, splitRaw)
+	splitRaw = applyPlanningOfferBlocks(ctx, database, splitRaw)
 
 	return buildProfilePlansFromSplitRawWithSession(
+		ctx,
 		database,
 		splitGroups,
 		splitRaw,
@@ -503,12 +525,13 @@ func BuildProfilePlansFromSplitRawWithPlanSpecsAndOptions(
 	)
 }
 
-func applyPlanningOfferBlocks(database *sql.DB, raw []GroupRawOffers) []GroupRawOffers {
+func applyPlanningOfferBlocks(ctx context.Context, database *sql.DB, raw []GroupRawOffers) []GroupRawOffers {
 	raw = applyImagePrestartFailureBlocks(database, raw)
-	return applyTorchPreflightMachineBlocks(database, raw)
+	raw = applyGPUAdmissionMachineBlocks(database, raw)
+	return applyDistinctGroupMachineBlocks(ctx, database, raw)
 }
 
-func applyTorchPreflightMachineBlocks(database *sql.DB, raw []GroupRawOffers) []GroupRawOffers {
+func applyGPUAdmissionMachineBlocks(database *sql.DB, raw []GroupRawOffers) []GroupRawOffers {
 	if database == nil || len(raw) == 0 {
 		return raw
 	}
@@ -523,9 +546,11 @@ func applyTorchPreflightMachineBlocks(database *sql.DB, raw []GroupRawOffers) []
 			if job == nil || job.ID <= 0 {
 				continue
 			}
-			machines, err := db.FailedTorchPreflightMachineIDs(database, job.ID)
+			machines, err := db.FailedGPUAdmissionMachineIDs(database, job.ID)
 			if err != nil {
-				continue
+				out[i].Err = fmt.Errorf("read GPU admission history: %w", err)
+				out[i].Offers = nil
+				break
 			}
 			for key := range machines {
 				blocked[key] = struct{}{}
@@ -534,7 +559,7 @@ func applyTorchPreflightMachineBlocks(database *sql.DB, raw []GroupRawOffers) []
 		if len(blocked) == 0 {
 			continue
 		}
-		filtered := out[i].Offers[:0]
+		filtered := make([]cloud.Offer, 0, len(out[i].Offers))
 		for _, offer := range out[i].Offers {
 			if key := offerMachineClaimKey(offer); key != "" {
 				if _, skip := blocked[key]; skip {
@@ -545,7 +570,7 @@ func applyTorchPreflightMachineBlocks(database *sql.DB, raw []GroupRawOffers) []
 		}
 		if len(out[i].Offers) > 0 && len(filtered) == 0 {
 			out[i].Offers = nil
-			out[i].Err = ErrTorchPreflightMachinesExhausted
+			out[i].Err = ErrGPUAdmissionMachinesExhausted
 			continue
 		}
 		out[i].Offers = filtered
@@ -554,6 +579,7 @@ func applyTorchPreflightMachineBlocks(database *sql.DB, raw []GroupRawOffers) []
 }
 
 func buildProfilePlansFromSplitRawWithSession(
+	ctx context.Context,
 	database *sql.DB,
 	splitGroups []InstanceGroup,
 	splitRaw []GroupRawOffers,
@@ -576,7 +602,9 @@ func buildProfilePlansFromSplitRawWithSession(
 	rawFetchStart := time.Now()
 	if len(splitRaw) != len(splitGroups) {
 		if offerSession != nil {
-			splitRaw = offerSession.fetchGroupRawOffers(splitGroups)
+			// Reshaped units must not escape the distinct-group exclusions
+			// their pre-shape raw offers carried.
+			splitRaw = applyDistinctGroupMachineBlocks(ctx, database, offerSession.fetchGroupRawOffers(splitGroups))
 		} else {
 			splitRaw = make([]GroupRawOffers, len(splitGroups))
 			for i, g := range splitGroups {
@@ -596,8 +624,9 @@ func buildProfilePlansFromSplitRawWithSession(
 		return plans
 	}
 
-	evaluator := newPlanEvaluator(database, predCfg, overheadModel, survivalModel, minSurvival, options)
+	evaluator := newPlanEvaluator(ctx, database, predCfg, overheadModel, survivalModel, minSurvival, options)
 	reusable = filterReusableByMachineAffinity(reusable, options.MachineAffinity)
+	reusable = withDistinctGroupHolders(ctx, database, reusable, splitGroups)
 	reportPlanProgress(onProgress, "Estimating raw-offer runtimes", fmt.Sprintf("%d direct offer(s)", countRawOffers(splitRaw)), 0, 0)
 	rawEvalStart := time.Now()
 	splitEval := evaluator.evaluateRawOffers(splitRaw)
@@ -622,6 +651,7 @@ func buildProfilePlansFromSplitRawWithSession(
 			progressLabel := profileProgressLabel(spec.Profile.ID, idx+1, len(validSpecs))
 			reportPlanProgressForLane(onProgress, "Planning tradeoff profiles", progressLabel, "", idx+1, len(validSpecs))
 			plan := buildStrategyPlanForSplitRaw(
+				ctx,
 				splitGroups,
 				splitEval,
 				reusable,
@@ -658,6 +688,12 @@ func buildProfilePlansFromSplitRawWithSession(
 
 func shapeDistinctMachinePlan(groups []InstanceGroup, raw []GroupRawOffers, specs []ProfilePlanSpec, options PlanOptions) ([]InstanceGroup, []GroupRawOffers, []ProfilePlanSpec) {
 	if !options.DistinctMachines {
+		// Units handed in from outside the grouping functions may still pair
+		// two members of one --distinct-group; split just those units so each
+		// member is its own execution unit, and refetch their offers.
+		if split, changed := splitDistinctGroupPairs(groups); changed {
+			return split, nil, specs
+		}
 		return groups, raw, specs
 	}
 	if !allGroupsSingleJob(groups) {
@@ -711,6 +747,7 @@ func planProfileWorkerLimit(totalProfiles int) int {
 }
 
 func buildStrategyPlanForSplitRaw(
+	ctx context.Context,
 	splitGroups []InstanceGroup,
 	splitEval rawOfferEvaluation,
 	reusable []InstanceCapacity,
@@ -820,7 +857,27 @@ func buildStrategyPlanForSplitRaw(
 		return plan
 	}
 
-	groupDiskEstimator := GroupDiskEstimator(evaluator.database)
+	// Derived disk reads have their own preparation budget; provider quotes
+	// keep the owning context. Latch cancellation so later shapes cannot
+	// restart an expired preparation or wait on the same occupied pool.
+	var groupDiskEstimator GroupDiskEstimatorFunc
+	if evaluator.preparationTimeout > 0 {
+		var preparationErr error
+		groupDiskEstimator = func(group InstanceGroup) (int, error) {
+			if preparationErr != nil {
+				return 0, preparationErr
+			}
+			preparationCtx, cancel := context.WithTimeout(ctx, evaluator.preparationTimeout)
+			defer cancel()
+			diskGB, _, err := EstimateGroupDisk(preparationCtx, group, evaluator.database, nil)
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				preparationErr = err
+			}
+			return diskGB, err
+		}
+	} else {
+		groupDiskEstimator = GroupDiskEstimator(ctx, evaluator.database)
+	}
 
 	remainingSplitEval := subsetRawOfferEvaluation(splitEval, remainingIdx)
 	splitCandidateStart := time.Now()
@@ -844,11 +901,22 @@ func buildStrategyPlanForSplitRaw(
 	case CandidatePlanModeMergedPreferred:
 		result = splitResult
 		if offerSession != nil {
-			mergedGroups := MergeCompatibleGroupsWithDisk(remainingGroups, groupDiskEstimator)
+			mergedGroups, mergeErr := MergeCompatibleGroupsWithDisk(remainingGroups, groupDiskEstimator)
+			if mergeErr != nil {
+				if errors.Is(mergeErr, context.Canceled) || errors.Is(mergeErr, context.DeadlineExceeded) {
+					plan.preparationErr = mergeErr
+					return plan
+				}
+				// Refused merges were restored to their original groups and
+				// floors; the merged candidate shrinks back toward the split
+				// shape instead of carrying an unknown disk floor.
+				slog.Warn("merged candidate disk estimation failed; refused merges keep their original groups",
+					"component", "disk", "error", mergeErr)
+			}
 			if len(mergedGroups) != len(remainingGroups) {
 				reportPlanProgressForLane(onProgress, "Fetching merged candidate", progressLabel, "", 0, 0)
 				mergedFetchStart := time.Now()
-				mergedRaw := applyPlanningOfferBlocks(evaluator.database, fetchGroupRawOffersForPlanning(offerSession, mergedGroups))
+				mergedRaw := applyPlanningOfferBlocks(evaluator.requestCtx, evaluator.database, fetchGroupRawOffersForPlanning(offerSession, mergedGroups))
 				mergedFetchDur += time.Since(mergedFetchStart)
 				mergedEvalStart := time.Now()
 				mergedEval := evaluator.evaluateRawOffers(mergedRaw)
@@ -880,11 +948,22 @@ func buildStrategyPlanForSplitRaw(
 			},
 		}
 		if offerSession != nil {
-			mergedGroups := MergeCompatibleGroupsWithDisk(remainingGroups, groupDiskEstimator)
+			mergedGroups, mergeErr := MergeCompatibleGroupsWithDisk(remainingGroups, groupDiskEstimator)
+			if mergeErr != nil {
+				if errors.Is(mergeErr, context.Canceled) || errors.Is(mergeErr, context.DeadlineExceeded) {
+					plan.preparationErr = mergeErr
+					return plan
+				}
+				// Refused merges were restored to their original groups and
+				// floors; the merged candidate shrinks back toward the split
+				// shape instead of carrying an unknown disk floor.
+				slog.Warn("merged candidate disk estimation failed; refused merges keep their original groups",
+					"component", "disk", "error", mergeErr)
+			}
 			if len(mergedGroups) != len(remainingGroups) {
 				reportPlanProgressForLane(onProgress, "Fetching merged candidate", progressLabel, "", 0, 0)
 				mergedFetchStart := time.Now()
-				mergedRaw := applyPlanningOfferBlocks(evaluator.database, fetchGroupRawOffersForPlanning(offerSession, mergedGroups))
+				mergedRaw := applyPlanningOfferBlocks(evaluator.requestCtx, evaluator.database, fetchGroupRawOffersForPlanning(offerSession, mergedGroups))
 				mergedFetchDur += time.Since(mergedFetchStart)
 				mergedEvalStart := time.Now()
 				mergedEval := evaluator.evaluateRawOffers(mergedRaw)
@@ -910,7 +989,7 @@ func buildStrategyPlanForSplitRaw(
 			if len(parallelGroups) > 0 {
 				reportPlanProgressForLane(onProgress, "Fetching parallel candidate", progressLabel, "", 0, 0)
 				parallelFetchStart := time.Now()
-				parallelRaw := applyPlanningOfferBlocks(evaluator.database, fetchGroupRawOffersForPlanning(offerSession, parallelGroups))
+				parallelRaw := applyPlanningOfferBlocks(evaluator.requestCtx, evaluator.database, fetchGroupRawOffersForPlanning(offerSession, parallelGroups))
 				parallelFetchDur += time.Since(parallelFetchStart)
 				parallelEvalStart := time.Now()
 				parallelEval := evaluator.evaluateRawOffers(parallelRaw)
@@ -940,8 +1019,24 @@ func buildStrategyPlanForSplitRaw(
 		}
 		reportPlanProgressForLane(onProgress, "Fetching merged and parallel candidates", progressLabel, "", 0, 0)
 		candidateFetchStart := time.Now()
-		candidates := fetchCandidateGroupingsForPlanning(offerSession, remainingGroups, groupDiskEstimator)
+		candidates, candidateErr := fetchCandidateGroupingsForPlanning(offerSession, remainingGroups, groupDiskEstimator)
 		candidateFetchDur += time.Since(candidateFetchStart)
+		if candidateErr != nil {
+			if errors.Is(candidateErr, context.Canceled) || errors.Is(candidateErr, context.DeadlineExceeded) {
+				plan.preparationErr = candidateErr
+				return plan
+			}
+			// Refused candidate shapes were restored to their original groups
+			// and floors, so nothing unknown-floor is scored; the failure is
+			// surfaced and the healthy candidates stay usable.
+			slog.Warn("candidate grouping disk estimation failed; refused candidate shapes keep their original groups",
+				"component", "disk", "error", candidateErr)
+		}
+		if len(candidates) == 0 {
+			logProfileTiming()
+			result = splitResult
+			break
+		}
 		candidateEvalStart := time.Now()
 		evaluations := evaluator.evaluateCandidateGroupings(candidates)
 		candidateEvalDur += time.Since(candidateEvalStart)
@@ -1065,6 +1160,7 @@ func (e *planEvaluator) estimateSelectedOffers(groupOffers []GroupOffer, selecte
 	}
 
 	estimates := EstimateCostsWithRuntimePredictions(
+		e.requestCtx,
 		e.database,
 		groupOffers,
 		selected,
@@ -1107,7 +1203,7 @@ func (e *planEvaluator) evaluateCandidateGroupings(candidates []GroupingCandidat
 			evaluations[idx] = groupingEvaluation{
 				label:             cand.Label,
 				groups:            cand.Groups,
-				rawEval:           e.evaluateRawOffers(applyPlanningOfferBlocks(e.database, cand.Raw)),
+				rawEval:           e.evaluateRawOffers(applyPlanningOfferBlocks(e.requestCtx, e.database, cand.Raw)),
 				overlapSavedHours: assetOverlapSavedHours(cand.Groups),
 			}
 		}(idx, cand)
@@ -1125,7 +1221,7 @@ func (e *planEvaluator) estimateReuseGroup(group InstanceGroup, cap InstanceCapa
 		return cached.estimate, cached.ok
 	}
 
-	est, ok := estimateReuseGroupWithSharedData(reuseEstimateContext{evaluator: e}, group, cap)
+	est, ok := estimateReuseGroupWithSharedData(reuseEstimateContext{requestCtx: e.requestCtx, evaluator: e}, group, cap)
 	e.reuseEstimates[key] = reuseEstimateCacheEntry{estimate: est, ok: ok}
 	e.reuseMu.Unlock()
 	return est, ok
@@ -1155,7 +1251,7 @@ func (e *planEvaluator) reuseDownloadBytes(inputs []string) int64 {
 	}
 	var totalBytes int64
 	if len(inputs) > 0 {
-		totalBytes, _, _ = dataloc.ResolveInputSizes(inputs, nil)
+		totalBytes, _, _ = dataloc.ResolveInputSizes(e.requestCtx, inputs, nil)
 	}
 	e.reuseInputBytes[key] = totalBytes
 	e.reuseInputMu.Unlock()
@@ -1336,6 +1432,17 @@ func rankGroupOffersFromPredictionsWithMachineExclusions(
 		if len(r.Offers) > 0 && len(affinityOffers) == 0 && len(groupAffinity) > 0 {
 			results[i] = GroupOffer{Group: r.Group, Err: ErrMachineAffinityUnsatisfied}
 			continue
+		}
+		if jobsRequireMachineIdentity(r.Group.Jobs) {
+			// Held machines were removed by applyPlanningOfferBlocks; this
+			// keeps unidentified offers out even for callers that rank raw
+			// offers the blocks never saw.
+			identified := filterOffersForDistinctGroup(affinityOffers, nil)
+			if len(affinityOffers) > 0 && len(identified) == 0 {
+				results[i] = GroupOffer{Group: r.Group, Err: distinctGroupUnsatisfied(r.Group.Jobs)}
+				continue
+			}
+			affinityOffers = identified
 		}
 		availableOffers := filterOffersByClaim(affinityOffers, claimedMachines, claimedOffers, distinctMachines)
 		if len(r.Offers) > 0 && len(availableOffers) == 0 && len(claimedMachines) > 0 {
@@ -1949,6 +2056,7 @@ func chooseReuseGroups(
 				estimate:   bestEstimate,
 			})
 			consumeReuseGroup(&working[bestIdx], group)
+			recordDistinctGroupReuse(working, bestIdx, group)
 		}
 	}
 
@@ -2014,14 +2122,14 @@ func quickReuseCompatible(group InstanceGroup, cap InstanceCapacity) bool {
 	if !placement.InterconnectSatisfied(constraints.Interconnect, []string{instanceInterconnectSignals(inst)}, inst.NVLinkBandwidth, constraints.NumGPUs) {
 		return false
 	}
-	if constraints.GPUMemGB > 0 && inst.GPUMemGB <= 0 {
+	if constraints.GPUMemGB > 0 && inst.GPUMemGB <= 0 && constraints.GPUCapacityGB == 0 {
 		constraints.GPUMemGB = 0
 	}
-	if ok, _ := matchInstanceTargetEligibility(constraints, inst, group.NumGPUs); !ok {
+	if ok, _, _ := matchInstanceTargetEligibility(constraints, inst, group.NumGPUs); !ok {
 		return false
 	}
 	for _, job := range group.Jobs {
-		if ok, _ := matchJobRequiredImage(job, inst); !ok {
+		if ok, _, _ := matchJobRequiredImage(job, inst); !ok {
 			return false
 		}
 	}
@@ -2033,6 +2141,7 @@ func placementConstraintsFromGroup(group InstanceGroup) placement.Constraints {
 		GPUClass:          group.GPUClass,
 		Provider:          group.Provider,
 		NumGPUs:           group.NumGPUs,
+		GPUCapacityGB:     group.GPUCapacityGB,
 		GPUMemGB:          group.GPUMemGB,
 		CPUCores:          group.CPUCores,
 		CPUMemGB:          group.CPUMemGB,
@@ -2180,6 +2289,7 @@ func MatchGroupToInstance(group InstanceGroup, cap InstanceCapacity) (bool, stri
 			return false, reason
 		}
 		consumeReuseJob(&temp, job)
+		recordDistinctGroupHolder(&temp, job)
 	}
 	return true, ""
 }
@@ -2187,6 +2297,7 @@ func MatchGroupToInstance(group InstanceGroup, cap InstanceCapacity) (bool, stri
 // EstimateReuseGroup estimates the completion time and shared-cost impact of
 // running a group on an existing instance.
 func EstimateReuseGroup(
+	requestCtx context.Context,
 	database *sql.DB,
 	group InstanceGroup,
 	cap InstanceCapacity,
@@ -2194,6 +2305,7 @@ func EstimateReuseGroup(
 	overheadModel *estimate.OverheadModel,
 ) (CostEstimate, bool) {
 	return estimateReuseGroupWithSharedData(reuseEstimateContext{
+		requestCtx:    requestCtx,
 		database:      database,
 		predCfg:       predCfg,
 		overheadModel: overheadModel,
@@ -2201,6 +2313,7 @@ func EstimateReuseGroup(
 }
 
 type reuseEstimateContext struct {
+	requestCtx    context.Context
 	database      *sql.DB
 	predCfg       *predictor.Config
 	overheadModel *estimate.OverheadModel
@@ -2221,7 +2334,7 @@ func (c reuseEstimateContext) downloadBytes(inputs []string) int64 {
 	if len(inputs) == 0 {
 		return 0
 	}
-	totalBytes, _, _ := dataloc.ResolveInputSizes(inputs, nil)
+	totalBytes, _, _ := dataloc.ResolveInputSizes(c.requestCtx, inputs, nil)
 	return totalBytes
 }
 
@@ -2255,7 +2368,7 @@ func estimateReuseGroupWithSharedData(ctx reuseEstimateContext, group InstanceGr
 		DownloadedBytes: downloadBytes,
 	}
 
-	bw := effectiveDownloadBandwidth(ctx.database, &offer, cloud.MbpsToBytesPerSec(inst.InetDownMbps))
+	bw := effectiveDownloadBandwidth(ctx.requestCtx, ctx.database, &offer, cloud.MbpsToBytesPerSec(inst.InetDownMbps))
 	provision := estimate.EstimateProvision(estimate.ProvisionInput{
 		ModelDownloadBytes:   downloadBytes,
 		BandwidthBytesPerSec: bw,
@@ -2489,55 +2602,6 @@ func scoreGroupingWithOverlap(estimates []CostEstimate, profile bidding.ScorePro
 	return ScoreEstimatesWithProfile(estimates, profile) - profile.Weights().Time*overlapSavedHours
 }
 
-// BestCandidateForStrategy selects the candidate grouping with the lowest
-// estimate-based weighted score for the given strategy.
-func BestCandidateForStrategy(
-	database *sql.DB,
-	candidates []GroupingCandidate,
-	predCfg *predictor.Config,
-	overheadModel *estimate.OverheadModel,
-	survivalModel *bidding.SurvivalModel,
-	strategy bidding.SelectionStrategy,
-	minSurvival float64,
-) CandidateResult {
-	return BestCandidateForProfile(database, candidates, predCfg, overheadModel, survivalModel, strategy.Profile(), minSurvival)
-}
-
-// BestCandidateForProfile selects the candidate grouping with the lowest
-// estimate-based weighted score for the given score profile.
-func BestCandidateForProfile(
-	database *sql.DB,
-	candidates []GroupingCandidate,
-	predCfg *predictor.Config,
-	overheadModel *estimate.OverheadModel,
-	survivalModel *bidding.SurvivalModel,
-	profile bidding.ScoreProfile,
-	minSurvival float64,
-) CandidateResult {
-	return BestCandidateForProfileWithProgress(database, candidates, predCfg, overheadModel, survivalModel, profile, minSurvival, nil, "")
-}
-
-func BestCandidateForProfileWithProgress(
-	database *sql.DB,
-	candidates []GroupingCandidate,
-	predCfg *predictor.Config,
-	overheadModel *estimate.OverheadModel,
-	survivalModel *bidding.SurvivalModel,
-	profile bidding.ScoreProfile,
-	minSurvival float64,
-	onProgress PlanProgressFunc,
-	progressLabel string,
-) CandidateResult {
-	evaluator := newPlanEvaluator(database, predCfg, overheadModel, survivalModel, minSurvival, defaultPlanOptions())
-	return bestCandidateForProfileEvaluations(
-		evaluator,
-		evaluator.evaluateCandidateGroupings(candidates),
-		profile,
-		onProgress,
-		progressLabel,
-	)
-}
-
 func bestCandidateForProfileEvaluations(
 	evaluator *planEvaluator,
 	candidates []groupingEvaluation,
@@ -2546,19 +2610,28 @@ func bestCandidateForProfileEvaluations(
 	progressLabel string,
 ) CandidateResult {
 	bestScore := math.Inf(1)
+	bestLaunchable := 0
 	var best CandidateResult
 	var bestGrouping groupingEvaluation
 	if len(candidates) == 0 {
 		return best
 	}
 
+	// Candidates are ranked first by how many jobs they can launch, then by
+	// the score of their launchable groups. A group with no offer launches
+	// nothing but must not veto the rest of its candidate: one unplaceable job
+	// would otherwise make every grouping score +Inf, and the job it merges
+	// with would inherit the merged group's blocker (wb189).
 	for i, cand := range candidates {
 		reportPlanProgressForLane(onProgress, "Scoring candidate groupings", progressLabel, cand.label, i+1, len(candidates))
 		offers, selectedPredictions := evaluator.selectOffers(cand.rawEval, profile)
 		estimates := evaluator.estimateSelectedOffers(offers, selectedPredictions)
-		score := scoreGroupingWithOverlap(estimates, profile, cand.overlapSavedHours)
-		if i == 0 || candidateGroupingBeats(cand, score, bestGrouping, bestScore) {
+		launchable, launchableEstimates := launchableCandidateEstimates(cand.groups, offers, estimates)
+		score := scoreGroupingWithOverlap(launchableEstimates, profile, cand.overlapSavedHours)
+		if i == 0 || launchable > bestLaunchable ||
+			(launchable == bestLaunchable && candidateGroupingBeats(cand, score, bestGrouping, bestScore)) {
 			bestScore = score
+			bestLaunchable = launchable
 			bestGrouping = cand
 			best = CandidateResult{
 				CandidateIdx: i,
@@ -2574,9 +2647,31 @@ func bestCandidateForProfileEvaluations(
 
 const candidateGroupingTieRelativeTolerance = 0.05
 
+// launchableCandidateEstimates counts the jobs in groups whose selected offer
+// can launch and returns those groups' estimates.
+func launchableCandidateEstimates(groups []InstanceGroup, offers []GroupOffer, estimates []CostEstimate) (int, []CostEstimate) {
+	jobs := 0
+	for i, group := range groups {
+		if i < len(offers) && offers[i].Offer != nil && offers[i].Err == nil {
+			jobs += len(group.Jobs)
+		}
+	}
+	launchable := make([]CostEstimate, 0, len(estimates))
+	for _, est := range estimates {
+		if est.Offer.Offer != nil && est.Offer.Err == nil {
+			launchable = append(launchable, est)
+		}
+	}
+	return jobs, launchable
+}
+
+// candidateGroupingBeats compares two candidates that launch the same number
+// of jobs. An unscorable candidate never displaces the incumbent, so among
+// candidates that launch nothing the first (split) one is kept and each job
+// reports the blocker of its own group.
 func candidateGroupingBeats(candidate groupingEvaluation, score float64, incumbent groupingEvaluation, incumbentScore float64) bool {
 	if math.IsInf(incumbentScore, 1) {
-		return true
+		return !math.IsInf(score, 1)
 	}
 	if !candidateGroupingScoreTied(score, incumbentScore) {
 		return score < incumbentScore

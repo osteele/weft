@@ -16,13 +16,69 @@ import (
 	"github.com/osteele/weft/internal/ssh"
 )
 
-func TestDefaultExcludes(t *testing.T) {
-	excludes := DefaultExcludes()
-	required := []string{".git", ".jj", ".venv", "__pycache__", "node_modules", ".DS_Store", "build", "dist", ".weft.toml", ".weft.yaml", "output", "outputs", ".gocache", ".gomodcache"}
-	for _, pattern := range required {
-		if !slices.Contains(excludes, pattern) {
-			t.Errorf("DefaultExcludes() missing expected pattern %q", pattern)
+func TestSourceSnapshotsPreserveTestFixtures(t *testing.T) {
+	dir := t.TempDir()
+	fixtures := map[string]string{
+		"testdata/campaign/ml-inference/run.py":              "model = 'distilbert-base-uncased'\n",
+		"internal/db/testdata/schema.txt":                    "CREATE TABLE fixtures (id INTEGER);\n",
+		"internal/ui/terminal/testdata/list_golden/job.ansi": "\x1b[32mfixture\x1b[0m\n",
+	}
+	for name, body := range fixtures {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
 		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"testdata/private/secret.txt", "testdata/.venv/cache.txt"} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("not source"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".weftignore"), []byte("testdata/private/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{"staged", "archive"} {
+		t.Run(mode, func(t *testing.T) {
+			database := publicationTestDB(t)
+			var root string
+			if mode == "staged" {
+				snapshot, err := BuildSourceSnapshot(context.Background(), database, dir, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer snapshot.Cleanup()
+				root = snapshot.Dir
+			} else {
+				archive, _, err := CreateSourceTarball(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer os.Remove(archive)
+				root = t.TempDir()
+				if err := ExtractTarball(archive, root); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, want := range fixtures {
+				got, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(name)))
+				if err != nil || string(got) != want {
+					t.Errorf("fixture %s: got %q, err %v; want %q", name, got, err, want)
+				}
+			}
+			for _, name := range []string{"testdata/private/secret.txt", "testdata/.venv/cache.txt"} {
+				if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
+					t.Errorf("excluded fixture path %s: expected absence, got %v", name, err)
+				}
+			}
+		})
 	}
 }
 
@@ -108,7 +164,8 @@ func TestSyncSourcesExcludesCustomOutputDirs(t *testing.T) {
 	})
 	defer cleanup()
 
-	if err := SyncSources("testhost", tmpDir, "~/remote"); err != nil {
+	database := publicationTestDB(t)
+	if err := SyncSources(context.Background(), database, "testhost", tmpDir, "~/remote", 0); err != nil {
 		t.Fatalf("SyncSources: %v", err)
 	}
 
@@ -133,11 +190,11 @@ func TestBuildRsyncArgs(t *testing.T) {
 		{
 			name:      "basic",
 			host:      "host-beta",
-			localDir:  "/Users/osteele/code/research/compression-lab",
+			localDir:  "/Users/example/code/research/compression-lab",
 			remoteDir: "~/code/research/compression-lab",
 			excludes:  []string{".git", "__pycache__"},
 			wantFlags: []string{"-az", "--no-owner", "--no-group", "--delete", "--exclude", ".git", "--exclude", "__pycache__"},
-			wantSrc:   "/Users/osteele/code/research/compression-lab/",
+			wantSrc:   "/Users/example/code/research/compression-lab/",
 			wantDst:   "host-beta:~/code/research/compression-lab/",
 		},
 		{
@@ -374,8 +431,12 @@ checkpoints/
 # Negation (should be skipped)
 !important.txt
 
-# Path-based (should be skipped)
+# Path-based (anchored to the root)
 src/generated/output
+/dist
+
+# Double-star (should be skipped)
+**/logs
 
 # Data
 data/
@@ -387,15 +448,15 @@ wandb/
 
 	patterns := parseGitignorePatterns(tmpDir)
 
-	want := []string{"__pycache__", "*.py[cod]", "*.so", "checkpoints", "*.pt", "*.pth", "data", "wandb"}
+	want := []string{"__pycache__", "*.py[cod]", "*.so", "checkpoints", "*.pt", "*.pth", "data", "wandb", "/src/generated/output", "/dist"}
 	for _, w := range want {
 		if !slices.Contains(patterns, w) {
 			t.Errorf("missing expected pattern %q, got: %v", w, patterns)
 		}
 	}
 
-	// Negation and path-based patterns should NOT be included
-	for _, bad := range []string{"!important.txt", "important.txt", "src/generated/output"} {
+	// Negation, double-star, and unanchored forms of path patterns should NOT be included
+	for _, bad := range []string{"!important.txt", "important.txt", "src/generated/output", "dist", "**/logs", "/**/logs"} {
 		if slices.Contains(patterns, bad) {
 			t.Errorf("should not contain %q", bad)
 		}
@@ -441,9 +502,9 @@ func TestBuildExtraPathRsyncArgs(t *testing.T) {
 		{
 			name:      "tilde path",
 			host:      "host-beta",
-			localDir:  "/Users/osteele/sources/vidur/data",
+			localDir:  "/Users/example/sources/vidur/data",
 			remoteDir: "~/sources/vidur/data",
-			wantSrc:   "/Users/osteele/sources/vidur/data/",
+			wantSrc:   "/Users/example/sources/vidur/data/",
 			wantDst:   "host-beta:~/sources/vidur/data/",
 		},
 		{
@@ -508,7 +569,16 @@ func TestSyncExtraPathsUsesExtraPathSyncFunc(t *testing.T) {
 	})
 	defer cleanup()
 
-	if err := SyncExtraPaths("host-beta", []string{"~/code/project/data"}); err != nil {
+	// The external scope must positively exist before its bytes may be read;
+	// create the declared file inside the test home.
+	if err := os.MkdirAll(filepath.Join(home, "code", "project"), 0o755); err != nil {
+		t.Fatalf("mkdir project: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "code", "project", "data"), []byte("payload"), 0o644); err != nil {
+		t.Fatalf("write extra path: %v", err)
+	}
+
+	if err := SyncExtraPaths(context.Background(), publicationTestDB(t), "host-beta", []string{"~/code/project/data"}, 0); err != nil {
 		t.Fatalf("SyncExtraPaths: %v", err)
 	}
 	if capturedHost != "host-beta" {
@@ -558,7 +628,8 @@ func TestSyncSourcesToHostSyncsLocalFileInputAsProjectOverlay(t *testing.T) {
 	})
 	defer cleanup()
 
-	if err := SyncSourcesToHost("host-beta", localDir, "~/remote/project", []string{"local:data/calibration.db"}); err != nil {
+	database := publicationTestDB(t)
+	if err := SyncSourcesToHost(context.Background(), database, "host-beta", localDir, "~/remote/project", []string{"local:data/calibration.db"}, 0); err != nil {
 		t.Fatalf("SyncSourcesToHost: %v", err)
 	}
 	if len(calls) != 2 {

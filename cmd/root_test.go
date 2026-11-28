@@ -87,7 +87,7 @@ func TestReadOnlyJobListDoesNotWaitForLifecycleHooks(t *testing.T) {
 	t.Setenv("WEFT_EVENT_ID", "")
 	database := db.SetupTestDB(t)
 	const hookID = "blocked-capture"
-	if _, err := db.ClaimLifecycleHookDeliveries(database, hookID, 0, 0, time.Now(), time.Minute, 1); err != nil {
+	if _, err := db.ClaimLifecycleHookDeliveries(context.Background(), database, hookID, 0, 0, time.Now(), time.Minute, 1); err != nil {
 		t.Fatal(err)
 	}
 	jobID, err := db.RecordQueued(database, "test-host", dir, "true", "hook isolation")

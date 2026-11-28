@@ -1,13 +1,14 @@
 package queueblock
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
-	"strconv"
-	"strings"
-
+	"github.com/osteele/weft/internal/blockkind"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
+	"strconv"
+	"strings"
 )
 
 // TerminalDependencyFailure reports an explicit terminal user/job outcome.
@@ -41,7 +42,7 @@ func PropagateTerminalDependencySkips(database *sql.DB) ([]int64, error) {
 	}
 	var skipped []int64
 	for {
-		jobs, err := db.ListUnplacedJobs(database)
+		jobs, err := db.ListUnplacedJobs(context.Background(), database)
 		if err != nil {
 			return skipped, err
 		}
@@ -153,7 +154,10 @@ func JobDependenciesSatisfied(database *sql.DB, deps []JobDependency) (string, b
 	for _, dep := range deps {
 		depLabel := ids.FormatJobID(dep.JobID)
 		depJob, err := db.GetJobByID(database, dep.JobID)
-		if err != nil || depJob == nil {
+		if err != nil {
+			return fmt.Sprintf("dependency %s status unknown: %v", depLabel, err), false
+		}
+		if depJob == nil {
 			return fmt.Sprintf("dependency %s not found", depLabel), false
 		}
 		status := depJob.EffectiveStatus()
@@ -217,15 +221,20 @@ func StrictDependencyLaunchIDs(database *sql.DB, job *db.Job) []int64 {
 	return launchIDs
 }
 
-// HydrateWaitingOnJobDependencyReasons fills QueueBlockedReason on unplaced
-// jobs that are still missing a reason, by inspecting --after / --after-any
-// dependencies from jobs.dep_spec.
+// HydrateWaitingOnJobDependencyReasons refreshes job-ordering blockers from
+// authoritative dependency state. Other current blockers retain their priority.
 func HydrateWaitingOnJobDependencyReasons(database *sql.DB, jobs []*db.Job) {
 	if database == nil || len(jobs) == 0 {
 		return
 	}
 	for _, job := range jobs {
-		if job == nil || strings.TrimSpace(job.QueueBlockedReason) != "" {
+		if job == nil {
+			continue
+		}
+		if blockkind.IsJobDependencyReason(job.QueueBlockedReason) {
+			job.QueueBlockedReason = ""
+		}
+		if strings.TrimSpace(job.QueueBlockedReason) != "" {
 			continue
 		}
 		if !job.IsUnplacedAwaitingPlacement() {

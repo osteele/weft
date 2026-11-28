@@ -76,7 +76,7 @@ func runPhase(ctx context.Context, database *sql.DB, cfg Config, full bool, run 
 		timeout = cfg.FullTimeout
 	}
 
-	ok, err := db.AcquireAutoLease(database, cfg.Scope, cfg.Owner, cfg.LeaseTTL)
+	ok, err := db.AcquireAutoLease(ctx, database, cfg.Scope, cfg.Owner, cfg.LeaseTTL)
 	if err != nil {
 		logger.Warn("cloud reconcile lease error", "phase", phase, "error", err)
 		return PhaseResult{Err: fmt.Errorf("acquire lease: %w", err)}

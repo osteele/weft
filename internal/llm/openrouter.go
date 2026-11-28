@@ -59,6 +59,30 @@ func (c *OpenRouterClient) IsAvailable() bool {
 	return strings.TrimSpace(c.config.APIKey) != ""
 }
 
+// ProbeAPIKey probes OpenRouter's read-only /key endpoint with client.
+// A zero status and a non-nil error mean transport failure.
+func ProbeAPIKey(baseURL, apiKey string, client *http.Client) (int, error) {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return 0, fmt.Errorf("probe: missing OpenRouter key")
+	}
+	url := strings.TrimRight(baseURL, "/") + "/key"
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return 0, fmt.Errorf("probe: build request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("probe: request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("probe: HTTP %d from %s", resp.StatusCode, url)
+	}
+	return resp.StatusCode, nil
+}
+
 // GenerationHash creates a cache key from model and prompt.
 func (c *OpenRouterClient) GenerationHash(prompt string) string {
 	h := sha256.New()

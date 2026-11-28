@@ -147,9 +147,12 @@ func TestResolveEligibleJobs_IncludesJobsWithOpenMoveIntent(t *testing.T) {
 func TestMoveJobsToHost_SupersedesOpenMoveIntent(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	jobID, err := db.RecordQueued(database, "cool100", t.TempDir(), "echo move", "move")
+	jobID, err := db.RecordQueued(database, "host-alpha", t.TempDir(), "echo move", "move")
 	if err != nil {
 		t.Fatalf("record job: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET tags = '["cpu-intensive","pilot"]' WHERE id = ?`, jobID); err != nil {
+		t.Fatal(err)
 	}
 	intent, err := db.CreateMoveIntent(database, db.CreateMoveIntentParams{
 		JobID:      jobID,
@@ -163,7 +166,7 @@ func TestMoveJobsToHost_SupersedesOpenMoveIntent(t *testing.T) {
 		t.Fatalf("GetJobByID: %v", err)
 	}
 
-	moved, err := MoveJobsToHost(database, []*db.Job{job}, "cool30", JobMoveCallbacks{})
+	moved, err := MoveJobsToHost(database, []*db.Job{job}, "host-beta", JobMoveCallbacks{})
 	if err != nil {
 		t.Fatalf("MoveJobsToHost: %v", err)
 	}
@@ -174,15 +177,26 @@ func TestMoveJobsToHost_SupersedesOpenMoveIntent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMoveIntent: %v", err)
 	}
-	if gotIntent.State != db.MoveIntentStateCanceled || gotIntent.Resolution != "superseded by explicit move" {
-		t.Fatalf("intent = (%s, %q), want canceled superseded", gotIntent.State, gotIntent.Resolution)
+	if gotIntent.State != db.MoveIntentStateCanceled || gotIntent.Resolution != db.MoveIntentResolutionSuperseded {
+		t.Fatalf("intent state=%s resolution=%s, want canceled/superseded", gotIntent.State, gotIntent.Resolution)
 	}
 	movedJob, err := db.GetJobByID(database, jobID)
 	if err != nil {
 		t.Fatalf("GetJobByID after: %v", err)
 	}
-	if movedJob.Host != "cool30" {
-		t.Fatalf("host = %q, want cool30", movedJob.Host)
+	if movedJob.Host != "host-beta" {
+		t.Fatalf("host = %q, want host-beta", movedJob.Host)
+	}
+	if movedJob.HasTag(db.TagRental) {
+		t.Fatal("inventory-host move introduced a rental placement constraint")
+	}
+	for _, tag := range job.Tags {
+		if !movedJob.HasTag(tag) {
+			t.Fatalf("inventory-host move lost scheduling tag %q", tag)
+		}
+	}
+	if movedJob.LatestRunID == nil || job.LatestRunID == nil || *movedJob.LatestRunID != *job.LatestRunID {
+		t.Fatal("queued inventory-host move replaced the original physical attempt")
 	}
 }
 

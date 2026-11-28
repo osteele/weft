@@ -178,12 +178,11 @@ Validate a plan without running anything:
 weft plan validate plan.yaml
 ```
 
-List the generated IDs, aliases, hosts, and dependency chains:
+Inspect identifiers or full plan details without submitting:
 
 ```bash
-weft plan show --ids plan.yaml
-weft plan show plan.yaml
-```
+weft plan show --ids plan.yaml   # generated IDs and aliases only
+weft plan show plan.yaml         # hosts, commands, and dependencies
 ```
 
 Every submission prints a "Command to job IDs" map so downstream tooling can

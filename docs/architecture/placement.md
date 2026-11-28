@@ -12,7 +12,9 @@ inference from the project's Python environment.
 
 **User-declared**: `--gpu`/`--gpu-class`, `--gpu-mem` (with `--gpu-mem-strict`
 resolved into the effective memory value at submit, never reaching placement),
-provider and behavior tags, `--cuda-driver-min`, and PEP 723 `[tool.weft]`
+a separate physical VRAM floor when `--gpu 'nvidia>=24GB'` is paired with
+`--gpu-mem` (the floor checks total VRAM; the effective reservation checks
+free VRAM), provider and behavior tags, `--cuda-driver-min`, and PEP 723 `[tool.weft]`
 metadata (`gpu`, `gpu-mem`, `gpu-arch-max`, `cuda-driver-min`, `min-driver`,
 `tags`).
 
@@ -32,13 +34,22 @@ step that may run project-environment Python. It parses the command as bash
 (`mvdan.cc/sh/v3/syntax`) and classifies every simple command, including those
 in command substitutions, subshells and compound statements (heredoc bodies
 are data): a direct `uv run script.py` of a PEP 723 script runs that script's
-environment; `uv run python ...`, `uv run <tool>`, bare `python ...`, a
-command name that is not a static word, and any executable not known to be
-non-Python run in the project environment; builtins and utilities such as
-`cd`, `echo`, `mkdir` and `export` are neutral. A command that fails to parse
-counts as running project Python. Because scripts count wherever they are
-referenced, a misclassified step can only over-restrict. When no script
-determines a release, the cap comes from the project pin.
+environment; `uv run python ...`, `uv run <tool>`, and explicit Python
+interpreters run in the project environment. Without an ownership declaration,
+unrecognized commands remain conservative for torch attribution; setup policy
+`none` settles a static executable name, while dynamic or unparseable execution
+scope remains conservative. Builtins and utilities such as `cd`,
+`echo`, `mkdir` and `export` are neutral. Because scripts count wherever they
+are referenced, a misclassified step can only over-restrict. When no script
+determines a release, the cap comes from the applicable project pin.
+
+**Environment ownership** scopes the project-pin contribution.
+`--setup none` (`db.Job.SetupPolicy`) declares that the job owns its runtime,
+so a static installed executable can inspect a project without inheriting its
+packages' bounds. `dataloc.CommandImportsProjectEnv` retains project bounds
+for Python steps and unknown execution scope, including dynamic executables,
+shell wrappers and unparsed wrapper options. PEP 723 environments and
+command-declared library floors (`uv run --with`) bind independently.
 
 - *Arch cap* (`max_compute_cap`): the highest CUDA compute capability the
   pinned wheel ships kernels for (`placement.TorchMaxComputeCap`). Persisted
@@ -48,7 +59,9 @@ determines a release, the cap comes from the project pin.
 - *Arch floor* (`min_compute_cap`): the lowest capability the wheel still
   supports (`TorchMinComputeCap`) — modern wheels drop `sm_<7` kernels.
 - *CUDA/driver floor* (`min_cuda_version` / `min_driver_version`): resolved
-  by `placement.MinRuntimeFloorForJob` with provenance
+  by `placement.MinRuntimeFloorForJob` (or
+  `MinRuntimeFloorForSetupPolicy` when the job declared environment
+  ownership) with provenance
   (`RuntimeFloor.CUDAOrigin`). The torch-pin contribution is the CUDA
   **family** floor plus curated operational raises. The family floor keeps
   broad pip-wheel compatibility (cu12x -> `12.0` -> driver >=525) because
@@ -69,20 +82,26 @@ CUDA-implied backfill (`RuntimeFloor.ApplyExplicit` / `FinalizeDriver`).
 `gpu-arch-max` similarly overrides the inferred arch cap, with `"any"`
 disabling it.
 
-All torch-derived GPU-runtime constraints apply **only to jobs that request a
-GPU** (`db.Job.RequestsGPU`: gpu-class or gpu-mem set). CPU-only jobs carry
-none of them regardless of the project's torch pin.
+Torch-derived bounds also apply to GPU-agnostic commands that can import
+torch: those commands may use any GPU present on the worker and need
+compatible kernels. Self-owned workers that merely inspect a torch project
+do not inherit its bounds. Explicit GPU requests and runtime overrides still
+apply, as do host toolchain floors such as GLIBCXX.
 
 ### Shared resolution path
 
 Submit-time placement, persisted-job placement, launch grouping, and
 existing-instance reuse all resolve through `placement.ResolveConstraints`.
 Callers adapt either CLI inputs or a `db.Job` into `placement.ConstraintSource`;
-the resolver applies GPU-runtime inference and CLI/metadata override precedence
+the source carries the job's environment-ownership declaration
+(`SetupPolicy`) next to the command it scopes. The resolver applies
+GPU-runtime inference and CLI/metadata override precedence
 once, returns the `placement.Constraints` used by scoring, and returns the
 three-state `max_compute_cap` value that should be stored on the job. If a
 persisted concrete cap disagrees with the current source tree, the fresh
-derived cap wins and launch grouping persists it back.
+derived cap wins and launch grouping persists it back; for a job that
+declared it owns its environment, fresh derivation applies the current environment scope while preserving the
+three-state cap and explicit override semantics.
 
 ## Eligibility and scoring
 

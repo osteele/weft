@@ -6,6 +6,7 @@ import (
 
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ops"
+	"github.com/osteele/weft/internal/orchestration"
 	"time"
 )
 
@@ -61,6 +62,7 @@ func (s *Service) Job(jobID int64) (*db.Job, error) {
 
 // KillJob terminates active jobs or kills queued ones before they start.
 // Timeout mode controls how long the helper waits for reconciliation.
+// Rental stop intent can be reissued while physical completion is unresolved.
 func (s *Service) KillJob(jobID int64, mode ops.TimeoutMode, attribution ops.StopAttribution) (OperationResult, error) {
 	job, err := s.loadJob(jobID)
 	if err != nil {
@@ -68,6 +70,11 @@ func (s *Service) KillJob(jobID int64, mode ops.TimeoutMode, attribution ops.Sto
 	}
 	if err := rejectExternalControl(job, "kill or cancel"); err != nil {
 		return OperationResult{}, err
+	}
+	effectiveStatus := job.EffectiveStatus()
+	switch effectiveStatus {
+	case db.StatusCompleted, db.StatusFailed:
+		return OperationResult{}, fmt.Errorf("job %d is %s; nothing to kill", job.ID, effectiveStatus)
 	}
 
 	opts := ops.OptionsForMode(resolveMode(mode))
@@ -78,15 +85,24 @@ func (s *Service) KillJob(jobID int64, mode ops.TimeoutMode, attribution ops.Sto
 		attribution.RequestedAt = time.Now()
 	}
 	opts.StopAttribution = attribution
-	var outcome ops.Result
-	effectiveStatus := job.EffectiveStatus()
+	// Rental-bound jobs share the canonical cloud stop route with `weft kill`
+	// and `weft cancel`: intent recorded, kill marker signalled, and no
+	// physical end written for an attempt an instance may hold.
+	if message, err := orchestration.KillOrCancelCloudJob(s.database, jobID, db.StatusKilled, attribution); err != nil {
+		return OperationResult{}, err
+	} else if message != "" {
+		return s.operationResult(jobID, ops.Result{Success: true, JobID: jobID, Message: message})
+	}
 	switch effectiveStatus {
-	case db.StatusQueued:
-		outcome, err = ops.KillQueuedJob(s.database, job, opts)
-	case db.StatusRunning, db.StatusStarting, db.StatusPaused:
-		outcome, err = ops.KillJob(s.database, job, opts)
+	case db.StatusQueued, db.StatusRunning, db.StatusStarting, db.StatusPaused:
 	default:
 		return OperationResult{}, fmt.Errorf("job %d is %s; nothing to kill", job.ID, effectiveStatus)
+	}
+	var outcome ops.Result
+	if effectiveStatus == db.StatusQueued {
+		outcome, err = ops.KillQueuedJob(s.database, job, opts)
+	} else {
+		outcome, err = ops.KillJob(s.database, job, opts)
 	}
 	if err != nil {
 		return OperationResult{}, err

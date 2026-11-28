@@ -11,11 +11,15 @@ import (
 )
 
 func ResolveBackend(host string, timeout time.Duration) (string, error) {
-	cfg, _ := config.Load()
-	if backend := normalizeBackend(cfg.HostBackend(host)); backend != "" {
+	if backend := configuredBackend(host); backend != "" {
 		return backend, nil
 	}
 	return probeBackend(host, timeout)
+}
+
+func configuredBackend(host string) string {
+	cfg, _ := config.Load()
+	return normalizeBackend(cfg.HostBackend(host))
 }
 
 func normalizeBackend(backend string) string {
@@ -29,6 +33,20 @@ func normalizeBackend(backend string) string {
 }
 
 func probeBackend(host string, timeout time.Duration) (string, error) {
+	backend, err := probeBackendEvidence(host, timeout)
+	if err != nil || backend != "" {
+		return backend, err
+	}
+	// Ordinary jobs keep the historical default: a host showing neither
+	// backend is treated as a queue-runner destination.
+	return db.BackendQueueRunner, nil
+}
+
+// probeBackendEvidence reports the backend a host positively shows, or ""
+// when it shows neither a weft-agent nor the Slurm client tools. Callers
+// that must not assume native support (explicit source reuse) use this
+// instead of probeBackend's queue-runner fallthrough.
+func probeBackendEvidence(host string, timeout time.Duration) (string, error) {
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
@@ -50,7 +68,18 @@ func probeBackend(host string, timeout time.Duration) (string, error) {
 	if slurmAvailable {
 		return db.BackendSlurm, nil
 	}
-	return db.BackendQueueRunner, nil
+	return "", nil
+}
+
+// resolveSourceReuseDestinationBackend resolves the destination backend
+// for an explicit source-reuse job: the configured host backend when set,
+// otherwise positive probe evidence. It never consults the queue row's
+// stored or defaulted backend, and returns "" when support is unknown.
+func resolveSourceReuseDestinationBackend(host string, timeout time.Duration) (string, error) {
+	if backend := configuredBackend(host); backend != "" {
+		return backend, nil
+	}
+	return probeBackendEvidence(host, timeout)
 }
 
 func hasQueueRunner(host string, timeout time.Duration) (bool, error) {

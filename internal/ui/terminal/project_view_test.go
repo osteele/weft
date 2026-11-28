@@ -92,7 +92,7 @@ func TestRenderProjectWatchPlainShowsSections(t *testing.T) {
 	now := time.Unix(200, 0)
 	end := int64(150)
 	launchedAt := int64(0)
-	out := renderProjectWatchPlain([]projectGroup{
+	out := renderProjectWatchPlain(t.Context(), []projectGroup{
 		{
 			Label:       "ALPHA",
 			Directories: []string{"/tmp/project-alpha"},
@@ -133,8 +133,7 @@ func TestProjectWatchModelViewShowsGroupedContent(t *testing.T) {
 		},
 	}
 
-	m := watchModel{
-		mode:           watchModeProject,
+	m := watchModel{ctx: t.Context(), mode: watchModeProject,
 		width:          120,
 		height:         12,
 		projectRecent:  24 * time.Hour,
@@ -142,8 +141,7 @@ func TestProjectWatchModelViewShowsGroupedContent(t *testing.T) {
 		updates:        map[int64]campaign.InstanceUpdate{},
 		channels:       map[int64]<-chan campaign.InstanceUpdate{},
 		clients:        map[int64]cloud.Client{},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 	m.projectLines, m.projectMeta = m.computeProjectLines()
 
 	out := stripANSI(m.View())
@@ -179,8 +177,7 @@ func TestProjectWatchFooterShowsSelectedBlockedReason(t *testing.T) {
 		WorkingDir:  "/tmp/project-alpha",
 		Description: "next job",
 	}
-	m := watchModel{
-		mode:          watchModeProject,
+	m := watchModel{ctx: t.Context(), mode: watchModeProject,
 		width:         180,
 		height:        12,
 		projectRecent: 24 * time.Hour,
@@ -194,8 +191,7 @@ func TestProjectWatchFooterShowsSelectedBlockedReason(t *testing.T) {
 		updates:        map[int64]campaign.InstanceUpdate{},
 		channels:       map[int64]<-chan campaign.InstanceUpdate{},
 		clients:        map[int64]cloud.Client{},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 	m.projectLines, m.projectMeta = m.computeProjectLines()
 	m.cursor = 3 // header + dir + "Queued" + first job row
 
@@ -221,8 +217,7 @@ func TestProjectWatchFooterOmitsBlockedReasonForNonBlockedSelection(t *testing.T
 		WorkingDir:  "/tmp/project-alpha",
 		Description: "next job",
 	}
-	m := watchModel{
-		mode:          watchModeProject,
+	m := watchModel{ctx: t.Context(), mode: watchModeProject,
 		width:         180,
 		height:        12,
 		projectRecent: 24 * time.Hour,
@@ -236,8 +231,7 @@ func TestProjectWatchFooterOmitsBlockedReasonForNonBlockedSelection(t *testing.T
 		updates:        map[int64]campaign.InstanceUpdate{},
 		channels:       map[int64]<-chan campaign.InstanceUpdate{},
 		clients:        map[int64]cloud.Client{},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 	m.projectLines, m.projectMeta = m.computeProjectLines()
 	m.cursor = 4 // second queued row (not blocked)
 
@@ -248,8 +242,7 @@ func TestProjectWatchFooterOmitsBlockedReasonForNonBlockedSelection(t *testing.T
 }
 
 func TestProjectWatchFooterTruncatesBlockedReasonToWidth(t *testing.T) {
-	m := watchModel{
-		mode:          watchModeProject,
+	m := watchModel{ctx: t.Context(), mode: watchModeProject,
 		width:         100,
 		height:        12,
 		projectRecent: 24 * time.Hour,
@@ -272,8 +265,7 @@ func TestProjectWatchFooterTruncatesBlockedReasonToWidth(t *testing.T) {
 		updates:        map[int64]campaign.InstanceUpdate{},
 		channels:       map[int64]<-chan campaign.InstanceUpdate{},
 		clients:        map[int64]cloud.Client{},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 	m.projectLines, m.projectMeta = m.computeProjectLines()
 	m.cursor = 3
 
@@ -287,8 +279,7 @@ func TestProjectWatchFooterTruncatesBlockedReasonToWidth(t *testing.T) {
 }
 
 func TestProjectWatchToggleHelpWithQuestionMark(t *testing.T) {
-	m := watchModel{
-		mode:          watchModeProject,
+	m := watchModel{ctx: t.Context(), mode: watchModeProject,
 		width:         120,
 		height:        12,
 		projectRecent: 24 * time.Hour,
@@ -301,8 +292,7 @@ func TestProjectWatchToggleHelpWithQuestionMark(t *testing.T) {
 		updates:        map[int64]campaign.InstanceUpdate{},
 		channels:       map[int64]<-chan campaign.InstanceUpdate{},
 		clients:        map[int64]cloud.Client{},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 	m.projectLines, m.projectMeta = m.computeProjectLines()
 
 	updatedModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
@@ -333,8 +323,7 @@ func TestProjectWatchKeyUUnplacesSelectedQueuedJob(t *testing.T) {
 		WorkingDir:  "/tmp/project-alpha",
 		Description: "queued job",
 	}
-	m := watchModel{
-		mode:          watchModeProject,
+	m := watchModel{ctx: t.Context(), mode: watchModeProject,
 		width:         120,
 		height:        12,
 		projectRecent: 24 * time.Hour,
@@ -348,8 +337,7 @@ func TestProjectWatchKeyUUnplacesSelectedQueuedJob(t *testing.T) {
 		updates:        map[int64]campaign.InstanceUpdate{},
 		channels:       map[int64]<-chan campaign.InstanceUpdate{},
 		clients:        map[int64]cloud.Client{},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 	m.projectLines, m.projectMeta = m.computeProjectLines()
 	m.cursor = 3
 
@@ -371,8 +359,7 @@ func TestProjectWatchKeyUOnUnplacedShowsMessage(t *testing.T) {
 		WorkingDir:  "/tmp/project-alpha",
 		Description: "unplaced job",
 	}
-	m := watchModel{
-		mode:          watchModeProject,
+	m := watchModel{ctx: t.Context(), mode: watchModeProject,
 		width:         120,
 		height:        12,
 		projectRecent: 24 * time.Hour,
@@ -386,8 +373,7 @@ func TestProjectWatchKeyUOnUnplacedShowsMessage(t *testing.T) {
 		updates:        map[int64]campaign.InstanceUpdate{},
 		channels:       map[int64]<-chan campaign.InstanceUpdate{},
 		clients:        map[int64]cloud.Client{},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 	m.projectLines, m.projectMeta = m.computeProjectLines()
 	m.cursor = 3
 

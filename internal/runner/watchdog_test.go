@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -35,7 +36,7 @@ func TestStdoutSilenceKillsHangingJob(t *testing.T) {
 		SkipProbes:           true,
 	}
 
-	ei, err := RunSingleJob(cfg)
+	ei, err := RunSingleJob(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("RunSingleJob: %v", err)
 	}
@@ -62,6 +63,7 @@ func TestStdoutSilenceKillsHangingJob(t *testing.T) {
 // idle. A silent GPU-intent job should be killed with reason gpu-idle.
 func TestGPUIdleKillsHangingGPUJob(t *testing.T) {
 	skipSlowInShort(t)
+	installBenchmarkGPUFixture(t, "idle")
 	logDir := t.TempDir()
 
 	start := time.Now()
@@ -69,7 +71,7 @@ func TestGPUIdleKillsHangingGPUJob(t *testing.T) {
 		JobID: 702,
 		Job: opsqueue.CommandJob{
 			Cmd:      "sleep 300",
-			GPUClass: "test-gpu", // arms the GPU watchdog
+			GPUClass: "a100", // arms the GPU watchdog against the fixture
 		},
 		LogDir:               logDir,
 		SampleInterval:       50 * time.Millisecond,
@@ -80,7 +82,7 @@ func TestGPUIdleKillsHangingGPUJob(t *testing.T) {
 		SkipProbes:           true,
 	}
 
-	ei, err := RunSingleJob(cfg)
+	ei, err := RunSingleJob(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("RunSingleJob: %v", err)
 	}
@@ -108,13 +110,14 @@ func TestGPUIdleKillsHangingGPUJob(t *testing.T) {
 // continues.
 func TestLogActivityResetsGPUIdleTimer(t *testing.T) {
 	skipSlowInShort(t)
+	installBenchmarkGPUFixture(t, "idle")
 	logDir := t.TempDir()
 
 	cfg := SingleJobConfig{
 		JobID: 708,
 		Job: opsqueue.CommandJob{
 			Cmd:      "for i in 1 2 3 4 5 6 7 8; do echo downloading-$i; sleep 0.2; done",
-			GPUClass: "test-gpu",
+			GPUClass: "a100",
 		},
 		LogDir:               logDir,
 		SampleInterval:       50 * time.Millisecond,
@@ -125,7 +128,7 @@ func TestLogActivityResetsGPUIdleTimer(t *testing.T) {
 		SkipProbes:           true,
 	}
 
-	ei, err := RunSingleJob(cfg)
+	ei, err := RunSingleJob(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("RunSingleJob: %v", err)
 	}
@@ -150,7 +153,7 @@ func TestStdoutActivityResetsSilenceTimer(t *testing.T) {
 		SkipProbes:           true,
 	}
 
-	ei, err := RunSingleJob(cfg)
+	ei, err := RunSingleJob(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("RunSingleJob: %v", err)
 	}
@@ -187,7 +190,7 @@ func TestOutputFileActivityResetsSilenceTimer(t *testing.T) {
 		SkipProbes:           true,
 	}
 
-	ei, err := RunSingleJob(cfg)
+	ei, err := RunSingleJob(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("RunSingleJob: %v", err)
 	}
@@ -226,7 +229,7 @@ func TestSilentJobWithNoOutputFilesIsKilled(t *testing.T) {
 		SkipProbes:           true,
 	}
 
-	ei, err := RunSingleJob(cfg)
+	ei, err := RunSingleJob(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("RunSingleJob: %v", err)
 	}
@@ -242,6 +245,7 @@ func TestSilentJobWithNoOutputFilesIsKilled(t *testing.T) {
 // should keep the GPU watchdog armed without killing.
 func TestGPUActivityResetsIdleTimer(t *testing.T) {
 	skipSlowInShort(t)
+	installBenchmarkGPUFixture(t, "idle")
 	logDir := t.TempDir()
 
 	var calls atomic.Int32
@@ -249,7 +253,7 @@ func TestGPUActivityResetsIdleTimer(t *testing.T) {
 		JobID: 704,
 		Job: opsqueue.CommandJob{
 			Cmd:      "sleep 2",
-			GPUClass: "test-gpu",
+			GPUClass: "a100",
 		},
 		LogDir:               logDir,
 		SampleInterval:       50 * time.Millisecond,
@@ -261,7 +265,7 @@ func TestGPUActivityResetsIdleTimer(t *testing.T) {
 		SkipProbes:     true,
 	}
 
-	ei, err := RunSingleJob(cfg)
+	ei, err := RunSingleJob(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("RunSingleJob: %v", err)
 	}
@@ -280,18 +284,19 @@ func TestSilenceTimerRespectsInitialGrace(t *testing.T) {
 		JobID:                706,
 		Job:                  opsqueue.CommandJob{Cmd: "sleep 1; echo done"},
 		LogDir:               logDir,
+		WorkingDir:           t.TempDir(),
 		SampleInterval:       50 * time.Millisecond,
 		StdoutSilenceTimeout: 500 * time.Millisecond,
-		WatchdogInitialGrace: 2 * time.Second, // longer than the silent sleep
+		WatchdogInitialGrace: 10 * time.Second,
 		SkipProbes:           true,
 	}
 
-	ei, err := RunSingleJob(cfg)
+	ei, err := RunSingleJob(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("RunSingleJob: %v", err)
 	}
 	if ei.ExitCode != 0 {
-		t.Errorf("exit code = %d, want 0 (grace window should protect initial silence)", ei.ExitCode)
+		t.Errorf("exit info = %+v, want exit 0 (grace window should protect initial silence)", ei)
 	}
 }
 
@@ -315,7 +320,7 @@ func TestGPUIdleNotArmedWithoutExplicitRequest(t *testing.T) {
 		SkipProbes:           true,
 	}
 
-	ei, err := RunSingleJob(cfg)
+	ei, err := RunSingleJob(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("RunSingleJob: %v", err)
 	}
@@ -340,7 +345,7 @@ func TestWatchdogDisabledWhenTimeoutZero(t *testing.T) {
 		SkipProbes:           true,
 	}
 
-	ei, err := RunSingleJob(cfg)
+	ei, err := RunSingleJob(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("RunSingleJob: %v", err)
 	}
@@ -370,7 +375,7 @@ func TestCleanExitNotMislabeledAsSilenceKill(t *testing.T) {
 			SkipProbes:           true,
 		}
 
-		ei, err := RunSingleJob(cfg)
+		ei, err := RunSingleJob(context.Background(), cfg)
 		if err != nil {
 			t.Fatalf("iteration %d: RunSingleJob: %v", i, err)
 		}

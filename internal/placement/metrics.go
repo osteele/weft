@@ -1,17 +1,39 @@
 package placement
 
 import (
+	"context"
 	"database/sql"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/hostinfo"
 	"github.com/osteele/weft/internal/ops"
 	"github.com/osteele/weft/internal/queuerunner"
 )
 
 var collectMetricsFetchHostStatus = ops.TryFetchHostStatusCombined
+
+// FilterUncordonedHostNames removes inventory hosts whose persisted cordon state
+// is active or unknown. It must be applied before placement-only host probes.
+func FilterUncordonedHostNames(ctx context.Context, database *sql.DB, hosts []string) []string {
+	if database == nil || len(hosts) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	uncordoned := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		cordoned, _, err := db.IsInventoryExecutionTargetCordoned(ctx, database, host)
+		if err != nil || cordoned {
+			continue
+		}
+		uncordoned = append(uncordoned, host)
+	}
+	return uncordoned
+}
 
 // CollectMetrics probes hosts in parallel via a single SSH round-trip per host,
 // collecting both liveness and live utilization metrics. A host that fails the

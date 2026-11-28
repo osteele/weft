@@ -106,6 +106,24 @@ func TestResolveGPUFilter(t *testing.T) {
 			wantNames: []string{"RTX 2080 Ti"},
 		},
 		{
+			// wj9777 regression: the Ada workstation parts were missing from
+			// the catalog, so "rtx5880" passed through as a literal gpu_name
+			// and matched none of Vast.ai's "RTX 5880Ada" offers.
+			name:      "rtx5880 maps to RTX 5880Ada",
+			gpuClass:  "rtx5880",
+			wantNames: []string{"RTX 5880Ada"},
+		},
+		{
+			name:      "rtx-5880-ada maps to RTX 5880Ada",
+			gpuClass:  "rtx-5880-ada",
+			wantNames: []string{"RTX 5880Ada"},
+		},
+		{
+			name:      "rtx4000 maps to RTX 4000Ada",
+			gpuClass:  "rtx4000",
+			wantNames: []string{"RTX 4000Ada"},
+		},
+		{
 			name:      "v100 exact",
 			gpuClass:  "v100",
 			wantNames: []string{"Tesla V100"},
@@ -323,6 +341,9 @@ func TestGPUClassMatchesOfferName(t *testing.T) {
 		{name: "a6000 matches RTX A6000", gpuClass: "a6000", gpuName: "RTX A6000", want: true},
 		{name: "rtx-5090 matches RTX 5090", gpuClass: "rtx-5090", gpuName: "RTX 5090", want: true},
 		{name: "v100 matches Tesla V100", gpuClass: "v100", gpuName: "Tesla V100", want: true},
+		{name: "rtx5880 matches RTX 5880Ada", gpuClass: "rtx5880", gpuName: "RTX 5880Ada", want: true},
+		{name: "rtx5880 rejects RTX 6000Ada", gpuClass: "rtx5880", gpuName: "RTX 6000Ada", want: false},
+		{name: "ada matches RTX 4500Ada", gpuClass: "ada", gpuName: "RTX 4500Ada", want: true},
 		{name: "gh200 matches GH200", gpuClass: "gh200", gpuName: "GH200", want: true},
 		{name: "gh200 rejects H100", gpuClass: "gh200", gpuName: "H100 SXM", want: false},
 		{name: "h100 accepts H100 PCIE", gpuClass: "h100", gpuName: "H100 PCIE", want: true},

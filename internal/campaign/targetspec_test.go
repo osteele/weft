@@ -154,3 +154,99 @@ func TestCloudGenerationConstraintUsesStructuredMatcher(t *testing.T) {
 		t.Fatal("hopper exact generation should reject Ada offer")
 	}
 }
+
+func TestCloudTargetAliasesRemainOwnedByEachTarget(t *testing.T) {
+	offer := cloud.Offer{
+		Provider: cloud.ProviderVastai, ProviderID: "alias-ownership",
+		GPUName: "RTX 3090", GPUMemGB: 24, NumGPUs: 1,
+	}
+	first := TargetSpecFromOffer(offer)
+	first.Devices[0].AddClassAlias("a100")
+	request := placement.Constraints{GPUClass: "a100"}
+	if !placement.EvaluateEligibility(request, first).Eligible {
+		t.Fatal("explicitly adding an alias must affect its own target")
+	}
+
+	second := TargetSpecFromOffer(offer)
+	if placement.EvaluateEligibility(request, second).Eligible {
+		t.Fatal("an alias added to one target changed another target's GPU eligibility")
+	}
+	if !placement.EvaluateEligibility(placement.Constraints{GPUClass: "3090"}, second).Eligible {
+		t.Fatal("the independent target lost its catalogue aliases")
+	}
+}
+
+func TestCloudTargetAliasCachePreservesProviderSpellingSemantics(t *testing.T) {
+	offer := cloud.Offer{
+		Provider: cloud.ProviderVastai, ProviderID: "provider-spelling",
+		GPUName: "RTX 4080S", GPUMemGB: 16, NumGPUs: 1,
+	}
+	request := placement.Constraints{GPUClass: "rtx4080"}
+	if !placement.EvaluateEligibility(request, TargetSpecFromOffer(offer)).Eligible {
+		t.Fatal("the canonical provider spelling must retain its broad class alias")
+	}
+
+	offer.GPUName = "RTX_4080S"
+	if placement.EvaluateEligibility(request, TargetSpecFromOffer(offer)).Eligible {
+		t.Fatal("normalizing a cache key widened the provider's broad class match")
+	}
+}
+
+// Family eligibility on offers follows one convention: the NVIDIA-only
+// marketplace contracts (vastai, runpod — the family search sends no gpu_name
+// filter) cover unknown names, and every other source gets the shared
+// positive/unknown recognition. No empty-family fallback may read an
+// unbranded device as NVIDIA.
+func TestTargetSpecFromOfferFamilyFollowsSharedRecognition(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider cloud.Provider
+		gpuName  string
+		wantOK   bool
+	}{
+		{name: "vastai marketplace contract covers unknown names", provider: cloud.ProviderVastai, gpuName: "Future Accelerator Z9", wantOK: true},
+		{name: "runpod marketplace contract covers unknown names", provider: cloud.ProviderRunpod, gpuName: "Future Accelerator Z9", wantOK: true},
+		{name: "uncatalogued branding satisfies broad nvidia", provider: cloud.ProviderVastai, gpuName: "Quadro RTX 8000", wantOK: true},
+		{name: "branding satisfies broad nvidia without marketplace forcing", provider: cloud.Provider("othermarket"), gpuName: "Quadro RTX 8000", wantOK: true},
+		{name: "unbranded unknown on another provider stays unknown", provider: cloud.Provider("othermarket"), gpuName: "Future Accelerator Z9", wantOK: false},
+		{name: "unbranded unknown without provider stays unknown", provider: "", gpuName: "Future Accelerator Z9", wantOK: false},
+		{name: "apple silicon on another provider is not nvidia", provider: cloud.Provider("othermarket"), gpuName: "M2 Max", wantOK: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			target := TargetSpecFromOffer(cloud.Offer{
+				Provider:   tt.provider,
+				ProviderID: tt.name,
+				GPUName:    tt.gpuName,
+				GPUMemGB:   24,
+				NumGPUs:    1,
+			})
+			got := placement.EvaluateEligibility(placement.Constraints{GPUClass: "nvidia"}, target).Eligible
+			if got != tt.wantOK {
+				t.Fatalf("broad nvidia eligible=%v, want %v", got, tt.wantOK)
+			}
+		})
+	}
+}
+
+// An uncatalogued positively branded offer (wj16121: "Q RTX8000" delivered as
+// a Quadro RTX 8000) is broad-nvidia eligible but establishes no generation:
+// generation requests keep failing closed instead of inferring Turing from
+// the brand.
+func TestTargetSpecFromOfferUncataloguedBrandingKeepsGenerationFailClosed(t *testing.T) {
+	target := TargetSpecFromOffer(cloud.Offer{
+		Provider:   cloud.ProviderVastai,
+		ProviderID: "quadro-generation",
+		GPUName:    "Quadro RTX 8000",
+		GPUMemGB:   48,
+		NumGPUs:    1,
+	})
+	for _, class := range []string{"turing", "turing+", "ampere", "ampere+"} {
+		if got := placement.EvaluateEligibility(placement.Constraints{GPUClass: class}, target).Eligible; got {
+			t.Errorf("%q admitted an uncatalogued branded offer with no generation evidence", class)
+		}
+	}
+	if got := placement.EvaluateEligibility(placement.Constraints{GPUClass: "nvidia"}, target); !got.Eligible {
+		t.Fatalf("broad nvidia rejected the uncatalogued branded offer: %v", got.Messages())
+	}
+}

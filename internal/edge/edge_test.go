@@ -489,6 +489,7 @@ func TestRefusalCodesAreDistinct(t *testing.T) {
 		ReasonExpired, ReasonFutureDated, ReasonReplayed, ReasonTargetNotAllowed,
 		ReasonOverSpendCeiling, ReasonPayloadMismatch, ReasonUnknownKind,
 		ReasonHostMismatch, ReasonJobControlAuthority, ReasonActionFailed,
+		ReasonPublicationFenced,
 	}
 	for _, code := range codes {
 		if code == "" {
@@ -1577,6 +1578,52 @@ func TestJobControlEditMaxSpendUsesSubmissionSpendCeiling(t *testing.T) {
 	_, refusal, err := Admit(context.Background(), h.tr, object, opts)
 	if err != nil || refusal == nil || refusal.Code != ReasonOverSpendCeiling {
 		t.Fatalf("edit spend refusal=%v err=%v", refusal, err)
+	}
+}
+
+// Signed control requests admit refresh-source and reject the removed keep-source flag.
+func TestJobControlSourcePolicyFlagsSurviveSigning(t *testing.T) {
+	h := newHarness(t)
+	admit := func(requestID string, action JobControlAction, flags map[string]string) (*Admission, *Refusal) {
+		t.Helper()
+		payload, err := EncodeWeftJobControlPayload(WeftJobControlPayload{
+			RequestID: requestID, JobID: 42, Action: action, Flags: flags,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := h.submit(SubmitRequest{SubmitterHost: "studio", Kind: KindWeftJobControl, Payload: payload})
+		object, err := h.tr.Get(context.Background(), InboxKey(result.Nonce))
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := h.admitOpts()
+		opts.Seen, _ = NewFileSeenSet(t.TempDir())
+		opts.ControlJobs = func(int64) (string, bool, error) { return "studio-test", true, nil }
+		admission, refusal, err := Admit(context.Background(), h.tr, object, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return admission, refusal
+	}
+
+	admission, refusal := admit("restart-refresh", ControlRestart, map[string]string{"refresh-source": "true"})
+	if refusal != nil || admission == nil {
+		t.Fatalf("restart --refresh-source refused: %v", refusal)
+	}
+	admission, refusal = admit("edit-refresh", ControlEdit, map[string]string{"retry": "true", "refresh-source": "true"})
+	if refusal != nil || admission == nil {
+		t.Fatalf("edit --retry --refresh-source refused: %v", refusal)
+	}
+	for _, action := range []JobControlAction{ControlRestart, ControlEdit} {
+		admission, refusal = admit("no-flags-"+string(action), action, nil)
+		if refusal != nil || admission == nil {
+			t.Fatalf("%s with an omitted flag set refused: %v", action, refusal)
+		}
+		_, refusal = admit("keep-source-"+string(action), action, map[string]string{"keep-source": "true"})
+		if refusal == nil || refusal.Code != ReasonMalformed {
+			t.Fatalf("%s keep-source refusal = %#v, want malformed", action, refusal)
+		}
 	}
 }
 

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"slices"
 	"testing"
 
 	"github.com/osteele/weft/internal/artifacts"
@@ -16,7 +15,7 @@ import (
 	"github.com/osteele/weft/internal/r2resolve"
 )
 
-func TestResolveSpecs_ResolvesConventionOutputKey(t *testing.T) {
+func TestResolveSpecs_RejectsConventionObjectWithoutPublication(t *testing.T) {
 	database := db.SetupTestDB(t)
 	producerID, err := db.RecordQueued(database, "", "/tmp/project", "produce", "producer")
 	if err != nil {
@@ -34,21 +33,12 @@ func TestResolveSpecs_ResolvesConventionOutputKey(t *testing.T) {
 	}
 
 	got, err := ResolveSpecs(context.Background(), database, &r2.Client{}, []string{spec})
-	if err != nil {
-		t.Fatalf("ResolveSpecs: %v", err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("len(got) = %d, want 1", len(got))
-	}
-	if got[0].Path != relPath {
-		t.Fatalf("path = %q, want %q", got[0].Path, relPath)
-	}
-	if got[0].R2Key != wantKey {
-		t.Fatalf("r2 key = %q, want %q", got[0].R2Key, wantKey)
+	if !errors.Is(err, ErrArtifactPublicationPending) || len(got) != 0 {
+		t.Fatalf("object-only queued producer admitted: %+v, %v", got, err)
 	}
 }
 
-func TestResolveSpecs_NormalizesConventionOutputPath(t *testing.T) {
+func TestResolveSpecs_RejectsNormalizedObjectWithoutPublication(t *testing.T) {
 	database := db.SetupTestDB(t)
 	producerID, err := db.RecordQueued(database, "", "/tmp/project", "produce", "producer")
 	if err != nil {
@@ -66,15 +56,12 @@ func TestResolveSpecs_NormalizesConventionOutputPath(t *testing.T) {
 	}
 
 	got, err := ResolveSpecs(context.Background(), database, &r2.Client{}, []string{spec})
-	if err != nil {
-		t.Fatalf("ResolveSpecs: %v", err)
-	}
-	if len(got) != 1 || got[0].R2Key != wantKey {
-		t.Fatalf("resolved = %+v, want normalized r2_key=%q", got, wantKey)
+	if !errors.Is(err, ErrArtifactPublicationPending) || len(got) != 0 {
+		t.Fatalf("normalized object-only producer admitted: %+v, %v", got, err)
 	}
 }
 
-func TestResolveSpecs_FallsBackToLegacyArtifactFilesKey(t *testing.T) {
+func TestResolveSpecs_RejectsLegacyObjectWithoutPublication(t *testing.T) {
 	database := db.SetupTestDB(t)
 	producerID, err := db.RecordQueued(database, "", "/tmp/project", "produce", "producer")
 	if err != nil {
@@ -92,15 +79,12 @@ func TestResolveSpecs_FallsBackToLegacyArtifactFilesKey(t *testing.T) {
 	}
 
 	got, err := ResolveSpecs(context.Background(), database, &r2.Client{}, []string{spec})
-	if err != nil {
-		t.Fatalf("ResolveSpecs: %v", err)
-	}
-	if len(got) != 1 || got[0].R2Key != wantKey {
-		t.Fatalf("resolved = %+v, want legacy r2_key=%q", got, wantKey)
+	if !errors.Is(err, ErrArtifactPublicationPending) || len(got) != 0 {
+		t.Fatalf("legacy object-only producer admitted: %+v, %v", got, err)
 	}
 }
 
-func TestResolveSpecs_FallsBackToRunZeroOutputsPrefix(t *testing.T) {
+func TestResolveSpecs_DoesNotProbeRunZeroWithoutPublication(t *testing.T) {
 	database := db.SetupTestDB(t)
 	producerID, err := db.RecordQueued(database, "", "/tmp/project", "produce", "producer")
 	if err != nil {
@@ -121,14 +105,8 @@ func TestResolveSpecs_FallsBackToRunZeroOutputsPrefix(t *testing.T) {
 	}
 
 	got, err := ResolveSpecs(context.Background(), database, &r2.Client{}, []string{spec})
-	if err != nil {
-		t.Fatalf("ResolveSpecs: %v", err)
-	}
-	if len(got) != 1 || got[0].R2Key != wantKey {
-		t.Fatalf("resolved = %+v, want r2_key=%q", got, wantKey)
-	}
-	if !slices.Contains(checked, wantKey) {
-		t.Fatalf("expected fallback key %q to be checked; checked=%v", wantKey, checked)
+	if !errors.Is(err, ErrArtifactPublicationPending) || len(got) != 0 || len(checked) != 0 {
+		t.Fatalf("run-zero fallback attempted without readiness: %+v, %v, probes=%v", got, err, checked)
 	}
 }
 
@@ -151,8 +129,8 @@ func TestResolveSpecs_ReturnsErrorWhenMissing(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected missing artifact error")
 	}
-	if !errors.Is(err, ErrArtifactPublicationUnknown) {
-		t.Fatalf("error = %v, want unknown publication", err)
+	if !errors.Is(err, ErrArtifactPublicationPending) {
+		t.Fatalf("error = %v, want pending producer", err)
 	}
 }
 
@@ -181,7 +159,7 @@ func TestClassifyMissingArtifactUsesPerArtifactReadiness(t *testing.T) {
 	}
 }
 
-func TestResolveSpecs_FallbackFindsArtifactUnderHistoricalRun(t *testing.T) {
+func TestResolveSpecs_RejectsHistoricalObjectWithoutPublication(t *testing.T) {
 	database := db.SetupTestDB(t)
 	producerID, err := db.RecordQueued(database, "", "/tmp/project", "produce", "producer")
 	if err != nil {
@@ -208,11 +186,8 @@ func TestResolveSpecs_FallbackFindsArtifactUnderHistoricalRun(t *testing.T) {
 	}
 
 	got, err := ResolveSpecs(context.Background(), database, &r2.Client{}, []string{spec})
-	if err != nil {
-		t.Fatalf("ResolveSpecs: %v", err)
-	}
-	if len(got) != 1 || got[0].R2Key != wantKey {
-		t.Fatalf("resolved = %+v, want r2_key=%q (run_id-mismatch fallback)", got, wantKey)
+	if !errors.Is(err, ErrArtifactPublicationPending) || len(got) != 0 {
+		t.Fatalf("historical object admitted without current publication: %+v, %v", got, err)
 	}
 }
 
@@ -251,6 +226,9 @@ func TestResolveSpecs_PublishedDirectoryReadiness(t *testing.T) {
 				t.Fatalf("producer attempt: %+v, %v", producer, err)
 			}
 			runID := *producer.LatestRunID
+			if _, err := database.Exec(`UPDATE job_attempts SET status = 'completed', exit_code = 0, end_time = 1 WHERE id = ?`, runID); err != nil {
+				t.Fatal(err)
+			}
 			key := r2keys.JobAttemptOutputsPrefix(jobID, runID) + "output/model"
 			spec := fmt.Sprintf("%soutput/model:%d", tc.pathPrefix, jobID)
 			publication := &db.AttemptPublicationState{
@@ -313,6 +291,9 @@ func TestResolveSpecs_PublicationLookupErrorRemainsUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := database.Exec(`UPDATE job_attempts SET status = 'completed', exit_code = 0, end_time = 1 WHERE job_id = ?`, jobID); err != nil {
+		t.Fatal(err)
+	}
 	lookupErr := errors.New("publication lookup timed out")
 	oldReport := getPublicationReport
 	t.Cleanup(func() { getPublicationReport = oldReport })
@@ -321,5 +302,99 @@ func TestResolveSpecs_PublicationLookupErrorRemainsUnknown(t *testing.T) {
 	if !errors.Is(err, ErrArtifactPublicationUnknown) || !errors.Is(err, lookupErr) ||
 		errors.Is(err, ErrArtifactPublicationMissing) || errors.Is(err, ErrArtifactPublicationFailed) {
 		t.Fatalf("failed publication lookup classified as %v", err)
+	}
+}
+
+func TestReadyArtifactPublicationRequiresUniqueReadyBinding(t *testing.T) {
+	const artifactPath = "output/results.jsonl"
+	const payloadKey = "jobs/81/runs/17/outputs/output/results.jsonl"
+	for _, tc := range []struct {
+		name         string
+		secondState  string
+		secondKey    string
+		firstKey     string
+		wantConflict bool
+	}{
+		{name: "repeated ready object", firstKey: payloadKey, secondState: db.PublicationStateReady, secondKey: payloadKey},
+		{name: "different objects", firstKey: payloadKey, secondState: db.PublicationStateReady, secondKey: payloadKey + ".other", wantConflict: true},
+		{name: "object keys are opaque", firstKey: payloadKey, secondState: db.PublicationStateReady, secondKey: payloadKey + " ", wantConflict: true},
+		{name: "conflicting readiness", firstKey: payloadKey, secondState: db.PublicationStatePending, secondKey: payloadKey, wantConflict: true},
+		{name: "unbound ready declarations", secondState: db.PublicationStateReady, wantConflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &db.AttemptPublicationState{Artifacts: []db.AttemptPublicationArtifact{
+				{Name: artifactPath, Path: artifactPath, State: db.PublicationStateReady, PayloadKey: tc.firstKey},
+				{Name: artifactPath, Path: "./" + artifactPath, State: tc.secondState, PayloadKey: tc.secondKey},
+			}}
+			key, err := readyArtifactPublication(artifactPath+":81", artifactPath, 81, state)
+			if tc.wantConflict {
+				if !errors.Is(err, ErrArtifactPublicationUnknown) || key != "" {
+					t.Fatalf("conflicting publication resolved to %q, %v", key, err)
+				}
+				return
+			}
+			if err != nil || key != payloadKey {
+				t.Fatalf("repeated ready binding resolved to %q, %v; want %q", key, err, payloadKey)
+			}
+		})
+	}
+}
+
+func TestResolveSpecs_CompletedProducerSnapshotRequiresFinalPublication(t *testing.T) {
+	for _, tc := range []struct {
+		drain string
+		want  error
+	}{
+		{db.PublicationStateFailed, ErrArtifactPublicationFailed},
+		{db.PublicationStatePending, ErrArtifactPublicationPending},
+		{db.PublicationStateUnknown, ErrArtifactPublicationUnknown},
+	} {
+		t.Run(tc.drain, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			jobID, err := db.RecordQueued(database, "host-alpha", "/tmp/project", "produce", "producer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			runID, err := db.GetLatestAttemptID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := database.Exec(`UPDATE job_attempts SET status='completed',exit_code=0,end_time=1 WHERE id=?`, runID); err != nil {
+				t.Fatal(err)
+			}
+			const rel = "output/model.pt"
+			spec := fmt.Sprintf("%s:%d", rel, jobID)
+			key := r2keys.JobAttemptOutputsPrefix(jobID, runID) + rel
+			state := &db.AttemptPublicationState{
+				AttemptID: runID, JobID: jobID, Sequence: 1, ObservedAt: 1,
+				ExecutionState:         db.PublicationExecutionComplete,
+				RequiredArtifactsState: db.PublicationStateFailed, DrainState: tc.drain,
+				Artifacts: []db.AttemptPublicationArtifact{{Name: "unrelated", Path: "output/other", State: db.PublicationStateFailed}},
+			}
+			if _, err := db.UpsertAttemptPublicationState(database, state); err != nil {
+				t.Fatal(err)
+			}
+			oldExists, oldReport := r2resolve.ObjectExistsFunc, getPublicationReport
+			t.Cleanup(func() { r2resolve.ObjectExistsFunc, getPublicationReport = oldExists, oldReport })
+			r2resolve.ObjectExistsFunc = func(_ context.Context, _ r2resolve.Store, candidate string) (bool, error) {
+				return candidate == key, nil // The periodic uploader's object is already visible.
+			}
+			getPublicationReport = func(context.Context, *r2.Client, string) ([]byte, error) {
+				return []byte(fmt.Sprintf(`{"sequence":1,"observed_at_unix":1,"facets":{"execution_state":"complete","required_artifacts_state":"failed","drain_state":%q}}`, tc.drain)), nil
+			}
+			got, err := ResolveSpecs(context.Background(), database, &r2.Client{}, []string{spec})
+			if !errors.Is(err, tc.want) || len(got) != 0 {
+				t.Fatalf("periodic snapshot released an unfinalized dependency: %+v, %v", got, err)
+			}
+			state.Sequence = 2
+			state.Artifacts = append(state.Artifacts, db.AttemptPublicationArtifact{Name: rel, Path: rel, State: db.PublicationStateReady, PayloadKey: key})
+			if _, err := db.UpsertAttemptPublicationState(database, state); err != nil {
+				t.Fatal(err)
+			}
+			got, err = ResolveSpecs(context.Background(), database, &r2.Client{}, []string{spec})
+			if err != nil || len(got) != 1 || got[0].R2Key != key {
+				t.Fatalf("specific final publication did not release the exact-attempt dependency: %+v, %v", got, err)
+			}
+		})
 	}
 }

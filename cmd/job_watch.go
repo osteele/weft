@@ -63,7 +63,7 @@ func runJobWatch(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
-		return terminal.RunListTUI(database, nil, jobs, buildListTitle(nil), !listNoSync, listGroupBy == "status", listProject)
+		return terminal.RunListTUI(cmd.Context(), database, nil, jobs, buildListTitle(nil), !listNoSync, listGroupBy == "status", listProject)
 	}
 	return watchJobsPlainAll(database, watchPlainOptions())
 }

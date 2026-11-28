@@ -209,6 +209,7 @@ func TestSessionUnprocessedGroupedIncludesOtherAndUnattributedSessions(t *testin
 
 func setupSessionReminderCommandTest(t *testing.T) (*sql.DB, string) {
 	t.Helper()
+	isolateArtifactStores(t)
 	stubEmptyQueueStatus(t)
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "session-human-surfaces")

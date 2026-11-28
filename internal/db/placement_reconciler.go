@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -50,10 +51,16 @@ func ReconcileStaleCloudHostJobs(database *sql.DB, opts ReconcileStaleCloudHostJ
 	}
 	now := nowTime.Unix()
 
-	// Retry the whole transaction on transient SQLITE_BUSY. A rolled-back tx
-	// re-reads the current stale set and re-applies from scratch, so retry is
-	// idempotent; dropping this pass leaves jobs stranded on dead cloud-host
-	// references instead of returning them to the unplaced queue.
+	// Discovery must not reserve SQLite's single writer while scanning history.
+	jobIDs, err := RetryOnDatabaseLockedValue(context.Background(), "find stale cloud-host jobs", func() ([]int64, error) {
+		return staleCloudHostJobCandidates(database)
+	})
+	if err != nil || len(jobIDs) == 0 {
+		return ReconcileStaleCloudHostJobsResult{}, err
+	}
+
+	// Revalidate discovered jobs inside the atomic repair transaction. A job
+	// whose placement changed after discovery must not be requeued.
 	return RetryOnDatabaseLockedValue(context.Background(), "reconcile stale cloud-host jobs", func() (ReconcileStaleCloudHostJobsResult, error) {
 		tx, err := database.Begin()
 		if err != nil {
@@ -61,7 +68,7 @@ func ReconcileStaleCloudHostJobs(database *sql.DB, opts ReconcileStaleCloudHostJ
 		}
 
 		var result ReconcileStaleCloudHostJobsResult
-		if err := reconcileStaleCloudHostJobsTx(tx, now, &result); err != nil {
+		if err := reconcileStaleCloudHostJobsTx(tx, now, &result, jobIDs); err != nil {
 			tx.Rollback()
 			return ReconcileStaleCloudHostJobsResult{}, err
 		}
@@ -72,55 +79,65 @@ func ReconcileStaleCloudHostJobs(database *sql.DB, opts ReconcileStaleCloudHostJ
 	})
 }
 
-func reconcileStaleCloudHostJobsTx(tx *sql.Tx, now int64, result *ReconcileStaleCloudHostJobsResult) error {
-	rows, err := tx.Query(`
-		SELECT id, host FROM job_status js
-		WHERE status IN (?, ?) AND host LIKE 'vastai:%' AND tombstoned = 0
-		AND NOT EXISTS (
-			SELECT 1 FROM launches ci
-			WHERE ci.id = CAST(SUBSTR(js.host, 8) AS INTEGER)
-			AND ci.status IN (?, ?, ?, ?, ?)
-		)`,
+const staleCloudHostJobPredicateSQL = `
+	js.status IN (?, ?) AND js.host LIKE 'vastai:%' AND js.tombstoned = 0
+	AND NOT EXISTS (
+		SELECT 1 FROM launches ci
+		WHERE ci.id = CAST(SUBSTR(js.host, 8) AS INTEGER)
+		AND ci.status IN (?, ?, ?, ?, ?)
+	)`
+
+func staleCloudHostJobCandidates(database *sql.DB) ([]int64, error) {
+	rows, err := database.Query(
+		`SELECT js.id FROM job_status js WHERE `+staleCloudHostJobPredicateSQL,
 		StatusQueued, StatusRunning,
 		LaunchStatusRunning, LaunchStatusLaunching, LaunchStatusPaused, LaunchStatusGrace, LaunchStatusCompleted,
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	type staleCloudJob struct {
-		id   int64
-		host string
-	}
-	var jobs []staleCloudJob
+	defer rows.Close()
+	var jobIDs []int64
 	for rows.Next() {
-		var job staleCloudJob
-		if err := rows.Scan(&job.id, &job.host); err != nil {
-			rows.Close()
-			return err
+		var jobID int64
+		if err := rows.Scan(&jobID); err != nil {
+			return nil, err
 		}
-		jobs = append(jobs, job)
+		jobIDs = append(jobIDs, jobID)
 	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
+	return jobIDs, rows.Err()
+}
 
-	for _, job := range jobs {
-		if err := closeAttemptsAndRequeueWithOutcome(tx, job.id, now, AttemptOutcomeOrphaned); err != nil {
+func reconcileStaleCloudHostJobsTx(tx *sql.Tx, now int64, result *ReconcileStaleCloudHostJobsResult, jobIDs []int64) error {
+	for _, jobID := range jobIDs {
+		var host string
+		err := tx.QueryRow(
+			`SELECT js.host FROM job_status js WHERE js.id = ? AND `+staleCloudHostJobPredicateSQL,
+			jobID, StatusQueued, StatusRunning,
+			LaunchStatusRunning, LaunchStatusLaunching, LaunchStatusPaused, LaunchStatusGrace, LaunchStatusCompleted,
+		).Scan(&host)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
 			return err
 		}
-		if err := ensureUnplacedQueuedAttemptTx(tx, job.id); err != nil {
+		if err := closeAttemptsAndRequeueWithOutcome(tx, jobID, now, AttemptOutcomeOrphaned); err != nil {
+			return err
+		}
+		if err := ensureUnplacedQueuedAttemptTx(tx, jobID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(
 			`UPDATE jobs SET placement_reasons = ? WHERE id = ?`,
-			encodeStringSlice(orphanedCloudPlacementReasons(job.host)), job.id,
+			encodeStringSlice(orphanedCloudPlacementReasons(host)), jobID,
 		); err != nil {
 			return err
 		}
 		result.JobsUpdated++
 		result.Actions = append(result.Actions, StaleCloudHostAction{
-			JobID:  job.id,
-			Detail: fmt.Sprintf("stale cloud host %s returned to unplaced queue", job.host),
+			JobID:  jobID,
+			Detail: fmt.Sprintf("stale cloud host %s returned to unplaced queue", host),
 		})
 	}
 	return nil
@@ -170,26 +187,29 @@ func RefreshStalePlacementReasons(database *sql.DB) (RefreshStalePlacementReason
 	if database == nil {
 		return RefreshStalePlacementReasonsResult{}, nil
 	}
-	return RetryOnDatabaseLockedValue(context.Background(), "refresh stale placement reasons", func() (RefreshStalePlacementReasonsResult, error) {
-		tx, err := database.Begin()
-		if err != nil {
-			return RefreshStalePlacementReasonsResult{}, err
-		}
-		var result RefreshStalePlacementReasonsResult
-		if err := refreshStalePlacementReasonsTx(tx, &result); err != nil {
-			tx.Rollback()
-			return RefreshStalePlacementReasonsResult{}, err
-		}
-		if err := tx.Commit(); err != nil {
-			return RefreshStalePlacementReasonsResult{}, err
-		}
-		return result, nil
+	// Discovery scans job_status without reserving SQLite's single writer.
+	jobIDs, err := RetryOnDatabaseLockedValue(context.Background(), "find stale placement reasons", func() ([]int64, error) {
+		return stalePlacementReasonCandidates(database)
 	})
+	if err != nil {
+		return RefreshStalePlacementReasonsResult{}, err
+	}
+	var result RefreshStalePlacementReasonsResult
+	for _, jobID := range jobIDs {
+		updated, err := refreshStalePlacementReason(database, jobID)
+		if err != nil {
+			return result, err
+		}
+		if updated {
+			result.JobsUpdated++
+		}
+	}
+	return result, nil
 }
 
-func refreshStalePlacementReasonsTx(tx *sql.Tx, result *RefreshStalePlacementReasonsResult) error {
-	rows, err := tx.Query(`
-		SELECT id, placement_reasons FROM job_status
+func stalePlacementReasonCandidates(database *sql.DB) ([]int64, error) {
+	rows, err := database.Query(`
+		SELECT id FROM job_status
 		WHERE status = ?
 		  AND COALESCE(host, '') = ''
 		  AND COALESCE(launch_id, 0) = 0
@@ -198,51 +218,71 @@ func refreshStalePlacementReasonsTx(tx *sql.Tx, result *RefreshStalePlacementRea
 		StatusQueued, "%"+rebalancePlacementReasonPrefix+"%",
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	type staleJob struct {
-		id      int64
-		reasons sql.NullString
-	}
-	var jobs []staleJob
+	defer rows.Close()
+	var jobIDs []int64
 	for rows.Next() {
-		var j staleJob
-		if err := rows.Scan(&j.id, &j.reasons); err != nil {
-			rows.Close()
-			return err
+		var jobID int64
+		if err := rows.Scan(&jobID); err != nil {
+			return nil, err
 		}
-		jobs = append(jobs, j)
+		jobIDs = append(jobIDs, jobID)
 	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
+	return jobIDs, rows.Err()
+}
 
-	for _, j := range jobs {
-		reasons := decodeStringSlice(j.reasons)
+func refreshStalePlacementReason(database *sql.DB, jobID int64) (bool, error) {
+	return RetryOnDatabaseLockedValue(context.Background(), "refresh stale placement reason", func() (bool, error) {
+		tx, err := database.Begin()
+		if err != nil {
+			return false, err
+		}
+		defer tx.Rollback()
+		// Discovery is not a write snapshot. Revalidate the authoritative
+		// placement and current reasons before changing this job.
+		var storedReasons sql.NullString
+		err = tx.QueryRow(`
+			SELECT placement_reasons FROM job_status
+			WHERE id = ? AND status = ?
+			  AND COALESCE(host, '') = ''
+			  AND COALESCE(launch_id, 0) = 0
+			  AND tombstoned = 0`,
+			jobID, StatusQueued,
+		).Scan(&storedReasons)
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		reasons := decodeStringSlice(storedReasons)
 		kept := make([]string, 0, len(reasons))
 		removed := false
-		for _, r := range reasons {
-			if IsRebalancePlacementReason(r) {
+		for _, reason := range reasons {
+			if IsRebalancePlacementReason(reason) {
 				removed = true
 				continue
 			}
-			kept = append(kept, r)
+			kept = append(kept, reason)
 		}
 		if !removed {
-			continue
+			return false, nil
 		}
 		if len(kept) == 0 {
 			kept = []string{queuedAwaitingPlacementReason}
 		}
 		if _, err := tx.Exec(
 			`UPDATE jobs SET placement_reasons = ? WHERE id = ?`,
-			encodeStringSlice(kept), j.id,
+			encodeStringSlice(kept), jobID,
 		); err != nil {
-			return err
+			return false, err
 		}
-		result.JobsUpdated++
-	}
-	return nil
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
 }
 
 func ensureUnplacedQueuedAttemptTx(tx *sql.Tx, jobID int64) error {

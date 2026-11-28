@@ -3,16 +3,21 @@ package runner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/dataloc"
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/placement"
+	"github.com/osteele/weft/internal/sysload"
 )
 
 const (
@@ -29,8 +34,8 @@ const torchPreflightPythonCode = `import sys; print('` + torchPreflightPythonSta
 const torchPreflightCommand = `python -c "` + torchPreflightPythonCode + `"`
 
 // torchPreflightTimeout bounds checks whose runtime environment is already
-// prepared. Creating a PEP 723 script environment uses the setup budget
-// instead; dependency installation is setup work, not probe latency.
+// prepared. UV environment synchronization uses the setup budget instead:
+// dependency installation is setup work, not probe latency.
 const torchPreflightTimeout = 30 * time.Second
 
 // TorchPreflightFailureStage identifies the furthest runner-owned boundary
@@ -44,40 +49,40 @@ const (
 	TorchPreflightFailureCUDA        TorchPreflightFailureStage = "cuda"
 )
 
-// preflightEnv builds the env for the `bash -lc` preflight invocation. It
-// merges os.Environ() under the job's envVars so HOME (and other
-// parent-process env) reaches the login shell. Without HOME, bash -lc
-// cannot resolve ~/.profile, the snippet that adds ~/.local/bin to PATH
-// never runs, and `uv` — installed at $HOME/.local/bin/uv on the cloud
-// pytorch image — is unreachable, producing a spurious exit 127 even
-// though uv is on disk. Job-specified env still overrides parent env
-// (mergeEnvVars is last-writer-wins, and envVars is the overlay).
-func preflightEnv(envVars []string) []string {
-	return mergeEnvVars(os.Environ(), envVars)
-}
-
 // runTorchPreflight runs a small Python snippet that imports torch and
 // initializes CUDA. On failure, the command's stderr is appended to the
 // job log and captured alongside runner-owned stage markers. Returns an empty
 // stage on success and the furthest reached stage on failure, including
 // timeout. Timeouts fail closed because continuing would bypass the CUDA gate.
 //
-// The preflight uses `uv run --no-sync` when uv.lock is present so the
-// project's resolved torch is exercised (not whatever happens to be on
-// the system PATH). Otherwise it uses the image interpreter, accepting
-// either `python` or `python3` because several cloud base images ship only
-// the latter.
+// The probe follows the environment the submitted command can import.
 func runTorchPreflight(jobID int64, workingDir, jobCommand string, envVars []string, paths JobPaths, setupTimeout time.Duration) (ExitInfo, TorchPreflightFailureStage, error) {
+	return runTorchPreflightLive(context.Background(), jobID, workingDir, jobCommand, envVars, paths, setupTimeout, nil)
+}
+
+func runTorchPreflightLive(ctx context.Context, jobID int64, workingDir, jobCommand string, envVars []string, paths JobPaths, setupTimeout time.Duration, spendDeadline func() time.Time) (ExitInfo, TorchPreflightFailureStage, error) {
 	deadline := torchPreflightDeadline(workingDir, jobCommand, setupTimeout)
-	ctx, cancel := context.WithTimeout(context.Background(), deadline)
-	defer cancel()
+	ctx, finishPhase := WithPhaseLimits(ctx, deadline, spendDeadline)
+	defer finishPhase()
+	if ctx.Err() != nil {
+		ei, err := phaseExit(ctx)
+		return ei, TorchPreflightFailureEnvironment, err
+	}
 
-	cmdStr := torchPreflightShellCommand(workingDir, jobCommand)
-	appendSetupLog(paths.Log, []byte("weft: torch preflight: "+cmdStr+"\n"))
+	cmdStr, cleanup, err := prepareTorchPreflightCommand(workingDir, jobCommand)
+	if err != nil {
+		return ExitInfo{ExitCode: 1}, TorchPreflightFailureEnvironment, err
+	}
+	defer func() {
+		if cleanup != nil {
+			cleanup()
+		}
+	}()
+	appendSetupLog(paths.Log, []byte("weft: torch preflight: checking submitted Python environment\n"))
 
-	cmd := exec.CommandContext(ctx, "bash", "-lc", cmdStr)
+	cmd := exec.Command("bash", "-c", cmdStr)
 	cmd.Dir = workingDir
-	cmd.Env = preflightEnv(envVars)
+	cmd.Env = mergeEnvVars(os.Environ(), envVars)
 	var output bytes.Buffer
 	var commandOutput io.Writer = &output
 	logFile, openErr := os.OpenFile(paths.Log, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -88,15 +93,18 @@ func runTorchPreflight(jobID int64, workingDir, jobCommand string, envVars []str
 	cmd.Stdout = commandOutput
 	cmd.Stderr = commandOutput
 
-	runErr := cmd.Run()
+	runErr := runOwnedPhase(ctx, cmd)
+	if errors.Is(runErr, ErrPhysicalStopUnknown) {
+		// The adjacent probe is still in use. Preserve it on unknown stop.
+		cleanup = nil
+		return ExtractExitInfo(runErr), TorchPreflightFailureEnvironment, runErr
+	}
+	if ctx.Err() != nil {
+		ei, err := phaseExit(ctx)
+		return ei, torchPreflightFailureStage(output.String()), err
+	}
 	if runErr == nil {
 		return ExitInfo{}, "", nil
-	}
-	if ctx.Err() == context.DeadlineExceeded {
-		stage := torchPreflightFailureStage(output.String())
-		ei := ExitInfo{ExitCode: 124}
-		appendSetupLog(paths.Log, []byte(fmt.Sprintf("weft: torch preflight timed out during %s stage after %s\n", stage, deadline)))
-		return ei, stage, fmt.Errorf("torch preflight timed out during %s stage after %s: %w", stage, deadline, ctx.Err())
 	}
 	ei := ExtractExitInfo(runErr)
 	if ei.ExitCode == 0 {
@@ -107,16 +115,93 @@ func runTorchPreflight(jobID int64, workingDir, jobCommand string, envVars []str
 }
 
 func torchPreflightDeadline(workingDir, jobCommand string, setupTimeout time.Duration) time.Duration {
-	if len(torchPreflightScriptDeps(workingDir, jobCommand)) > 0 {
+	if len(torchPreflightScriptDeps(workingDir, jobCommand)) > 0 || dataloc.UVRunMayPrepareEnvironment(jobCommand) {
 		if setupTimeout > 0 {
 			return setupTimeout
 		}
 		return inventory.DefaultSetupTimeout
 	}
-	if setupTimeout > 0 && setupTimeout < torchPreflightTimeout {
+	// The default stretches with load; a setup timeout the job or config set
+	// is an explicit budget and is never lengthened.
+	budget := sysload.ScaleBudget(torchPreflightTimeout)
+	if setupTimeout > 0 && setupTimeout < budget {
 		return setupTimeout
 	}
-	return torchPreflightTimeout
+	return budget
+}
+
+// classifyTorchCUDAProbe only condemns placement with positive, recorded
+// evidence. A missing or failed observation must not invent a driver version.
+func classifyTorchCUDAProbe(probe *compat.GPUProbe, floor int, dir, command, setupPolicy string, envVars []string, devices ...string) (string, string) {
+	if probe == nil || probe.Status != "ok" || probe.DriverMajor() == 0 {
+		detail := "torch CUDA preflight: bootstrap driver unknown"
+		if probe != nil && probe.Error != "" {
+			detail += " (" + probe.Error + ")"
+		}
+		return db.FailureReasonInfraTorchPreflightFailed, detail
+	}
+	if floor > 0 && probe.DriverMajor() < floor {
+		return db.FailureReasonTorchPreflightPlacementDefect, fmt.Sprintf("torch CUDA preflight: placement defect: host driver %s below required >=%d", probe.DriverVersion, floor)
+	}
+	meta, _ := dataloc.ScanScriptMeta(dir, command)
+	projectImportable := dataloc.ProjectEnvImportable(dir, command, setupPolicy, envVars, meta)
+	torchEnvs := dataloc.ScanCommandTorchEnvs(dir, command, envVars)
+	minCap := ""
+	if projectImportable && (len(torchEnvs.Scripts) == 0 || torchEnvs.ProjectPython) {
+		minCap = placement.MinComputeCapForJob(dir)
+	}
+	if scriptMin := scriptTorchMinComputeCap(torchEnvs.Scripts); placement.CompareComputeCap(scriptMin, minCap) > 0 {
+		minCap = scriptMin
+	}
+	maxCap := ""
+	if projectImportable {
+		maxCap = dataloc.ResolveJobTorchMaxComputeCapForPersistence(dir, command, envVars)
+	} else {
+		maxCap, _ = dataloc.ResolveScriptTorchMaxComputeCapForPersistence(dir, command)
+	}
+	if maxCap == dataloc.MaxComputeCapAny {
+		maxCap = ""
+	}
+	if minCap != "" || maxCap != "" {
+		for index, gpu := range probe.GPUs {
+			if len(devices) > 0 {
+				assigned := false
+				for _, device := range devices {
+					if device == fmt.Sprint(index) {
+						assigned = true
+						break
+					}
+				}
+				if !assigned {
+					continue // Unmapped device IDs are not positive arch evidence.
+				}
+			}
+			if minCap != "" && placement.CompareComputeCap(gpu.ComputeCapability, minCap) < 0 || maxCap != "" && placement.CompareComputeCap(gpu.ComputeCapability, maxCap) > 0 {
+				return db.FailureReasonTorchPreflightPlacementDefect, fmt.Sprintf("torch CUDA preflight: placement defect: GPU %s (sm_%s) outside torch arch range %s..%s", gpu.Name, gpu.ComputeCapability, minCap, maxCap)
+			}
+		}
+	}
+	return db.FailureReasonInfraTorchPreflightFailed, fmt.Sprintf("torch CUDA preflight: host driver %s (CUDA driver API %s) meets driver floor >=%d; treating as host infrastructure", probe.DriverVersion, probe.CUDADriverVersion, floor)
+}
+
+// scriptTorchMinComputeCap resolves only bounds established by the torch
+// requirements in the PEP 723 environments exercised by the isolated preflight.
+// If any environment leaves its release unresolved, there is no safe hard floor.
+func scriptTorchMinComputeCap(envs []dataloc.ScriptTorchEnv) string {
+	if len(envs) == 0 {
+		return ""
+	}
+	minCap := ""
+	for _, env := range envs {
+		if env.Pin == nil {
+			return ""
+		}
+		cap := dataloc.TorchMinComputeCap(env.Pin.Version, env.Pin.CudaVariant)
+		if placement.CompareComputeCap(cap, minCap) > 0 {
+			minCap = cap
+		}
+	}
+	return minCap
 }
 
 func torchPreflightFailureStage(output string) TorchPreflightFailureStage {
@@ -138,7 +223,14 @@ func outputHasLine(output, marker string) bool {
 	return false
 }
 
-func torchPreflightShellCommand(workingDir, jobCommand string) string {
+func torchPreflightShellCommand(workingDir, jobCommand string) (string, error) {
+	prefix, err := dataloc.PythonInterpreterCommandPrefix(jobCommand)
+	if err != nil {
+		return "", err
+	}
+	if prefix != "" {
+		return prefix + " -c " + shellQuote(torchPreflightPythonCode), nil
+	}
 	if scriptDeps := torchPreflightScriptDeps(workingDir, jobCommand); len(scriptDeps) > 0 {
 		var b strings.Builder
 		b.WriteString("uv run --isolated")
@@ -157,23 +249,20 @@ func torchPreflightShellCommand(workingDir, jobCommand string) string {
 		}
 		b.WriteString(" ")
 		b.WriteString(torchPreflightCommand)
-		return b.String()
+		return b.String(), nil
 	}
-	if dataloc.HasUVLock(workingDir) {
-		// `uv run` arranges the project's resolved interpreter without
-		// re-running setup. --no-sync is set explicitly here in case the
-		// preflight runs before uvRunEnvAdditions has appended UV_NO_SYNC=1
-		// to the job env; the two are redundant when both are present.
-		return `uv run --no-sync ` + torchPreflightCommand
-	}
-	return `if command -v python >/dev/null 2>&1; then python -c "` + torchPreflightPythonCode + `"; elif command -v python3 >/dev/null 2>&1; then python3 -c "` + torchPreflightPythonCode + `"; else echo "weft: torch preflight: neither python nor python3 found" >&2; exit 127; fi`
+	return `if command -v python >/dev/null 2>&1; then python -c "` + torchPreflightPythonCode + `"; elif command -v python3 >/dev/null 2>&1; then python3 -c "` + torchPreflightPythonCode + `"; else echo "weft: torch preflight: neither python nor python3 found" >&2; exit 127; fi`, nil
 }
 
-func shouldRunTorchPreflight(workingDir, jobCommand string, scriptMeta *dataloc.ScriptMeta) bool {
+// ShouldRunTorchPreflight reports whether this command's declared environment
+// requires the runner-owned CUDA probe. Admission uses this same decision so
+// static scope checks do not reject commands the runtime would not probe.
+func ShouldRunTorchPreflight(workingDir, jobCommand string, scriptMeta *dataloc.ScriptMeta, setupPolicy string, envVars []string) bool {
 	if len(torchPreflightScriptDeps(workingDir, jobCommand)) > 0 {
 		return true
 	}
-	if scriptMeta != nil && scriptMeta.Isolated {
+	redirected := dataloc.ProjectEnvImportable(workingDir, jobCommand, "none", envVars, scriptMeta)
+	if scriptMeta != nil && scriptMeta.Isolated && !redirected {
 		return false
 	}
 	// The project environment is not this command's environment. Setup already
@@ -182,14 +271,15 @@ func shouldRunTorchPreflight(workingDir, jobCommand string, scriptMeta *dataloc.
 	// declares torch itself is served by the script-deps branch above; one that
 	// declares none — an orchestrator shelling out to an inner PEP 723 script,
 	// say — has no torch to probe ahead of time and must not be blocked on it.
-	if dataloc.DirectUVRunPEP723Script(workingDir, jobCommand) != "" {
+	importable := dataloc.ProjectEnvImportable(workingDir, jobCommand, setupPolicy, envVars, scriptMeta)
+	if !redirected && dataloc.DirectUVRunPEP723Script(workingDir, jobCommand) != "" {
 		return false
 	}
-	runtime, _ := placement.ResolveEffectiveRuntime(workingDir, jobCommand, placement.EffectiveRuntimeOptions{FloorMode: placement.RuntimeFloorFamily})
+	runtime, _ := placement.ResolveEffectiveRuntime(workingDir, jobCommand, placement.EffectiveRuntimeOptions{FloorMode: placement.RuntimeFloorFamily, JobSetupPolicy: setupPolicy, EnvVars: envVars})
 	if placement.RuntimeImageOwnsTorch(runtime.Image) {
 		return false
 	}
-	return dataloc.JobUsesTorch(workingDir, jobCommand)
+	return dataloc.JobUsesTorchForEnvironment(workingDir, jobCommand, importable)
 }
 
 func torchPreflightScriptDeps(workingDir, jobCommand string) []string {
@@ -216,4 +306,56 @@ func shellQuote(s string) string {
 		return "''"
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// prepareTorchPreflightCommand gives uv an adjacent script with the submitted
+// metadata and lock. Relative sources keep their base directory, and uv retains
+// ownership of indexes, interpreter selection and frozen resolution.
+func prepareTorchPreflightCommand(workingDir, jobCommand string) (string, func(), error) {
+	inv := dataloc.ParseUVRunScriptInvocation(jobCommand)
+	if inv == nil {
+		command, err := torchPreflightShellCommand(workingDir, jobCommand)
+		return command, nil, err
+	}
+	sourcePath, metadata, err := dataloc.ReadScriptPEP723Source(workingDir, jobCommand, inv.Script)
+	if err != nil {
+		return "", nil, err
+	}
+	if metadata == nil {
+		command, err := torchPreflightShellCommand(workingDir, jobCommand)
+		return command, nil, err
+	}
+	sourcePath, err = filepath.Abs(sourcePath)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve preflight script: %w", err)
+	}
+	probe, err := os.CreateTemp(filepath.Dir(sourcePath), ".weft-torch-probe-*.py")
+	if err != nil {
+		return "", nil, fmt.Errorf("create script environment probe: %w", err)
+	}
+	probePath := probe.Name()
+	cleanup := func() {
+		os.Remove(probePath + ".lock")
+		os.Remove(probePath)
+	}
+	_, writeErr := probe.Write(metadata)
+	if writeErr == nil {
+		_, writeErr = probe.WriteString("\n" + torchPreflightPythonCode + "\n")
+	}
+	closeErr := probe.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("write script environment probe: %w", err)
+	}
+	lock, err := os.ReadFile(sourcePath + ".lock")
+	if err == nil {
+		if err := os.WriteFile(probePath+".lock", lock, 0o600); err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("copy script environment lock: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		cleanup()
+		return "", nil, fmt.Errorf("read script environment lock: %w", err)
+	}
+	return inv.Prefix + shellQuote(probePath), cleanup, nil
 }

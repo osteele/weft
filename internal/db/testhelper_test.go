@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"os"
 	"testing"
-
-	"github.com/osteele/weft/internal/db/migrations"
 )
 
 // setupTestDB creates an isolated database from a pre-migrated schema template.
@@ -25,10 +23,9 @@ func seedCurrentTestDBFile(t *testing.T, path string) {
 	}
 }
 
-// seedPendingMigrationTestDBFile creates a current-schema database whose
-// version record is one migration behind. The latest migrations are
-// idempotent, so Open takes its migrated/startup-repair branch without every
-// test paying to replay the full history under the race detector.
+// seedPendingMigrationTestDBFile copies the cached schema and reverts its last
+// migration. Open then exercises a real schema upgrade and startup repair
+// without replaying the full migration history to prepare each fixture.
 func seedPendingMigrationTestDBFile(t *testing.T, path string) {
 	t.Helper()
 	seedCurrentTestDBFile(t, path)
@@ -36,7 +33,7 @@ func seedPendingMigrationTestDBFile(t *testing.T, path string) {
 	if err != nil {
 		t.Fatalf("open pending-migration test database: %v", err)
 	}
-	setGooseVersionForTest(t, database, int(migrations.Target()-1))
+	preparePreviousMigrationVersionForTest(t, database)
 	if err := database.Close(); err != nil {
 		t.Fatalf("close pending-migration test database: %v", err)
 	}

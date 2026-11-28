@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"math/rand/v2"
@@ -132,7 +133,7 @@ func reconcileLaunch(t *testing.T, database *sql.DB, r *Reconciler, launchID int
 	})
 
 	if action.Kind != ActionNone && action.Kind != ActionDisplayOnly {
-		reconciled, terminated := ExecuteAction(database, client, ci, action)
+		reconciled, terminated := ExecuteAction(context.Background(), database, client, ci, action)
 		if reconciled {
 			if action.DestroyProvider {
 				m.destroyed = true
@@ -250,7 +251,7 @@ func TestLaunchReconcileStateMachine_Hysteresis(t *testing.T) {
 		t.Fatalf("dead at 80s: action.Kind = %v, want ActionProviderDead", action.Kind)
 	}
 
-	ExecuteAction(database, client, ci, action)
+	ExecuteAction(context.Background(), database, client, ci, action)
 
 	ci, err = db.GetLaunch(database, launchID)
 	if err != nil {
@@ -298,7 +299,7 @@ func TestLaunchReconcileStateMachine_DestroyDeferral(t *testing.T) {
 		t.Fatalf("action.Kind = %v, want ActionProviderDead", action.Kind)
 	}
 
-	reconciled, terminated := ExecuteAction(database, client, ci, action)
+	reconciled, terminated := ExecuteAction(context.Background(), database, client, ci, action)
 	if reconciled {
 		t.Fatalf("ExecuteAction reconciled despite destroy failure")
 	}
@@ -362,7 +363,7 @@ func TestLaunchRelaunchStateMachine_MaxAttempts(t *testing.T) {
 		}
 	}
 
-	result, err := RelaunchOrphanedJobs(RelaunchConfig{
+	result, err := RelaunchOrphanedJobs(context.Background(), RelaunchConfig{
 		Database:    database,
 		MaxAttempts: maxAttempts,
 	})

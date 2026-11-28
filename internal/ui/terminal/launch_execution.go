@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"database/sql"
 
 	"github.com/osteele/weft/internal/bidding"
@@ -13,6 +14,7 @@ import (
 type launchExecutionPlan = campaign.LaunchExecutionPlan
 
 func prepareLaunchExecutionPlan(
+	ctx context.Context,
 	database *sql.DB,
 	clients []cloud.Client,
 	providerErr error,
@@ -28,6 +30,7 @@ func prepareLaunchExecutionPlan(
 	options campaign.LaunchExecutionPlanOptions,
 ) (launchExecutionPlan, error) {
 	return campaign.PrepareLaunchExecutionPlanWithProgressAndOptions(
+		ctx,
 		database,
 		clients,
 		providerErr,

@@ -5,6 +5,16 @@ import (
 	"github.com/osteele/weft/internal/workdir"
 )
 
+// Pinned commands apply deliberate directory changes during execution, so
+// source and mount keys begin at their recorded working directory. Legacy
+// dispatch removes that prefix from the command and uses its effective root.
+func sourceWorkingDirForJob(job *db.Job) string {
+	if job.Metadata != nil && job.Metadata.Source != nil && job.Metadata.Source.Pin != nil {
+		return job.WorkingDir
+	}
+	return job.EffectiveWorkingDir()
+}
+
 // SourceInputsByDir groups declared inputs by resolved local working directory.
 // Container paths and empty working directories are skipped.
 func SourceInputsByDir(jobs []*db.Job) map[string][]string {
@@ -13,7 +23,7 @@ func SourceInputsByDir(jobs []*db.Job) map[string][]string {
 		if job == nil {
 			continue
 		}
-		d := workdir.ResolveLocal(job.EffectiveWorkingDir())
+		d := workdir.ResolveLocal(sourceWorkingDirForJob(job))
 		if d == "" || workdir.IsContainerPath(d) {
 			continue
 		}
@@ -29,7 +39,7 @@ func SourceCommandsByDir(jobs []*db.Job) map[string][]string {
 		if job == nil {
 			continue
 		}
-		d := workdir.ResolveLocal(job.EffectiveWorkingDir())
+		d := workdir.ResolveLocal(sourceWorkingDirForJob(job))
 		if d == "" || workdir.IsContainerPath(d) {
 			continue
 		}

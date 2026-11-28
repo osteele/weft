@@ -115,7 +115,7 @@ func hfScanPresenceOf(status string) hfScanPresence {
 	}
 	for _, p := range parts {
 		switch strings.TrimSpace(p) {
-		case "nested", "no-snapshots":
+		case "nested", "no-snapshots", "file-only":
 			return hfScanAbsent
 		}
 	}
@@ -144,6 +144,8 @@ for _d in "$@"; do
   _status="ok"
   if [ ! -r "$_d" ] || [ ! -x "$_d" ]; then
     _status="unreadable"
+  elif [ -e "$_d/` + hfFileOnlyMarker + `" ]; then
+    _status="file-only"
   elif [ ! -d "$_d/snapshots" ]; then
     if [ -d "$_d/$_name" ]; then
       _status="nested"

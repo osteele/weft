@@ -119,18 +119,18 @@ func buildCampaignDiagnosisReport(database *sql.DB, campaignID int64) (*campaign
 			return nil, fmt.Errorf("get attempt outcomes for instance %s: %w", ids.FormatInstanceID(inst.ID), err)
 		}
 
-		finding := buildInstanceDiagnosis(inst, jobs, outcomes)
+		finding := buildInstanceDiagnosis(database, inst, jobs, outcomes)
 		report.Instances = append(report.Instances, finding)
 	}
 
 	return report, nil
 }
 
-func buildInstanceDiagnosis(inst *db.Launch, jobs []*db.Job, outcomes map[int64]string) instanceDiagnosis {
+func buildInstanceDiagnosis(database *sql.DB, inst *db.Launch, jobs []*db.Job, outcomes map[int64]string) instanceDiagnosis {
 	result := instanceDiagnosis{Instance: inst}
 	undeclaredInputCount := 0
 	for _, job := range jobs {
-		if summary := summarizeJobIssue(job, outcomes[job.ID]); summary != "" {
+		if summary := summarizeJobIssue(database, job, outcomes[job.ID]); summary != "" {
 			result.JobFindings = append(result.JobFindings, jobFinding{
 				JobID:   job.ID,
 				Summary: summary,
@@ -224,13 +224,13 @@ func summarizeInstanceCause(inst *db.Launch, findings []jobFinding, outcomes map
 	}
 }
 
-func summarizeJobIssue(job *db.Job, outcome string) string {
+func summarizeJobIssue(database *sql.DB, job *db.Job, outcome string) string {
 	parts := make([]string, 0, 4)
 
 	if outcome == db.AttemptOutcomeOrphaned {
 		parts = appendUnique(parts, "orphaned after the instance terminated")
 	}
-	if msg := diagnosisMessageForJob(job); msg != "" {
+	if msg := diagnosisMessageForJob(database, job); msg != "" {
 		parts = appendUnique(parts, msg)
 	}
 	if reason := humanizeFailureReason(job.FailureReason); reason != "" {
@@ -265,8 +265,8 @@ func summarizeJobIssue(job *db.Job, outcome string) string {
 	return strings.Join(parts, "; ")
 }
 
-func diagnosisMessageForJob(job *db.Job) string {
-	return formatDiagnosisSummary(ResolveJobDiagnosis(job))
+func diagnosisMessageForJob(database *sql.DB, job *db.Job) string {
+	return formatDiagnosisSummary(ResolveJobDiagnosis(database, job))
 }
 
 func humanizeFailureReason(reason string) string {
@@ -291,6 +291,12 @@ func humanizeFailureReason(reason string) string {
 		return "setup phase exceeded its time budget (slow rental network/download or heavy uv sync); will retry on a different rental"
 	case db.FailureReasonInfraTorchPreflightFailed:
 		return "CUDA probe failed before user code started"
+	case db.FailureReasonTorchPreflightPlacementDefect:
+		return "CUDA probe found a rental incompatible with the job's driver or GPU architecture requirements"
+	case db.FailureReasonInfraGPUOccupied:
+		return "GPU was occupied before the user command started"
+	case db.FailureReasonBenchmarkNotIdle:
+		return "benchmark admission could not confirm an idle host (see log for observation)"
 	case db.FailureReasonTorchPreflightEnvironmentFailed:
 		return "torch preflight could not start its Python environment"
 	case db.FailureReasonTorchPreflightImportFailed:
@@ -299,6 +305,8 @@ func humanizeFailureReason(reason string) string {
 		return "run phase exceeded its --max-time budget"
 	case "wall_timeout":
 		return "job exceeded its --wall-time budget, including setup"
+	case db.FailureReasonRentalLifetimeTimeout:
+		return "agent stopped the command when the rental's verified remaining lifetime expired"
 	case "killed_stdout_silence":
 		// Both watchdogs read the same activity signal (log growth or
 		// output-directory writes); name it, so a reader does not "fix" a

@@ -1,8 +1,11 @@
 package sync
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +17,7 @@ import (
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/dataplane"
+	"github.com/osteele/weft/internal/db"
 )
 
 const (
@@ -47,6 +51,11 @@ type SourceManifest struct {
 	Roots    []SourceRoot        `json:"roots,omitempty"`
 	Hash     string              `json:"hash,omitempty"`
 	Warnings []SourceRootWarning `json:"warnings,omitempty"`
+	// Publication carries the sealed original-origin capture references for
+	// this manifest. It is protocol metadata, not source identity: it never
+	// enters the manifest hash, so carrying custody evidence cannot churn any
+	// source-input hash or R2 pin.
+	Publication *db.PublicationAdmissionMetadata `json:"publication,omitempty"`
 }
 
 // ResolveSourceRoots returns the project root followed by declared sibling
@@ -243,18 +252,19 @@ func appendOrigin(origins []string, origin string) []string {
 
 // BuildSourceManifest hashes each root with the same excludes used for source
 // sync, assigns each content-addressed R2 key, and hashes the ordered manifest.
-func BuildSourceManifest(projectRoot string) (SourceManifest, []string, error) {
-	return BuildSourceManifestForInputs(projectRoot, nil)
+// Live roots are read only under active capture publication-use holds.
+func BuildSourceManifest(ctx context.Context, database *sql.DB, projectRoot string) (SourceManifest, []string, error) {
+	return BuildSourceManifestForInputs(ctx, database, projectRoot, nil)
 }
 
 // BuildSourceManifestForInputs is BuildSourceManifest with declared local:
 // inputs overlaid onto the project root only.
-func BuildSourceManifestForInputs(projectRoot string, inputs []string) (SourceManifest, []string, error) {
-	return BuildSourceManifestForInputsAndCommands(projectRoot, inputs, nil)
+func BuildSourceManifestForInputs(ctx context.Context, database *sql.DB, projectRoot string, inputs []string) (SourceManifest, []string, error) {
+	return BuildSourceManifestForInputsAndCommands(ctx, database, projectRoot, inputs, nil)
 }
 
-func BuildSourceManifestForInputsAndCommands(projectRoot string, inputs []string, commands []string) (SourceManifest, []string, error) {
-	build, err := buildSourceManifestForInputsAndCommands(projectRoot, inputs, commands, false)
+func BuildSourceManifestForInputsAndCommands(ctx context.Context, database *sql.DB, projectRoot string, inputs []string, commands []string) (SourceManifest, []string, error) {
+	build, err := buildSourceManifestForInputsAndCommands(ctx, database, projectRoot, inputs, commands, false, nil)
 	if err != nil {
 		return SourceManifest{}, nil, err
 	}
@@ -264,8 +274,8 @@ func BuildSourceManifestForInputsAndCommands(projectRoot string, inputs []string
 
 // BuildCloudSourceManifestForInputsAndCommands builds the cloud snapshot
 // identity after diverting large files from each root's residual tarball.
-func BuildCloudSourceManifestForInputsAndCommands(projectRoot string, inputs []string, commands []string) (SourceManifest, []string, error) {
-	build, err := buildSourceManifestForInputsAndCommands(projectRoot, inputs, commands, true)
+func BuildCloudSourceManifestForInputsAndCommands(ctx context.Context, database *sql.DB, projectRoot string, inputs []string, commands []string) (SourceManifest, []string, error) {
+	build, err := buildSourceManifestForInputsAndCommands(ctx, database, projectRoot, inputs, commands, true, nil)
 	if err != nil {
 		return SourceManifest{}, nil, err
 	}
@@ -279,68 +289,168 @@ type sourceManifestBuild struct {
 	blobPaths [][]string
 	workers   int
 	cleanup   func()
+	// publication is the sealed original-origin evidence gathered by the
+	// capture holds that owned the live reads for this build.
+	publication *db.PublicationAdmissionMetadata
 }
 
-func buildSourceManifestForInputsAndCommands(projectRoot string, inputs []string, commands []string, divertLargeFiles bool) (sourceManifestBuild, error) {
+// buildSourceManifestForInputsAndCommands captures every source root into a
+// private tree and hashes it. jobIDs binds the capture to the jobs whose
+// dispatch consumes it (empty for unbound submission-time work).
+//
+// Ownership precedes every original read: the base whole-root capture hold is
+// registered from metadata-only canonical identity BEFORE root discovery,
+// because discovery itself reads original bytes (pyproject.toml, PEP 723
+// script metadata, the project config, ignore files). Each original root that
+// discovery then finds — declared siblings, derived uv path roots, external
+// overlay targets — is adopted into the hold set before any of their contents
+// is read. The complete set stays held through the final original read and
+// every hash/archive child join, is sealed into durable capture references
+// as one complete set, and is only then released; any earlier failure
+// releases the whole set without sealing, so a refused batch leaks no partial
+// registration and failed or unknown reads never produce complete evidence.
+func buildSourceManifestForInputsAndCommands(ctx context.Context, database *sql.DB, projectRoot string, inputs []string, commands []string, divertLargeFiles bool, jobIDs []int64) (sourceManifestBuild, error) {
 	workers := sourceWorkerLimit()
-	roots, warnings, err := ResolveSourceRootsForCommands(projectRoot, commands)
+	holds, err := BeginPublicationUseHold(ctx, database, PublicationUseKindCapture, jobIDs, projectRoot)
 	if err != nil {
 		return sourceManifestBuild{}, err
 	}
-	tmpPaths := make([]string, 0, len(roots))
-	blobPaths := make([][]string, 0, len(roots))
-	cleanup := func() {}
-	sourceDir := roots[0].LocalPath
-	applyExcludes := true
-	var stagedOverlayInputs []string
-	if len(inputs) > 0 {
-		var stagedDir string
-		var overlayInputs []string
-		var cleanupFn func()
-		if divertLargeFiles {
-			stagedDir, overlayInputs, cleanupFn, err = stageSourceDirWithLocalInputsLimit(roots[0].LocalPath, inputs, 0)
-		} else {
-			stagedDir, overlayInputs, cleanupFn, err = stageSourceDirWithLocalInputs(roots[0].LocalPath, inputs)
+	roots, warnings, err := ResolveSourceRootsForCommands(projectRoot, commands)
+	if err != nil {
+		return sourceManifestBuild{}, errors.Join(err, holds.Close())
+	}
+	overlays, err := LocalInputOverlays(roots[0].LocalPath, inputs, RequireLocalInput)
+	if err != nil {
+		return sourceManifestBuild{}, errors.Join(err, holds.Close())
+	}
+	origins, err := publicationOriginsForManifestRoots(roots, overlays)
+	if err != nil {
+		return sourceManifestBuild{}, errors.Join(err, holds.Close())
+	}
+	// Register every newly discovered original root before its contents are
+	// read; the base origin is already held, and Adopt skips it by canonical
+	// root.
+	if err := holds.Adopt(ctx, database, origins); err != nil {
+		return sourceManifestBuild{}, errors.Join(err, holds.Close())
+	}
+	build, captureErr := captureSourceManifestBuild(roots, overlays, warnings, workers, divertLargeFiles)
+	if captureErr != nil {
+		// A failed capture seals nothing: the incomplete registration is
+		// withdrawn without origin proofs and must never later admit
+		// anything.
+		return sourceManifestBuild{}, errors.Join(captureErr, holds.Close())
+	}
+	refs, sealErr := holds.SealCapture(ctx)
+	if sealErr != nil {
+		build.cleanup()
+		return sourceManifestBuild{}, sealErr
+	}
+	build.manifest.Publication = publicationAdmissionMetadata(refs)
+	build.publication = build.manifest.Publication
+	return build, nil
+}
+
+// publicationOriginsForManifestRoots resolves one origin per captured root
+// plus every overlay origin outside the first root, deduplicating scopes that
+// resolve to the same canonical directory. Each origin keeps its canonical
+// physical root: the manifest never reduces an original root to its basename.
+func publicationOriginsForManifestRoots(roots []SourceRoot, overlays []LocalOverlay) ([]PublicationOrigin, error) {
+	origins := make([]PublicationOrigin, 0, len(roots)+len(overlays))
+	seen := make(map[string]struct{}, len(roots)+len(overlays))
+	add := func(origin PublicationOrigin, canonical string) {
+		if _, ok := seen[canonical]; ok {
+			return
 		}
+		seen[canonical] = struct{}{}
+		origins = append(origins, origin)
+	}
+	overlayOrigins, err := publicationOriginsForOverlays(roots[0].LocalPath, overlays)
+	if err != nil {
+		return nil, err
+	}
+	for i, root := range roots {
+		canonical, err := canonicalPublicationRoot(root.LocalPath)
 		if err != nil {
-			return sourceManifestBuild{}, err
+			return nil, err
 		}
-		cleanup = cleanupFn
-		stagedOverlayInputs = overlayInputs
-		if stagedDir != "" {
-			sourceDir = stagedDir
-			applyExcludes = false
+		origin := PublicationOrigin{Project: filepath.Base(canonical), Root: canonical}
+		if i == 0 {
+			// publicationOriginsForOverlays already carries the project
+			// origin plus any external overlay targets in canonical order.
+			add(overlayOrigins[0], canonical)
+			for _, extra := range overlayOrigins[1:] {
+				origins = append(origins, extra)
+			}
+			continue
+		}
+		add(origin, canonical)
+	}
+	return origins, nil
+}
+
+// captureSourceManifestBuild reads live source into private trees and hashes
+// them. It runs only under active capture holds acquired by the caller.
+func captureSourceManifestBuild(roots []SourceRoot, overlays []LocalOverlay, warnings []SourceRootWarning, workers int, divertLargeFiles bool) (sourceManifestBuild, error) {
+	var overlayInputs []string
+	for _, overlay := range overlays {
+		overlayInputs = append(overlayInputs, overlay.Input)
+	}
+	captures := make([]*sourceCapture, 0, len(roots))
+	cleanup := func() {
+		for _, capture := range captures {
+			capture.cleanup()
 		}
 	}
-	for i := range roots {
-		rootSourceDir := roots[i].LocalPath
+	// Capture every root before hashing or object-cache discovery.
+	for _, root := range roots {
+		capture, err := newSourceCapture(root.LocalPath)
+		if err != nil {
+			cleanup()
+			return sourceManifestBuild{}, err
+		}
+		captures = append(captures, capture)
+	}
+	for i, root := range roots {
+		normalizeModes := i == 0 && len(overlays) > 0
+		var captureLimit int64
+		if normalizeModes && !divertLargeFiles {
+			captureLimit = MaxSourceTarballBytes
+		}
+		if err := captures[i].collect(root.LocalPath, normalizeModes, captureLimit); err != nil {
+			cleanup()
+			return sourceManifestBuild{}, fmt.Errorf("capture source root %s: %w", root.LocalPath, err)
+		}
 		if i == 0 {
-			rootSourceDir = sourceDir
+			for _, overlay := range overlays {
+				if err := captures[i].overlay(overlay); err != nil {
+					cleanup()
+					return sourceManifestBuild{}, fmt.Errorf("stage declared local input %q: %w", overlay.Input, err)
+				}
+			}
 		}
-		var (
-			tmpPath string
-			hash    string
-		)
-		excludes := sourceExcludes(rootSourceDir)
-		if i == 0 && !applyExcludes {
-			excludes = nil
-		}
+	}
+	tmpPaths := make([]string, 0, len(roots))
+	blobPaths := make([][]string, 0, len(roots))
+	for i := range roots {
+		capture := captures[i]
 		var omittedPaths map[string]struct{}
 		var rootBlobPaths []string
 		if divertLargeFiles {
-			var blobs []dataplane.SourceBlob
-			blobs, rootBlobPaths, omittedPaths, err = findLargeSourceBlobs(rootSourceDir, excludes, workers)
-			roots[i].Blobs = blobs
-		}
-		if err == nil && divertLargeFiles {
-			tmpPath, hash, err = createSourceTarballWithWorkers(rootSourceDir, excludes, stagedOverlayInputs, omittedPaths, MaxSourceTarballBytes, workers)
-		} else if err == nil && i == 0 && !applyExcludes {
-			tmpPath, hash, err = createSourceTarballWithWorkers(rootSourceDir, nil, stagedOverlayInputs, nil, MaxSourceTarballBytes, workers)
-		} else {
-			if err == nil {
-				tmpPath, hash, err = createSourceTarballWithWorkers(rootSourceDir, excludes, nil, nil, MaxSourceTarballBytes, workers)
+			// Direct source discovery does not follow external links. Actual
+			// overlay staging already flattened them before classification.
+			ineligible := capture.externalFiles
+			if i == 0 && len(overlays) > 0 {
+				ineligible = nil
+			}
+			var blobErr error
+			roots[i].Blobs, rootBlobPaths, omittedPaths, blobErr = findLargeSourceBlobs(capture.dir, nil, workers, ineligible)
+			if blobErr != nil {
+				cleanup()
+				removeFiles(tmpPaths)
+				return sourceManifestBuild{}, fmt.Errorf("classify source root %s: %w", roots[i].LocalPath, blobErr)
 			}
 		}
+		tmpPath, hash, err := createSourceTarballWithModes(capture.dir, nil, overlayInputs, omittedPaths, MaxSourceTarballBytes, workers, capture.modes)
 		if err != nil {
 			cleanup()
 			removeFiles(tmpPaths)
@@ -348,7 +458,7 @@ func buildSourceManifestForInputsAndCommands(projectRoot string, inputs []string
 		}
 		tmpPaths = append(tmpPaths, tmpPath)
 		blobPaths = append(blobPaths, rootBlobPaths)
-		sizeBytes, err := includedSourceBytes(rootSourceDir, excludes)
+		sizeBytes, err := includedSourceBytes(capture.dir, nil)
 		if err != nil {
 			cleanup()
 			removeFiles(tmpPaths)
@@ -389,13 +499,13 @@ func manifestHash(roots []SourceRoot) (string, error) {
 	return dataplane.SourceManifestSHA256(ids)
 }
 
-func findLargeSourceBlobs(localDir string, excludes []string, workerLimit int) ([]dataplane.SourceBlob, []string, map[string]struct{}, error) {
+func findLargeSourceBlobs(localDir string, excludes []string, workerLimit int, ineligible map[string]struct{}) ([]dataplane.SourceBlob, []string, map[string]struct{}, error) {
 	type candidate struct {
 		filename string
 		relPath  string
 	}
 	var candidates []candidate
-	err := filepath.Walk(localDir, func(filename string, info os.FileInfo, walkErr error) error {
+	err := walkSourceRoot(localDir, func(filename string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			if os.IsPermission(walkErr) {
 				if info != nil && info.IsDir() {
@@ -416,6 +526,9 @@ func findLargeSourceBlobs(localDir string, excludes []string, workerLimit int) (
 			return nil
 		}
 		if !info.Mode().IsRegular() || info.Size() < LargeSourceBlobThresholdBytes {
+			return nil
+		}
+		if _, excluded := ineligible[filepath.ToSlash(relPath)]; excluded {
 			return nil
 		}
 		candidates = append(candidates, candidate{filename: filename, relPath: filepath.ToSlash(relPath)})
@@ -514,7 +627,7 @@ func IncludedSourceBytes(localDir string) (int64, error) {
 
 func includedSourceBytes(localDir string, excludes []string) (int64, error) {
 	var total int64
-	err := filepath.Walk(localDir, func(path string, info os.FileInfo, walkErr error) error {
+	err := walkSourceRoot(localDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}

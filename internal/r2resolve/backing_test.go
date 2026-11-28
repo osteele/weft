@@ -50,6 +50,8 @@ func TestConventionOutputRelPath(t *testing.T) {
 		{name: "escaping", path: "../output/model.pt"},
 		{name: "backslash spelling", path: `output\model.pt`},
 		{name: "custom artifact root", manifest: artifacts.Manifest{ArtifactRoot: "scratch"}, path: "output/model.pt"},
+		{name: "dot artifact root", manifest: artifacts.Manifest{ArtifactRoot: "."}, path: "output/model.pt", want: "output/model.pt", ok: true},
+		{name: "dot slash artifact root", manifest: artifacts.Manifest{ArtifactRoot: "./"}, path: "output/model.pt", want: "output/model.pt", ok: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

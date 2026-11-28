@@ -2,7 +2,10 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +20,8 @@ import (
 	"github.com/osteele/weft/internal/ui/terminal"
 	"github.com/spf13/cobra"
 )
+
+var instanceDiagnoseJSON bool
 
 var instanceDiagnoseCmd = &cobra.Command{
 	Use:   "diagnose <instance-id>",
@@ -56,6 +61,68 @@ type instanceDiagnoseReport struct {
 	// missing entries either had a successful upload or no marker (e.g.
 	// agent never reached the upload step).
 	UploadFailures map[int64]r2upload.FailureMarker
+	// StartupTrace is the read of the winning create attempt's
+	// weft-startup-trace/v1 object. Status "" means no lookup was attempted
+	// (R2 unconfigured).
+	StartupTrace startupTraceDiagnosis
+}
+
+// startupTraceDiagnosis is the diagnose command's read of the per-attempt
+// startup trace: what was found, or an explicit reason it cannot be shown.
+type startupTraceDiagnosis struct {
+	Status string // "ok" | "absent" | "unavailable" | "invalid" | "mismatch"
+	Detail string
+	Key    string
+	Trace  *cloud.StartupTrace
+}
+
+// fetchInstanceStartupTrace retrieves the winning create attempt's startup
+// trace through its pointer object and validates it against the launch.
+// Lookup failures and missing pointers leave trace presence unknown. Only a
+// confirmed 404 for the selected trace object establishes its absence.
+func fetchInstanceStartupTrace(r2Client *r2.Client, inst *db.Launch) startupTraceDiagnosis {
+	get := func(key string, limit int64) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		body, err := r2Client.GetObjectReader(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		defer body.Close()
+		return io.ReadAll(io.LimitReader(body, limit+1))
+	}
+	pointerKey := r2keys.InstanceStartupTracePointer(inst.ID)
+	pointer, err := get(pointerKey, 1024)
+	switch {
+	case r2.IsNotFound(err):
+		return startupTraceDiagnosis{Status: "unavailable", Detail: "trace pointer confirmed absent; retained attempt trace presence unknown", Key: pointerKey}
+	case err != nil:
+		return startupTraceDiagnosis{Status: "unavailable", Detail: fmt.Sprintf("trace pointer lookup failed (%v); trace presence unknown", err), Key: pointerKey}
+	}
+	traceKey := strings.TrimSpace(string(pointer))
+	prefix := fmt.Sprintf("instance/%d/startup-trace-", inst.ID)
+	traceID := strings.TrimSuffix(strings.TrimPrefix(traceKey, prefix), ".jsonl")
+	if len(traceID) == 0 || len(traceID) > 128 || traceKey != r2keys.InstanceStartupTrace(inst.ID, traceID) || strings.ContainsAny(traceID, "/?\\") {
+		return startupTraceDiagnosis{Status: "invalid", Detail: "trace pointer does not name an attempt on this launch", Key: pointerKey}
+	}
+	data, err := get(traceKey, cloud.StartupTraceMaxBytes)
+	switch {
+	case r2.IsNotFound(err):
+		return startupTraceDiagnosis{Status: "absent", Detail: "no retained trace (pointer target confirmed absent)", Key: traceKey}
+	case err != nil:
+		return startupTraceDiagnosis{Status: "unavailable", Detail: fmt.Sprintf("trace fetch failed (%v); trace presence unknown", err), Key: traceKey}
+	}
+	trace, err := cloud.ParseStartupTrace(data)
+	if err != nil {
+		return startupTraceDiagnosis{Status: "invalid", Detail: err.Error(), Key: traceKey}
+	}
+	if err := cloud.ValidateStartupTraceIdentity(trace, inst.ID, inst.Provider, inst.EffectiveProviderID()); err != nil {
+		return startupTraceDiagnosis{Status: "mismatch", Detail: err.Error(), Key: traceKey, Trace: trace}
+	}
+	if trace.Header.TraceID != traceID {
+		return startupTraceDiagnosis{Status: "mismatch", Detail: "trace ID does not match its pointer destination", Key: traceKey}
+	}
+	return startupTraceDiagnosis{Status: "ok", Key: traceKey, Trace: trace}
 }
 
 // timelineEntry is a single event in the chronological timeline.
@@ -64,7 +131,7 @@ type timelineEntry struct {
 	Label     string
 }
 
-func runInstanceDiagnose(_ *cobra.Command, args []string) error {
+func runInstanceDiagnose(cmd *cobra.Command, args []string) error {
 	instanceID, err := ids.ParseInstanceID(args[0])
 	if err != nil {
 		return usageErrorf("invalid instance ID %q", args[0])
@@ -83,11 +150,18 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 	if inst == nil {
 		return fmt.Errorf("instance %s not found", ids.FormatInstanceID(instanceID))
 	}
+	if err := hydrateInstanceGPUProbe(nil, inst); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: GPU probe lookup failed; observation unknown: %v\n", err)
+	}
 
 	// Refine termination reason if it's a generic job_failure.
 	if inst.TerminationReason == db.TerminationReasonJobFailure {
 		_ = db.RefineInstanceTerminationReason(database, inst.ID)
 		if refreshed, err := db.GetLaunch(database, inst.ID); err == nil && refreshed != nil {
+			// The R2 bootstrap observation may not have been persisted yet.
+			if refreshed.GPUProbe == nil {
+				refreshed.GPUProbe = inst.GPUProbe
+			}
 			inst = refreshed
 		}
 	}
@@ -121,7 +195,7 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 		timings[j.ID] = t
 	}
 
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{LaunchID: inst.ID})
+	events, err := db.ListLifecycleEvents(cmd.Context(), database, db.LifecycleEventFilter{LaunchID: inst.ID})
 	if err != nil {
 		return fmt.Errorf("get lifecycle events: %w", err)
 	}
@@ -137,7 +211,7 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 	}
 
 	obs := terminal.ObserveLaunch(inst, nil, time.Now())
-	diagnosis := buildInstanceDiagnosis(inst, jobs, outcomes)
+	diagnosis := buildInstanceDiagnosis(database, inst, jobs, outcomes)
 	timeline := buildTimeline(inst, jobs, timings, events)
 
 	var livePhase string
@@ -162,6 +236,7 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 	// the container for the observer's own failure.
 	probeConfirmedAbsent := false
 	uploadFailures := map[int64]r2upload.FailureMarker{}
+	startupTrace := startupTraceDiagnosis{Status: "unavailable", Detail: "R2 configuration unavailable; startup trace presence unknown"}
 	if r2Client, err := newR2ClientFromConfig(); err == nil && r2Client != nil {
 		fetch := func(key string) (string, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -182,19 +257,16 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 		// Upload-failure markers per job (best-effort; missing is normal).
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		for _, j := range jobs {
-			runID := int64(0)
-			if attempts, err := db.ListAttempts(database, j.ID); err == nil && len(attempts) > 0 {
-				runID = attempts[0].ID
-			}
-			if m, ok := fetchJobUploadFailureMarker(ctx, r2Client, j.ID, runID); ok {
-				uploadFailures[j.ID] = m
-			}
+		uploadFailures, err = fetchInstanceUploadFailures(ctx, database, r2Client, inst.ID, jobs)
+		if err != nil {
+			return fmt.Errorf("get instance upload failures: %w", err)
 		}
+
+		startupTrace = fetchInstanceStartupTrace(r2Client, inst)
 	}
 
 	onStartVerification := cloud.OnStartVerificationUnknown
-	if shouldVerifyOnStartScript(inst, bootstrapStage, probeConfirmedAbsent, time.Now()) {
+	if shouldVerifyOnStartScript(inst, bootstrapStage, onStartStage, probeConfirmedAbsent, time.Now()) {
 		onStartVerification = verifyOnStartScriptInContainer(inst)
 	}
 
@@ -217,8 +289,15 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 		Diagnosis:                 diagnosis,
 		Timeline:                  timeline,
 		UploadFailures:            uploadFailures,
+		StartupTrace:              startupTrace,
 	}
 
+	if instanceDiagnoseJSON {
+		return json.NewEncoder(os.Stdout).Encode(struct {
+			instanceGPUProbeOutput
+			Diagnosis string `json:"diagnosis"`
+		}{instanceGPUProbeOutput: instanceGPUProbeJSON(inst, nil), Diagnosis: report.Diagnosis.Summary})
+	}
 	fmt.Print(formatInstanceDiagnoseReport(report))
 	return nil
 }
@@ -231,11 +310,11 @@ func runInstanceDiagnose(_ *cobra.Command, args []string) error {
 // be alive to answer, the provider's bootstrap must arrive as an OnStart
 // script at all, and the grace period must have passed so a provider that
 // writes the script after starting sshd is not read as one that never wrote
-// it. The bootstrap-stage gate is this path's own: formatBootstrapSection
-// consults the verdict only when no stage marker landed, so an SSH round trip
-// taken with a stage in hand is discarded.
-func shouldVerifyOnStartScript(inst *db.Launch, bootstrapStage string, probeConfirmedAbsent bool, now time.Time) bool {
-	if !probeConfirmedAbsent || bootstrapStage != "" || inst.IsTerminal() {
+// it. The stage gates are this path's own: formatBootstrapSection consults
+// the verdict only when neither startup stage was observed, so an SSH round
+// trip taken with either stage in hand would be discarded.
+func shouldVerifyOnStartScript(inst *db.Launch, bootstrapStage, onStartStage string, probeConfirmedAbsent bool, now time.Time) bool {
+	if !probeConfirmedAbsent || bootstrapStage != "" || onStartStage != "" || inst.IsTerminal() {
 		return false
 	}
 	if !cloud.ProviderSupportsOnStartVerification(cloud.Provider(inst.Provider)) {
@@ -384,17 +463,9 @@ func formatGPUMetrics(t *db.JobPhaseTimings) string {
 	return strings.Join(parts, ", ")
 }
 
-// formatBootstrapSection renders the bootstrap-stage block. The OnStart
-// probe, OnStart stage, and bootstrap stage together disambiguate failure
-// modes:
-//   - bootstrap stage set         → bootstrap.sh ran and reached `stage`
-//   - probe, onstart-stage, none  → OnStart's chain died at `onstart-stage`
-//     (e.g. apt-installing, rclone-installing) — surfaces which install step failed
-//   - probe, no stages            → OnStart ran but never wrote a stage marker
-//   - no probe, no stages         → ambiguous on R2 evidence alone, so the
-//     in-container verification resolves it where it could be taken: script
-//     absent means the provider never installed it, script present means the
-//     container ran it and could not reach R2. Unknown keeps the hedge.
+// formatBootstrapSection renders observed startup progress. Missing markers
+// do not establish whether a step ran or failed: publishing progress can fail
+// independently. Container inspection establishes script presence, not execution.
 //
 // See docs/guides/cloud-instance-debugging.md.
 func formatBootstrapSection(report *instanceDiagnoseReport) string {
@@ -412,26 +483,72 @@ func formatBootstrapSection(report *instanceDiagnoseReport) string {
 	if report.Instance.LaunchedAt == nil {
 		return ""
 	}
-	if probe != "" {
+	if probe != "" || onstartStage != "" {
 		out := "\nBootstrap:\n" +
-			"  Last stage:    (none — bootstrap.sh did not write a marker)\n" +
-			fmt.Sprintf("  OnStart probe: %s (OnStart ran; rclone setup or bootstrap.sh download failed)\n", probe)
+			"  Last stage:    (bootstrap progress not observed; failing step unknown)\n"
+		if probe != "" {
+			out += fmt.Sprintf("  OnStart probe: %s (OnStart ran)\n", probe)
+		}
 		if onstartStage != "" {
-			out += fmt.Sprintf("  OnStart stage: %s (last successful step before chain died)\n", onstartStage)
+			out += fmt.Sprintf("  OnStart stage: %s (last observed step; OnStart ran)\n", onstartStage)
 		}
 		return out
 	}
 	out := "\nBootstrap:\n" +
-		"  Last stage:    (no marker on R2 — bootstrap.sh likely never ran)\n"
+		"  Last stage:    (bootstrap progress not observed; failing step unknown)\n"
 	switch report.OnStartScriptVerification {
 	case cloud.OnStartConfirmedMissing:
-		out += "  OnStart probe: (none — the provider never installed the OnStart script; verified in container)\n"
+		out += "  OnStart probe: (not observed; script absent when the container was inspected)\n"
 	case cloud.OnStartConfirmedInstalled:
-		out += "  OnStart probe: (none — script IS installed in the container, so it ran and could not reach R2)\n"
+		out += "  OnStart probe: (not observed; script installed in the container, execution unconfirmed)\n"
 	default:
-		out += "  OnStart probe: (none — container probably never executed OnStart, or had no outbound network)\n"
+		out += "  OnStart probe: (not observed; execution and marker publication unconfirmed)\n"
 	}
 	return out
+}
+
+// formatStartupTraceSection renders the winning create attempt's startup
+// trace with its provenance. Every non-ok status is an explicit diagnostic;
+// absence is stated only when the selected trace object is confirmed missing.
+func formatStartupTraceSection(report *instanceDiagnoseReport) string {
+	st := report.StartupTrace
+	if st.Status == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\nStartup Trace:\n")
+	if st.Key != "" {
+		fmt.Fprintf(&b, "  Source:   r2:%s\n", st.Key)
+	}
+	if st.Status != "ok" {
+		fmt.Fprintf(&b, "  %s\n", st.Detail)
+		return b.String()
+	}
+	header := st.Trace.Header
+	fmt.Fprintf(&b, "  Trace ID: %s\n", header.TraceID)
+	fmt.Fprintf(&b, "  Identity: launch %d, %s instance %s\n", header.LaunchID, header.Provider, header.InstanceID)
+	for _, e := range st.Trace.Events {
+		parts := []string{e.Step, e.State}
+		if e.Retry != nil {
+			parts = append(parts, fmt.Sprintf("retry=%d", *e.Retry))
+		}
+		if e.ElapsedS != nil {
+			parts = append(parts, fmt.Sprintf("elapsed=%ds", *e.ElapsedS))
+		}
+		if e.ExitCode != nil {
+			parts = append(parts, fmt.Sprintf("exit=%d", *e.ExitCode))
+		}
+		if e.Failure != "" {
+			parts = append(parts, "failure="+e.Failure)
+		}
+		if e.StderrOmitted {
+			parts = append(parts, "stderr_omitted")
+		}
+		fmt.Fprintf(&b, "  %s %s\n", e.Timestamp.UTC().Format(time.RFC3339), strings.Join(parts, " "))
+	}
+	b.WriteString("  Limits:   header plus the 128 most recent events; a start with no end means\n")
+	b.WriteString("            completion unobserved, not proof of a hang; raw stderr is never retained.\n")
+	return b.String()
 }
 
 func formatInstanceDiagnoseReport(report *instanceDiagnoseReport) string {
@@ -446,6 +563,7 @@ func formatInstanceDiagnoseReport(report *instanceDiagnoseReport) string {
 		fmt.Fprintf(&b, " (%s)", pid)
 	}
 	b.WriteString("\n")
+	b.WriteString(formatInstanceGPUProbe(inst))
 	if inst.DataCenter != "" {
 		fmt.Fprintf(&b, "  Location:  %s\n", inst.DataCenter)
 	}
@@ -476,6 +594,7 @@ func formatInstanceDiagnoseReport(report *instanceDiagnoseReport) string {
 	}
 
 	b.WriteString(formatBootstrapSection(report))
+	b.WriteString(formatStartupTraceSection(report))
 
 	// Section 2: Root cause
 	b.WriteString("\n")
@@ -502,7 +621,13 @@ func formatInstanceDiagnoseReport(report *instanceDiagnoseReport) string {
 		b.WriteString("\nJobs:\n")
 		for _, j := range report.Jobs {
 			outcome := report.Outcomes[j.ID]
-			summary := summarizeJobIssue(j, outcome)
+			summary := ""
+			for _, finding := range report.Diagnosis.JobFindings {
+				if finding.JobID == j.ID {
+					summary = finding.Summary
+					break
+				}
+			}
 
 			statusPart := j.Status
 			if outcome != "" && outcome != j.Status {

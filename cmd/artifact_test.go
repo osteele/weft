@@ -20,11 +20,11 @@ import (
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
+	"github.com/osteele/weft/internal/opsqueue"
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/r2resolve"
 	"github.com/osteele/weft/internal/runner"
-	"github.com/osteele/weft/internal/workdir"
 	"github.com/spf13/cobra"
 )
 
@@ -87,7 +87,7 @@ func TestArtifactAddRejectsExternalJobBeforeRemoteAccess(t *testing.T) {
 }
 
 func TestResolveArtifactOutputPathForAllPreservesRelativePath(t *testing.T) {
-	dest, err := resolveArtifactOutputPathForAll("output/nested/result.json", "", 1941, false)
+	dest, err := resolveArtifactOutputPathForAll("output/nested/result.json", "", 1941, 0, false)
 	if err != nil {
 		t.Fatalf("resolve default: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestResolveArtifactOutputPathForAllPreservesRelativePath(t *testing.T) {
 }
 
 func TestResolveArtifactOutputPathForAllPrefixesMultipleJobs(t *testing.T) {
-	dest, err := resolveArtifactOutputPathForAll("output/nested/result.json", "", 1941, true)
+	dest, err := resolveArtifactOutputPathForAll("output/nested/result.json", "", 1941, 0, true)
 	if err != nil {
 		t.Fatalf("resolve default: %v", err)
 	}
@@ -113,10 +113,10 @@ func TestResolveArtifactOutputPathForAllRequiresDirectory(t *testing.T) {
 	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
-	if _, err := resolveArtifactOutputPathForAll("output/result.json", file, 1941, false); err == nil {
+	if _, err := resolveArtifactOutputPathForAll("output/result.json", file, 1941, 0, false); err == nil {
 		t.Fatal("expected output file rejection")
 	}
-	if _, err := resolveArtifactOutputPathForAll("output/result.json", filepath.Join(tmp, "missing"), 1941, false); err == nil {
+	if _, err := resolveArtifactOutputPathForAll("output/result.json", filepath.Join(tmp, "missing"), 1941, 0, false); err == nil {
 		t.Fatal("expected missing output directory rejection")
 	}
 }
@@ -138,11 +138,37 @@ func TestCopyToWriter(t *testing.T) {
 	}
 }
 
+type gatedCloudArtifactStore struct {
+	*fakeCloudArtifactStore
+	firstChunkWritten chan struct{}
+	continueDownload  chan struct{}
+	failAfterChunk    error
+}
+
+func (s *gatedCloudArtifactStore) DownloadObjectToWriterWithIdleTimeout(_ context.Context, _ string, dst io.Writer, _ time.Duration) (int64, error) {
+	first := []byte("first-")
+	n, err := dst.Write(first)
+	if err != nil {
+		return int64(n), err
+	}
+	close(s.firstChunkWritten)
+	<-s.continueDownload
+	if s.failAfterChunk != nil {
+		return int64(n), s.failAfterChunk
+	}
+	rest := []byte("second")
+	m, err := dst.Write(rest)
+	return int64(n + m), err
+}
+
 type fakeCloudArtifactStore struct {
 	objects              map[string][]byte
 	objectExistsOverride map[string]bool
 	objectSizeErr        map[string]error // ObjectSize (HEAD) fails for these keys
 	listErr              error            // when set, ListObjects returns this for every prefix
+	listErrByPrefix      map[string]error
+	listObjectsByPrefix  map[string][]r2.ObjectInfo
+	readerErr            map[string]error
 	// listDelay stalls ListObjects for the given prefix, so a test can fix
 	// the order in which concurrent listings return.
 	listDelay map[string]time.Duration
@@ -178,6 +204,9 @@ func (s *fakeCloudArtifactStore) ObjectSize(ctx context.Context, key string) (in
 }
 
 func (s *fakeCloudArtifactStore) GetObjectReader(_ context.Context, key string) (io.ReadCloser, error) {
+	if err := s.readerErr[key]; err != nil {
+		return nil, err
+	}
 	data, ok := s.objects[key]
 	if !ok {
 		return nil, &types.NoSuchKey{}
@@ -191,6 +220,12 @@ func (s *fakeCloudArtifactStore) ListObjects(_ context.Context, prefix string) (
 	}
 	if s.listErr != nil {
 		return nil, s.listErr
+	}
+	if err := s.listErrByPrefix[prefix]; err != nil {
+		return nil, err
+	}
+	if objects, ok := s.listObjectsByPrefix[prefix]; ok {
+		return objects, nil
 	}
 	var objects []r2.ObjectInfo
 	for key, data := range s.objects {
@@ -231,8 +266,184 @@ func (s *fakeCloudArtifactStore) DownloadObjectToFileWithIdleTimeout(ctx context
 	return n, nil
 }
 
+func TestCloudArtifactStdoutStreamsBeforeDownloadCompletes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	database, job := setupLaunchArtifactJobWithDB(t)
+	if err := db.CloseAttempt(database, job.ID, db.StatusCompleted, intPtr(0), time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &gatedCloudArtifactStore{
+		fakeCloudArtifactStore: &fakeCloudArtifactStore{},
+		firstChunkWritten:      make(chan struct{}),
+		continueDownload:       make(chan struct{}),
+	}
+	art := resolvedArtifact{RelPath: "output/stream.bin", SizeBytes: 12, sizeKnown: true, Source: artifactSourceCloud, cloudFile: &runner.OutputFile{RelPath: "output/stream.bin", R2Key: "stream-key"}}
+	var stdout bytes.Buffer
+	command := &cobra.Command{}
+	command.SetOut(&stdout)
+	done := make(chan error, 1)
+	go func() { done <- deliverCloudArtifactAndCache(command, database, store, job, art, "-") }()
+	select {
+	case <-store.firstChunkWritten:
+	case <-time.After(2 * time.Second):
+		close(store.continueDownload)
+		t.Fatal("download did not write first chunk")
+	}
+	if got := stdout.String(); got != "first-" {
+		close(store.continueDownload)
+		t.Fatalf("stdout before transfer completion = %q, want first chunk", got)
+	}
+	close(store.continueDownload)
+	if err := <-done; err != nil {
+		t.Fatalf("delivery: %v", err)
+	}
+	if got := stdout.String(); got != "first-second" {
+		t.Fatalf("stdout = %q, want exact complete bytes", got)
+	}
+	entries, err := db.ListArtifactsByJob(database, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("cached artifact rows = %d, want 1", len(entries))
+	}
+	cached, err := os.ReadFile(cachedBodyPath(t, entries[0].StoredPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cached) != "first-second" {
+		t.Fatalf("cache = %q", cached)
+	}
+	wantHash := fmt.Sprintf("%x", sha256.Sum256(cached))
+	if entries[0].SHA256 != wantHash || entries[0].SizeBytes != int64(len(cached)) {
+		t.Fatalf("cache metadata size/hash = %d/%s, want %d/%s", entries[0].SizeBytes, entries[0].SHA256, len(cached), wantHash)
+	}
+}
+
+func TestCloudArtifactFailedStreamDoesNotPublishCache(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	database, job := setupLaunchArtifactJobWithDB(t)
+	if err := db.CloseAttempt(database, job.ID, db.StatusCompleted, intPtr(0), time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &gatedCloudArtifactStore{
+		fakeCloudArtifactStore: &fakeCloudArtifactStore{},
+		firstChunkWritten:      make(chan struct{}),
+		continueDownload:       make(chan struct{}),
+		failAfterChunk:         errors.New("interrupted"),
+	}
+	art := resolvedArtifact{
+		RelPath: "output/failed.bin", SizeBytes: 12, sizeKnown: true,
+		Source:    artifactSourceCloud,
+		cloudFile: &runner.OutputFile{RelPath: "output/failed.bin", R2Key: "failed-key"},
+	}
+	var stdout bytes.Buffer
+	command := &cobra.Command{}
+	command.SetOut(&stdout)
+	done := make(chan error, 1)
+	go func() { done <- deliverCloudArtifactAndCache(command, database, store, job, art, "-") }()
+	select {
+	case <-store.firstChunkWritten:
+	case <-time.After(2 * time.Second):
+		close(store.continueDownload)
+		t.Fatal("download did not write first chunk")
+	}
+	if stdout.String() != "first-" {
+		close(store.continueDownload)
+		t.Fatalf("streamed stdout = %q", stdout.String())
+	}
+	close(store.continueDownload)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("delivery error = %v, want interruption", err)
+	}
+	entries, err := db.ListArtifactsByJob(database, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("failed download published %d cache rows", len(entries))
+	}
+	root := mustArtifactCacheDir(t)
+	stored := artifacts.LocalAttemptStoredPath(job.ID, *job.LatestRunID, art.RelPath)
+	if _, err := os.Stat(filepath.Join(root, stored)); !os.IsNotExist(err) {
+		t.Fatalf("partial cache exists or stat failed: %v", err)
+	}
+}
+
+func TestCloudArtifactCacheWriteFailureDoesNotTruncateStdout(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	database, job := setupLaunchArtifactJobWithDB(t)
+	if err := db.CloseAttempt(database, job.ID, db.StatusCompleted, intPtr(0), time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin := beginArtifactCacheStage
+	t.Cleanup(func() { beginArtifactCacheStage = begin })
+	beginArtifactCacheStage = func() (*artifacts.CacheCaptureStage, *os.File, error) {
+		stage, body, err := begin()
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := body.Close(); err != nil {
+			return nil, nil, err
+		}
+		reopened, err := os.Open(stage.Path) // Reads succeed; cache writes fail.
+		if err != nil {
+			return nil, nil, err
+		}
+		return stage, reopened, nil
+	}
+	const content = "first-second"
+	store := &fakeCloudArtifactStore{objects: map[string][]byte{"stream-key": []byte(content)}}
+	art := resolvedArtifact{
+		RelPath: "output/stream.bin", SizeBytes: int64(len(content)), sizeKnown: true,
+		Source:    artifactSourceCloud,
+		cloudFile: &runner.OutputFile{RelPath: "output/stream.bin", R2Key: "stream-key"},
+	}
+	var stdout bytes.Buffer
+	command := &cobra.Command{}
+	command.SetOut(&stdout)
+	if err := deliverCloudArtifactAndCache(command, database, store, job, art, "-"); err != nil {
+		t.Fatalf("optional cache failure broke download: %v", err)
+	}
+	if stdout.String() != content {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), content)
+	}
+	entries, err := db.ListArtifactsByJob(database, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("failed cache write published cache rows: %+v", entries)
+	}
+	root := mustArtifactCacheDir(t)
+	stored := artifacts.LocalAttemptStoredPath(job.ID, *job.LatestRunID, art.RelPath)
+	if _, err := os.Stat(filepath.Join(root, stored)); !os.IsNotExist(err) {
+		t.Fatalf("failed cache write published file: %v", err)
+	}
+	staging := filepath.Join(root, "staging")
+	if leftovers, err := os.ReadDir(staging); err == nil && len(leftovers) > 0 {
+		t.Fatalf("failed cache write left staging entries %v", leftovers)
+	}
+}
+
 func setupLaunchArtifactJobWithDB(t *testing.T) (*sql.DB, *db.Job) {
 	t.Helper()
+	isolateArtifactStores(t)
 	database := db.SetupTestDB(t)
 	jobID, err := db.RecordQueued(database, "", "/tmp/project", "echo hi", "cloud")
 	if err != nil {
@@ -259,7 +470,7 @@ func setupLaunchArtifactJob(t *testing.T) *db.Job {
 }
 
 func TestDownloadSingleCloudFileToPath_ArtifactsPathFromConventionOutputs(t *testing.T) {
-	job := setupLaunchArtifactJob(t)
+	database, job := setupLaunchArtifactJobWithDB(t)
 	if job.LatestRunID == nil {
 		t.Fatal("job missing latest run id")
 	}
@@ -271,7 +482,7 @@ func TestDownloadSingleCloudFileToPath_ArtifactsPathFromConventionOutputs(t *tes
 	}
 
 	dest := filepath.Join(t.TempDir(), "summary.md")
-	if err := downloadSingleCloudFileToPath(&cobra.Command{}, store, job, runner.OutputFile{RelPath: "artifacts/summary.md"}, dest, false); err != nil {
+	if err := downloadSingleCloudFileToPath(&cobra.Command{}, database, store, job, runner.OutputFile{RelPath: "artifacts/summary.md"}, dest, false); err != nil {
 		t.Fatalf("downloadSingleCloudFileToPath: %v", err)
 	}
 	data, err := os.ReadFile(dest)
@@ -284,7 +495,7 @@ func TestDownloadSingleCloudFileToPath_ArtifactsPathFromConventionOutputs(t *tes
 }
 
 func TestDownloadSingleCloudFileToPath_UsesListedR2Key(t *testing.T) {
-	job := setupLaunchArtifactJob(t)
+	database, job := setupLaunchArtifactJobWithDB(t)
 	if job.LatestRunID == nil {
 		t.Fatal("job missing latest run id")
 	}
@@ -300,7 +511,7 @@ func TestDownloadSingleCloudFileToPath_UsesListedR2Key(t *testing.T) {
 	}
 
 	dest := filepath.Join(t.TempDir(), "summary.md")
-	if err := downloadSingleCloudFileToPath(&cobra.Command{}, store, job, runner.OutputFile{RelPath: "output/summary.md", SizeBytes: 8, R2Key: key}, dest, false); err != nil {
+	if err := downloadSingleCloudFileToPath(&cobra.Command{}, database, store, job, runner.OutputFile{RelPath: "output/summary.md", SizeBytes: 8, R2Key: key}, dest, false); err != nil {
 		t.Fatalf("downloadSingleCloudFileToPath: %v", err)
 	}
 	data, err := os.ReadFile(dest)
@@ -783,17 +994,19 @@ func TestArtifactCatFallsThroughWhenCachedFileMissing(t *testing.T) {
 	database, job := setupLaunchArtifactJobWithDB(t)
 	t.Setenv("HOME", t.TempDir())
 
+	runID := *job.LatestRunID
 	_, err := database.Exec(
 		`INSERT INTO artifacts (job_id, attempt_id, name, path, stored_path, size_bytes, sha256, created_at)
-		 VALUES (?, NULL, ?, ?, ?, ?, ?, ?)`,
-		job.ID, "result", "output/result.txt",
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		job.ID, runID, "result", "output/result.txt",
 		filepath.Join(strconv.FormatInt(job.ID, 10), "missing", "result.txt"),
 		6, "", time.Now().Unix(),
 	)
 	if err != nil {
-		t.Fatalf("insert stale artifact: %v", err)
+		t.Fatalf("insert missing-cache artifact: %v", err)
 	}
-	store := &fakeCloudArtifactStore{}
+	key := r2keys.JobAttemptOutputsPrefix(job.ID, runID) + "output/result.txt"
+	store := &fakeCloudArtifactStore{objects: map[string][]byte{key: []byte("exact\n")}}
 
 	oldBuild := buildArtifactR2Client
 	buildArtifactR2Client = func() cloudOutputStore { return store }
@@ -802,12 +1015,11 @@ func TestArtifactCatFallsThroughWhenCachedFileMissing(t *testing.T) {
 	var out bytes.Buffer
 	cmd := &cobra.Command{}
 	cmd.SetOut(&out)
-	err = runArtifactCat(cmd, []string{strconv.FormatInt(job.ID, 10), "output/result.txt"})
-	if err == nil {
-		t.Fatal("runArtifactCat succeeded unexpectedly")
+	if err := runArtifactCat(cmd, []string{strconv.FormatInt(job.ID, 10), "output/result.txt"}); err != nil {
+		t.Fatalf("runArtifactCat from recorded attempt: %v", err)
 	}
-	if strings.Contains(err.Error(), "missing/result.txt") || strings.Contains(err.Error(), "no such file or directory") {
-		t.Fatalf("runArtifactCat returned stale local cache error: %v", err)
+	if got := out.String(); got != "exact\n" {
+		t.Fatalf("stdout = %q, want exact attempt bytes", got)
 	}
 }
 
@@ -817,6 +1029,7 @@ func TestArtifactCatFallsThroughWhenCachedFileMissing(t *testing.T) {
 func TestArtifactListHostRowRetrievableByCat(t *testing.T) {
 	database := db.SetupTestDB(t)
 	t.Setenv("HOME", t.TempDir())
+	isolateArtifactStores(t)
 	if err := dataloc.InitSchema(database); err != nil {
 		t.Fatalf("InitSchema: %v", err)
 	}
@@ -879,7 +1092,7 @@ func TestArtifactListHostRowRetrievableByCat(t *testing.T) {
 }
 
 func TestListCloudJobOutputFiles_DedupesArtifactSpelling(t *testing.T) {
-	job := setupLaunchArtifactJob(t)
+	database, job := setupLaunchArtifactJobWithDB(t)
 	payload := []byte("same payload")
 	store := &fakeCloudArtifactStore{
 		objects: map[string][]byte{
@@ -888,7 +1101,7 @@ func TestListCloudJobOutputFiles_DedupesArtifactSpelling(t *testing.T) {
 		},
 	}
 
-	files, err := listCloudJobOutputFiles(store, job)
+	files, err := listCloudJobOutputFiles(database, store, job)
 	if err != nil {
 		t.Fatalf("listCloudJobOutputFiles: %v", err)
 	}
@@ -905,11 +1118,11 @@ func TestListCloudJobOutputFiles_DedupesArtifactSpelling(t *testing.T) {
 // Reporting the same empty result for both lets an unreachable R2 masquerade as
 // "no cloud artifacts".
 func TestListCloudJobOutputFiles_SurfacesListError(t *testing.T) {
-	job := setupLaunchArtifactJob(t)
+	database, job := setupLaunchArtifactJobWithDB(t)
 
 	// Clean-empty: no objects, no injected error → empty result, nil error.
 	empty := &fakeCloudArtifactStore{objects: map[string][]byte{}}
-	files, err := listCloudJobOutputFiles(empty, job)
+	files, err := listCloudJobOutputFiles(database, empty, job)
 	if err != nil {
 		t.Fatalf("clean-empty listing should not error: %v", err)
 	}
@@ -919,7 +1132,7 @@ func TestListCloudJobOutputFiles_SurfacesListError(t *testing.T) {
 
 	// List failure: every ListObjects errors → empty result but a non-nil error.
 	failing := &fakeCloudArtifactStore{objects: map[string][]byte{}, listErr: fmt.Errorf("R2 timeout")}
-	files, err = listCloudJobOutputFiles(failing, job)
+	files, err = listCloudJobOutputFiles(database, failing, job)
 	if err == nil {
 		t.Fatalf("R2 list failure should surface an error, got files=%+v", files)
 	}
@@ -975,6 +1188,7 @@ func TestSyncCloudJobArtifactsWithStore_DirectoryArtifact(t *testing.T) {
 	database := db.SetupTestDB(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	isolateArtifactStores(t)
 
 	jobID, err := db.RecordQueued(database, "", "/tmp/project", "echo hi", "cloud")
 	if err != nil {
@@ -1015,26 +1229,217 @@ func TestSyncCloudJobArtifactsWithStore_DirectoryArtifact(t *testing.T) {
 		t.Fatalf("added = %d, want 1", result.Added)
 	}
 
-	root, err := artifacts.LocalArtifactsDir()
-	if err != nil {
-		t.Fatalf("LocalArtifactsDir: %v", err)
+	root := mustArtifactCacheDir(t)
+	attemptRoot := filepath.Join(root, strconv.FormatInt(job.ID, 10), "attempts", strconv.FormatInt(runID, 10))
+	if _, err := os.Stat(filepath.Join(attemptRoot, "cache", "representations")); !os.IsNotExist(err) {
+		t.Fatalf("directory must remain metadata-only after sync: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, strconv.FormatInt(job.ID, 10), "cache", "representations", "a.txt")); err != nil {
-		t.Fatalf("missing first artifact file: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, strconv.FormatInt(job.ID, 10), "cache", "representations", "nested", "b.txt")); err != nil {
-		t.Fatalf("missing nested artifact file: %v", err)
-	}
-
 	entries, err := db.ListArtifactsByJob(database, job.ID)
 	if err != nil {
 		t.Fatalf("ListArtifactsByJob: %v", err)
 	}
-	if len(entries) != 1 {
-		t.Fatalf("artifact entries = %d, want 1", len(entries))
+	if len(entries) != 1 || entries[0].Path != "cache/representations" || entries[0].SHA256 != "" {
+		t.Fatalf("directory metadata = %+v, want one un-cached declaration", entries)
 	}
-	if entries[0].SHA256 != "" {
-		t.Fatalf("directory artifact sha = %q, want empty", entries[0].SHA256)
+
+	oldBuild := buildArtifactR2Client
+	buildArtifactR2Client = func() cloudOutputStore { return store }
+	t.Cleanup(func() { buildArtifactR2Client = oldBuild })
+	oldOutput := artifactOutput
+	dest := filepath.Join(t.TempDir(), "representations")
+	artifactOutput = dest
+	t.Cleanup(func() { artifactOutput = oldOutput })
+	cmd := &cobra.Command{}
+	cmd.SetOut(io.Discard)
+	if err := deliverArtifactToken(cmd, database, job.ID, job, "cache/representations", false, false); err != nil {
+		t.Fatalf("explicit directory retrieval: %v", err)
+	}
+	for path, want := range map[string]string{"a.txt": "alpha", "nested/b.txt": "beta"} {
+		got, err := os.ReadFile(filepath.Join(dest, path))
+		if err != nil || string(got) != want {
+			t.Fatalf("retrieved %s = %q, %v; want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestSyncCloudJobArtifacts_PartialFailureFidelity(t *testing.T) {
+	for _, failure := range []string{"none", "absent", "list", "download"} {
+		t.Run(failure, func(t *testing.T) {
+			database, job := setupLaunchArtifactJobWithDB(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_DATA_HOME", t.TempDir())
+			setCacheConfig(t, 0, 16)
+			staleRun := *job.LatestRunID
+			runID, err := db.CreateAttempt(database, job.ID, "", nil, db.StatusRunning)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.CloseAttempt(database, job.ID, db.StatusCompleted, intPtr(0), time.Now().Unix()); err != nil {
+				t.Fatal(err)
+			}
+			job, err = db.GetJobByID(database, job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const rel = "output/exp520-rerun/rep10.json"
+			prefix := r2keys.JobAttemptOutputsPrefix(job.ID, runID)
+			// The main output exceeds the entry limit; smaller siblings can
+			// be cached independently while its exact metadata is registered.
+			payload := bytes.Repeat([]byte("x"), 32)
+			store := &fakeCloudArtifactStore{
+				objects: map[string][]byte{
+					r2keys.JobAttemptArtifactManifest(job.ID, runID): []byte(`{"artifacts":[{"path":"output/missing/"},{"path":"output/exp520-rerun/rep10.json"},{"path":"output/exp520-rerun/rep10.json.partial"},{"path":"output/exp520-rerun/rep10.vllm_server.log"}]}`),
+					prefix + rel:              payload,
+					prefix + rel + ".partial": []byte("partial"),
+					prefix + "output/exp520-rerun/rep10.vllm_server.log":      []byte("log"),
+					r2keys.JobAttemptOutputsPrefix(job.ID, staleRun) + rel:    []byte("stale attempt"),
+					r2keys.JobAttemptArtifactFilesPrefix(job.ID, runID) + rel: []byte("legacy fallback"),
+				},
+			}
+			probeErr := errors.New("R2 unavailable")
+			switch failure {
+			case "absent":
+				delete(store.objects, prefix+rel)
+				delete(store.objects, r2keys.JobAttemptArtifactFilesPrefix(job.ID, runID)+rel)
+			case "list":
+				store.listErrByPrefix = map[string]error{prefix + rel: probeErr}
+			case "download":
+				store.readerErr = map[string]error{prefix + rel + ".partial": probeErr}
+			}
+			prevWarn := syncOutputWarnf
+			var warnings strings.Builder
+			syncOutputWarnf = func(format string, args ...any) { fmt.Fprintf(&warnings, format, args...) }
+			t.Cleanup(func() { syncOutputWarnf = prevWarn })
+
+			result, syncErr := syncCloudJobArtifactsWithStore(database, store, job)
+			if failure == "list" {
+				if !errors.Is(syncErr, errCloudArtifactSyncIncomplete) || !errors.Is(syncErr, probeErr) || !strings.Contains(syncErr.Error(), rel) {
+					t.Fatalf("error = %v, want incomplete metadata discovery retaining listing cause", syncErr)
+				}
+			} else if syncErr != nil {
+				t.Fatalf("optional cache failure or confirmed absence invalidated metadata: %v", syncErr)
+			}
+			if failure == "download" && (!strings.Contains(warnings.String(), rel+".partial") || !strings.Contains(warnings.String(), probeErr.Error())) {
+				t.Fatalf("missing optional cache warning: %q", warnings.String())
+			}
+			wantAdded := 3
+			if failure == "absent" || failure == "list" {
+				wantAdded = 2
+			}
+			if result.Added != wantAdded || result.Skipped != 4-wantAdded {
+				t.Fatalf("result = %+v, want %d metadata rows, %d skipped", result, wantAdded, 4-wantAdded)
+			}
+			root := mustArtifactCacheDir(t)
+			if _, err := os.Stat(filepath.Join(root, artifacts.LocalAttemptStoredPath(job.ID, runID, rel))); !os.IsNotExist(err) {
+				t.Fatalf("oversized output must remain metadata-only: %v", err)
+			}
+			rows, err := db.ListArtifactsByRun(database, runID)
+			if err != nil || len(rows) != wantAdded {
+				t.Fatalf("current run metadata = %+v, %v", rows, err)
+			}
+			for _, suffix := range []string{".partial", ".vllm_server.log"} {
+				sibling := strings.TrimSuffix(rel, ".json") + suffix
+				if suffix == ".partial" {
+					sibling = rel + suffix
+				}
+				_, err := os.Stat(filepath.Join(root, artifacts.LocalAttemptStoredPath(job.ID, runID, sibling)))
+				if failure == "download" && suffix == ".partial" {
+					if !os.IsNotExist(err) {
+						t.Fatalf("failed optional cache write published %s: %v", sibling, err)
+					}
+				} else if err != nil {
+					t.Fatalf("missing admitted sibling %s: %v", sibling, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRunArtifactSync_ReportsPartialTransferFailure(t *testing.T) {
+	database, job := setupLaunchArtifactJobWithDB(t)
+	if err := db.SetJobOutputDirs(database, job.ID, []string{"outputs"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	prevCloud, prevOutputs := syncCloudJobArtifactsFunc, syncJobOutputsFunc
+	t.Cleanup(func() { syncCloudJobArtifactsFunc, syncJobOutputsFunc = prevCloud, prevOutputs })
+	syncCloudJobArtifactsFunc = func(*sql.DB, *r2.Client, *db.Job) (artifacts.SyncResult, error) {
+		return artifacts.SyncResult{Added: 1, Skipped: 9}, fmt.Errorf("%w: output/result.json: R2 unavailable", errCloudArtifactSyncIncomplete)
+	}
+	syncJobOutputsFunc = func(*sql.DB, *db.Job) (artifacts.SyncResult, error) { return artifacts.SyncResult{Added: 1}, nil }
+	c := &cobra.Command{}
+	var out bytes.Buffer
+	c.SetOut(&out)
+	if err := runArtifactSync(c, []string{ids.FormatJobID(job.ID)}); err == nil {
+		t.Fatal("successful convention-output sync masked the failed declared payload")
+	}
+}
+
+func TestSyncArtifactsForPinnedJob_DoesNotReplaceFailedCloudPayload(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", "~/code/project", "echo hi", "pinned inventory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobMetadata(database, jobID, &db.JobMetadata{
+		Source: &db.JobSourceMetadata{Pin: &db.JobSourcePinMetadata{Hash: "manifest-a"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevCloud := syncCloudJobArtifactsFunc
+	prevLocal := syncLocalJobArtifacts
+	t.Cleanup(func() {
+		syncCloudJobArtifactsFunc = prevCloud
+		syncLocalJobArtifacts = prevLocal
+	})
+	syncCloudJobArtifactsFunc = func(*sql.DB, *r2.Client, *db.Job) (artifacts.SyncResult, error) {
+		return artifacts.SyncResult{Added: 1, Skipped: 1}, errCloudArtifactSyncIncomplete
+	}
+	syncLocalJobArtifacts = func(*sql.DB, *db.Job, time.Duration) (artifacts.SyncResult, error) {
+		t.Fatal("host fallback must not replace a failed attempt-scoped cloud payload")
+		return artifacts.SyncResult{}, nil
+	}
+	if err := syncArtifactsForJob(database, job, &r2.Client{}, time.Second); !errors.Is(err, errCloudArtifactSyncIncomplete) {
+		t.Fatalf("error = %v, want incomplete cloud sync", err)
+	}
+}
+
+func TestSyncArtifactsForJobDoesNotReplaceUnknownCustody(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "host-alpha", "/project", "echo hi", "retained artifact")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobOutputDirs(database, jobID, []string{"output"}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousLocal, previousOutputs := syncLocalJobArtifacts, syncJobOutputsFunc
+	t.Cleanup(func() {
+		syncLocalJobArtifacts, syncJobOutputsFunc = previousLocal, previousOutputs
+	})
+	syncLocalJobArtifacts = func(*sql.DB, *db.Job, time.Duration) (artifacts.SyncResult, error) {
+		return artifacts.SyncResult{}, fmt.Errorf("%w: incomplete snapshot", artifacts.ErrCustodyUnavailable)
+	}
+	syncJobOutputsFunc = func(*sql.DB, *db.Job) (artifacts.SyncResult, error) {
+		t.Fatal("unknown custody must not serve mutable working-directory outputs")
+		return artifacts.SyncResult{}, nil
+	}
+	if err := syncArtifactsForJob(database, job, nil, time.Second); !errors.Is(err, artifacts.ErrCustodyUnavailable) {
+		t.Fatalf("custody error = %v", err)
+	}
+	var out bytes.Buffer
+	command := &cobra.Command{}
+	command.SetOut(&out)
+	if err := runArtifactSync(command, []string{ids.FormatJobID(jobID)}); err == nil || !strings.Contains(err.Error(), artifacts.ErrCustodyUnavailable.Error()) {
+		t.Fatalf("explicit sync custody error = %v", err)
 	}
 }
 
@@ -1060,9 +1465,13 @@ func TestSyncCloudJobArtifactsWithStore_ConventionOutputBackingAndLegacyFallback
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			database, job := setupLaunchArtifactJobWithDB(t)
-			runID := int64(0)
-			if job.LatestRunID != nil {
-				runID = *job.LatestRunID
+			runID := *job.LatestRunID
+			if err := db.CloseAttempt(database, job.ID, db.StatusCompleted, intPtr(0), time.Now().Unix()); err != nil {
+				t.Fatalf("CloseAttempt: %v", err)
+			}
+			job, err := db.GetJobByID(database, job.ID)
+			if err != nil {
+				t.Fatalf("GetJobByID: %v", err)
 			}
 			store := &fakeCloudArtifactStore{objects: map[string][]byte{
 				r2keys.JobAttemptArtifactManifest(job.ID, runID): []byte(`{"artifacts":[{"name":"model","path":"output/model.pt"}]}`),
@@ -1080,11 +1489,7 @@ func TestSyncCloudJobArtifactsWithStore_ConventionOutputBackingAndLegacyFallback
 			if err != nil {
 				t.Fatalf("FindArtifactByNameOrPath: %v", err)
 			}
-			artifactRoot, err := artifacts.LocalArtifactsDir()
-			if err != nil {
-				t.Fatalf("LocalArtifactsDir: %v", err)
-			}
-			payload, err := os.ReadFile(filepath.Join(artifactRoot, entry.StoredPath))
+			payload, err := os.ReadFile(cachedBodyPath(t, entry.StoredPath))
 			if err != nil {
 				t.Fatalf("read cached artifact: %v", err)
 			}
@@ -1233,48 +1638,71 @@ func TestSyncArtifactsForJob_FallsBackToConventionOutputs(t *testing.T) {
 	}
 }
 
-func TestSyncArtifactsForPinnedJobUsesRecordedRuntimeDirectory(t *testing.T) {
+func TestPinnedRuntimeArtifactsSurvivePreCommandFailure(t *testing.T) {
 	database := db.SetupTestDB(t)
-	jobID, err := db.RecordQueued(database, "studio", "~/code/project", "echo hi", "pinned inventory")
+	sharedDir, runtimeDir, logDir := t.TempDir(), t.TempDir(), t.TempDir()
+	for dir, body := range map[string]string{sharedDir: "unrelated submitter output", runtimeDir: "exact preparation output"} {
+		if err := os.MkdirAll(filepath.Join(dir, "output"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "output", "proof.txt"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := filepath.Join(runtimeDir, "user-command-started")
+	command := fmt.Sprintf("touch %q", started)
+	jobID, err := db.RecordJobStarting(database, "host-alpha", sharedDir, command, "pre-command refusal")
 	if err != nil {
-		t.Fatalf("RecordQueued: %v", err)
+		t.Fatal(err)
 	}
 	if err := db.SetJobMetadata(database, jobID, &db.JobMetadata{
 		Source: &db.JobSourceMetadata{Pin: &db.JobSourcePinMetadata{Hash: "manifest-a"}},
 	}); err != nil {
-		t.Fatalf("SetJobMetadata: %v", err)
+		t.Fatal(err)
 	}
 	job, err := db.GetJobByID(database, jobID)
 	if err != nil {
-		t.Fatalf("GetJobByID: %v", err)
+		t.Fatal(err)
 	}
-
-	previousLocal := syncLocalJobArtifacts
-	previousCompletion := completionRecordFunc
-	previousOutputs := syncJobOutputsFunc
-	t.Cleanup(func() {
-		syncLocalJobArtifacts = previousLocal
-		completionRecordFunc = previousCompletion
-		syncJobOutputsFunc = previousOutputs
+	if job.LatestRunID == nil {
+		t.Fatal("starting job has no physical attempt")
+	}
+	refused := errors.New("command admission refused")
+	exit, err := runner.RunSingleJob(context.Background(), runner.SingleJobConfig{
+		JobID: jobID,
+		Job: opsqueue.CommandJob{
+			RunID: *job.LatestRunID, Dir: sharedDir, Cmd: command,
+			SetupPolicy: "none",
+		},
+		LogDir: logDir, WorkingDir: runtimeDir,
+		SampleInterval: time.Hour, WallTime: time.Minute, SetupTimeout: time.Minute,
+		SkipProbes: true,
+		BeforeCommandStart: func() error {
+			return refused
+		},
 	})
-
-	runtimeDir := "/Users/agent/.cache/weft/jobs/1/source/project"
+	if !errors.Is(err, refused) || exit.ExitCode != 125 {
+		t.Fatalf("pre-command refusal: exit=%+v err=%v", exit, err)
+	}
+	if _, err := os.Stat(started); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("user command must not execute: %v", err)
+	}
+	previousCompletion := completionRecordFunc
+	t.Cleanup(func() { completionRecordFunc = previousCompletion })
 	completionRecordFunc = func(*db.Job) (*runner.CompletionRecord, error) {
-		return &runner.CompletionRecord{RuntimeWorkingDir: runtimeDir}, nil
+		record, err := runner.ReadCompletionRecord(runner.NewJobPaths(logDir, jobID))
+		return &record, err
 	}
-	syncLocalJobArtifacts = func(_ *sql.DB, got *db.Job, _ time.Duration) (artifacts.SyncResult, error) {
-		if got.WorkingDir != runtimeDir {
-			t.Fatalf("artifact working dir = %q, want %q", got.WorkingDir, runtimeDir)
-		}
-		return artifacts.SyncResult{Added: 1}, nil
+	artifactJob, available := hostArtifactJob(job)
+	if !available {
+		t.Fatal("failed preparation lost its attempt-scoped artifact custody")
 	}
-	syncJobOutputsFunc = func(*sql.DB, *db.Job) (artifacts.SyncResult, error) {
-		t.Fatal("convention output fallback must not run when the runtime manifest succeeds")
-		return artifacts.SyncResult{}, nil
+	body, err := os.ReadFile(filepath.Join(artifactJob.WorkingDir, "output", "proof.txt"))
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	if err := syncArtifactsForJob(database, job, nil, time.Second); err != nil {
-		t.Fatalf("syncArtifactsForJob: %v", err)
+	if string(body) != "exact preparation output" {
+		t.Fatalf("artifact reader reached another source tree: %q", body)
 	}
 }
 
@@ -1316,94 +1744,6 @@ func TestSyncArtifactsForPinnedJobPrefersR2(t *testing.T) {
 	}
 	if !cloudCalled {
 		t.Fatal("expected R2 sync path")
-	}
-}
-
-func TestRunArtifactSync_PrintsZeroConventionOutputs(t *testing.T) {
-	database := db.SetupTestDB(t)
-
-	jobID, err := db.RecordQueued(database, "", "/tmp/project", "echo hi", "cloud")
-	if err != nil {
-		t.Fatalf("RecordQueued: %v", err)
-	}
-	instanceID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai", GPUSpec: "H200"})
-	if err != nil {
-		t.Fatalf("CreateLaunch: %v", err)
-	}
-	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
-		t.Fatalf("SetJobLaunchID: %v", err)
-	}
-
-	prevCloud := syncCloudJobArtifactsFunc
-	prevOutputs := syncJobOutputsFunc
-	t.Cleanup(func() {
-		syncCloudJobArtifactsFunc = prevCloud
-		syncJobOutputsFunc = prevOutputs
-	})
-	syncCloudJobArtifactsFunc = func(*sql.DB, *r2.Client, *db.Job) (artifacts.SyncResult, error) {
-		return artifacts.SyncResult{}, artifacts.ErrManifestMissing
-	}
-	syncJobOutputsFunc = func(*sql.DB, *db.Job) (artifacts.SyncResult, error) {
-		return artifacts.SyncResult{}, nil
-	}
-
-	outBuf := &bytes.Buffer{}
-	c := &cobra.Command{}
-	c.SetOut(outBuf)
-
-	if err := runArtifactSync(c, []string{strconv.FormatInt(jobID, 10)}); err != nil {
-		t.Fatalf("runArtifactSync: %v", err)
-	}
-	if got := outBuf.String(); !strings.Contains(got, "synced 0 convention-based outputs") {
-		t.Fatalf("stdout = %q, want zero-output count", got)
-	}
-	// Nothing was written, so there is no destination to name.
-	if got := outBuf.String(); strings.Contains(got, " into ") {
-		t.Fatalf("stdout = %q, want no destination for a zero-count sync", got)
-	}
-}
-
-// TestRunArtifactSync_NamesLocalStoreDestination guards wb69. Sync writes
-// into the durable local store, never beside the caller's sources, so a bare
-// "synced 1 artifacts" reads as a silent no-op to anyone who then looks for
-// the file in their project tree and reports a lost write.
-func TestRunArtifactSync_NamesLocalStoreDestination(t *testing.T) {
-	database := db.SetupTestDB(t)
-	t.Setenv("HOME", t.TempDir())
-
-	jobID, err := db.RecordQueued(database, "", "/tmp/project", "echo hi", "cloud")
-	if err != nil {
-		t.Fatalf("RecordQueued: %v", err)
-	}
-	instanceID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusRunning, Provider: "vastai", GPUSpec: "H200"})
-	if err != nil {
-		t.Fatalf("CreateLaunch: %v", err)
-	}
-	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
-		t.Fatalf("SetJobLaunchID: %v", err)
-	}
-
-	prevCloud := syncCloudJobArtifactsFunc
-	t.Cleanup(func() { syncCloudJobArtifactsFunc = prevCloud })
-	syncCloudJobArtifactsFunc = func(*sql.DB, *r2.Client, *db.Job) (artifacts.SyncResult, error) {
-		return artifacts.SyncResult{Added: 1}, nil
-	}
-
-	outBuf := &bytes.Buffer{}
-	c := &cobra.Command{}
-	c.SetOut(outBuf)
-
-	if err := runArtifactSync(c, []string{strconv.FormatInt(jobID, 10)}); err != nil {
-		t.Fatalf("runArtifactSync: %v", err)
-	}
-
-	wantDir, err := artifacts.LocalJobDir(jobID)
-	if err != nil {
-		t.Fatalf("LocalJobDir: %v", err)
-	}
-	got := outBuf.String()
-	if !strings.Contains(got, workdir.ToTildeRelative(wantDir)) {
-		t.Fatalf("stdout = %q, want the local store path %q", got, workdir.ToTildeRelative(wantDir))
 	}
 }
 
@@ -1473,6 +1813,7 @@ func TestSyncJobOutputsCachesDeclaredOutputDirectoryWithoutCompletionRecord(t *t
 // resolves locally, returning the refreshed job row.
 func syncJobOutputsTestJob(t *testing.T, database *sql.DB, workDir string, startTime int64) *db.Job {
 	t.Helper()
+	isolateArtifactStores(t)
 	jobID, err := db.RecordQueued(database, "studio", workDir, "python exp.py", "output sync")
 	if err != nil {
 		t.Fatalf("RecordQueued: %v", err)
@@ -2081,6 +2422,7 @@ func TestSyncCloudJobArtifactsWithStore_OutsideConventionOutputDir(t *testing.T)
 	database := db.SetupTestDB(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	isolateArtifactStores(t)
 
 	jobID, err := db.RecordQueued(database, "", "/tmp/project", "echo hi", "cloud")
 	if err != nil {
@@ -2096,8 +2438,11 @@ func TestSyncCloudJobArtifactsWithStore_OutsideConventionOutputDir(t *testing.T)
 	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
 		t.Fatalf("SetJobLaunchID: %v", err)
 	}
-	if _, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusCompleted); err != nil {
+	if _, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusRunning); err != nil {
 		t.Fatalf("CreateAttempt: %v", err)
+	}
+	if err := db.CloseAttempt(database, jobID, db.StatusCompleted, intPtr(0), time.Now().Unix()); err != nil {
+		t.Fatalf("CloseAttempt: %v", err)
 	}
 
 	job, err := db.GetJobByID(database, jobID)
@@ -2139,11 +2484,7 @@ func TestSyncCloudJobArtifactsWithStore_OutsideConventionOutputDir(t *testing.T)
 		t.Fatalf("entry.Name = %q, want worker-result", entry.Name)
 	}
 
-	localPath, err := artifacts.LocalPathFromStored(entry.StoredPath)
-	if err != nil {
-		t.Fatalf("LocalPathFromStored: %v", err)
-	}
-	data, err := os.ReadFile(localPath)
+	data, err := os.ReadFile(cachedBodyPath(t, entry.StoredPath))
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -2156,6 +2497,7 @@ func TestSyncCloudJobArtifactsWithStore_RecordedAttemptPublicationKey(t *testing
 	database := db.SetupTestDB(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	isolateArtifactStores(t)
 
 	jobID, err := db.RecordQueued(database, "", "/tmp/project", "echo hi", "cloud")
 	if err != nil {
@@ -2168,9 +2510,12 @@ func TestSyncCloudJobArtifactsWithStore_RecordedAttemptPublicationKey(t *testing
 	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
 		t.Fatalf("SetJobLaunchID: %v", err)
 	}
-	attemptID, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusCompleted)
+	attemptID, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusRunning)
 	if err != nil {
 		t.Fatalf("CreateAttempt: %v", err)
+	}
+	if err := db.CloseAttempt(database, jobID, db.StatusCompleted, intPtr(0), time.Now().Unix()); err != nil {
+		t.Fatalf("CloseAttempt: %v", err)
 	}
 
 	job, err := db.GetJobByID(database, jobID)
@@ -2211,11 +2556,7 @@ func TestSyncCloudJobArtifactsWithStore_RecordedAttemptPublicationKey(t *testing
 	if err != nil {
 		t.Fatalf("FindArtifactByNameOrPath: %v", err)
 	}
-	localPath, err := artifacts.LocalPathFromStored(entry.StoredPath)
-	if err != nil {
-		t.Fatalf("LocalPathFromStored: %v", err)
-	}
-	data, err := os.ReadFile(localPath)
+	data, err := os.ReadFile(cachedBodyPath(t, entry.StoredPath))
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -2228,6 +2569,7 @@ func TestDeliverArtifactToken_FastPath_DirectCloudArtifactAndCachesLocally(t *te
 	database := db.SetupTestDB(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	isolateArtifactStores(t)
 
 	jobID, err := db.RecordQueued(database, "", "/tmp/project", "echo hi", "cloud")
 	if err != nil {
@@ -2244,8 +2586,11 @@ func TestDeliverArtifactToken_FastPath_DirectCloudArtifactAndCachesLocally(t *te
 	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
 		t.Fatalf("SetJobLaunchID: %v", err)
 	}
-	if _, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusCompleted); err != nil {
+	if _, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusRunning); err != nil {
 		t.Fatalf("CreateAttempt: %v", err)
+	}
+	if err := db.CloseAttempt(database, jobID, db.StatusCompleted, intPtr(0), time.Now().Unix()); err != nil {
+		t.Fatalf("CloseAttempt: %v", err)
 	}
 
 	job, err := db.GetJobByID(database, jobID)
@@ -2294,11 +2639,7 @@ func TestDeliverArtifactToken_FastPath_DirectCloudArtifactAndCachesLocally(t *te
 	if entry.JobRunID == nil || *entry.JobRunID != runID {
 		t.Fatalf("entry.JobRunID = %v, want %d", entry.JobRunID, runID)
 	}
-	localPath, err := artifacts.LocalPathFromStored(entry.StoredPath)
-	if err != nil {
-		t.Fatalf("LocalPathFromStored: %v", err)
-	}
-	data, err := os.ReadFile(localPath)
+	data, err := os.ReadFile(cachedBodyPath(t, entry.StoredPath))
 	if err != nil {
 		t.Fatalf("ReadFile from local cache: %v", err)
 	}
@@ -2323,6 +2664,7 @@ func TestDeliverArtifactToken_FastPath_AttemptPublicationKey(t *testing.T) {
 	database := db.SetupTestDB(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	isolateArtifactStores(t)
 
 	// Create Job 1 with an attempt so attempt IDs advance past attempt_numbers (wb139 regression)
 	job1ID, err := db.RecordQueued(database, "", "/tmp/project1", "echo job1", "cloud")
@@ -2353,9 +2695,12 @@ func TestDeliverArtifactToken_FastPath_AttemptPublicationKey(t *testing.T) {
 	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
 		t.Fatalf("SetJobLaunchID: %v", err)
 	}
-	attemptID, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusCompleted)
+	attemptID, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusRunning)
 	if err != nil {
 		t.Fatalf("CreateAttempt: %v", err)
+	}
+	if err := db.CloseAttempt(database, jobID, db.StatusCompleted, intPtr(0), time.Now().Unix()); err != nil {
+		t.Fatalf("CloseAttempt: %v", err)
 	}
 	if attemptID == 1 {
 		t.Fatalf("expected attemptID > 1 for job 2, got %d", attemptID)
@@ -2447,11 +2792,7 @@ func TestDeliverArtifactToken_FastPath_AttemptPublicationKey(t *testing.T) {
 	if _, err := db.FindArtifactByNameOrPath(database, job.ID, relPath); err != nil {
 		t.Fatalf("FindArtifactByNameOrPath by path: %v", err)
 	}
-	localPath, err := artifacts.LocalPathFromStored(entry.StoredPath)
-	if err != nil {
-		t.Fatalf("LocalPathFromStored: %v", err)
-	}
-	cacheData, err := os.ReadFile(localPath)
+	cacheData, err := os.ReadFile(cachedBodyPath(t, entry.StoredPath))
 	if err != nil {
 		t.Fatalf("read cache: %v", err)
 	}
@@ -2497,6 +2838,7 @@ func TestDeliverArtifactToken_LiveJob_DoesNotPoisonCacheWithStaleBytes(t *testin
 	database := db.SetupTestDB(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	isolateArtifactStores(t)
 
 	jobID, err := db.RecordQueued(database, "", "/tmp/project", "python train.py", "cloud")
 	if err != nil {
@@ -2589,10 +2931,7 @@ func TestDeliverArtifactToken_LiveJob_DoesNotPoisonCacheWithStaleBytes(t *testin
 	}
 
 	// Even if an older cached row exists, live job must bypass it and re-check cloud
-	localRoot, err := artifacts.LocalArtifactsDir()
-	if err != nil {
-		t.Fatalf("LocalArtifactsDir: %v", err)
-	}
+	localRoot := mustArtifactCacheDir(t)
 	storedPath := artifacts.LocalStoredPath(job.ID, relPath)
 	localPath := filepath.Join(localRoot, storedPath)
 	_ = os.MkdirAll(filepath.Dir(localPath), 0o755)
@@ -2626,6 +2965,7 @@ func TestDeliverArtifactToken_UserEditDoesNotCorruptCache(t *testing.T) {
 	database := db.SetupTestDB(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	isolateArtifactStores(t)
 
 	jobID, err := db.RecordQueued(database, "", "/tmp/project", "echo hi", "cloud")
 	if err != nil {
@@ -2638,9 +2978,12 @@ func TestDeliverArtifactToken_UserEditDoesNotCorruptCache(t *testing.T) {
 	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
 		t.Fatalf("SetJobLaunchID: %v", err)
 	}
-	attemptID, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusCompleted)
+	attemptID, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusRunning)
 	if err != nil {
 		t.Fatalf("CreateAttempt: %v", err)
+	}
+	if err := db.CloseAttempt(database, jobID, db.StatusCompleted, intPtr(0), time.Now().Unix()); err != nil {
+		t.Fatalf("CloseAttempt: %v", err)
 	}
 
 	job, err := db.GetJobByID(database, jobID)
@@ -2686,10 +3029,7 @@ func TestDeliverArtifactToken_UserEditDoesNotCorruptCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindArtifactByNameOrPath: %v", err)
 	}
-	localPath, err := artifacts.LocalPathFromStored(entry.StoredPath)
-	if err != nil {
-		t.Fatalf("LocalPathFromStored: %v", err)
-	}
+	localPath := cachedBodyPath(t, entry.StoredPath)
 
 	// User modifies the delivered file
 	if err := os.WriteFile(dest, []byte("tampered-user-edits"), 0o644); err != nil {
@@ -2706,10 +3046,12 @@ func TestDeliverArtifactToken_UserEditDoesNotCorruptCache(t *testing.T) {
 	}
 }
 
-func TestDeliverArtifactToken_CatOver100MB_StreamsDirectly(t *testing.T) {
+func TestDeliverArtifactToken_CatOverEntryLimit_StreamsDirectly(t *testing.T) {
 	database := db.SetupTestDB(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	isolateArtifactStores(t)
+	setCacheConfig(t, 0, 1)
 
 	jobID, err := db.RecordQueued(database, "", "/tmp/project", "echo hi", "cloud")
 	if err != nil {
@@ -2755,10 +3097,7 @@ func TestDeliverArtifactToken_CatOver100MB_StreamsDirectly(t *testing.T) {
 	t.Cleanup(func() { buildArtifactR2Client = oldBuild })
 
 	// Pre-create an existing cached file
-	localRoot, err := artifacts.LocalArtifactsDir()
-	if err != nil {
-		t.Fatal(err)
-	}
+	localRoot := mustArtifactCacheDir(t)
 	storedPath := artifacts.LocalStoredPath(job.ID, relPath)
 	localCachePath := filepath.Join(localRoot, storedPath)
 	_ = os.MkdirAll(filepath.Dir(localCachePath), 0o755)
@@ -2768,16 +3107,17 @@ func TestDeliverArtifactToken_CatOver100MB_StreamsDirectly(t *testing.T) {
 	cmd := &cobra.Command{}
 	cmd.SetOut(&out)
 
-	// Stream cat with known size > 100MB
+	// Stream cat with a known size above the configured entry limit.
 	art := resolvedArtifact{
 		Name:      "large",
 		RelPath:   relPath,
 		Source:    artifactSourceCloud,
-		SizeBytes: 200 << 20, // 200 MB
+		SizeBytes: int64(len(payload)),
+		sizeKnown: true,
 		cloudFile: &runner.OutputFile{
 			RelPath:   relPath,
 			R2Key:     customKey,
-			SizeBytes: 200 << 20,
+			SizeBytes: int64(len(payload)),
 		},
 	}
 	if err := deliverCloudArtifactAndCache(cmd, database, store, job, art, "-"); err != nil {
@@ -2802,7 +3142,7 @@ func TestDeliverArtifactToken_CatOver100MB_StreamsDirectly(t *testing.T) {
 // row and that attempt's id (the run id R2 keys use).
 func setupCompletedCloudJobAttempt(t *testing.T, database *sql.DB) (*db.Job, int64) {
 	t.Helper()
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	isolateArtifactStores(t)
 	jobID, err := db.RecordQueued(database, "", "/tmp/project", "echo hi", "cloud")
 	if err != nil {
 		t.Fatalf("RecordQueued: %v", err)
@@ -2814,9 +3154,12 @@ func setupCompletedCloudJobAttempt(t *testing.T, database *sql.DB) (*db.Job, int
 	if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
 		t.Fatalf("SetJobLaunchID: %v", err)
 	}
-	attemptID, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusCompleted)
+	attemptID, err := db.CreateAttempt(database, jobID, "vastai:12345", &instanceID, db.StatusRunning)
 	if err != nil {
 		t.Fatalf("CreateAttempt: %v", err)
+	}
+	if err := db.CloseAttempt(database, jobID, db.StatusCompleted, intPtr(0), time.Now().Unix()); err != nil {
+		t.Fatalf("CloseAttempt: %v", err)
 	}
 	job, err := db.GetJobByID(database, jobID)
 	if err != nil {
@@ -2944,6 +3287,16 @@ func TestSyncCloudJobArtifactsWithStore_OutputsFallbackOnlyForWorkdirRelativeDec
 			},
 			want: "captured output",
 		},
+		{
+			name:     "nested output drops output subdir prefix (wb217)",
+			declared: "launch_02_exp529pilot/results.json",
+			objects: func(outputs, _ string) map[string][]byte {
+				return map[string][]byte{
+					outputs + "output/exp529_pilot/launch_02_exp529pilot/results.json": []byte("nested rental output"),
+				}
+			},
+			want: "nested rental output",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2961,11 +3314,7 @@ func TestSyncCloudJobArtifactsWithStore_OutputsFallbackOnlyForWorkdirRelativeDec
 			if err != nil {
 				t.Fatalf("FindArtifactByNameOrPath: %v", err)
 			}
-			localPath, err := artifacts.LocalPathFromStored(entry.StoredPath)
-			if err != nil {
-				t.Fatalf("LocalPathFromStored: %v", err)
-			}
-			data, err := os.ReadFile(localPath)
+			data, err := os.ReadFile(cachedBodyPath(t, entry.StoredPath))
 			if err != nil {
 				t.Fatalf("ReadFile: %v", err)
 			}
@@ -2973,6 +3322,56 @@ func TestSyncCloudJobArtifactsWithStore_OutputsFallbackOnlyForWorkdirRelativeDec
 				t.Fatalf("synced content = %q, want %q", data, tc.want)
 			}
 		})
+	}
+}
+
+func TestSyncCloudJobArtifacts_NestedRentalOutputDroppedPrefix_wb217(t *testing.T) {
+	database := db.SetupTestDB(t)
+	t.Setenv("HOME", t.TempDir())
+	job, runID := setupCompletedCloudJobAttempt(t, database)
+	if err := db.SetJobOutputDirs(database, job.ID, []string{"output/", "outputs/"}); err != nil {
+		t.Fatal(err)
+	}
+
+	outputsPrefix := r2keys.JobAttemptOutputsPrefix(job.ID, runID)
+	r2Key := outputsPrefix + "output/exp529_pilot/launch_02_exp529pilot/arm_auto_gpt2-xl_results.json"
+	payload := []byte(`{"tokens_per_sec": 42.5}`)
+
+	manifestJSON := `{"job_id": ` + fmt.Sprintf("%d", job.ID) + `, "artifact_root": ".", "artifacts": [{"name": "arm_auto_results", "path": "launch_02_exp529pilot/arm_auto_gpt2-xl_results.json"}]}`
+	manifestKey := r2keys.JobAttemptArtifactManifest(job.ID, runID)
+
+	store := &fakeCloudArtifactStore{
+		objects: map[string][]byte{
+			manifestKey: []byte(manifestJSON),
+			r2Key:       payload,
+		},
+	}
+
+	result, err := syncCloudJobArtifactsWithStore(database, store, job)
+	if err != nil {
+		t.Fatalf("syncCloudJobArtifactsWithStore failed: %v", err)
+	}
+	if result.Added != 1 {
+		t.Fatalf("result.Added = %d, want 1", result.Added)
+	}
+	if result.Skipped != 0 {
+		t.Fatalf("result.Skipped = %d, want 0", result.Skipped)
+	}
+
+	// Verify lookups across query forms
+	for _, query := range []string{
+		"arm_auto_results",
+		"output/exp529_pilot/launch_02_exp529pilot/arm_auto_gpt2-xl_results.json",
+		"launch_02_exp529pilot/arm_auto_gpt2-xl_results.json",
+		"arm_auto_gpt2-xl_results.json",
+	} {
+		entry, err := db.FindArtifactByNameOrPath(database, job.ID, query)
+		if err != nil {
+			t.Fatalf("FindArtifactByNameOrPath(%q): %v", query, err)
+		}
+		if entry.Path != "output/exp529_pilot/launch_02_exp529pilot/arm_auto_gpt2-xl_results.json" {
+			t.Fatalf("query %q: entry.Path = %q, want output/exp529_pilot/...", query, entry.Path)
+		}
 	}
 }
 
@@ -3014,7 +3413,7 @@ func TestDeliverCloudArtifactAndCache_CatStreamsUnknownOrOversizedObjectsWithout
 		{
 			name: "known size above threshold",
 			art: func(key string, runID int64, payload []byte) (resolvedArtifact, *fakeCloudArtifactStore) {
-				const size = maxWriteThroughCacheSizeBytes + 1
+				size := int64(len(payload))
 				return resolvedArtifact{
 					Name: "large", DisplayPath: "large.bin", RelPath: "large.bin",
 					SizeBytes: size, sizeKnown: true, Source: artifactSourceCloud, RunID: &runID,
@@ -3027,6 +3426,7 @@ func TestDeliverCloudArtifactAndCache_CatStreamsUnknownOrOversizedObjectsWithout
 		t.Run(tc.name, func(t *testing.T) {
 			database := db.SetupTestDB(t)
 			t.Setenv("HOME", t.TempDir())
+			setCacheConfig(t, 0, 1)
 			job, runID := setupCompletedCloudJobAttempt(t, database)
 			key := r2keys.JobAttemptOutputsPrefix(job.ID, runID) + "custom/large.bin"
 			payload := []byte("large-object-bytes")
@@ -3054,10 +3454,7 @@ func TestDeliverCloudArtifactAndCache_CatStreamsUnknownOrOversizedObjectsWithout
 				}
 			}
 
-			localRoot, err := artifacts.LocalArtifactsDir()
-			if err != nil {
-				t.Fatalf("LocalArtifactsDir: %v", err)
-			}
+			localRoot := mustArtifactCacheDir(t)
 			out := &cacheDirProbeWriter{dir: filepath.Join(localRoot, strconv.FormatInt(job.ID, 10))}
 			cmd := &cobra.Command{}
 			cmd.SetOut(out)
@@ -3087,14 +3484,12 @@ func TestDeliverCloudArtifactAndCache_CatStreamsUnknownOrOversizedObjectsWithout
 func TestDeliverCloudArtifactAndCache_RefreshReusesSyncedRowForStoredFile(t *testing.T) {
 	database := db.SetupTestDB(t)
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	job, runID := setupCompletedCloudJobAttempt(t, database)
 	const relPath = "output/model.bin"
 
-	localRoot, err := artifacts.LocalArtifactsDir()
-	if err != nil {
-		t.Fatalf("LocalArtifactsDir: %v", err)
-	}
-	storedPath := artifacts.LocalStoredPath(job.ID, relPath)
+	localRoot := mustArtifactCacheDir(t)
+	storedPath := artifacts.LocalAttemptStoredPath(job.ID, runID, relPath)
 	if err := os.MkdirAll(filepath.Dir(filepath.Join(localRoot, storedPath)), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -3103,7 +3498,7 @@ func TestDeliverCloudArtifactAndCache_RefreshReusesSyncedRowForStoredFile(t *tes
 	}
 	if err := db.UpsertArtifact(database, db.Artifact{
 		JobID: job.ID, JobRunID: &runID, Name: "model", Path: relPath,
-		StoredPath: storedPath, SizeBytes: 3, SHA256: "old-sha",
+		StoredPath: storedPath, SizeBytes: 3, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("old"))),
 	}); err != nil {
 		t.Fatalf("UpsertArtifact: %v", err)
 	}
@@ -3500,7 +3895,7 @@ func TestDedupeResolvedForAll(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := dedupeResolvedForAll(tc.job, tc.rows)
+			got := dedupeResolvedForAll(nil, tc.job, tc.rows, 0)
 			if len(got) != len(tc.wantSources) {
 				t.Fatalf("got %d rows, want %d", len(got), len(tc.wantSources))
 			}
@@ -3640,34 +4035,6 @@ func TestSyncCloudJobArtifactsStampsProbedRun(t *testing.T) {
 	}
 }
 
-// TestSyncJobOutputsWarnsWhenR2SyncDegrades: an R2 failure on the preferred
-// per-run snapshot source must be surfaced before falling back to the host's
-// mutable working tree; only the benign not-configured case stays silent.
-func TestSyncJobOutputsWarnsWhenR2SyncDegrades(t *testing.T) {
-	database := db.SetupTestDB(t)
-	t.Setenv("HOME", t.TempDir())
-
-	workDir := t.TempDir()
-	job := syncJobOutputsTestJob(t, database, workDir, time.Now().Add(-time.Hour).Unix())
-	stubSyncJobOutputsRemote(t)
-	completionRecordFunc = func(*db.Job) (*runner.CompletionRecord, error) { return nil, nil }
-	discoverRemoteJobOutputFilesFunc = func(*db.Job, time.Time, time.Time) ([]runner.OutputFile, error) {
-		return nil, nil
-	}
-	var warning string
-	syncOutputWarnf = func(format string, args ...any) { warning = fmt.Sprintf(format, args...) }
-	syncCloudJobOutputsFunc = func(*sql.DB, *db.Job) (artifacts.SyncResult, error) {
-		return artifacts.SyncResult{}, errors.New("list outputs: connection reset")
-	}
-
-	if _, err := syncJobOutputs(database, job); err != nil {
-		t.Fatalf("syncJobOutputs: %v", err)
-	}
-	if !strings.Contains(warning, "falling back to the host's recorded runtime directory") {
-		t.Fatalf("warning = %q, want R2 degradation notice", warning)
-	}
-}
-
 // TestSyncCloudJobOutputsNotConfiguredSentinel: hosts without R2 config must
 // get the errR2NotConfigured sentinel so syncJobOutputs falls back silently.
 func TestSyncCloudJobOutputsNotConfiguredSentinel(t *testing.T) {
@@ -3725,5 +4092,109 @@ func TestArtifactSyncRejectsExternalJobsWithoutCollection(t *testing.T) {
 	}
 	if localCalls != 0 || outstandingCalls != 0 {
 		t.Fatalf("collection calls = local %d, outstanding %d; want none", localCalls, outstandingCalls)
+	}
+}
+func TestDirectCloudArtifactForTokenUsesLatestPublicationBeforeOlderReadyRows(t *testing.T) {
+	database := db.SetupTestDB(t)
+	job, olderRunID := setupCompletedCloudJobAttempt(t, database)
+	latestRunID, err := db.CreateAttempt(database, job.ID, "vastai:12346", nil, db.StatusCompleted)
+	if err != nil {
+		t.Fatalf("create latest attempt: %v", err)
+	}
+	job, err = db.GetJobByID(database, job.ID)
+	if err != nil {
+		t.Fatalf("reload job: %v", err)
+	}
+	if job.LatestRunID == nil || *job.LatestRunID != latestRunID {
+		t.Fatalf("latest run = %v, want %d", job.LatestRunID, latestRunID)
+	}
+
+	const relPath = "results/metrics.json"
+	olderKey := r2keys.JobAttemptOutputsPrefix(job.ID, olderRunID) + "older/metrics.json"
+	latestKey := r2keys.JobAttemptOutputsPrefix(job.ID, latestRunID) + "latest/metrics.json"
+	for _, publication := range []struct {
+		runID   int64
+		key     string
+		readyAt int64
+	}{
+		{olderRunID, olderKey, time.Now().Add(time.Hour).Unix()},
+		{latestRunID, latestKey, time.Now().Add(-time.Hour).Unix()},
+	} {
+		if _, err := database.Exec(`
+			INSERT INTO attempt_publication_artifacts
+				(attempt_id, name, path, state, ready_at, payload_key, detail, sequence)
+			VALUES (?, 'metrics', ?, 'ready', ?, ?, '', 1)`,
+			publication.runID, relPath, publication.readyAt, publication.key); err != nil {
+			t.Fatalf("insert publication for run %d: %v", publication.runID, err)
+		}
+	}
+	store := &fakeCloudArtifactStore{objects: map[string][]byte{
+		olderKey:  []byte("older"),
+		latestKey: []byte("latest"),
+	}}
+
+	got, ok := directCloudArtifactForToken(database, store, job, "metrics")
+	if !ok {
+		t.Fatal("latest ready publication was not used")
+	}
+	if got.RunID == nil || *got.RunID != latestRunID || got.cloudFile.R2Key != latestKey {
+		t.Fatalf("selected artifact = run %v key %q, want run %d key %q",
+			got.RunID, got.cloudFile.R2Key, latestRunID, latestKey)
+	}
+
+	if _, err := database.Exec(`DELETE FROM attempt_publication_artifacts WHERE attempt_id = ?`, latestRunID); err != nil {
+		t.Fatalf("remove latest publication: %v", err)
+	}
+	if _, ok := directCloudArtifactForToken(database, store, job, "metrics"); ok {
+		t.Fatal("older ready publication bypassed fallback after latest publication was absent")
+	}
+}
+func TestSyncCloudJobArtifactsRequiresUnambiguousListedPath(t *testing.T) {
+	for _, exact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exact_%t", exact), func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_DATA_HOME", t.TempDir())
+			job, runID := setupCompletedCloudJobAttempt(t, database)
+			prefix := r2keys.JobAttemptOutputsPrefix(job.ID, runID)
+			store := &fakeCloudArtifactStore{objects: map[string][]byte{
+				r2keys.JobAttemptArtifactManifest(job.ID, runID): []byte(`{"artifacts":[{"name":"result","path":"z/results.json"}]}`),
+				prefix + "output/run-a/z/results.json":           []byte("run a"), prefix + "output/run-b/z/results.json": []byte("run b"),
+			}}
+			listed := []r2.ObjectInfo{{Key: prefix + "output/run-a/z/results.json"}, {Key: prefix + "output/run-b/z/results.json"}}
+			if exact {
+				store.objects[prefix+"z/results.json"] = []byte("authoritative")
+				listed = append(listed, r2.ObjectInfo{Key: prefix + "z/results.json"})
+			}
+			store.listObjectsByPrefix = map[string][]r2.ObjectInfo{prefix: listed}
+			_, err := syncCloudJobArtifactsWithStore(database, store, job)
+			rows, listErr := db.ListArtifactsByRun(database, runID)
+			if listErr != nil {
+				t.Fatal(listErr)
+			}
+			if !exact {
+				if !errors.Is(err, errCloudArtifactSyncIncomplete) {
+					t.Fatalf("ambiguous mapping error=%v", err)
+				}
+				if len(rows) != 0 {
+					t.Fatalf("ambiguous mapping registered artifacts: %+v", rows)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, err := db.FindArtifactByRunPath(database, job.ID, &runID, "z/results.json", "result")
+			if err != nil {
+				t.Fatalf("authoritative named artifact was not registered: %v; rows=%+v", err, rows)
+			}
+			body, err := os.ReadFile(cachedBodyPath(t, row.StoredPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(body) != "authoritative" {
+				t.Fatalf("exact artifact bytes=%q", body)
+			}
+		})
 	}
 }

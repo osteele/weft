@@ -1,6 +1,10 @@
 package dataloc
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -113,15 +117,11 @@ func ResolveTorchMaxComputeCapForPersistence(archMax, dir string) string {
 // Scripts count wherever the command references them, not only in parsed
 // `uv run script.py` steps, so a misclassified step over-restricts rather than
 // hiding a script's lower cap.
-func ResolveJobTorchMaxComputeCapForPersistence(dir, command string) string {
-	archMax := ""
-	if meta, err := ScanScriptMeta(dir, command); err == nil && meta != nil {
-		archMax = meta.GPUArchMax
-	}
-	if strings.TrimSpace(archMax) != "" {
+func ResolveJobTorchMaxComputeCapForPersistence(dir, command string, envVars []string) string {
+	if archMax := scriptGPUArchMax(dir, command); strings.TrimSpace(archMax) != "" {
 		return ResolveTorchMaxComputeCapForPersistence(archMax, dir)
 	}
-	envs := ScanCommandTorchEnvs(dir, command)
+	envs := ScanCommandTorchEnvs(dir, command, envVars)
 	scriptCap := scriptEnvTorchMaxComputeCap(envs.Scripts)
 	if scriptCap == "" || envs.ProjectPython {
 		projectCap := ResolveTorchMaxComputeCapForPersistence("", dir)
@@ -130,6 +130,60 @@ func ResolveJobTorchMaxComputeCapForPersistence(dir, command string) string {
 		}
 	}
 	return scriptCap
+}
+
+// ResolveScriptTorchMaxComputeCapForPersistence resolves the persisted cap
+// from the command's own declared torch environments only: an explicit script
+// [tool.weft] gpu-arch-max and the torch requirements of the command's PEP 723
+// scripts. The project torch pin never contributes — this is the cap for a
+// job that declared it owns its environment and whose command cannot be shown
+// to import the project environment.
+func ResolveScriptTorchMaxComputeCapForPersistence(dir, command string) (string, error) {
+	archMax := ""
+	var executed map[string]bool
+	firstReadable := true
+	for _, script := range ExtractPythonScriptsInDir(dir, command) {
+		path, source, err := ReadScriptPEP723Source(dir, command, script)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				if executed == nil {
+					executed = selectedPythonScripts(command)
+				}
+				if !executed[filepath.Clean(script)] {
+					continue // Heuristic .py arguments need not name metadata sources.
+				}
+			}
+			return "", err
+		}
+		meta, err := ParseScriptMeta(string(source))
+		if err != nil {
+			return "", fmt.Errorf("script metadata %s: %w", path, err)
+		}
+		if firstReadable {
+			firstReadable = false
+			if meta != nil {
+				archMax = meta.GPUArchMax
+			}
+		}
+	}
+	if strings.TrimSpace(archMax) != "" {
+		cap := ResolveTorchMaxComputeCapForPersistence(archMax, dir)
+		if cap == "" {
+			return "", fmt.Errorf("invalid script metadata gpu-arch-max %q", archMax)
+		}
+		return cap, nil
+	}
+	envs := ScanCommandTorchEnvs(dir, command, nil)
+	return scriptEnvTorchMaxComputeCap(envs.Scripts), nil
+}
+
+// scriptGPUArchMax returns the command script's explicit [tool.weft]
+// gpu-arch-max declaration, or "" when there is none or it cannot be read.
+func scriptGPUArchMax(dir, command string) string {
+	if meta, err := ScanScriptMeta(dir, command); err == nil && meta != nil {
+		return meta.GPUArchMax
+	}
+	return ""
 }
 
 // scriptEnvTorchMaxComputeCap returns the most restrictive cap across the

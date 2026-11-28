@@ -694,6 +694,11 @@ func TestCurrentStatusDetectsStaleActiveBinaryFromMetadata(t *testing.T) {
 		t.Fatalf("WriteFile metadata: %v", err)
 	}
 
+	// Managed-mode detection needs a file, not a loaded launchd service.
+	if err := os.WriteFile(paths.PlistFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	status, err := CurrentStatus(paths)
 	if err != nil {
 		t.Fatalf("CurrentStatus: %v", err)
@@ -727,8 +732,18 @@ func TestActiveBinaryStaleDetectsDifferentCurrentWeftPath(t *testing.T) {
 		ExecutableModTime: old.Unix(),
 		StartedAt:         old.Unix(),
 	}
-	if !activeBinaryStaleForExecutable(paths, metadata, currentExe, current) {
-		t.Fatal("different current weft path newer than daemon binary was not considered stale")
+	for _, installed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("installed=%t", installed), func(t *testing.T) {
+			if installed {
+				paths.PlistFile = filepath.Join(dir, "daemon.plist")
+				if err := os.WriteFile(paths.PlistFile, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := activeBinaryStaleForExecutable(paths, metadata, currentExe, current); got != !installed {
+				t.Fatalf("stale = %t, want %t: launchd reloads its pinned binary, not the newer caller", got, !installed)
+			}
+		})
 	}
 }
 

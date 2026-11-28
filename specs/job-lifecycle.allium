@@ -70,34 +70,36 @@ entity Job {
     output_dirs: List<String>   -- convention-based output directories
     produces: List<String>      -- artifact specs this job produces
     needs: List<String>         -- artifact specs this job requires (e.g. "output/model.pt:42");
-                                -- classified at placement/launch time as either same-instance
-                                -- co-location (cloud_after on the consumer's agent manifest) or
-                                -- cross-instance R2 staging (cloud_needs on the manifest).
+                                -- positive version labels accept numeric IDs or public
+                                -- `wj`-prefixed IDs ("42" and "wj42" are the same label);
+                                -- labels may be republished by another job, and resolve
+                                -- to that label's selected producer and exact attempt.
+                                -- Resolved at placement/launch time into exact-attempt
+                                -- R2-backed cloud_needs once positively published.
 	payloads: List<JobPayloadArtifact> -- immutable admission-time input artifacts;
 	                                   -- logical-job-scoped, never attempt-selected
     tags: Set<Tag>
     env_vars: List<String>
+    -- Opaque client key/value metadata (`weft run --attr KEY=VALUE`). Set at
+    -- submission only; preserved across retry/requeue and describe rebuilds;
+    -- never read by any weft rule. Weft stores, filters, and displays
+    -- attributes and attaches no behaviour to any key.
+    attributes: Map<String, String>
     dep_spec: String?           -- host-local dependency on another job (e.g. "42" or "42:any")
     wall_time_seconds: Integer  -- optional whole-attempt budget; zero disables
     -- Launch-time derived manifest fields (not persisted on the job row):
-    --   agent_job.cloud_after   -- populated when a producer of a --needs spec
-    --                              shares the consumer's rental LaunchID and
-    --                              that launch is not terminal / self-destructing.
-    --                              Covers both same-batch co-location (producer
-    --                              and consumer placed on one instance in the
-    --                              same instance launch, launch still
-    --                              planned/launching) and reuse of an existing
-    --                              running/grace instance.
-    --   agent_job.cloud_needs   -- populated when a producer is no longer reachable by
-    --                              co-location and its outputs must be staged from R2
+    --   agent_job.cloud_needs   -- every --needs spec resolves to the producer
+    --                              attempt's exact verified R2 key; producer
+    --                              co-location is never a backing (wb281).
 
     -- GPU requirements
-    gpu_class: String?          -- required GPU class (e.g. "A100", "nvidia>=24GB")
+    gpu_class: String?          -- required GPU class (e.g. "A100", "nvidia"); a >=NGB selector is split into class and memory intent
                                 -- matching is normalization-based:
                                 -- case/punctuation ignored, bare model aliases
                                 -- are accepted (e.g. "3090", "a5000"), and
                                 -- model+ means "this generation or newer"
-    gpu_mem_gb: Integer?        -- minimum GPU memory per device
+    gpu_mem_gb: Integer?        -- effective per-device workload VRAM reservation; checked against free memory
+    gpu_capacity_gb: Integer?   -- independent physical per-device capacity floor, stored in cli_overrides; null for legacy jobs. Checked against total, never reserved.
     gpu_mem_max_gb: Integer?    -- legacy field; ignored by placement
     gpu_devices: String?        -- CUDA_VISIBLE_DEVICES allocation
 
@@ -122,9 +124,15 @@ entity Job {
     -- command. "none" means the job owns its environment - an installed
     -- worker that never imports the target env - so detected setup never
     -- runs, on any launch surface. Survives requeue and describe rebuilds.
+    -- Placement scopes the project torch pin to importable environments.
+    -- "none" settles static external executables; project-Python steps and
+    -- unknown execution scope retain conservative project bounds. PEP 723
+    -- script environments and explicit GPU/runtime requirements still bind.
     setup_policy: String = ""
 
     -- Placement
+    -- For `weft run --from`, copy an explicit donor cli_overrides.host as a
+    -- pin; never infer that intent from this effective placement host.
     host: Host?
     target_kind: TargetKind
     -- Why the job is unplaced. Each string is one reason, e.g. "no local
@@ -145,7 +153,10 @@ entity Job {
 
     -- Execution backend
     backend: Backend
-    submitter_session: String? -- opaque id resolved at CLI submission time
+    submitter_session: String? -- opaque id resolved at CLI submission time;
+                               -- a missing id can be attached afterwards only
+                               -- by the routing-only edit repair (see rule
+                               -- AttachSubmitterSessionRoutingAtEdit)
     required_capabilities: Set<String> -- durable placement requirements;
                                        -- authenticated workers use agent:<name>
 
@@ -160,6 +171,10 @@ entity Job {
     kill_reason: String?
     killed_at: Timestamp?
 
+    -- Wall time bounds setup and command execution only. Source materialization,
+    -- artifact needs, and payload staging happen before the wall clock starts;
+    -- staging has its own one-hour attempt bound. Thus wall time does not bound
+    -- total elapsed time from queue admission through command completion.
     -- Original submission intent: the resource-related CLI flags the user
     -- passed at `weft run` time. Replayed on retry so that edits to the
     -- script's PEP 723 [tool.weft] block are reflected without losing
@@ -167,7 +182,11 @@ entity Job {
     -- Rental policy fields are max_hourly_rate_cents, max_spend_cents,
     -- max_time_seconds, min_survival, and grace_period_seconds. A zero grace
     -- period is an explicit request to disable grace; absent means use the
-    -- launch default.
+    -- launch default. Wall-time is stored separately in attempt metadata:
+    -- each new attempt carries the latest accepted limit, including zero
+    -- (unlimited). Submission metadata is used only when no previous attempt
+    -- metadata exists; an empty latest object keeps a cleared limit from
+    -- reviving an older submission limit.
     -- Persisted JSON; its implementation shape is intentionally not part of
     -- the lifecycle state machine.
     cli_overrides: String?
@@ -183,12 +202,11 @@ entity Job {
     attempts: JobAttempt with job = this
 
     -- Derived
-    -- User-visible job status/info/artifacts use the latest non-abandoned
-    -- attempt. Attempts marked abandoned are retained for forensics and
-    -- explicit attempt-level queries, but no longer own the logical job.
-    latest_attempt: attempts
-        .where(a => a.abandoned_at = null)
-        .max_by(a => a.attempt_number)
+    -- User-visible job status, logs, and artifacts select this job's
+    -- authority-selected attempt after hedging. Ordinary jobs use the latest
+    -- non-abandoned attempt by attempt number. Hedge authority is per job and
+    -- does not imply publication readiness.
+    latest_attempt: attempts.where(a => a.abandoned_at = null and (HedgeAuthority(this) = null or a.id = HedgeAuthority(this).attempt_id)).max_by(a => a.attempt_number)
     -- Physical history still uses the maximum attempt number. Retry and
     -- attempt-number allocation use this so a user-requested retry can
     -- supersede an abandoned move attempt.
@@ -377,8 +395,13 @@ entity JobAttempt {
     -- runner-side semantics and status-sync.allium §
     -- PreflightRejectionReconciled for the sync-side closure.
     -- Display surfaces (cmd/job.go) render this as "preflight-rejected"
-    -- with Exit "-" and Duration "-". The Job itself stays queued so the
-    -- autopilot or user can replan.
+    -- with Exit "-" and Duration "-". Ordinary preflight rejections leave
+    -- the Job queued so the autopilot or user can replan. A staging_timeout
+    -- on the current unstarted attempt is atomically closed and returned to
+    -- the unplaced pool with a fresh attempt, unless requested/pending status
+    -- changed or two staging-timeout attempts have already occurred. The
+    -- timed-out inventory host is excluded for this job only; it is never
+    -- cordoned. At the two-attempt cap, a visible placement blocker remains.
     is_preflight_rejected:
         status = failed
         and start_time = null
@@ -460,7 +483,11 @@ rule ResolveJobProjectRootAtSubmission {
 	--
 	-- Legacy repair applies the same proof after resolving a stored
 	-- working_dir to a local path and finding an enclosing .git or .jj
-	-- root. Missing paths and basename mismatches remain null.
+	-- marker using filesystem checks only; it does not spawn subprocesses.
+	-- Repair attempts each eligible row once. Terminal rows use a cleaned
+	-- working_dir string-component match for project_root, with no filesystem
+	-- access; non-terminal rows use marker-only repository lookup. Missing
+	-- paths and basename mismatches remain null.
 }
 
 rule ResolveJobSubmitterSessionAtSubmission {
@@ -472,6 +499,39 @@ rule ResolveJobSubmitterSessionAtSubmission {
         not HasNonEmptySubmitterSessionOption(options) implies
             StoredSubmitterSession() = FirstConfiguredSubmitterSessionEnvironmentValue()
         StoredSubmitterSessionIsOpaque()
+}
+
+rule AttachSubmitterSessionRoutingAtEdit {
+    when: EditJob(job, options)
+
+    -- legacy annotation: @guidance
+    -- Owner-local routing repair fills only NULL/empty identities. The supplied
+    -- ID is trimmed; an exact existing identity is idempotent, and a different
+    -- nonempty identity conflicts. Ownership is not inferred from job ancestry.
+    -- The conditional update is atomic. Other edit flags and edge controls are
+    -- refused; inherited global flags remain allowed. No source capture/sync,
+    -- retry, launch, autopilot reset, or execution-field mutation occurs.
+    -- Historical events retain their snapshots without replay. Future terminal
+    -- events and the current session inbox use the attached identity.
+
+    ensures:
+        HasNonBlankSubmitterSessionOption(options)
+        and JobExists(job) implies (
+            (StoredSubmitterSession(job) = null or StoredSubmitterSession(job) = "")
+                implies StoredSubmitterSessionAfterCommit(job) = Trim(options.submitter_session)
+            and StoredSubmitterSession(job) = Trim(options.submitter_session)
+                implies StoredSubmitterSessionAfterCommit(job) = StoredSubmitterSession(job)
+            and StoredSubmitterSession(job) != null
+                and StoredSubmitterSession(job) != ""
+                and StoredSubmitterSession(job) != Trim(options.submitter_session)
+                implies StoredSubmitterSessionAfterCommit(job) = StoredSubmitterSession(job)
+                and RoutingAttachmentRefusedExplicitly(job)
+        )
+        not JobExists(job) implies RoutingAttachmentRefusedExplicitly(job)
+        ExecutionStateUnchanged(job)
+        HistoricalLifecycleEventsUnchanged(job)
+        JobExists(job) and StoredSubmitterSessionAfterCommit(job) != "" implies
+            FutureRoutingResolvesThrough(job, StoredSubmitterSessionAfterCommit(job))
 }
 
 rule QuerySessionUnprocessedInbox {
@@ -533,8 +593,9 @@ rule QueryGroupedSessionUnprocessedInbox {
 	-- failure_reason equals one of disk_full, oom, gpu_oom, segfault,
 	-- aborted, killed_sigkill, killed_sigterm, killed_gpu_idle,
 	-- killed_stdout_silence, setup_timeout, run_timeout, wall_timeout,
-	-- cuda_driver_too_old, infra_prewarm_download_failed,
+	-- rental_lifetime_timeout, cuda_driver_too_old, infra_prewarm_download_failed,
 	-- infra_cloud_artifact_stage_failed, infra_torch_preflight_failed,
+	-- torch_preflight_placement_defect, infra_gpu_occupied,
 	-- infra_cuda_hardware_fault, infra_r2_results_not_synced,
 	-- prewarm_failed, or artifact_stage_failed; completed_error otherwise.
 	-- In particular,
@@ -567,7 +628,8 @@ rule QueryGroupedSessionUnprocessedInbox {
 --   WEFT_ARTIFACT_MANIFEST  manifest path; jobs append outputs here
 --   WEFT_ARTIFACT_ROOT    artifact root, defaulting to "."
 --   WEFT_TARGET_KIND      "host" (inventory) or "rental" (cloud agent)
---   WEFT_LAUNCH_ID        weft DB launch id (rental only)
+--   WEFT_INSTANCE_ID      Weft instance ID (rental only; preferred name)
+--   WEFT_LAUNCH_ID        identical synonym for WEFT_INSTANCE_ID (rental only)
 --   WEFT_PROVIDER         "vastai" / "runpod" (rental only)
 --   WEFT_INSTANCE_TYPE    "on-demand" / "interruptible" (rental only)
 --   WEFT_RESUMED          "1" if the agent's container restarted after a
@@ -577,6 +639,8 @@ rule QueryGroupedSessionUnprocessedInbox {
 --   WEFT_RESTAGED         "1" if Weft restored this job's previous
 --                         R2-streamed outputs into the workdir before
 --                         starting it on a fresh rental instance.
+-- Both instance-ID names identify Weft's instance record, not a provider
+-- instance, physical machine, or physical job attempt.
 -- The legacy RJ_* prefix is also set for backward compatibility.
 -- External-executor jobs such as SkyPilot jobs do not get these variables
 -- unless the external task definition explicitly injects them.
@@ -605,31 +669,70 @@ enum ExternalExecutor { skypilot }
 -- infra_prewarm_download_failed: weft-owned input staging (HF prewarm)
 --   failed before the user command started — infrastructure-side, auto-
 --   retried when the launch ends with a retryable termination reason.
+-- input_unavailable: weft-owned input staging (HF prewarm) failed before
+--   the user command started because the job's declared input cannot be
+--   had anywhere (gated, private, renamed, or misspelled repo: HF client
+--   401/403/404, GatedRepoError, RepositoryNotFoundError). Job-attributed
+--   (docs/design/failure-classification.md): never retried as
+--   infrastructure, never counted toward the breaker or the survival model.
+-- gpu_count_preflight_failed: admission confirmed the instance exposes fewer
+--   GPUs than the job sequence requests. This is infrastructure-side and must
+--   drive infra-failure termination/retry classification, not user attribution.
+-- gpu_preflight_failed: a non-count device/class admission gate rejected the
+--   requested GPU (for example, an unknown device); capacity shortfall and
+--   unknown telemetry remain here. On rentals, when known foreign memory use
+--   above the 512 MiB driver allowance leaves insufficient free VRAM on a GPU
+--   otherwise meeting capacity, the rejection is infra_gpu_occupied.
+--   Inventory-host contention remains ordinary gpu_preflight_failed. This is
+--   distinct from provider GPU-count shortfall.
 -- infra_cuda_hardware_fault: runtime CUDA failure whose log signature
 --   indicates a bad rental GPU/interconnect (peer GPU memory, NVLink,
 --   uncorrectable ECC, Xid) rather than user code.
+-- rental_lifetime_timeout is recorded only when the rental agent explicitly
+-- arms its verified remaining rental lifetime as MaxTime and that timer fires;
+-- ordinary run-job --max-time remains run_timeout. It does not itself grant
+-- retry authority or rewrite a prior disposition.
+-- Job rental spending (protocol 8): see docs/guides/instances.md.
+-- job_spend_cap_reached is policy/stop, not a setup or user-command error.
+-- job_spend_meter_unknown refuses admission without destructive termination.
+-- rental_spend_cap_reached and rental_budget_start_unobserved name independent
+-- rental budget termination; neither grants automatic replay authority.
+-- staging_timeout: input staging (source, artifact needs, payloads) did not
+--   finish within the staging deadline before the user command started. Job
+--   wall time does not include staging.
 enum FailureReason {
     oom | gpu_oom | disk_full | segfault | aborted | error
                     | killed_sigkill | killed_sigterm
                     | killed_gpu_idle | killed_stdout_silence
                     | cuda_driver_too_old
                     | setup_timeout | run_timeout | wall_timeout
-                    | prewarm_failed | artifact_stage_failed
+                    | rental_lifetime_timeout
+                    | job_spend_cap_reached | job_spend_meter_unknown
+                    | rental_spend_cap_reached | rental_budget_start_unobserved
+                     | prewarm_failed | artifact_stage_failed
                     | infra_r2_results_not_synced
                     | source_restore_failed
                     | gpu_count_preflight_failed
+                    | gpu_preflight_failed
                     | pinned_source_unavailable
                     | pinned_source_fetch_failed
                     | r2_isolated_source_unavailable
                     | r2_isolated_source_fetch_failed
                     | source_provenance_mismatch
-                    | cloud_after_failed
+                    | worker_harness_failed
+                    | worker_result_failed
                     | infra_prewarm_download_failed
+                    | input_unavailable
                     | infra_cloud_artifact_stage_failed
                     | infra_cuda_hardware_fault
                     | infra_torch_preflight_failed
+                     | infra_torch_environment_timeout
+                     | torch_preflight_placement_defect
+                    | infra_gpu_occupied
+                    | benchmark_not_idle
                     | torch_preflight_environment_failed
                     | torch_preflight_import_failed
+                    | staging_timeout
 }
 
 rule FailureReasonVocabularyBoundaries {
@@ -653,9 +756,65 @@ rule FailureReasonVocabularyBoundaries {
         --
         -- Prose, command errors, tracebacks, and log tails belong in the job
         -- log or `job_attempts.error_message`, never in `failure_reason`.
+        -- `gpu_count_preflight_failed` identifies Weft's GPU admission rejection
+        -- before the user command starts. Shared infrastructure classification
+        -- includes that reason, so sequential and slotted rentals terminate with
+        -- `infra_failure`. A user command's ordinary nonzero exit remains
+        -- job-attributable even when it requested a GPU.
         -- Startup repair moves each legacy unknown reason to `error_message`
         -- only when that field is empty, then maps the reason by an explicit
         -- legacy-value table; all other unknown values become `error`.
+}
+
+rule DeclaredWorkerResultControlsSemanticCompletion {
+    when: CompletionIngestsCapturedAttemptSummary(job, attempt)
+    requires: attempt.command_invokes_supported_worker_execute
+    requires: attempt.worker_result_path_declared_by_contract
+    requires: attempt.completion_record_contains_worker_summary
+
+    if WorkerResultSchema in {
+        "agent-execution.worker-result/v1",
+        "agent-review.worker-result/v2"
+    }:
+        if WorkerResultStatus = completed:
+            ensures: attempt.semantic_completion = completed
+        if WorkerResultStatus = harness_failed:
+            ensures: attempt.status = failed
+            ensures: attempt.failure_reason = worker_harness_failed
+        if WorkerResultStatus in {preflight_failed, evidence_failed}:
+            ensures: attempt.status = failed
+            ensures: attempt.failure_reason = worker_result_failed
+
+    ensures: attempt.exit_code = CapturedProcessExitCode
+
+    -- legacy annotation: @guidance
+        -- The worker-result envelope is an opt-in producer contract, not an
+        -- artifact naming heuristic. Weft recognizes only supported installed
+        -- worker commands. Agent-execution protocol 2 uses its canonical
+        -- .agent-execution/results/<model-call-id>.json path; protocol 1 and
+        -- agent-review use their default or --evidence-out path. Ordinary
+        -- artifacts named result.json, undeclared output files, and upload or
+        -- publication failures MUST NOT be reinterpreted as worker outcome.
+        --
+        -- The producer validates the declared envelope in its actual runtime
+        -- directory before capturing the completion summary. Malformed JSON,
+        -- missing declared evidence, unsupported schemas, unknown statuses,
+        -- failures without diagnostics, and stale attempt evidence map to
+        -- worker_result_failed; a valid harness_failed result maps to
+        -- worker_harness_failed. The process exit code remains factual.
+        -- Legacy completion JSON without a worker summary supplies no semantic
+        -- evidence. Missing worker outputs in downloaded diagnostics never
+        -- establish failure.
+        --
+        -- R2 markers embed factual exit and semantic summary atomically using
+        -- weft.job-attempt-completion/v1. Routine sync reads the per-attempt
+        -- prefix selected by job_attempts.id; a failed diagnostics download
+        -- cannot erase marker semantics. SSH completion reports carry the
+        -- captured summary with the same run-ID and capture-token fence.
+        -- Evidence from an older attempt cannot update a newer attempt.
+        -- Legacy bare markers or tokenless status records remain supported;
+        -- a later summary can refine legacy completed/0, while a summary-free
+        -- retry cannot erase an already recorded semantic failure.
 }
 
 -- The in-flight "this job is being placed" signal lives on
@@ -801,13 +960,81 @@ rule AdmissionTimePayloadArtifacts {
     -- legacy: ensures: output Artifact rows remain attempt-scoped and latest-attempt selection never hides or rebinds payloads
     -- legacy: ensures: an idempotency key resolves to an existing Job only when its payload name/size/SHA-256 set agrees exactly
     -- legacy: ensures: submission receipts and Job info expose payload metadata and retrieval instructions, never contents
+    -- legacy: ensures: acceptance requires every payload's verified R2 identity, not remote existence alone
+    -- legacy: ensures: `weft run --from` without --payload inherits each donor payload's name, size, SHA-256, and immutable R2 key by reference after verifying remote identity; child association protects the shared object independently of donor cleanup
+    -- legacy: ensures: any explicit --payload list replaces the inherited set; a missing or unverifiable donor payload refuses admission without creating a job when payloads are inherited
+    -- legacy: ensures: every owned upload/download stage is released on success and failure without changing source files
+    -- legacy: ensures: retrieval verifies size and SHA-256 before writing any payload bytes
+    -- legacy: ensures: finished Jobs retain sole local input copies until identical durable backing is proven
 
-    -- legacy annotation: @guidance
-		-- Payload bytes reuse the local artifact store and the existing
-		-- content-addressed R2 assets/<sha256> namespace. job_payloads owns
-		-- the job/name reference; it is not a permanent user-named asset and
-		-- has no attempt_id. `weft artifact get|cat JOB payload:NAME` resolves
-		-- this namespace before output-artifact latest-attempt selection.
+    -- @guidance
+    -- Retention is a service obligation, not an archive of every submission
+    -- attempt. Successful explicit artifact uploads establish durable custody.
+    -- Uploaded jobs retain the inputs and identities needed for replication;
+    -- their outputs remain recoverable through their recorded publication.
+    --
+    -- An accepted draft, queued, or unplaced job retains its submission packet:
+    -- command, source identity, declared inputs, payload references, and the
+    -- bytes those references require. Cleanup must preserve a sole local copy
+    -- until its verified durable backing is available. Unknown acceptance or
+    -- publication is not proof that the packet is disposable.
+    --
+    -- Proven abandoned pre-acceptance staging has no archival obligation and
+    -- may be removed without first uploading it. File age, an unsuccessful
+    -- upload, or a missing current association alone does not establish that
+    -- abandonment. Active capture and retrieval ownership excludes cleanup.
+    --
+    -- Local payload capture and download bodies are temporary. Successful
+    -- publication releases the upload stage; retrieval releases its download
+    -- stage after serving verified bytes. Durable job/name metadata resolves
+    -- through assets/<sha256> independently of local residency. Payloads are
+    -- logical-job-scoped; output latest-attempt selection cannot rebind them.
+    --
+    -- Automatic reclamation is driven by new accumulation and performs bounded
+    -- work, with progress across invocations. An idle system needs no periodic
+    -- sweep. Explicit pruning can drain the eligible backlog while preserving
+    -- the same custody and concurrent-use exclusions.
+    -- Preview does not migrate or repair the jobs database. An incompatible
+    -- schema blocks database-backed collectors; it cannot authorize a writable
+    -- fallback or rotation of recovery copies.
+}
+
+rule FenceIdempotencyKey {
+    when: FenceIdempotencyKey(key)
+
+    ensures: SubmitTokenFenceRecorded(key)
+    ensures: FenceHolder(key) = ExistingJobForSubmitToken(key)
+
+    if Job.exists(FenceHolder(key)):
+        ensures: FenceReportsJob(FenceHolder(key))
+    else:
+        ensures: FenceReportsNoJob()
+
+    -- @guidance
+    -- The fence and its holder (the job bound to the key at that moment, or
+    -- none) are recorded by one statement, so a job bound concurrently is
+    -- either the holder or refused. The fence reserves the key for its holder
+    -- alone and is never removed: a reported job that is later deleted, such
+    -- as a provisional --if-online record that loses admission, leaves the
+    -- key fenced with no job rather than free for a new submission.
+}
+
+rule FencedIdempotencyKeyIsNeverAdmitted {
+    when: AdmitSubmission(options)
+
+    requires: SubmitTokenFenceRecorded(options.idempotency_key)
+    requires: not Job.exists(FenceHolder(options.idempotency_key))
+
+    ensures: AdmissionDecision() = not_accepted
+    ensures: ReceiptRejectionCode() = "idempotency_key_fenced"
+    ensures: not NewJobCreated()
+
+    -- @guidance
+    -- Holds on every admission path that binds a submit token, direct `weft
+    -- run` and hub-side edge admission alike: the jobs table refuses a fenced
+    -- token, so a submission already in flight when the fence lands is
+    -- refused when it records its job. A fence binds only the ledger that
+    -- holds it, so it must run where the job would be admitted.
 }
 
 rule OnlineOnlyAdmissionContract {
@@ -876,10 +1103,12 @@ rule OnlineOnlyAdmissionContract {
         -- The weft.run.receipt.v1 rejection object has required string fields
         -- code and detail. Codes identify definitive refusal causes:
         -- inventory_target_required, placement_evaluation_failed,
-        -- no_eligible_online_host, host_constraints_unsatisfied, host_offline,
+        -- no_eligible_online_host, source_pin_failed,
+        -- host_constraints_unsatisfied, host_offline,
         -- admission_race_lost, immediate_dispatch_failed, and
         -- dispatch_not_acknowledged. The final two distinguish a SyncHost
         -- error from a return without acknowledgment, after safe cleanup.
+        -- source_pin_failed refuses before admission, with no Job recorded.
         -- detail preserves the existing human diagnostic up to 1024 UTF-8
         -- bytes, truncating only between Unicode characters; stderr retains
         -- the full diagnostic. Accepted paths do not construct rejection data.
@@ -935,9 +1164,19 @@ rule DirectPEP723ScriptOwnsSetupEnvironment {
 
     -- legacy annotation: @guidance
         -- uv guarantees that a directly invoked script with inline metadata
-        -- runs in an environment isolated from the project. Project `uv sync`
-        -- therefore prepares packages the job cannot import and must not be a
-        -- prerequisite for running the script. This rule is deliberately
+        -- runs in an environment isolated from the project. Recognition covers
+        -- the script target after uv's run options (`--script` is boolean,
+        -- `--python` takes a value), invoked directly or through the exact
+        -- pinned launcher `uv tool run --from uv==VERSION uv run ...`. A
+        -- `uv tool run` that may start uv but has another distribution, extra
+        -- tool options, or dynamic words is an unresolved launcher: it proves
+        -- no ownership and, like `uv run`, counts as possibly importing the
+        -- project environment, so project bounds are kept. Direct recognition
+        -- and shell-step classification share this launcher classification
+        -- (internal/dataloc/uv_command.go classifyUVInvocation). Project
+        -- `uv sync` therefore prepares packages
+        -- the job cannot import and must not be a prerequisite for running the
+        -- script. This rule is deliberately
         -- conservative: a compound command may contain another step that
         -- needs the project environment, so ambiguous shapes retain detected
         -- setup unless [tool.weft] isolated = true explicitly suppresses it.
@@ -949,22 +1188,36 @@ rule DirectPEP723ScriptOwnsSetupEnvironment {
         --
         -- The same ownership decides what may be probed. Every runner check
         -- that inspects an environment before the command runs must target
-        -- the environment the command will import from, never the project
-        -- environment this rule declined to populate. The torch preflight
-        -- reads the project's torch declaration to decide whether to run, so
-        -- without this it probed the project environment through
-        -- `uv run --no-sync` for a script-owned command: unable to install,
-        -- uv materializes an empty venv and the import fails by construction,
-        -- failing a job whose real environment was never examined. A script
-        -- declaring torch is probed in its own environment; one declaring
-        -- none is not probed at all, because there is nothing to probe until
-        -- uv builds that environment at run time.
+        -- the environment the command will import from. A direct PEP 723 script
+        -- declaring torch is probed in its own environment; one declaring none
+        -- is not probed. Project dependencies do not establish a script's
+        -- imports.
+        -- Repeated explicit Python stages may share a project probe only when
+        -- every stage has the identical locked uv interpreter/environment
+        -- prefix, without shell redirections or intervening scope changes.
+        -- Direct-script, isolated, unbound and differing interpreter scopes
+        -- remain inadmissible.
+        -- Weft-owned execution guards for GPU admission, source payloads,
+        -- and artifact staging do not introduce a Python environment. Setup
+        -- and preflight analyze the submitted command behind those exact
+        -- generated prefixes; execution retains every guard and its failure.
         -- Materializing a PEP 723 dependency environment is setup work and
         -- uses the job's setup timeout. The short torch-probe timeout applies
         -- only once the environment is already prepared; it must not reject a
         -- cold but valid script while uv downloads its declared dependencies.
         -- Implementation: internal/runner/torch_preflight.go
         -- shouldRunTorchPreflight.
+}
+
+rule EditJobProduces {
+    when: UserEditsJob(job, produces or clear_produces)
+    requires: job.effective_status in {queued, draft}
+    requires: not job.is_claimed_rental_payload
+    ensures: job.produces = edited_produces
+    -- edited_produces is the supplied list, or empty for clear_produces.
+    -- Producer declarations are submission-specific: run --from does not copy
+    -- them from its donor. Refuse edits after execution starts or finishes.
+    -- Values use the same PATH or PATH:VERSION parser as run --produces.
 }
 
 rule EditJobRentalPolicy {
@@ -993,9 +1246,37 @@ rule EditJobRentalPolicy {
     -- cmd/run.go, cmd/queue.go, and internal/db.CLIResourceOverrides.
 }
 
+rule HoldTerminalJobAsDraft {
+    when: UserDraft(job)
+    requires: job.status in {completed, failed, dead, killed, canceled, skipped}
+    requires: job.backend != skypilot
+    requires: job.attempts.where(a => a.abandoned_at = null).count > 0
+    requires: job.attempts.where(a => a.abandoned_at = null).all(a =>
+        a.end_time != null and
+        (a.exit_code != null or a.status in {completed, failed} or
+         a.cloud_outcome in {"orphaned", "cancelled", "preempted"}) and
+        (a.pending_status = null or a.pending_status = "draft"))
+
+    let physical_history = job.attempts
+
+    ensures: job.status = draft
+    ensures: job.attempts = physical_history
+
+    -- The write-side immediate transaction also requires a positive physical
+    -- end, a non-tombstoned local job, and no open move or placement intent or
+    -- unacknowledged reuse request. Hidden move and hedge attempts count.
+    -- Superseded bookkeeping alone is not physical closure. A refusal leaves
+    -- logical intent and every physical fact unchanged. The successful write
+    -- changes only jobs.requested_status, retaining historical stop attribution,
+    -- artifacts and logs. Implementation: db.RecordTerminalDraftIntent.
+}
+
 rule SubmitDraft {
     when: SubmitDraft(job)
     requires: job.status = draft
+    requires: not job.attempts.any(a =>
+        a.start_time != null or a.exit_code != null or
+        a.cloud_instance != null or (a.end_time != null and a.status != draft))
 
     ensures: job.status = queued
     ensures: JobAttempt.created(
@@ -1009,6 +1290,11 @@ rule SubmitDraft {
 rule SubmitExternalExecutorJob {
     when: SubmitExternalExecutorJob(command, working_dir, options, job, external_ids)
     requires: options.executor = skypilot
+
+    -- External ledger bookkeeping is not a local original-source admission.
+    -- Before invoking SkyPilot, the native submitter owns a scoped read lease
+    -- for working_dir. Confirmed submission or definitive pre-launch refusal
+    -- closes it; an unconfirmed launch retains unknown original custody.
 
     -- Weft records the job before invoking SkyPilot so all later agent-facing
     -- commands have a stable wj<id> even if the external submission is slow,
@@ -1226,6 +1512,18 @@ rule ReleaseDependency {
         -- For cloud-backed dependencies (stored in job metadata), readiness is
         -- evaluated from synced DB status (terminal/completed) rather than
         -- remote host status files.
+        -- Success-only dependencies require completed status and exit zero;
+        -- a declared worker failure blocks them even when its process exits
+        -- zero. Completion-based (:any / AllowFailure) dependencies accept
+        -- either terminal outcome.
+        -- Local runners wait for the completion record's capture token to
+        -- match the current .meta token before releasing either dependency
+        -- mode. A .status written before semantic capture or a previous
+        -- attempt's completion record cannot release the consumer.
+        -- Legacy tokenless, status-only attempts retain exit-code semantics.
+        -- Versioned artifact `needs` consume the producer's success marker,
+        -- not merely output-file presence. A worker semantic failure publishes
+        -- a failed marker even when the process exit code is zero.
 }
 
 -- ==========================================================================
@@ -1241,8 +1539,10 @@ rule PrewarmSpendBoundedByProgressNotOnlyDeadline {
     -- is on progress.
 
     ensures:
-        -- A prewarm download whose log stops growing for the stall window is
-        -- terminated at that window rather than at its wall-clock deadline.
+        -- A prewarm download whose log stops growing AND whose Hugging Face
+        -- cache stops growing for the stall window is terminated at that
+        -- window rather than at its wall-clock deadline. Either one growing
+        -- is progress.
     ensures:
         -- A stall is distinguishable from a deadline expiry by the caller, so
         -- the two can be retried differently. Both surface exit code 124.
@@ -1258,12 +1558,23 @@ rule PrewarmSpendBoundedByProgressNotOnlyDeadline {
         -- nothing by definition. Progress, not output content, is the only
         -- signal that separates slow from dead.
         --
-        -- Implementation: runner.RunSetupCommandWithStallTimeout with
-        -- watchSetupStall polling the log's size, returning
-        -- runner.ErrSetupStalled; cmd/agent/jobloop.go passes
-        -- hfPrewarmStallTimeout. An unstattable log counts as unknown, not
-        -- stalled — killing a live process on a failed stat is worse than
-        -- waiting out the deadline.
+        -- wb188: the log alone is not that signal. hf download writes a line
+        -- only when a whole file finishes, so a multi-gigabyte file on a slow
+        -- host leaves the log quiet past the window while bytes arrive, and
+        -- 3 of 15 EXP-520 launches were killed mid-download. Bytes under the
+        -- HF cache roots (HF_HOME, and HF_HUB_CACHE / HF_XET_CACHE when they
+        -- live elsewhere, partial files included) are the second signal.
+        -- Model downloads also skip weight formats a PyTorch or vLLM job
+        -- cannot load (dataloc.HFModelDownloadExcludes), which cuts
+        -- openai-community/gpt2-xl from about 32 GB to 12.9 GB.
+        --
+        -- Implementation: runner.RunSetupCommandWithProgress with
+        -- watchSetupStall polling the log's size and the progress probe,
+        -- returning runner.ErrSetupStalled; cmd/agent/jobloop.go passes
+        -- hfPrewarmStallTimeout and runner.HFDownloadProgressBytes. An
+        -- unstattable log counts as unknown, not stalled — killing a live
+        -- process on a failed stat is worse than waiting out the deadline —
+        -- and an unreadable probe counts as no change, never as progress.
         --
         -- The xet fallback keys off this too. It was gated on error text in
         -- the log, and a wedged transfer emits none, so the one mitigation
@@ -1289,6 +1600,10 @@ rule JobCompletes {
         ensures: job.status = failed
         ensures: job.exit_code = exit_code
         ensures: job.failure_reason = reason
+
+    -- Single-runner process completion wakes its telemetry sampler immediately.
+    -- Terminal records and subsequent rental lifecycle decisions do not wait
+    -- for the next sampling tick, including benchmark-sized intervals.
 }
 
 rule JobDied {
@@ -1298,59 +1613,47 @@ rule JobDied {
     ensures: job.status = dead
 }
 
--- The queue-runner's refreshRunningJobs treats a wrapper process in zombie
--- state (state Z) the same as one that's truly gone: it writes a synthetic
--- status file, marks the job failed via the existing orphan-recovery path,
--- and frees the runner slot. The wrapper PID is best-effort reaped with
--- wait4(WNOHANG) so its process-table entry clears.
+-- A zombie wrapper is terminal process evidence even when a waiter entry or
+-- an exit-status file survives. Recovery drains the positively identified
+-- orphan group and best-effort reaps the wrapper before releasing occupancy.
+-- A valid current status preserves its exit code. When no status file exists,
+-- the existing orphan path records a synthetic failure.
 --
--- The bug this guards against: a wrapper that was SIGKILL'd (so no .status
--- file was written) AND whose parent (the agent) has lost its Wait()
--- goroutine across a syscall.Exec re-exec leaves the wrapper as a zombie.
--- CheckPIDAlive(pid) returns true for zombies because the kernel keeps the
--- process-table entry until the parent reaps. Before this rule, the runner
--- saw kill -0 succeed and `continue`d its scan, leaving the slot occupied
--- indefinitely.
---
--- The hasWaiter guard that normally prevents the orphan path from firing on
--- a process the runner is still actively waiting for is bypassed in the
--- zombie case: Wait() will never produce a status file for a zombie whose
--- waiter is gone, so we treat the wrapper as gone regardless.
+-- Status-file recovery requires a fresh readable status, an unchanged run ID
+-- and start time, and a zombie observed in the recorded leader-owned group.
+-- Unknown or conflicting evidence refuses destructive recovery. On Darwin,
+-- ps supplies zombie group identity because getpgid returns ESRCH for zombies.
 rule WrapperZombieRecovered {
     when: QueueRunnerTick(host)
     for job in host.running_jobs:
         let wrapper = WrapperProcess(job)
         requires: WrapperPIDAlive(wrapper) and WrapperInZombieState(wrapper)
+        requires: WrapperOwnershipConfirmedForAttempt(wrapper, job)
 
         ensures: ZombieDetectedLogged(job: job, pid: wrapper.pid)
         ensures: WrapperReaped(wrapper)
-        ensures: SyntheticStatusFileWritten(job)
-        ensures: job.status = failed
+        ensures: CurrentWrapperStatusPreservedOrSyntheticFailure(job)
         ensures: RunnerSlotFreed(job)
 
     -- legacy annotation: @guidance
         -- Implementation:
-        --   internal/runner/process.go CheckProcessZombie, reapZombie
-        --   internal/runner/runner.go  refreshRunningJobs (zombie branch
-        --                              skips the hasWaiter guard, falls
-        --                              through to orphan recovery, then
-        --                              calls reapZombie before writing the
-        --                              synthetic status file)
-        -- The oplog event emitted is `job.zombie_detected` with detail
-        -- `pid=<PID> state=Z`, distinct from `job.orphan_killed`.
-        -- reapZombie is best-effort: after a syscall.Exec the child may have
-        -- been reparented to init, in which case wait4 returns ECHILD and
-        -- we move on — the housekeeping is purely so the process-table
-        -- entry doesn't linger.
+        --   internal/runner/process.go zombieProcessGroup, reapZombie
+        --   internal/runner/runner.go refreshRunningJobs
+        -- Both the status-file path and the absent-status orphan path reach
+        -- zombie cleanup. A live wrapper retains its waiter and occupancy.
+        -- `job.zombie_detected` records the wrapper; `job.orphan_killed`
+        -- records group cleanup. Reaping is best-effort when this process is
+        -- not the wrapper's parent, but no live owned group may be released.
 }
 
--- Preflight rejection closes the attempt without running it. The runner's
--- per-job provenance check (source-data-sync.allium §
--- RunnerPreflightProvenanceCheck) refused to stamp start_time; the
--- batch-status reconciliation closes the attempt as failed
--- with NULL start_time / exit_code, the rejection timestamp as end_time,
--- and a populated failure_reason. The job reflects the failed admission;
--- a retry creates a new attempt.
+-- Preflight rejection closes the rejected attempt without running it. The
+-- runner refused to stamp start_time; reconciliation records the rejection
+-- timestamp as end_time and preserves the failure_reason. For ordinary
+-- rejections the queued job can be replanned by the autopilot or user. For
+-- staging_timeout, current queued intent with no pending status is atomically
+-- reset to unplaced and given a fresh attempt, up to the two-attempt cap;
+-- attempts remain available as failure history and the timed-out host is
+-- excluded for that job only.
 rule PreflightRejectionClosesAttempt {
     when: PreflightRejectionReported(job, reason)
     requires: job.latest_attempt.start_time = null
@@ -1359,7 +1662,7 @@ rule PreflightRejectionClosesAttempt {
     ensures: job.latest_attempt.failure_reason = reason
     ensures: job.latest_attempt.end_time > 0
     ensures: job.latest_attempt.exit_code = null
-    ensures: job.status = failed
+    ensures: job.status = queued
 
     -- legacy annotation: @guidance
         -- Implementation anchors:
@@ -1419,6 +1722,16 @@ rule DeclaredOutputPublicationSurvivesWaiterLoss {
         -- A restart replays the descriptor or retained completion. Only an
         -- attempt-scoped publication report whose drain_state is ready fences
         -- replay; the execution completion marker does not.
+        --
+        -- A pass that does not reach a durable ready report keeps its
+        -- descriptor and log snapshot and moves the attempt's payload into
+        -- attempt-owned custody (background-work.allium
+        -- IncompletePublicationParksWithAttemptCustody) before an R2-isolated
+        -- per-job root or a shared workdir can be reused. Replay publishes
+        -- from that custody under the same per-attempt keys, so a later
+        -- attempt of the same job cannot replace the bytes being retried, and
+        -- a recovery request for a known attempt requeues its parked chain
+        -- instead of snapshotting the runner's logs again.
         --
         -- The agent maps a manifest declaration to the per-run outputs key
         -- when the attempt's output_files captured that workspace-relative
@@ -1529,7 +1842,7 @@ rule PerArtifactUploadOutcomeRecorded {
     when: uploadArtifactManifestEntries(job, runID)
     -- legacy: for each artifact in manifest:
         -- legacy: ensures: completion_record.output_upload.dirs contains an entry for the artifact
-                 -- legacy: with status (ok | failed), file count, byte size, duration, and any error message
+                 -- legacy: with status (ok | failed | absent), file count, byte size, duration, and any error message
 
     -- legacy annotation: @guidance
         -- Both directory and single-file artifacts populate a per-entry
@@ -1538,8 +1851,9 @@ rule PerArtifactUploadOutcomeRecorded {
         -- which artifact failed without inspecting agent logs.
         --
         -- A declared artifact that does not exist on disk is a failed
-        -- entry, not a skipped one: a job whose --produces contract went
-        -- unmet must not report a clean upload. Likewise an unreadable
+        -- entry, not a skipped one, unless the declaration is optional (see
+        -- OptionalArtifactAbsenceExcused): a job whose --produces contract
+        -- went unmet must not report a clean upload. Likewise an unreadable
         -- manifest fails the whole upload — the declared set cannot be
         -- enumerated, so absence from R2 is not evidence the job declared
         -- nothing. A manifest that exists but declares nothing (the
@@ -1553,6 +1867,44 @@ rule PerArtifactUploadOutcomeRecorded {
         -- combined status into the record, not just byte/file counters.
         -- Implementation: cmd/agent/runinstance.go uploadArtifactManifestEntries
         -- appends one result.Dirs entry per artifact regardless of kind.
+}
+
+rule OptionalArtifactAbsenceExcused {
+    when: uploadArtifactManifestEntries(job, runID)
+    -- legacy: requires: declaration marked optional (manifest line "path<TAB>optional", JSON "optional": true, or weft artifact add --optional)
+    -- legacy: requires: the source was confirmed missing (resolve or stat error is ErrNotExist / ENOTDIR)
+
+    -- legacy: ensures: completion_record.output_upload.dirs entry for the declaration has status = absent
+    -- legacy: ensures: absent entries count toward neither attempted nor failed uploads, so an upload whose only non-ok entries are absent has status ok
+    -- legacy: ensures: attempt publication reports the artifact with state absent, which does not fail required_artifacts_state or drain_state
+    -- legacy: ensures: a --needs on an absent artifact fails terminally (ErrArtifactPublicationMissing); absent is never ready
+
+    -- legacy annotation: @guidance
+        -- Auxiliary logs (a server log, a profiler trace) that a job writes
+        -- only on some runs used to make every run without them report a
+        -- partial upload and a failed publication (wb394). Excusing absence
+        -- is limited to confirmed absence: a permission error, a failure to
+        -- inspect the attempt fence, a source modified after the attempt
+        -- ended, or a failed transfer of a present file stay failed even for
+        -- an optional declaration. An older agent does not know the marker,
+        -- reads the line as a literal path, finds nothing at it and records
+        -- a failed entry, which is the previous behaviour.
+        -- The aggregate status is derived from the entries in one place
+        -- (runner.UploadStatusForDirs) for both producers and the merge.
+}
+
+rule ProducedArtifactsAreNeverOptional {
+    when: RecordDeclaredArtifacts(job)
+    -- legacy: requires: path is named by --produces
+
+    -- legacy: ensures: every manifest declaration of the path is required, even when a script also declared it optional
+
+    -- legacy annotation: @guidance
+        -- A --produces path is a contract with downstream consumers, so an
+        -- unmet one is never clean. Scripts append declarations at run
+        -- time, which a submit-time check cannot see; the manifest parser
+        -- and RecordDeclaredArtifacts therefore make a path required
+        -- whenever any declaration of it is required.
 }
 
 rule SharedWorkdirUploadBarrierBeforeNextJob {
@@ -1587,6 +1939,14 @@ rule SharedWorkdirUploadBarrierBeforeNextJob {
         -- (the benchmark barrier, which calls bgm.Barrier() globally,
         -- remains the broader gate for benchmarks).
         --
+        -- Rental attempts no longer share working directories at all: each
+        -- physical attempt runs in its own exact-attempt tree
+        -- (RentalAttemptOwnsExactTree), so on a rental this barrier only
+        -- ever matches the same physical attempt. A later attempt of the
+        -- same logical job is fenced by
+        -- SameJobPublicationGateBeforeNextAttempt instead. The barrier
+        -- still protects inventory runners that reuse one directory.
+        --
         -- Implementation: cmd/agent/bgwork.go bgWorkManager tracks an
         -- in-flight upload set keyed by resolved workdir
         -- (uploadsByWorkdir); StartPostJobWork registers a done channel
@@ -1594,6 +1954,112 @@ rule SharedWorkdirUploadBarrierBeforeNextJob {
         -- runJobSequence calls bgm.WaitForUploadsInWorkdir(job.Dir)
         -- at the top of each iteration after the benchmark barrier.
 }
+
+-- Every rental physical attempt — initial launch, reuse, move target,
+-- retry, hedge, and packed GPU slot alike — runs source extraction, setup,
+-- staging, its command, and publication in a tree that belongs to that
+-- attempt alone, so no attempt observes another attempt's ignored outputs,
+-- environment (.venv), staged payloads, or source mutations, including an
+-- earlier attempt of the same logical job.
+rule RentalAttemptOwnsExactTree {
+    when: EvaluateRentalAttemptOwnsExactTree(attempt) -- legacy: weft builds a rental payload for a claimed physical attempt
+    -- legacy: requires: the attempt's logical job id and physical run id are both positive
+
+    -- legacy: ensures: the attempt's working_dir is <rental attempts dir>/job-<job>-run-<run>/<project basename>
+    -- legacy: ensures: every sibling source root is mounted adjacent to it inside the same attempt tree
+    -- legacy: ensures: the bootstrap extraction list, the agent job's source mounts, and reuse source updates all name that tree
+    -- legacy: ensures: staged payloads (WEFT_PAYLOAD_DIR) live inside that tree
+    -- legacy: ensures: a missing physical identity rejects the payload; no job-only or shared tree is substituted
+
+    -- legacy annotation: @guidance
+        -- Exact source keys and hashes stay the immutable cache identities;
+        -- the agent's source tarball cache stays content-addressed and
+        -- evictable, and is never an alias or hardlink into an executing
+        -- tree. Only extraction and runtime roots are attempt-specific, so
+        -- equal pins for different jobs extract twice. Admission still
+        -- verifies each mount's exact registered pin before setup or the
+        -- command (StageSourceOnCloudInstance) and the native source
+        -- receipt still attests that admission.
+        --
+        -- FlashInfer's generated-kernel and Ninja workspaces use an
+        -- attempt-private FLASHINFER_WORKSPACE_BASE during both setup
+        -- prewarm and command execution. A later physical attempt cannot
+        -- reuse manifests containing include paths into a released
+        -- environment. Immutable model/download caches remain shared.
+        --
+        -- The tree is released as one unit only after its readers finish:
+        -- the command's and setup prewarm's source admissions and the
+        -- attempt's post-job publication fence. A tree that any reader still
+        -- holds — including an unresolved publication recovered from a
+        -- durable record — stays in place; while any durable record's
+        -- ownership is unknown, no tree is removed. Removal never touches
+        -- another attempt's tree. A still-active attempt keeps its tree, so
+        -- in-place pause/resume continues where it stopped. Trees whose
+        -- attempts never reached publication are removed by end-of-sequence
+        -- cleanup under the same gate.
+        --
+        -- Same-instance producer outputs are not visible through a shared
+        -- project directory any more; a consumer receives them only through
+        -- staging into its own tree.
+        --
+        -- Implementation: internal/cloud/attempt_workspace.go
+        -- (AttemptRootDir, AttemptSourceDir) is the one path constructor;
+        -- internal/campaign/agentjob.go remoteDirForAttempt feeds
+        -- lifecycle.go (agent job, sourceMountsForJob,
+        -- sourceMappingsForLaunch) and reuse.go (agent job, source updates).
+        -- cmd/agent/source_registry.go attemptTreeRoot/removeAttemptTree,
+        -- cmd/agent/bgwork.go releaseAttemptTree and CleanupWorkdirs,
+        -- cmd/agent/cloud_needs.go stageCloudPayloads.
+        -- controlplane.AgentProtocolVersion 7 is the reuse floor for agents
+        -- that also isolate FlashInfer's generated-kernel workspace. A
+        -- protocol-6 receiver may finish accepted work but receives no new
+        -- claims from a controller requiring this boundary.
+}
+
+-- The runner keeps some publication inputs at job-scoped paths — the
+-- artifact manifest (~/.cache/weft/artifacts/<job>.json) and the live
+-- <job>.* log files. A later physical attempt of the same logical job must
+-- not replace them while an earlier attempt's publication still reads them.
+rule SameJobPublicationGateBeforeNextAttempt {
+    when: EvaluateSameJobPublicationGateBeforeNextAttempt(attempt_next) -- legacy: rental agent prepares to start attempt_next of job J
+    -- legacy: requires: a publication chain of an earlier attempt of J is queued or running and its attempt-owned custody is not durable
+
+    -- legacy: ensures: attempt_next waits until that chain finishes or its custody becomes durable
+    -- legacy: ensures: attempts of other jobs are never delayed by this gate
+
+    -- legacy annotation: @guidance
+        -- Log files are already snapshotted synchronously before the next
+        -- job starts; the manifest is the input this gate protects. The
+        -- gate refuses (bounded, preserving every fence, record, and byte)
+        -- rather than waits when progress is impossible: a parked chain of J
+        -- without durable custody, an unrecoverable durable record that
+        -- names J, or an unrecoverable record that names no job. The
+        -- refusal follows the same early infrastructure-failure path as the
+        -- workdir barrier's refusal.
+        --
+        -- Implementation: cmd/agent/bgwork.go WaitForJobPublication, called
+        -- by cmd/agent/jobloop.go right after WaitForUploadsInWorkdir.
+}
+
+-- The same-workdir wait returns a bounded refusal instead of blocking the
+-- runner forever when the workdir cannot make progress: a durable
+-- publication record whose ownership is unknown fences every workdir, an
+-- unrecoverable record whose work_dir survives the damage fences the
+-- directory it names, and a parked chain whose custody copy or descriptor
+-- persist failed holds its fence with no active worker
+-- (background-work.allium §
+-- UnresolvedPublicationRefusesAdmissionWithoutBlocking). The runner fails
+-- closed without losing work: the refused job keeps its pending entry with
+-- the operator-actionable refusal as its visible gate reason, its command is
+-- never started, and benchmark and gated-benchmark paths check the same
+-- refusal even though their barrier drains active workers. The runner loop
+-- stays responsive and still admits jobs whose workdir ownership is known.
+-- Releasing the directory is an explicit operator action; no automatic
+-- release, retry loop, or evidence deletion exists.
+-- These runner consequences are implementation behavior rather than modeled
+-- fields: a custody refusal preserves the queued job and its visible reason,
+-- never starts its command, keeps the loop responsive for unrelated known
+-- workdirs, and preserves every fence, descriptor, and retained byte.
 
 rule PackedSlotsUseIsolatedWorkdirs {
     when: EvaluatePackedSlotsUseIsolatedWorkdirs() -- legacy: a rental manifest runs multiple jobs concurrently via per-GPU slots
@@ -1615,12 +2081,12 @@ rule PackedSlotsUseIsolatedWorkdirs {
         --
         -- Same-instance artifact dependencies are represented as CloudAfter
         -- refs. They require the consumer to run after the producer has
-        -- written its completion marker, and they require the consumer to see
-        -- the producer's output through the shared project working directory.
-        -- Packed slots violate both requirements: slots run concurrently, and
-        -- each slot has an isolated working_dir. A same-instance CloudAfter
-        -- edge therefore disqualifies slot packing; the group must use the
-        -- ordinary sequential shared-workdir launch path instead.
+        -- written its completion marker. Packed slots run concurrently, so a
+        -- same-instance CloudAfter edge disqualifies slot packing; the group
+        -- uses the ordinary sequential launch path instead. (Every rental
+        -- attempt now has an isolated working_dir — RentalAttemptOwnsExactTree
+        -- — so a consumer never sees producer output through a shared project
+        -- directory on either path.)
         --
         -- `--after` / dep_spec consumers should normally not be present in
         -- the same launch-selection group as their upstream producer because
@@ -1629,10 +2095,10 @@ rule PackedSlotsUseIsolatedWorkdirs {
         -- stale manifests or alternate placement paths cannot schedule a
         -- producer/consumer ordering constraint concurrently.
         --
-        -- Implementation: internal/campaign/lifecycle.go
-        -- remoteDirForLaunchAgentJob gives SlotGPUs jobs a
-        -- `<project>-job-<id>` remote directory, and
-        -- sourceMappingsForLaunch emits one source mapping per slot.
+        -- Implementation: internal/campaign/agentjob.go
+        -- remoteDirForAttempt gives every rental attempt (slots included)
+        -- its exact-attempt tree, and lifecycle.go sourceMappingsForLaunch
+        -- emits one source mapping per attempt and root.
         -- internal/campaign/campaign.go groupCanUseGPUSlots rejects
         -- intra-group --needs producer IDs and dep_spec refs before setting
         -- SlotGPUs. cmd/agent/jobloop.go canRunSlottedJobsConcurrently
@@ -1640,8 +2106,39 @@ rule PackedSlotsUseIsolatedWorkdirs {
         -- concurrent slot set.
 }
 
--- A cloud agent job that fails BEFORE its user command starts — the
--- cloud_after dependency gate skips it, or artifact staging fails — still
+rule ExecutionEvidencePrecedesOptionalDiagnosticDrain {
+    when: EvaluateExecutionEvidencePrecedesOptionalDiagnosticDrain(attempt) -- legacy: rental agent observes the child process and semantic completion
+
+    -- legacy: ensures: the attempt-scoped .complete marker represents the captured process exit and semantic result
+    -- legacy: ensures: publishing execution evidence does not wait for optional live diagnostic uploader shutdown or opslog transfer
+    -- legacy: ensures: artifact readiness and drain readiness are not asserted by execution completion
+    -- legacy: ensures: required-output publication remains fail closed and same-workdir successors remain fenced until required publication no longer reads the source
+
+    -- legacy annotation: @guidance
+        -- runJobWithProgress returns its uploader cleanup closure instead of
+        -- synchronously stopping transfers before jobloop can observe the
+        -- finished child. jobloop ensures failure evidence, publishes the
+        -- attempt marker, then performs bounded cleanup before it can reuse
+        -- the workdir. writeJobAttemptComplete forms and writes the marker
+        -- with one bounded PUT of the captured completion record; it never
+        -- uploads the optional opslog first. One aggregate shutdown budget
+        -- (jobDiagnosticsShutdownBudget) covers opslog slot acquisition,
+        -- progress and live-file uploader shutdown, live-log transfers,
+        -- and provisional checkpoint deletion. On expiry the diagnostics
+        -- context cancels the owned rclone children; workers are then joined.
+        -- Optional checkpoint deletion is not retried by required marker
+        -- repair. Retained attempt-scoped checkpoints remain provisional.
+        -- The periodic output uploader is resilience-only: the post-job
+        -- publication chain owns the attempt's final required output and
+        -- artifact bytes (re-reading the workdir under the attempt's fenced
+        -- window), so canceling a resilience tick discards nothing the
+        -- required chain would not republish. Publication custody and the
+        -- post-job drain remain separate barriers; neither successful exit
+        -- nor this marker fabricates artifact or drain readiness.
+}
+
+-- A cloud agent job that fails BEFORE its user command starts — receiver
+-- admission, publication-gate refusal, or artifact staging — still
 -- owns a terminal outcome that a later sync must be able to explain. The
 -- recovery data (status file, failure-reason file, completion record) and
 -- the job's results directory are uploaded to R2 BEFORE the
@@ -1662,18 +2159,17 @@ rule EarlyJobFailureUploadsResultsBeforeCompleteMarker {
 
     -- legacy annotation: @guidance
         -- Implementation: cmd/agent/jobloop.go recordEarlyJobFailure is the
-        -- single helper for both early-failure sites (the cloud_after gate
-        -- skip and the artifact-staging failure). It calls WriteStatusFile,
-        -- WriteFailureReasonFile, WriteCompletionRecord, then
-        -- uploadJobResultsForAgent over the log/results dir, and only then
-        -- writes r2keys.JobAttemptComplete via r2PutForAgent. Results upload
-        -- before marker is the contract; the upload is best-effort (a failure
-        -- is logged to stderr) but the marker is never written first.
-        --
-        -- The cloud_after gate skip reason names the probed producer run:
-        -- "cloud_after_incomplete: producer job <N> run <M> has not
-        -- completed", so diagnosis points at the exact unfinished attempt
-        -- rather than only the producer job id.
+        -- single helper for every early-failure site (receiver/protocol
+        -- refusal, publication-gate refusal, artifact-staging failure). It
+        -- calls WriteStatusFile, WriteFailureReasonFile,
+        -- WriteCompletionRecord, then uploadJobResultsForAgent over the
+        -- log/results dir, and only then writes r2keys.JobAttemptComplete
+        -- via r2PutForAgent. Results upload before marker is the contract;
+        -- the upload is best-effort (a failure is logged to stderr) but the
+        -- marker is never written first. The wb281 R2-only cutover removed
+        -- the agent-side cloud_after completion-marker gate; dependency
+        -- readiness is decided controller-side from the producer attempt's
+        -- verified publication before the job is ever sent.
 }
 
 invariant Attribution {
@@ -1694,8 +2190,11 @@ invariant Attribution {
         --       OutputDiscoveryUsesAttemptStartCutoff below) — so neither
         --       a prior job's leftovers nor a later sibling job's files in
         --       a shared output dir are claimed.
-        --   (b) The shared-workdir upload barrier
-        --       (SharedWorkdirUploadBarrierBeforeNextJob), which prevents
+        --   (b) Working-directory isolation: on rentals every physical
+        --       attempt writes only into its own exact-attempt tree
+        --       (RentalAttemptOwnsExactTree); where inventory runners still
+        --       reuse a directory, the shared-workdir upload barrier
+        --       (SharedWorkdirUploadBarrierBeforeNextJob) prevents
         --       the next job in the same directory from writing into an
         --       output tree a prior job's upload walk is still reading.
         --       The barrier covers only that leading direction; the
@@ -1750,8 +2249,8 @@ rule OutputDiscoveryUsesAttemptStartCutoff {
              -- legacy: tree. `weft artifact sync` skips discovery with a visible
              -- legacy: warning; the runner's recovery paths record no output_files.
              -- legacy: (Missing start_time on a completed attempt is itself a
-             -- legacy: completion-sync bug; see internal/ops/sync.go
-             -- legacy: BackfillStartTimeFromCompletionRecord.)
+             -- legacy: completion-sync path (internal/ops/sync.go
+             -- legacy: recordSSHCompletion).
     -- legacy: ensures: an attempt whose completion record could not be READ gets no
              -- legacy: discovery-based attribution either. A record that is confirmed
              -- legacy: absent (the host answered) leaves discovery free to run; a
@@ -1933,10 +2432,14 @@ rule ArtifactGetAllOutputPath {
                 OutputDirectory(output) / artifact.relative_path
 
     -- legacy annotation: @guidance
-        -- Multiple artifact retrieval refuses stdout and requires --output
-        -- to name an existing directory. For multiple artifacts, paths are
-        -- nested under the formatted job id (wj<N>) to avoid collisions.
-        -- Implementation: cmd/artifact.go resolveArtifactOutputPathForAll.
+        -- Multiple artifact retrieval refuses stdout and validates an
+        -- explicitly supplied --output as an existing directory. When --output
+        -- is omitted, the current directory is preferred if it is writable;
+        -- otherwise retrieval writes beneath the selected run's client output
+        -- cache. Nested relative paths and the formatted job-id
+        -- collision-avoidance directory are preserved in that fallback.
+        -- Explicit paths are never redirected. Implementation:
+        -- cmd/artifact.go resolveArtifactOutputPathForAll.
 }
 
 rule ArtifactListGetConsistency {
@@ -1968,6 +2471,11 @@ rule ArtifactListGetConsistency {
         -- fetchArtifactForJobs and runArtifactCat) retrieves through the
         -- same rows and matcher, with syncArtifactOnDemand as the final
         -- host rung for outputs no listing source has recorded.
+        -- For every single-artifact get, including payload:<name>, output `-`
+        -- streams exact bytes to stdout with no status text and never creates
+        -- a local file named `-`; payload cache/R2 size and SHA-256 verification
+        -- remains required before delivery. Named destinations remain files.
+        -- Payload implementation: cmd/artifact.go deliverPayloadToken.
         -- `get --all` (fetchAllArtifactsForJobs) consumes the same
         -- resolver rows, deduplicated by canonical path with the cache
         -- preferred over cloud over host-pointer handles — a row set
@@ -1982,7 +2490,57 @@ rule ArtifactListGetConsistency {
         -- job end, so repeated writes to an output path return the final
         -- upload rather than an incremental snapshot (wb57); the --all
         -- dedupe applies the same preference, demoting a pre-end cache row
-        -- below its same-path cloud row. Design:
+        -- below its same-path cloud row — and the same demotion applies to
+        -- any cache row when the current canonical attempt has a ready
+        -- publication for the path, since per-file readiness is independent
+        -- of a later global drain failure (wb331; rule
+        -- ArtifactCurrentAttemptPublicationPrecedesStaleCache). Design:
+        -- With no explicit output path, get writes beside the current
+        -- directory while it is writable and falls back to the disposable cache
+        -- for the selected physical run otherwise. A single-file get keeps
+        -- its basename destination; get --all retains relative paths.
+        -- Explicit output paths are not redirected; cat and `-o -` keep
+        -- streaming bytes to stdout.
+        -- Remote output sync records the physical-attempt locator and observed
+        -- size independently of optional local body capture. New terminal
+        -- regular files of at most data.artifact_cache_max_entry_bytes
+        -- (default 100 MiB) may be cached within the configured budget.
+        -- Unknown sizes, large bodies, directories and active outputs remain
+        -- metadata-first. Repeated sync does not rehydrate registered bodies.
+        -- Explicit get/cat/--all remains available and large retrievals do not
+        -- create a second central cache copy.
+        -- An evicted or metadata-only row recovers only its selected physical
+        -- attempt. Null attribution remains unknown, never the current run.
+        -- Host failure after stdout bytes have started cannot concatenate an
+        -- R2 fallback. Named destinations verify selected known content
+        -- identity before replacing an existing file.
+        -- The numbered client output-cache target defaults to 10 GiB and
+        -- bodies use the OS user-cache directory under weft/client-artifacts.
+        -- Client cache bytes are disposable optimization data. Eviction does
+        -- not require R2 credentials, remote existence proof, or body rehashing;
+        -- clients rely on R2 publication, not local retention, for durability.
+        -- Removing a body changes residency only, preserving physical-attempt
+        -- identity, observed size, SHA-256 and exact remote locators.
+        -- Legacy numbered client directories in the data root are discarded;
+        -- named payloads and telemetry are preserved. Producer snapshots and
+        -- the previous OS-cache weft/artifacts namespace are not cleaned.
+        -- Ambiguous roots or filesystem custody fail closed. Directory bodies
+        -- and members, unregistered files, external hardlinks, and concurrently
+        -- replaced copies remain local with reported reasons.
+        -- Automatic maintenance bounds selected paths, removals and residency
+        -- observations while scanning metadata; partial coverage is explicit,
+        -- even for an absent whole cache root. Protected layouts may exceed
+        -- the target. Missing bodies are cache misses, not missing outputs.
+        -- Captures create an exclusively held lease before writing into their
+        -- owned staging container, which includes atomic-writer partial files.
+        -- Completed bytes acquire lineage before final cache publication.
+        -- Replacement verifies the resident body's recorded size and digest
+        -- and rejects conflicting bindings; eviction clears every local binding
+        -- to the old path before replacement metadata is written.
+        -- Explicit cache pruning reclaims a valid abandoned capture only after
+        -- its lease locks freely and the creation grace has passed. Live,
+        -- malformed and unleased entries remain protected. Automatic cache
+        -- maintenance does not enumerate the staging registry.
         -- docs/design/artifacts.md § Intended invariants.
 }
 
@@ -2001,50 +2559,122 @@ rule ArtifactRetrievalErrorFidelity {
         -- once, and propagates non-NotFound errors unwrapped. Single-file
         -- downloads above 8 MiB show a progress status line on a TTY so a
         -- long transfer is distinguishable from a hang.
+        -- Cloud-output sync preserves downloaded file/byte counts independently
+        -- of registered artifact rows. A registration error does not discard
+        -- the transfer receipt or stop attempts of later listed objects.
+        -- Callers report partial receipts and fail; a later invocation can
+        -- register those same attempt-scoped outputs. Failed cloud discovery
+        -- or registration does not authorize mutable host-tree attribution.
 }
 
 rule ArtifactRetrievalCoversAllRuns {
     when: EvaluateArtifactRetrievalCoversAllRuns() -- legacy: artifact list or retrieval consults R2
-    -- legacy: requires: the recorded latest run and run zero have no objects
 
-    -- legacy: ensures: runs discovered under jobs/<id>/runs/ are probed before
-             -- legacy: reporting nothing
-    -- legacy: ensures: a cache row written from a probed run's objects records that
-             -- legacy: run's id, not the current latest_run_id — provenance names the
-             -- legacy: attempt that uploaded the bytes
-
-    ensures:
-        -- When several runs offer the same artifact path, the winner is the
-        -- first run in candidate order — recorded latest run, then run
-        -- zero, then discovered runs newest-first — regardless of which
-        -- listing returned first. Resolution is a function of the
-        -- candidate order alone, so repeated invocations agree.
+    -- legacy: ensures: ordinary jobs preserve historical candidates in order:
+             -- legacy: recorded latest run, run zero, then discovered runs newest-first
+    -- legacy: ensures: hedged jobs resolve only the attempt selected by durable
+             -- legacy: per-job authority, without sibling or legacy-run fallback
+    -- legacy: ensures: explicit physical-attempt requests can retrieve that
+             -- legacy: attempt's own data for forensics
+    -- legacy: ensures: local cache rows and downloaded bytes retain the physical
+             -- legacy: attempt that produced them
 
     -- legacy annotation: @guidance
-        -- A superseded or canceled attempt's uploads outlive latest_run_id
-        -- (the wb19 pattern). Consumer staging already handled this via
-        -- r2resolve.NeedR2Key; retrieval must use the same policy rather
-        -- than a private [latest, 0] reimplementation. Implementation:
-        -- cmd/artifact.go listCloudJobOutputFiles fallback and
-        -- artifactRunIDCandidates, both delegating to internal/r2resolve.
-        -- Candidate order is a precedence relation, not a search order
-        -- that may stop early: a resumed job uploads one object per
-        -- attempt under the same path, each attempt's longer than the
-        -- last, so several runs legitimately answer and one must be
-        -- chosen. listCloudOutputFilesForRuns lists the runs concurrently
-        -- but merges them into candidate order; keeping whichever listing
-        -- returned first made the choice a goroutine race and let `get`
-        -- return an early attempt's partial output as the job's result
-        -- (wb70). Nothing downstream can catch that substitution — each
-        -- attempt's object is intact and internally consistent, so a
-        -- length or checksum check on the transfer confirms the wrong
-        -- object rather than rejecting it.
-        -- Run stamping: downloadCloudPrefix and
-        -- syncCloudJobArtifactsWithStore carry the probed run id into
-        -- db.UpsertArtifact (artifacts.StoreLocalArtifactForRun), which
-        -- normalizes a non-positive run id (the legacy run-zero prefix)
-        -- to latest-run attribution.
+        -- Historical attempts remain useful for ordinary retries, where a
+        -- completed attempt may own an output that a later attempt did not
+        -- publish. A job with hedge history has a stricter logical identity:
+        -- only its authority-selected attempt may supply logical artifacts.
+        -- Missing selected data stays missing; sibling or legacy bytes cannot
+        -- be relabeled as the selected result. Explicit physical-attempt
+        -- requests are the forensic path; `weft artifact get/cat --attempt N`
+        -- implements them (rule ArtifactAttemptSelectionIsExactFence).
 }
+
+rule ArtifactAttemptSelectionIsExactFence {
+    when: UserRuns("weft artifact get" | "weft artifact cat", job, "--attempt N", token)
+          or UserRuns("weft artifact get --all", job, "--attempt N")
+
+    -- legacy: requires: job has a recorded attempt numbered N
+    -- legacy: ensures: the selection resolves to one physical attempt
+             -- legacy: (job_attempts.id) through the same attempt listing
+             -- legacy: as "weft log --attempt" and "weft source --attempt"
+    -- legacy: ensures: registry and cache rows, publication rows, and R2
+             -- legacy: probes are all restricted to that attempt; unknown-
+             -- legacy: attribution cache rows are excluded as unprovable
+    -- legacy: ensures: a cache body is served only after it validates against
+             -- legacy: the row's recorded size and SHA-256 (unknown and zero
+             -- legacy: stay distinct; no digest is invented)
+    -- legacy: ensures: a miss refuses naming the attempt and the sources
+             -- legacy: checked; retrieval never falls back to another run or
+             -- legacy: fabricates success
+    -- legacy: ensures: "payload:NAME" refuses under --attempt because payloads
+             -- legacy: are logical-job-scoped inputs with no attempt identity
+    -- legacy: ensures: the on-demand host sync is skipped, because it serves
+             -- legacy: only the job's selected recorded run
+
+    -- legacy annotation: @guidance
+        -- Explicit selection is the forensic fence (wb331): older bytes stay
+        -- exactly retrievable, and mismatched or absent selected bytes fail
+        -- closed instead of resolving to whatever another run published.
+        -- Implementation: cmd/artifact.go deliverArtifactTokenForAttempt,
+        -- resolveJobArtifactsForAttempt, verifyCachedArtifactBody.
+}
+
+rule ArtifactCurrentAttemptPublicationPrecedesStaleCache {
+    when: EvaluateArtifactCurrentAttemptPublicationPrecedesStaleCache() -- legacy: unqualified get/cat falls back to a cached row
+
+    -- legacy: ensures: the current canonical attempt's ready per-file
+             -- legacy: publication outranks registered or cached rows for
+             -- legacy: another or unknown physical attempt, regardless of
+             -- legacy: when the cache captured its bytes or whether its body is resident
+    -- legacy: ensures: per-file readiness is independent of a later global
+             -- legacy: drain failure; failed-but-published outputs remain
+             -- legacy: retrievable without successful-producer admission
+    -- legacy: ensures: unqualified reads can serve a verified resident
+             -- legacy: post-end cache copy of the exact current attempt
+             -- legacy: without cloud transport
+    -- legacy: ensures: missing cloud transport refuses a superseded copy
+             -- legacy: when the current attempt has a ready publication
+    -- legacy: ensures: serving bytes from an attempt other than the current
+             -- legacy: one announces exact provenance (superseded run, or
+             -- legacy: unknown attribution) on stderr without altering the
+             -- legacy: raw stdout byte stream
+
+    -- legacy annotation: @guidance
+        -- A cache row fetched after job end for a superseded attempt must not
+        -- win merely because it was found first: capture time is not
+        -- physical-attempt identity (wb331). The superseded-run recovery
+        -- itself is retained for when the current attempt genuinely has no
+        -- bytes (ArtifactRetrievalCoversAllRuns); it is only disclosed, never
+        -- relabeled as the latest attempt's output. Implementation:
+        -- cmd/artifact.go cachedArtifactMayPredateFinalUpload plus
+        -- currentAttemptPublicationMatch in deliverArtifactToken and
+        -- dedupeResolvedForAll; discloseSupersededArtifactProvenance.
+}
+rule HedgedAttemptAuthorityAndAttemptIsolation {
+    when: EvaluateHedgedAttemptAuthorityAndAttemptIsolation(job, attempts)
+
+    -- legacy: requires: every attempt belongs to one hedge cohort and one logical job
+    -- legacy: ensures: a successful command start plus fresh observed-live evidence
+             -- legacy: or a recorded successful completion can adopt an attempt
+    -- legacy: ensures: job.latest_attempt is the durable per-job authority selection
+    -- legacy: ensures: a readiness marker or setup marker cannot adopt an attempt
+    -- legacy: ensures: stale or unavailable evidence cannot promote an attempt
+             -- legacy: or authorize culling a possibly live attempt
+    -- legacy: ensures: outputs, logs, manifests, and local cache data remain
+             -- legacy: associated with their physical attempt
+    -- legacy: ensures: only the selected attempt supplies logical job reads
+    -- legacy: ensures: dependency consumers remain blocked until selected
+             -- legacy: producer output publication is ready
+
+    -- legacy annotation: @guidance
+        -- A successful command completion may be adopted while artifact
+        -- publication is still draining. Command outcome and publication
+        -- readiness are separate evidence; a dependency edge waits for the
+        -- latter. Attempt-specific reads remain available for forensics, but
+        -- logical reads never fall back to sibling or legacy attempt data.
+}
+
 
 rule CompletedOutputsSurviveWorkdirReuse {
     when: EvaluateCompletedOutputsSurviveWorkdirReuse() -- legacy: job: Job completes with exit_code = 0 on an inventory host
@@ -2065,8 +2695,10 @@ rule CompletedOutputsSurviveWorkdirReuse {
 
     -- legacy annotation: @guidance
         -- Implemented (bug wb10; design: docs/design/artifacts.md
-        -- § Decision). Rentals and R2-enabled inventory runners satisfy
-        -- this via per-run R2 upload plus the
+        -- § Decision). Rentals satisfy this via per-run R2 upload from
+        -- exact-attempt trees (RentalAttemptOwnsExactTree) plus the
+        -- SameJobPublicationGateBeforeNextAttempt rule; R2-enabled inventory
+        -- runners via per-run R2 upload plus the
         -- SharedWorkdirUploadBarrierBeforeNextJob rule. Inventory hosts
         -- without R2 get a host-local snapshot: when the terminal
         -- transition is observed, internal/ops/artifacts.go
@@ -2114,6 +2746,38 @@ rule QueueRunnerDispatch {
     -- exception is a benchmark-isolation head blocked solely by the
     -- benchmark idle probe, where a later eligible non-benchmark job may
     -- start while the benchmark remains pending with its gate reason.
+    --
+    -- Input preparation: dispatch considers only pending jobs whose inputs
+    -- are ready. A job that transfers inputs (source closure or tarball,
+    -- artifact needs, payloads) or must await workdir publication custody
+    -- is first prepared off the scheduler tick; it stays pending with a
+    -- visible reason and a durable preparing record naming its exact
+    -- job/run, reserves no capacity, and is not yet eligible. Preparation
+    -- bounds active workers (two transferring, two custody-only). A ready
+    -- attempt waiting for resource admission holds no preparation-worker
+    -- slot, so later eligible jobs can prepare. Preparation never overlaps
+    -- another preparation staging into the same directory, and does not
+    -- begin a transfer while an exclusive or benchmark job runs. Every gate
+    -- below is evaluated when the prepared job is dispatched, and the
+    -- reservation, pending removal and preparing-record removal are one
+    -- state update. Published runner state exposes the preparing job's exact
+    -- run ID to the laptop; execution-field edits require fresh confirmation
+    -- that this exact inventory attempt remains pending. Queued-update refusals
+    -- are retained as exact job/run/update acknowledgements and surfaced as
+    -- not-applied blockers, never mistaken for successful publication.
+    -- A cancel or replacement withdraws the preparing record
+    -- and fences the preparer's result; failed preparation keeps its real
+    -- preflight, retryable or custody reason and never records an
+    -- execution outcome. Setup and process start run after the
+    -- reservation without blocking the tick.
+    -- The number of ready attempts has no separate cap: their input trees
+    -- remain until admission or fencing, so retained staging disk usage can
+    -- grow with the accepted queue's input footprint. Capping ready attempts
+    -- by the worker limit would let resource waiters starve eligible jobs.
+    -- Setup and process start are serialized for each expanded, lexically
+    -- cleaned run directory; admission in other directories keeps advancing.
+    -- Implementation: internal/runner/preparation.go, runner.go
+    -- startPendingJob and runLaunch.
     -- let head = host.pending_queue.first
     -- let candidate =
     -- if head.has_tag(benchmark_isolation)
@@ -2129,9 +2793,14 @@ rule QueueRunnerDispatch {
     -- legacy: requires: candidate.target_kind in {inventory_host, rental_instance}
 
     -- Warm-up gate: while any running job on this host is still within
-    -- its warm-up window, do not start additional jobs. This lets new
-    -- jobs' CPU use stabilize before the runner makes further decisions.
-    -- legacy: requires: host.running_jobs.all(j =>
+    -- its warm-up window, its CPU use is not yet reflected in measured
+    -- load, so no decision may rely on measurement. Measured-load admission
+    -- (below) waits for every warm-up to end, and so does a benchmark
+    -- candidate. A candidate whose reservation fits the books is admitted
+    -- during warm-up: the books never exceed the host target, and the host
+    -- load ceiling and RAM gate still apply.
+    -- legacy: requires: candidate.has_tag(benchmark_isolation) implies
+    -- legacy: host.running_jobs.all(j =>
     -- legacy: now >= j.latest_attempt.start_time + config.warmup_duration)
 
     -- CPU capacity gate: the sum of local allotments for running jobs plus
@@ -2151,7 +2820,8 @@ rule QueueRunnerDispatch {
     --
     -- Measured-load admission: when the bookkeeping gate blocks a candidate
     -- that declared neither cpu_allotment nor cpu_reserve_cores (a default
-    -- estimate), and measured one-minute host load is below
+    -- estimate), no running job is within its warm-up window, and measured
+    -- one-minute host load is below
     -- host_cpu_utilization_target, the runner admits the candidate at
     -- min(initial estimate, target - running sum), never below
     -- min_cpu_allotment. If the affordable amount is below min_cpu_allotment,
@@ -2174,6 +2844,9 @@ rule QueueRunnerDispatch {
     -- unmaterialized remainder is added before the candidate reservation.
     -- The projected total must remain at or below 90% of physical RAM. If the
     -- host memory probe is unavailable, admission fails open.
+    -- The independent --host-mem capacity floor contributes no reservation.
+    -- A capacity-only job without an RSS prediction reserves no future growth;
+    -- it still participates in live-usage admission and the same 90% target.
 
     -- GPU capacity gate: GPU jobs claim a device exclusively among our
     -- own jobs on this host. See GPUJobsAreExclusivePerDevice invariant.
@@ -2304,10 +2977,18 @@ rule DetectFailureReason {
 -- autopilot re-places them on a different rental — when any of these hold:
 --   * HF prewarm download failure: weft-owned input staging failed before
 --     the user command started, REGARDLESS of exit code (not just exit
---     124). Recorded as failure_reason infra_prewarm_download_failed. The
+--     124). Recorded as failure_reason infra_prewarm_download_failed —
+--     EXCEPT when the prewarm log tail shows an HF-client authorization,
+--     gated-repo, or not-found error (401/403/404 Client Error,
+--     GatedRepoError, RepositoryNotFoundError, "Cannot access gated repo",
+--     "Invalid username or password"): the job's declared input cannot be
+--     had anywhere, so the failure is job-attributed and recorded as
+--     failure_reason input_unavailable (never retried as infrastructure,
+--     never counted toward the breaker or the survival model). The
 --     download itself already survived bounded retries with xet fallback
 --     (source-data-sync.allium § HFAssetsPrestagedOnCloud), so an
---     exhausted prewarm signals rental network/Hub trouble, not user code.
+--     exhausted prewarm otherwise signals rental network/Hub trouble, not
+--     user code.
 --   * Setup-phase timeout: a prewarm RunSetupCommand exceeded
 --     setup_timeout (default 1h on rentals); agent exit code 124. The 124
 --     exit code is preserved through recordPrewarmFailure into the R2
@@ -2321,11 +3002,24 @@ rule DetectFailureReason {
 --     billable setup/prewarm spend.
 --   * Torch CUDA preflight failure: the runner-owned "torch imported" marker
 --     proves dependency resolution, Python startup, and torch import completed
---     before the CUDA probe failed. Failures before that marker are classified
---     as torch_preflight_environment_failed or torch_preflight_import_failed;
---     they remain user-attributed and do not trigger rental replacement or
---     machine avoidance. Classification uses these stable stage markers rather
---     than parsing version-dependent uv, Python, or torch error prose.
+--     before the CUDA probe failed. Ordinary failures before that marker are
+--     classified as torch_preflight_environment_failed or
+--     torch_preflight_import_failed and remain user-attributed. The exception
+--     is an environment-stage context.DeadlineExceeded positively observed by
+--     the runner: infra_torch_environment_timeout is infrastructure-attributed
+--     so existing bounded recovery terminates rather than reuses that rental.
+--     It does not diagnose GPU/machine health or enable machine avoidance.
+--     An enclosing wall-time limit retains wall_timeout precedence. Classification
+--     uses stable runner stage and context evidence, never error prose or exit
+--     124 alone.
+--     Before terminal evidence is published, the native agent joins its jobs
+--     poller and durably closes admission for that bucket/instance identity.
+--     A re-executed agent preserves retirement; unreadable or contradictory
+--     ownership remains unknown and refuses new admission. Unaccepted requests
+--     remain pending without source replacement or ACK. Acknowledged jobs keep
+--     their original run IDs in pending custody and enter the manifest's job index.
+--     Controller reuse checks the same typed failure while teardown propagates;
+--     it does not apply the GPU-occupancy physical-machine exclusion.
 -- Justification: these conditions indicate rental network, hardware, or
 -- provider-allocation problems, not user error. Marking the job
 -- permanently failed would strand the user on a bad rental instead of
@@ -2370,45 +3064,34 @@ rule DetectFailureReason {
 -- producing exit-127 storms across wj2221-wj2232 + follow-on attempts on
 -- 2026-05-28.
 
--- When the torch preflight is built from a script's PEP 723 block rather
--- than from the project, it must reproduce the interpreter the job's own
--- command will select, not merely the job's dependencies. That branch
--- synthesizes `uv run --isolated --with <dep> … python -c …`; because the
--- invocation ends in `python -c` and never names the script, uv has no
--- script from which to read `requires-python`, and the interpreter falls
--- back to the image's uv default. The runner must therefore pass the
--- script's declared bound explicitly as `--python <specifier>`. Where a
--- command references several scripts, the bounds intersect: PEP 440
--- spells intersection as comma-joined clauses, matching how the same
--- branch already merges `dependencies` across every referenced script.
--- Without this the preflight resolves against an interpreter the job
--- would never have used, and a bounded requirement fails for want of a
--- wheel that the real run would never have needed — a false infra
--- failure that is retried and re-billed on each fresh rental.
+-- A recognized direct `uv run` script is preflighted through an adjacent
+-- temporary script containing its exact PEP 723 metadata and trusted probe
+-- code. The submitted uv prefix retains interpreter selection, frozen-lock
+-- policy, index/source options, and literal environment assignments. Experiment
+-- arguments and the experiment body are not executed.
+-- The adjacent location preserves relative dependency sources. An existing
+-- script lock is copied to the probe's matching lock path; the original script
+-- and lock remain unchanged. Probe and copied lock are removed after success
+-- or failure. Metadata-read failures are errors, not evidence of no metadata.
+-- Ambiguous shell invocations retain the conservative synthesized probe, whose
+-- dependency and Python-bound intersections cover the referenced scripts.
 -- Implementation: internal/runner/torch_preflight.go
--- torchPreflightShellCommand, internal/dataloc/scriptmeta.go
--- ScanScriptRequiresPython. Generally: a synthesized setup-phase
--- invocation that stands in for the job command must reproduce every
--- property of the real invocation that changes resolution — the
--- interpreter bound as much as the dependency list — because uv reads
--- those from the script or project the synthesized form omits.
--- Regression: wj6277 on 2026-08-18 (wb80) — a script bounded to
--- `>=3.11,<3.14` with `torch>=2.2,<2.7` was preflighted on an image
--- defaulting to CPython 3.14, which has no cp314 torch wheel in that
--- range; the same script had passed a day earlier on an image whose
--- default was within the bound.
+-- prepareTorchPreflightCommand; internal/dataloc/scriptmeta.go
+-- ReadScriptPEP723Source.
 
 -- On cloud pytorch images, weft takes a "system-torch shortcut" to avoid
 -- a ~870 MiB torch download per job: bootstrap creates .venv with
 -- `python -m venv --system-site-packages` against /opt/conda/bin/python,
 -- and each job's setup runs `uv sync --no-install-package torch …` with
 -- UV_PYTHON pinned to that interpreter, so torch is read from the image's
--- system site-packages instead of re-installed. The shortcut has two
--- structural invariants the runner must enforce on every setup phase:
+-- system site-packages instead of re-installed. The shortcut is safe only
+-- when both venv structure and image/lock/command eligibility hold on
+-- every setup phase:
 --
 --   (a) The .venv must be on uvSystemPythonPath. Specifically,
 --       .venv/pyvenv.cfg must contain `include-system-site-packages =
---       true` AND `home = filepath.Dir(uvSystemPythonPath)`. Probing only
+--       true` AND `home = filepath.Dir(uvSystemPythonPath)` or the probed
+--       home that interpreter's venv module records. Probing only
 --       `dirExists(.venv)` is insufficient: a previous job's user command
 --       (`uv sync && uv run …`) runs without UV_PYTHON in its env, so any
 --       project pin (`.python-version`, `requires-python`) can cause uv
@@ -2416,29 +3099,54 @@ rule DetectFailureReason {
 --       --system-site-packages. The next setup must detect that broken
 --       state structurally and rebuild the venv before `uv sync` runs.
 --
---   (b) The shortcut must be declined when the project's `.python-version`
---       requests a major.minor different from the runtime version of
---       uvSystemPythonPath. With UV_PYTHON=3.11 against a .venv that
---       .python-version forces to 3.13, uv tears down and recreates the
---       venv on every cycle (project sync ↔ weft sync), and the torch
---       preflight fails inside the resulting torch-less, non-system-site-
---       packages venv. In that case weft must fall back to a plain `uv
---       sync` (no --no-install-package torch, no UV_PYTHON override, no
---       UV_NO_SYNC) and log the reason to the job log so the user sees
---       why a full sync ran. Torch is then resolved by the project's
---       normal dependency resolution.
+--   (b) Shortcut eligibility requires a successful runtime-version probe of
+--       uvSystemPythonPath. Explicit UV_PYTHON and UV_PROJECT_ENVIRONMENT
+--       other than .venv decline; `.python-version` and project/referenced
+--       PEP 723 requires-python constraints must admit the probed interpreter.
+--       Unknown interpreter evidence or incompatible constraints decline.
+--
+--   (c) Command eligibility is a strict allowlist: accept only a literal
+--       Python-launcher script invocation or direct `uv run` with recognized
+--       literal flags targeting Python, alone or joined by `&&`. Opaque command
+--       syntax, assignments, expansions, substitutions, redirections, other
+--       executables, unsupported flags/operators, Python inline/module modes,
+--       any mention of UV_NO_SYNC, or any `uv sync` invocation decline.
+--
+--   (d) The shortcut omits each image-provided package listed in uv.lock
+--       (torch, torchvision, torchaudio, NVIDIA CUDA runtime libraries,
+--       triton), so each must resolve exactly once from a supported canonical
+--       registry and match the image release/build and CUDA variant. A missing,
+--       ambiguous, stale, unsupported, or multi-target lock, an unknown image
+--       version, or an image probe failure declines; package versions alone
+--       cannot prove artifact origin.
+--
+--   (e) The effective prepared .venv must import exactly the verified image
+--       distributions. Local/user-site/PYTHONPATH shadows or unowned NVIDIA
+--       runtime trees decline. The workload receives UV_NO_SYNC only from a
+--       setup that applied the shortcut while its marker, project digest,
+--       command, interpreter, venv, and distributions still match.
+--
+-- On decline, remove any system-site-packages venv before plain `uv sync`;
+-- the submitted command and environment remain unchanged. A lock/image mismatch
+-- records runtime nonconformance, not a causal explanation for numerical output.
 --
 -- Implementation: internal/runner/envsetup.go —
 --   * venvMatchesSystemContract enforces (a).
 --   * ensureSystemSitePackagesVenv calls it; on mismatch it os.RemoveAll
 --     the venv and recreates with --system-site-packages before sync.
---   * shouldUseSystemTorchPackages enforces (b) via pythonVersionRequest
---     (reads .python-version, accepts `3.13`, `3.13.1`, `cpython@3.13`,
---     `pypy@3.10`) and systemPythonMajorMinor (execs the interpreter for
---     `sys.version_info`). When declined, the function returns a non-empty
---     fallback reason and the runner appends it to the setup log.
---   * prepareUVSyncEnvironment returns the fallback reason as a 4th value
---     so the caller can surface it (the predicate alone is invisible).
+--   * decideSystemTorch is the single eligibility decision for (b) and (c);
+--     internal/dataloc/torch_pin.go ReadImageTorchLock reads the strict lock
+--     evidence (requireCanonicalRegistry admits the origin) and
+--     uvLockIsCurrent runs `uv lock --locked --offline`.
+--   * distributionProbeScript observes image and effective distributions;
+--     its tree_owner establishes NVIDIA runtime tree ownership for (c) and
+--     (d), and pythonDistribution.importsFromDistribution requires it.
+--     Declines return a surfaced fallback reason; setup receives the
+--     submitted command so its script constraints are considered.
+--   * prepareUVSyncEnvironment discards the record, applies (d) through
+--     effectiveImageMismatch, and RunSetupCommandWithProgress writes the
+--     record after the shortcut sync succeeds.
+--   * uvRunEnvAdditions enforces (e).
 
 -- failure_reason is the closed, single-line classification specified by
 -- FailureReasonVocabularyBoundaries, never a diagnostic dump. Prewarm log
@@ -2659,6 +3367,97 @@ rule UserCancelsJob {
         -- Cancel is typically an operator/agent-requested administrative
         -- action. It records intent to stop/retract a job, not an external
         -- failure signal from runtime infrastructure.
+        --
+        -- A cancel or kill request is intent, not execution evidence. For
+        -- any job whose open attempt may have executed — bound to a rental
+        -- (directly or through a rental target) or observed starting —
+        -- job.status = canceled/killed holds through requested_status
+        -- alone; the request never closes, re-statuses, or stamps an end on
+        -- that attempt. A locally queued row is only the last observation;
+        -- a missing launch row, an unknown or terminal launch status, or a
+        -- failure to read the launch is not evidence the instance never
+        -- received the attempt. The attempt keeps its observed facts and
+        -- stays open for the instance's own start, exit and end reports, the
+        -- kill marker, and CancelCompletesAgainstDispatchAlreadyInFlight, or
+        -- is closed by the teardown record. Because no attempt status is
+        -- written, the request emits no attempt job.terminal event; that
+        -- event fires once, when the physical end is recorded.
+        --
+        -- Only a truly undispatched attempt (no rental binding, no observed
+        -- start) closes locally, through the fenced
+        -- db.CloseUndispatchedAttemptForStop, which re-derives that custody
+        -- inside the write. Every public route — weft cancel/kill/queue
+        -- remove, the edge control inbox, the watch/dashboard TUIs and
+        -- core.Service.KillJob — reaches the same boundary through
+        -- orchestration.KillOrCancelCloudJob or ops.stopOffInventory.
+        --
+        -- wb303: wj19048/wj19049 were removed while their rental was already
+        -- running them; a request-time end and the canceled attempt status
+        -- then caused their SIGTERM-interrupted completions to be settled
+        -- unread. See CompletionReplacesStopBookkeeping for how such rows
+        -- recover their own start, interrupted exit and real end.
+}
+
+rule CompletionReplacesStopBookkeeping {
+    when: CloudCompletionObserved(job, attempt, report)
+    requires: report.run_id = attempt.id
+              and job.requested_status in {canceled, killed}
+              and attempt.launch_id != null
+              and attempt.exit_code = null
+              and attempt.status in {canceled, killed}
+              and (attempt.cloud_outcome = null or attempt.cloud_outcome = canceled)
+              and report.start_time > 0 and report.end_time >= report.start_time
+
+    ensures: attempt.start_time = report.start_time
+             and attempt.end_time = report.end_time
+             and attempt.exit_code = report.exit_code
+
+    -- legacy annotation: @guidance
+        -- The job's stop intent (requested_status, cancel/kill time and
+        -- attribution) is not touched and stays authoritative for status.
+        -- Narrow correction in RecordCloudJobCompletion
+        -- (applyCompletionOverStopBookkeeping). Provenance of the recorded
+        -- end must be bookkeeping: not earlier than the recorded cancel/kill
+        -- request, or — for rows with no request time — a canceled teardown
+        -- outcome. A nonzero exit keeps the attempt's canceled/killed status
+        -- (outcome canceled); exit 0 records the observed completion. The
+        -- attempt was already terminal, so no terminal hook fires again.
+        -- Hedge attempts, abandoned rows, rows with an observed exit, and any
+        -- other chronology contradiction keep the general refusal. Routine
+        -- sync selects such attempts within the usual lookback; a settled
+        -- .complete marker is re-read only for this exact attempt shape
+        -- (db.CloudAttemptAwaitsStopEvidence).
+}
+
+rule PublishedCompletionReplacesUnobservedOrphanBookkeeping {
+    when: CloudCompletionObserved(job, attempt, report)
+    requires: report.run_id = attempt.id
+              and attempt = job.latest_attempt
+              and attempt.launch_id != null
+              and attempt.status = canceled
+              and attempt.cloud_outcome = orphaned
+              and attempt.exit_code = null
+              and (attempt.start_time = null or attempt.start_time = 0)
+              and attempt.last_synced_status = null
+              and job.requested_status not in {canceled, killed}
+              and report.start_time > 0 and report.end_time >= report.start_time
+
+    ensures: attempt.start_time = report.start_time
+             and attempt.end_time = report.end_time
+             and attempt.exit_code = report.exit_code
+
+    -- Exact-attempt publication must positively report execution complete,
+    -- required artifacts ready and drain ready. No hedge, abandoned attempt,
+    -- newer attempt or recorded cancellation may participate. Selection and
+    -- the final write both rederive these fences. The controller's synthetic
+    -- orphan end is not a worker clock bound; observed worker times are not
+    -- clamped to it. The existing completion classifier determines success
+    -- or failure and replaces synthetic failure text with the actual report.
+    -- Requested draft holds and all source/input/budget identity remain
+    -- unchanged. This corrects an already terminal physical attempt without
+    -- another terminal hook, a new attempt, a retry or execution admission.
+    -- Completed-launch recovery may revisit only this published orphan shape;
+    -- ordinary processed-marker transfer behavior is unchanged.
 }
 
 rule CancelCompletesAgainstDispatchAlreadyInFlight {
@@ -2758,7 +3557,9 @@ rule CancelSurvivesInstanceTermination {
 
 rule UserRequeuesJob {
     when: UserRequeue(job)
-    requires: job.status in {completed, failed, dead, killed, canceled}
+    requires: job.status in {completed, failed, dead, killed, canceled} or
+        (job.status = draft and job.physical_latest_attempt != null and
+         job.physical_latest_attempt.end_time != null)
 
     let new_attempt_number = job.latest_attempt.attempt_number + 1
 
@@ -2770,6 +3571,9 @@ rule UserRequeuesJob {
         backend: job.backend
     )
 
+    -- A logical draft holding closed physical history uses this explicit retry
+    -- path. A queue toggle cannot stamp pending intent onto its closed attempt.
+
     -- legacy annotation: @guidance
         -- Applies uniformly to on-prem and cloud/rental jobs. A fresh
         -- attempt is required (not merely setting requested_status='queued')
@@ -2778,15 +3582,58 @@ rule UserRequeuesJob {
         -- exit_code != 0 keeps the job visible as 'failed' in listings and
         -- the autopilot never re-places it.
         --
-        -- Jobs with a submit-time source pin are pinned again from the current
-        -- working tree before the fresh queued attempt is created. Command,
-        -- directory, and input edits supplied with `weft edit --retry`
-        -- participate in that closure. Retaining the previous attempt's
-        -- immutable closure would make an explicit repair retry execute
-        -- known-stale bytes. Legacy unpinned jobs retain their dispatch-time
-        -- source-sync behavior. Implementation: cmd/restart.go
-        -- refreshPinnedRetrySource; cmd/queue.go supplies the requested edit
+        -- Source policy: the fresh attempt reruns the job as submitted. A
+        -- retry retains the recorded immutable source closure, command and
+        -- project/script metadata (inputs/outputs, env, GPU, disk) without
+        -- reading the live working tree, so it works when the submitter's
+        -- tree is absent. A job whose closure is missing or incomplete, or a
+        -- Slurm job without an immutable materializer, refuses the retained
+        -- retry before any write and directs the user to
+        -- `--refresh-source`, the explicit opt-in that captures the current
+        -- tree as a new closure and re-reads project/script defaults; for
+        -- legacy nil/unpinned metadata it records the first closure. Rental
+        -- and non-Slurm inventory queue runners execute the complete pinned
+        -- closure (all adjacent roots and blobs) per accepted ADR0016.
+        -- Command, directory, and input edits supplied with
+        -- `weft edit --retry` participate in that capture and require
+        -- `--refresh-source`. Explicit retry resource flags remain effective
+        -- and override refreshed defaults. The submission override
+        -- `no_script_tags` records `weft run --no-script-tags`; it suppresses
+        -- only script-origin tag defaults (including preemptible's
+        -- interruptible tag), never explicit or operational tags. The intent
+        -- survives retry/source refresh, and `--from` inherits it unless the
+        -- new invocation explicitly sets `--no-script-tags=false`. Absent
+        -- legacy intent preserves additive script-tag behavior. Other script
+        -- metadata remains eligible for normal default merging.
+        -- A new `--from` submission copies stored tags without inferring their
+        -- historical origin. An explicit `--tag` list replaces that copied
+        -- set, including empty `--tag=`. `--no-script-tags` independently
+        -- suppresses new script defaults; it does not subtract stored tags.
+        -- If --from has no explicit --payload list, the new job inherits each
+        -- donor payload association by reference after verifying its immutable
+        -- content-addressed R2 object. The child association survives donor
+        -- cleanup. Any explicit --payload list replaces the inherited set; a
+        -- missing or unverifiable inherited object refuses admission.
+        -- `--from-scratch` and `--checkpointed` shape attempt/checkpoint
+        -- behavior, not source policy.
+        -- An explicit `--source-of DONOR [--source-attempt N]` instead
+        -- selects a verified recorded donor closure for the same borrower
+        -- ID. RetryWithRecordedDonorClosure in source-data-sync.allium
+        -- governs its physically closed failed / never-dispatched draft
+        -- eligibility, atomic custody check, and cumulative budget retention.
+        -- It does not alter ordinary retained or refreshed retry semantics.
+        -- Implementation: cmd/restart.go prepareRetryProjectAndSource and
+        -- validateRetainedRetrySource; cmd/queue.go supplies requested edit
         -- values before requeue.
+        --
+        -- A `--refresh-source` capture computes the effective inputs before
+        -- the new pin and re-checks them inside the requeue transaction. A
+        -- nonempty explicit CLI selection replaces script PEP 723 inputs
+        -- while keeping project inputs. `edit --clear-inputs` records an
+        -- explicit empty selection: project, script, and inferred inputs
+        -- remain suppressed across refresh and requeue, without removing
+        -- producer-artifact needs. A retained retry carries the submitted
+        -- inputs and the stored replacement marker forward unchanged.
         --
         -- Retry resolves the fresh attempt target in this order:
         -- explicit retry command target, stored jobs.placement_host,
@@ -2933,22 +3780,44 @@ rule RetryReplaysSubmissionIntent {
     requires: job.has_script_pep723_block
 
 
-    -- On retry, resource fields (gpu, gpu_class, gpu_mem, provider-specific
-    -- placement overrides such as runpod_cloud_type) are recomputed by
-    -- re-reading the current PEP 723 [tool.weft] block and replaying
-    -- job.cli_overrides on top, using the same CLI > script > unset
-    -- precedence as the initial `weft run` submission. Fields the script
-    -- no longer declares AND the user did not pin via CLI are cleared.
-    -- CLI overrides explicitly re-passed to `weft retry` take precedence
-    -- over both stored overrides and script metadata.
+    -- A retained retry replays the job's stored submission intent without
+    -- reading the script: the recorded resource fields (gpu, gpu_class,
+    -- gpu_mem, provider-specific placement overrides such as
+    -- runpod_cloud_type) and the CLI > script > unset precedence fixed at
+    -- `weft run` submission carry forward unchanged.
+    -- `--refresh-source` re-reads the current PEP 723 [tool.weft] block and
+    -- replays job.cli_overrides on top, using the same precedence as the
+    -- initial submission. Fields the script no longer declares AND the user
+    -- did not pin via CLI are cleared. CLI overrides explicitly re-passed to
+    -- `weft retry` take precedence over both stored overrides and script
+    -- metadata.
+    --
+    -- Inputs follow the same CLI > script precedence on a refresh, and the
+    -- replacement itself is submission intent: a submission that passed
+    -- `--input` records that fact in job metadata, and a `--refresh-source`
+    -- capture honors it by not re-merging the script's current `inputs`
+    -- declarations. Project `.weft.toml` inputs remain included either way.
+    -- A retained retry carries the submitted input list and the stored
+    -- marker forward unchanged. Jobs recorded before the marker existed
+    -- have no stored replacement intent and keep the historical merged
+    -- semantics on their next explicit refresh.
 
     -- legacy annotation: @guidance
         -- Implementation: cmd/restart.go applyScriptGPUDefaults.
         -- Covers the case where a user edits a script to add, change, or
-        -- remove a resource constraint and re-runs `weft retry <id>`.
-        -- Legacy jobs with no stored cli_overrides are treated as having
-        -- no CLI intent; the retry-time merge then reflects the current
-        -- script verbatim.
+        -- remove a resource constraint and re-runs
+        -- `weft retry <id> --refresh-source`; a plain `weft retry <id>`
+        -- keeps the submitted metadata. Legacy jobs with no stored
+        -- cli_overrides are treated as having no CLI intent; the
+        -- refresh-time merge then reflects the current script verbatim.
+        --
+        -- Input replacement intent: cmd/run.go records
+        -- JobMetadata.InputsReplacedByCLI at submission;
+        -- internal/ops/project_metadata.go ComputeProjectDerivedMetadata
+        -- honors it, and internal/db/attempts.go
+        -- carryForwardPersistentMetadata carries it to each new attempt.
+        -- The marker is never inferred from an old effective input list:
+        -- `weft run --from` without --input and legacy jobs stay merged.
 }
 
 rule RetryBudgetExcludesCanceledAttempts {
@@ -3023,17 +3892,16 @@ rule SyncReconcile {
 -- ==========================================================================
 
 invariant TerminalJobsHaveEndTime {
-    -- Every attempt in a terminal status has end_time set to a positive
-    -- unix timestamp, OR is a cloud row pending completion backfill
-    -- (last_synced_status = NULL). The pending-backfill carve-out covers
-    -- the case where R2 yielded a .complete marker but no readable
-    -- completion JSON: rather than fabricate a wall-clock end_time, the
-    -- writer leaves end_time NULL and a later sync rewrites it from the
-    -- agent's authoritative timestamps. A "terminal but open" row with
-    -- last_synced_status already set to status is still an invariant
-    -- violation.
+    -- A physically terminal attempt has a positive end_time, or is a cloud
+    -- attempt awaiting completion backfill (last_synced_status = NULL).
+    -- User stop intent may make job.status canceled or killed while the
+    -- attempt remains running and its exit/end are unknown.
+    -- A .complete marker without readable completion JSON leaves the
+    -- physical end_time unknown until an authoritative timestamp arrives.
+    -- A terminal physical attempt with last_synced_status set to its status
+    -- cannot retain an unknown end_time.
     for job in Jobs:
-        if job.status in {completed, failed, dead, killed, canceled}:
+        if job.latest_attempt != null and job.latest_attempt.status in {completed, failed, dead, killed, canceled}:
             (job.latest_attempt.end_time != null and
              job.latest_attempt.end_time > 0)
             or
@@ -3055,14 +3923,15 @@ invariant TerminalJobsHaveEndTime {
         -- Their null start_time and exit_code distinguish admission failure
         -- from an executed command.
         --
-        -- RecordCloudJobCompletion (cloud terminal writer) prefers the
-        -- agent's authoritative end_time from <jobID>.completion.json,
-        -- falls back to the .complete marker's R2 LastModified when the
-        -- JSON is missing, and only as a last resort leaves end_time
-        -- NULL with last_synced_status cleared so a later sync can
-        -- rewrite it. It does NOT silently substitute wall-clock sync
-        -- time; doing so would obscure the true completion time and
-        -- silence the backfill path.
+        -- RecordCloudJobCompletion (cloud terminal writer) prefers captured
+        -- end_time in the atomic .complete marker, then matching
+        -- <jobID>.completion.json, then the marker's R2 LastModified.
+        -- Missing timing preserves any known value; otherwise end_time stays
+        -- NULL with last_synced_status cleared so a later sync can rewrite it.
+        -- It does NOT silently substitute wall-clock sync time; doing so would
+        -- obscure the true completion time and silence the backfill path.
+        -- Inventory completion without exact end timing retains its terminal
+        -- closure clock and clears last_synced_status to keep backfill armed.
         --
         -- Regression wi2317 (2026-05): the user-cancel writer
         -- (UpdateAttemptStatusAndLastSynced in status-sync) wrote
@@ -3134,6 +4003,9 @@ invariant QueueOrderPreserved {
     -- capacity, dependencies unsatisfied, GPU device busy), later jobs wait —
     -- except that a benchmark-isolation head blocked only by the benchmark
     -- idle probe may be bypassed by a later eligible non-benchmark job.
+    -- A job whose inputs are still being prepared (custody wait or input
+    -- staging) is not yet eligible, so a later job with ready inputs may
+    -- start while it prepares.
     for host in Hosts:
         for job in host.pending_queue:
             if job.dispatched_at != null:
@@ -3202,6 +4074,30 @@ invariant GPUJobsAreExclusivePerDevice {
     -- this to avoid stacking our own jobs' VRAM on a device.
 }
 
+-- The machine-readable projection of `weft instance info --json` and
+-- top-level `weft info wi... --json`.
+rule InstanceInfoMachineSurface {
+    when: QueryInstanceInfo(json_output)
+
+    -- legacy annotation: @guidance
+        -- One JSONL object per instance, versioned by schema_version
+        -- "weft.instance.gpu-probe/v1" (unchanged). It carries instance
+        -- identity/status and the existing gpu_probe observation, plus
+        -- launched_at, ended_at, uptime_seconds, rate_usd_per_hour,
+        -- rate_basis, cost_usd, and cost_basis. The lifetime/billing fields
+        -- are additive within v1; older publishers omit them and consumers
+        -- treat an absent field like null. Values use the same retained launch
+        -- evidence and calculation as text instance info
+        -- (terminal.ObserveLaunch): rate_basis is provider_live or
+        -- recorded_rate, cost_basis is rate_x_uptime or recorded_spend. Each
+        -- value is null when its evidence is unknown; unknown is never coerced
+        -- to zero, and this read path makes no provider billing call beyond
+        -- the live status refresh text info already performs.
+        -- `weft instance diagnose --json` embeds the same object.
+        -- Implementation: cmd/instance_gpu_probe.go instanceGPUProbeJSON and
+        -- cmd/instance.go runInstanceStatus.
+}
+
 -- The machine-readable projection of `weft list jobs`, including the bounds
 -- that selected the published rows.
 rule JobListMachineSurface {
@@ -3211,11 +4107,39 @@ rule JobListMachineSurface {
         -- The JSON document is an envelope with kind "job_list", integer
         -- version 1, a selection object, and the existing jobs row projection.
         -- The row fields and their values are unchanged by the envelope.
+        -- `started` is the recorded attempt/job start time in UTC RFC3339, not
+        -- terminal end/update time; it is null when a genuine start is unknown.
+        -- Active jobs retain their existing recorded start value. This holds
+        -- for completed, failed, and canceled rows alike. The human table/TUI
+        -- TIME column is a separate presentation (terminal jobs show their
+        -- end time there) and is not the JSON value. Implementation:
+        -- internal/ui/terminal/list_columns.go cliJobListJSONTime.
         -- Every default job row includes kill_actor, kill_reason, and
         -- killed_at. Each is null until an explicit kill request is recorded;
         -- killed_at is an RFC3339 timestamp when present. `weft job info` and
         -- `weft list --show` render the same attribution as Killed At, Kill
         -- Actor, and optional Kill Reason fields.
+        -- Default rows also include nullable attempt_id, execution_host,
+        -- start_time, and end_time. The ID selects the authoritative physical
+        -- attempt; all runtime facts come from schema-1 producer runtime
+        -- evidence recorded on that exact attempt only.
+        -- Runtime facts are the worker's own report: source verification,
+        -- placement, raw attempt status/start/end columns, and earlier
+        -- attempts are not runtime evidence, and retries clear inherited
+        -- evidence. Unobserved attempts retain the ID but have null runtime
+        -- facts, without prior-attempt, requested target, display-label, or
+        -- submitter fallbacks.
+        -- execution_host is the hostname the executing worker reported
+        -- (the producer-side machine identity); it can be a container or
+        -- short hostname that differs from the inventory alias and is not a
+        -- provider physical-machine identity, rental label, or submitter
+        -- host. Times are integer UTC Unix seconds from the producer's own
+        -- Weft setup/execution clocks, not model-call duration or the
+        -- admission clock. end_time is a positive producer-recorded end and
+        -- must not precede start_time. Unreadable or foreign-schema runtime
+        -- evidence, and failed/missing selected-attempt lookups, are
+        -- diagnostics rather than null evidence.
+        -- Existing host, started, and duration fields retain their contracts.
         --
         -- selection is always present. It carries complete, order, and a
         -- constraints list. Each constraint has kind, value, hidden, and
@@ -3242,7 +4166,11 @@ rule JobListMachineSurface {
         -- constraint. If the recent-host lookup returns no hosts, the existing
         -- collector applies no freshness filter and omits this constraint.
         -- Search and explicit job IDs do not apply max_age_days; --all or
-        -- --since also removes it, and --limit 0 removes limit.
+        -- --since also removes it. The default has no row cap, preserving
+        -- every live job that matches those filters alongside newer history.
+        -- A positive --limit explicitly adds a row cap; --limit 0 removes it.
+        -- Edge readers enforce the row bound in the published selection,
+        -- rather than assuming the hub uses the reader's default.
         --
         -- Before applying the positive limit, this CLI path sorts the fully
         -- filtered rows by job ID descending, so the newest submissions are the
@@ -3547,3 +4475,181 @@ rule WatchEmitsTransitionEvents {
     --   cmd/job_watch.go        — watchJobsPlainAll uses the tracker
     --   cmd/project_watch.go    — runProjectWatchPlain uses the tracker
 }
+
+-- Scoped publication fences (weft.fence/v2) with original-origin custody.
+-- A user-authorized fence is a durable, project/file-scoped
+-- execution-admission hold over one canonical project root and an explicit
+-- set of regular relative files (empty set = the whole project, never "no
+-- dependencies"). While a fence is held or ready, new matching admission is
+-- refused at the ledger boundary itself — the jobs INSERT and the
+-- project/project_root UPDATE columns — through pure built-in
+-- migration-00104 scope triggers: no process-registered SQL function is
+-- consulted, so an old writer receives exactly the same decision (it can
+-- never bypass a held fence) and ordinary accepted status reconciliation is
+-- never globally broken. A trigger fires only when a fence positively
+-- matches the row by overlapping scope: its canonical project_root, its
+-- claimed project name when identity is unproven, the sealed original-origin
+-- root and positively overlapping file scope of any capture token the row
+-- itself presents (a nonmatching capture of the same root stays admissible;
+-- an empty path list on either side is the unknown whole-project scope,
+-- never "no files"), or the scope an explicit-ID upsert target already sits
+-- in. A row whose own metadata declares its origin closure incomplete
+-- (publication.origins_known = false) is unknown work: with any fence held
+-- it cannot slip through merely because its primary packet cwd or display
+-- name is unrelated, while genuinely complete, valid, nonmatching origins
+-- remain admissible — this is not a global admission pause. Presented
+-- capture evidence is validated inside the boundary itself, raw SQL writers
+-- included: unknown, withdrawn, wrong-authority, stale-generation, and
+-- malformed tokens refuse.
+--
+-- Externally owned SkyPilot ledger rows without publication metadata are
+-- observational bookkeeping, not native execution admission: a held fence
+-- cannot prevent their import or reconciliation. Their fresh admission
+-- sequence never grants original-reader permission. Native SkyPilot source
+-- upload crosses BeginPublicationUse before the external launch; supplied
+-- capture metadata keeps the same proof and scope checks as native work.
+--
+-- "Accepted pre-cutoff" is defined by durable
+-- admission ordering: a monotonic admission sequence is recorded for every
+-- admitted row by trigger (backfilled for existing rows under migration
+-- ownership), each fence's cutoff is that sequence's watermark (a
+-- nonnegative opaque integer), so same-second accepted work drains and
+-- arbitrary explicit IDs cannot game the boundary. Deleting a job row
+-- deletes its admission record and origin bindings with it, so a borrowed
+-- or recycled pre-cutoff ID is new work and cannot inherit the former row's
+-- drain permission. An actual INSERT, including INSERT OR REPLACE, gets a
+-- fresh sequence and origin map; ON CONFLICT DO UPDATE retains the same
+-- row's genuine prior admission and custody. Successful TARGET releases
+-- advance the monotonic
+-- durable publication history for exactly the changed canonical root/files
+-- (never wall-clock seconds): a capture's origin generation is bound at
+-- Begin, before its first original read, retained by Seal, and validated
+-- inside the actual admitting transaction and the SQLite boundary, so a
+-- pre-release seal can never admit stale original bytes afterwards.
+-- Physical file identity is independent of the chosen ancestor root:
+-- parent/child root spellings align relative paths for reader observation,
+-- job/capture admission, and durable generation validation, including raw
+-- functionless SQLite writers. Sibling prefixes are not descendants;
+-- host-qualified foreign roots never alias local filesystem roots.
+-- A dispatch read may borrow pre-cutoff ordering only for positively owned
+-- original scope. Rootless jobs and new/unproven dependency scope take fresh
+-- unbound custody when permitted; they never fabricate a verified root or
+-- use an unrelated old job ID to pass a matching held fence.
+-- Positively nonmatching paths and BASE releases invalidate nothing; a
+-- same-current-generation token may be reused for a batch. Uncertain old
+-- active jobs are enumerated as legacy_unknown and never counted as empty. Readiness is derived only
+-- from observations taken inside the same serialized write transaction
+-- that registers or refreshes the fence row, so a stop and an admission
+-- (lease or job insert) can never interleave into ready-plus-admitted-
+-- consumer. Use-lease custody is durable and honest: the lease row is the
+-- observation, only an explicit Close completes a read or a sealed capture,
+-- and a crash, EOF, or a freed kernel lock is unknown custody that is never
+-- silently removed and keeps the fence held — no TTL, no PID-only absence
+-- proof, no force override. Records are never expired, jobs are never
+-- terminalized to obtain readiness, and only an explicit release with the
+-- exact token and generation — with the whole tree wholly at base or wholly
+-- at target — lifts a fence.
+rule PublicationFenceGatesScopedAdmission {
+    when: EvaluatePublicationFenceGatesScopedAdmission()
+
+    -- Consumer store contract (frozen): internal/db exposes
+    -- PublicationUseRequest{Project, Paths, Kind, JobID, ProjectRoot},
+    -- BeginPublicationUse(ctx, database, request) (*PublicationUseLease,
+    -- error), (*PublicationUseLease).SealCapture(ctx)
+    -- (db.PublicationCaptureRef, error), and lease.Close() error. Kind is
+    -- read or capture; Paths are positively known relative files, and empty
+    -- Paths is the unknown scope. ProjectRoot is the canonical physical
+    -- absolute original root — never a basename or a copied packet's cwd;
+    -- unbound requests must pass it (the store validates it) and job-bound
+    -- requests may only inherit their own job row's proven root. JobID 0 is
+    -- new unbound work and is refused while a matching fence holds; JobID
+    -- != 0 may use a held scope only as positively accepted pre-cutoff work
+    -- bound to its own recorded project_root, and can never authorize
+    -- another scope.
+    --
+    -- Capture custody: SealCapture positively completes a capture and
+    -- retains its canonical original root, file scope, and Begin-bound
+    -- origin generation in a durable sealed record under an opaque
+    -- db.PublicationCaptureRef token; the proof survives capture completion
+    -- and the lease's Close. Close of an unsealed capture withdraws its
+    -- ticket durably. Admission carries
+    -- db.PublicationAdmissionMetadata{OriginsKnown, Captures} at
+    -- JobMetadata.Publication and SubmissionIdentity /
+    -- PreparedSubmissionIdentity.Publication (PrepareSubmissionIdentity
+    -- preserves it); the jobs INSERT itself carries the evidence, every
+    -- referenced token is validated (unknown/withdrawn/wrong-authority/
+    -- stale-generation refuse) and the full canonical origin mapping is
+    -- persisted in the SAME SQLite transaction as admission, and the scope
+    -- boundary matches presented tokens against their sealed original roots
+    -- and positively overlapping file scopes — so a sealed-but-unadmitted
+    -- packet cannot become unrelated by later submission from a private tmp
+    -- or worktree, and matching new admission refuses even when the capture
+    -- predates the stop. Positive complete unrelated origins remain
+    -- admissible; unknown/legacy origins stay unknown and are never waived
+    -- for readiness. Generic metadata writes and first/successor attempt
+    -- creation preserve admission custody. The selected previous attempt's
+    -- publication proof, including appended origins, takes precedence over
+    -- submission evidence; missing attempt evidence falls back to submission.
+    -- Runtime observations never survive into another attempt. A job with no
+    -- proof stays unknown. A genuine fresh-source retry that supplies new
+    -- current proofs has them
+    -- validated, durably bound, and atomically appended to the stored
+    -- origins — selected-attempt evidence stays truthful, missing evidence
+    -- never silently becomes complete, and stale, withdrawn, unknown, or
+    -- wrong-authority proofs refuse the write.
+    --
+    -- Native external-reader supplement (weft.publication-use/v1): `weft
+    -- fence use` is a long-lived stdio JSON-lines ownership session whose
+    -- Begin registers the original-root lease atomically before its first
+    -- receipt; {"op":"seal"} (capture only, only after every reader
+    -- descendant has completed) returns the durable capture_ref, {"op":
+    -- "close"} completes a read or a capture (an unsealed capture's ticket
+    -- is withdrawn), and {"op":"abort"} withdraws unfinished ownership.
+    -- EOF, a killed owner, or a failed observation does NOT close or abort
+    -- and does NOT establish that all original readers are gone: exit
+    -- truthfully, retain unknown custody. `weft run
+    -- --publication-capture-token` supplies these original-origin proofs
+    -- alongside ordinary native source captures; it is not a bypass.
+    --
+    -- Receipt observation collections are JSON arrays in every state,
+    -- including [] for confirmed-empty collections, never null.
+    --
+    -- Refusals are typed (weft.fence-refusal/v2: code, message,
+    -- file_observations, and the actually-held fence when one is held) and
+    -- always preserve the held token and handle: file drift, partial
+    -- publication, symlinked or unreadable inspection, unknown observation,
+    -- wrong token or generation, conflicting key payload.
+    -- Authenticated edge intake classifies native validation refusals and
+    -- SQLite publication-policy triggers as terminal publication_fenced
+    -- acknowledgements, retaining the original diagnostics. Infrastructure
+    -- errors remain unacknowledged retryable failures.
+    --
+    -- Observations cover every persisted canonical origin binding and every
+    -- declared-incomplete or malformed origin closure, not just the primary
+    -- project_root: an admitted external-origin packet is observed by the
+    -- very fence it consumes (as active work), unknown closures are
+    -- explicit legacy_unknown observations (reason unknown_origin_closure),
+    -- and nothing is ever terminalized for readiness. A valid source pin
+    -- alone is not proof of pre-packet external origins.
+    --
+    -- Implementation:
+    --   internal/db/publication_fence.go  — fence store, observations,
+    --                                       receipts, file inspection,
+    --                                       release history recording
+    --   internal/db/publication_use.go    — BeginPublicationUse + leases +
+    --                                       SealCapture + Begin-time
+    --                                       generation binding
+    --   internal/db/publication_capture.go — durable seals, admission
+    --                                       evidence validation and
+    --                                       transactional binding,
+    --                                       metadata merge
+    --   internal/db/publication_scope.go  — pure built-in trigger boundary
+    --                                       explanation + shared scope
+    --                                       matching (registered function
+    --                                       retired)
+    --   internal/db/publication_lock.go   — retained lease file locks
+    --   internal/db/migrations/sql/00104_publication_scope_fence.sql
+    --   cmd/fence.go                      — weft fence stop/status/release
+    --   cmd/fence_use.go                  — weft fence use session
+}
+

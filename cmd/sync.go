@@ -14,9 +14,11 @@ import (
 	"github.com/osteele/weft/internal/agentdeploy"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/inventory"
 	"github.com/osteele/weft/internal/logcache"
 	"github.com/osteele/weft/internal/ops"
+	"github.com/osteele/weft/internal/queuerunner"
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/ssh"
 	"github.com/osteele/weft/internal/status"
@@ -86,6 +88,7 @@ func runSync(cmd *cobra.Command, args []string) error {
 	defer database.Close()
 
 	var hosts []string
+	var discoveryErr error
 	explicitHosts := len(syncHosts) > 0 || len(args) > 0
 	if explicitHosts {
 		// Merge --host flags and positional args, deduplicating
@@ -97,17 +100,19 @@ func runSync(cmd *cobra.Command, args []string) error {
 			}
 		}
 	} else {
-		// Get all unique hosts with running or queued jobs
-		var err error
-		hosts, err = db.ListUniqueActiveHosts(database)
-		if err != nil {
-			return fmt.Errorf("list hosts: %w", err)
+		hosts, discoveryErr = syncorch.DefaultSyncHosts(cmd.Context(), database)
+		if discoveryErr != nil {
+			if len(hosts) == 0 || cmd.Context().Err() != nil {
+				return fmt.Errorf("list hosts: %w", discoveryErr)
+			}
+			emitWarnings([]string{fmt.Sprintf("Warning: host discovery incomplete; unobserved hosts remain unknown: %v", discoveryErr)})
 		}
 	}
 
 	cfg, _ := config.Load()
 
 	result := syncorch.SyncAll(database, cfg, syncorch.SyncOptions{
+		Context:           cmd.Context(),
 		Hosts:             hosts,
 		SSHTimeout:        syncTimeout,
 		HostTimeout:       NormalSyncHostTimeout,
@@ -166,6 +171,9 @@ func runSync(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Synced %d job(s) on %d host(s)\n", totalUpdated, hostsReached)
 	}
 
+	if discoveryErr != nil {
+		return fmt.Errorf("host discovery incomplete: %w", discoveryErr)
+	}
 	return nil
 }
 
@@ -189,13 +197,16 @@ func syncHost(database *sql.DB, host string) (ops.HostSyncResult, error) {
 // Returns (completed, unreachable, slow) — unreachable = hard connection failures,
 // slow = non-connection errors or deadline expirations.
 func performSyncWithTimeout(database *sql.DB, timeout time.Duration, verbose bool) (bool, []string, []string) {
-	hosts, err := db.ListUniqueActiveHosts(database)
-	if err != nil || len(hosts) == 0 {
-		return true, nil, nil
+	hosts, err := syncorch.DefaultSyncHosts(context.Background(), database)
+	if err != nil {
+		emitWarnings([]string{fmt.Sprintf("Warning: host discovery incomplete; unobserved hosts remain unknown: %v", err)})
+	}
+	if len(hosts) == 0 {
+		return err == nil, nil, nil
 	}
 	completed, unreachable, slow, warnings := performSyncWithTimeoutForHostsDetailed(database, hosts, timeout, verbose)
 	emitWarnings(warnings)
-	return completed, unreachable, slow
+	return completed && err == nil, unreachable, slow
 }
 
 // performFastSync performs a quick sync with fast timeout for list/status commands
@@ -226,7 +237,7 @@ func performSyncWithTimeoutForHostsDetailedWithOptions(database *sql.DB, hosts [
 		Verbose:          verbose,
 		StartQueueRunner: startQueueRunner,
 		EnsureQueueRunner: func(host string) (bool, error) {
-			return ensureQueueRunnerStarted(host)
+			return ensureQueueRunnerStartedWithDatabase(database, host)
 		},
 	})
 	return result.Completed, result.Unreachable, result.Slow, result.Warnings
@@ -248,7 +259,7 @@ func syncHostWithTimeoutDetailed(database *sql.DB, host string, timeout time.Dur
 	onQueueStart := func(string) (bool, error) { return false, nil }
 	if startQueueRunner {
 		onQueueStart = func(h string) (bool, error) {
-			return ensureQueueRunnerStarted(h)
+			return ensureQueueRunnerStartedWithDatabase(database, h)
 		}
 	}
 	result, err := ops.SyncHost(database, host, ops.HostSyncOptions{
@@ -272,7 +283,7 @@ func syncHostAfterQueueChange(database *sql.DB, host string) error {
 		NoQueueStart: true,
 		Logger:       ops.NewSilentSyncLogger(),
 	}, nil)
-	reportHostSyncWarnings(host, result)
+	emitWarnings(syncorch.HostSyncWarnings(host, result))
 	return err
 }
 
@@ -286,10 +297,13 @@ type targetedSyncOutcome struct {
 	unreachable []string
 	deadline    []string
 	errors      map[string][]string
+	// rentalSyncErr carries a named cloud/credential failure from the rental
+	// status refresh, which has no host to attach a per-host error to.
+	rentalSyncErr string
 }
 
 func (o targetedSyncOutcome) completed() bool {
-	return len(o.unreachable) == 0 && len(o.deadline) == 0 && len(o.errors) == 0
+	return len(o.unreachable) == 0 && len(o.deadline) == 0 && len(o.errors) == 0 && o.rentalSyncErr == ""
 }
 
 var (
@@ -302,21 +316,6 @@ func syncHostWaitTimeout(startQueueRunner bool) time.Duration {
 		return NormalSyncHostTimeout
 	}
 	return FastSyncHostTimeout
-}
-
-func hostSyncWarnings(host string, result ops.HostSyncResult) []string {
-	var warnings []string
-	if result.QueueDispatchError != "" {
-		warnings = append(warnings, fmt.Sprintf("Warning: queued jobs were not dispatched on %s: %s", host, result.QueueDispatchError))
-	}
-	if result.QueueRunnerError != "" {
-		warnings = append(warnings, fmt.Sprintf("Warning: queue runner error on %s: %s", host, result.QueueRunnerError))
-	}
-	return warnings
-}
-
-func reportHostSyncWarnings(host string, result ops.HostSyncResult) {
-	emitWarnings(hostSyncWarnings(host, result))
 }
 
 func emitWarnings(warnings []string) {
@@ -398,6 +397,9 @@ func buildTargetedStaleDataNote(database *sql.DB, outcome targetedSyncOutcome) s
 			clauses = append(clauses, fmt.Sprintf("Live refresh for %s failed during status probe (%s); showing cached status (%s).", host, detail, age))
 		}
 	}
+	if outcome.rentalSyncErr != "" {
+		clauses = append(clauses, fmt.Sprintf("Live rental cloud status refresh failed (%s); showing cached status.", outcome.rentalSyncErr))
+	}
 	return strings.Join(clauses, " ")
 }
 
@@ -434,25 +436,32 @@ func uniqueHosts(hosts []string) []string {
 	return names
 }
 
+// hostAgeSummaries reports how long ago each host's last full job-status sync
+// was. host_info_cache is not used: it holds hardware and metrics data that is
+// refreshed only by placement probes and interactive surfaces, so it ages
+// while job-status syncs succeed. A targeted refresh of individual jobs is not
+// a full sync and does not reset this age, so the figure can overstate how old
+// a refreshed job's status is but never understates it for the rest of the
+// host. Every host gets a summary: these notes report a refresh that just
+// failed, which needs saying however recent the last success was.
 func hostAgeSummaries(database *sql.DB, hosts []string) []string {
+	syncTimes, err := db.LoadHostSyncTimes(database)
 	var summaries []string
 	for _, host := range hosts {
-		info, err := db.LoadCachedHostInfo(database, host)
-		if err != nil || info == nil || info.LastUpdated == 0 {
-			// Unknown age - include with "unknown" label
-			summaries = append(summaries, fmt.Sprintf("%s: unknown", host))
+		if err != nil {
+			summaries = append(summaries, fmt.Sprintf("%s: last full sync unknown", host))
 			continue
 		}
-		ageDuration := time.Since(time.Unix(info.LastUpdated, 0))
+		syncedAt, ok := syncTimes[host]
+		if !ok {
+			summaries = append(summaries, fmt.Sprintf("%s: no recorded full sync", host))
+			continue
+		}
+		ageDuration := time.Since(syncedAt)
 		if ageDuration < 0 {
 			ageDuration = 0
 		}
-		// Only warn if cache is more than 1 minute old
-		if ageDuration < time.Minute {
-			continue
-		}
-		age := fmt.Sprintf("%s ago", db.FormatDuration(int64(ageDuration.Seconds())))
-		summaries = append(summaries, fmt.Sprintf("%s: %s", host, age))
+		summaries = append(summaries, fmt.Sprintf("%s: last full sync %s ago", host, db.FormatDuration(int64(ageDuration.Seconds()))))
 	}
 	return summaries
 }
@@ -465,7 +474,7 @@ func jobEligibleForStartedMarker(database *sql.DB, jobID int64) (int64, bool, er
 	return syncorch.JobEligibleForStartedMarker(database, jobID)
 }
 
-func r2Config(cfg *config.Config) r2.Config {
+func r2Config(cfg *config.Config) (r2.Config, error) {
 	return syncorch.R2Config(cfg)
 }
 
@@ -483,35 +492,81 @@ func syncCloudInstanceOpslogs(ctx context.Context, r2Client *r2.Client, database
 // or missing version. Errors are logged as warnings — agent deploy is best-effort.
 func deployAgentsToHosts(database *sql.DB, hosts []string) {
 	for _, host := range hosts {
-		spec := inventory.FindHost(host)
-		if spec == nil {
-			continue // Host not in inventory, skip agent deploy
-		}
-		deployed, err := agentdeploy.EnsureAgentUpToDateWithOptions(host, *spec, agentdeploy.EnsureAgentOptions{
-			Output: os.Stderr,
-			OnVerified: func(version string) {
-				if err := db.RecordHostAgentDeployment(database, host, version, time.Now()); err != nil {
-					fmt.Fprintf(os.Stderr, "Warning: failed to cache verified agent for %s: %v\n", host, err)
-				}
-			},
-		})
-		if err != nil {
-			if errors.Is(err, agentdeploy.ErrAgentNotAvailable) {
-				fmt.Fprintf(os.Stderr, "Warning: agent binary for %s/%s is unavailable and no builder succeeded\n", spec.OS, spec.Arch)
-			} else if !ssh.IsConnectionError(err.Error()) {
-				fmt.Fprintf(os.Stderr, "Warning: agent deploy to %s failed: %v\n", host, err)
+		deployAgentToHost(database, host)
+	}
+}
+
+func deployAgentToHost(database *sql.DB, host string) {
+	spec := inventory.FindHost(host)
+	if spec == nil {
+		return // Host not in inventory, skip agent deploy
+	}
+	lock, err := agentdeploy.AcquireDeploymentLock(host)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: agent deploy to %s skipped: %v\n", host, err)
+		return
+	}
+	defer lock.Close()
+	expected, err := db.GetHostAgentState(context.Background(), database, host)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: read agent deployment state for %s failed: %v\n", host, err)
+		return
+	}
+	targetVersion := ""
+	deployed, err := agentdeploy.EnsureAgentUpToDateWithOptions(host, *spec, agentdeploy.EnsureAgentOptions{
+		Output: os.Stderr,
+		OnDesiredVersion: func(version string) {
+			targetVersion = version
+		},
+		OnVerified: func(version string) {
+			if err := db.RecordHostAgentDeployment(database, host, version, time.Now()); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to cache verified agent for %s: %v\n", host, err)
 			}
-			continue
+		},
+	})
+	if err != nil {
+		recordAgentDeployFailure(database, host, targetVersion, err)
+		if errors.Is(err, agentdeploy.ErrAgentNotAvailable) {
+			fmt.Fprintf(os.Stderr, "Warning: agent binary for %s/%s is unavailable and no builder succeeded\n", spec.OS, spec.Arch)
+		} else if !ssh.IsConnectionError(err.Error()) {
+			fmt.Fprintf(os.Stderr, "Warning: agent deploy to %s failed: %v\n", host, err)
 		}
-		if deployed && syncVerbose {
-			fmt.Printf("  %s: agent binary updated\n", host)
+		return
+	}
+	if deployed || expected != nil && expected.DeployLastError != "" {
+		runner := queuerunner.NewRunner(host)
+		running, runnerErr := runner.IsRunning()
+		started := false
+		if runnerErr == nil && !running && !syncNoQueueStart {
+			var active int
+			active, runnerErr = db.CountQueueRunnerActiveByHost(database, host)
+			if runnerErr == nil && active > 0 {
+				// This is an explicit manual retry under our existing lock,
+				// not an automatic startup subject to deployment backoff.
+				started, runnerErr = ensureQueueRunnerStarted(host)
+				running = runnerErr == nil
+			}
 		}
+		if runnerErr != nil {
+			recordAgentDeployFailure(database, host, targetVersion, runnerErr)
+		} else if running {
+			runnerErr = finishAgentDeployRecovery(database, host, targetVersion, expected, deployed, started, runner.SendRestartSignal)
+		}
+		// Without startup or a restart, leave the prior diagnostic intact.
+		if runnerErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: agent recovery on %s failed: %v\n", host, runnerErr)
+		}
+	}
+	if deployed && syncVerbose {
+		fmt.Printf("  %s: agent binary updated\n", host)
 	}
 }
 
 // quickSyncJobs performs a bounded sync for a set of jobs before display
 // commands. It skips jobs in terminal states, separates on-prem vs rental jobs,
-// and syncs each type appropriately. Sync failures are silently ignored.
+// and syncs each type appropriately. Host sync failures are silently ignored;
+// a rental cloud sync that fails on an unresolvable credential prints the
+// named error before the cached data is shown.
 func quickSyncJobs(database *sql.DB, jobs []*db.Job, sshTimeout, cloudTimeout time.Duration) {
 	hostsToSync := make(map[string]struct{})
 	needsRentalSync := false
@@ -533,7 +588,9 @@ func quickSyncJobs(database *sql.DB, jobs []*db.Job, sshTimeout, cloudTimeout ti
 		_, _, _ = performSyncWithTimeoutForHosts(database, hosts, sshTimeout, false)
 	}
 	if needsRentalSync {
-		syncRentalJobsStatusFunc(database, cloudTimeout)
+		if _, err := syncRentalJobsStatusFunc(database, cloudTimeout); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: rental cloud status sync failed: %v\n", err)
+		}
 	}
 }
 
@@ -549,15 +606,36 @@ func targetedSyncJobs(database *sql.DB, jobs []*db.Job, sshTimeout, hostTimeout,
 		if job == nil {
 			continue
 		}
-		if job.IsRentalJob() {
+		rental := job.IsRentalJob()
+		// A closed attempt retains rental custody even when a terminal
+		// instance makes the current target unplaced. Its R2 evidence can
+		// still advance independently of assignment or provider liveness.
+		if status.IsTerminal(job.Status) && job.LaunchID != nil && *job.LaunchID > 0 {
+			rental = true
+		}
+		if !rental {
+			awaiting, err := jobAwaitsCloudEvidence(database, job)
+			if err != nil {
+				key := ids.FormatJobID(job.ID)
+				outcome.errors[key] = append(outcome.errors[key], summarizeSyncError(fmt.Errorf("read pending cloud completion evidence: %w", err)))
+				continue
+			}
+			rental = awaiting
+		}
+		if rental {
 			// A forced display sync also refreshes the attempt-scoped
 			// publication report for terminal rentals. That report can advance
 			// after job completion and is independent of provider liveness.
+			// A canceled/killed job whose rental attempt still owes its own
+			// exit is included even when teardown made the view read it as
+			// unplaced: its exact attempt's completion is what repairs it.
 			needsRentalSync = true
 			rentalJobIDs = append(rentalJobIDs, job.ID)
 			continue
 		}
-		if status.IsTerminal(job.Status) {
+		if status.IsTerminal(job.Status) && !(job.HasInventoryHost() &&
+			(ops.HostUsesR2Queue(job.Host) ||
+				!job.HasTag("no-host-telemetry") && (job.HasTag("benchmark") || job.HasTag("host-telemetry")))) {
 			continue
 		}
 		if !job.HasInventoryHost() {
@@ -566,7 +644,7 @@ func targetedSyncJobs(database *sql.DB, jobs []*db.Job, sshTimeout, hostTimeout,
 
 		done := make(chan error, 1)
 		go func(job *db.Job) {
-			if job.PendingStatus != nil {
+			if job.PendingStatus != nil && !status.IsTerminal(job.Status) {
 				_, err := syncAndReconcileForDisplayFunc(database, job, ops.ReconcileOptions{Timeout: sshTimeout})
 				done <- err
 				return
@@ -593,11 +671,31 @@ func targetedSyncJobs(database *sql.DB, jobs []*db.Job, sshTimeout, hostTimeout,
 
 	if needsRentalSync {
 		syncTargetedCloudCompletionsFunc(database, rentalJobIDs, cloudTimeout)
-		if syncRentalJobsStatusFunc(database, cloudTimeout) {
+		completed, err := syncRentalJobsStatusFunc(database, cloudTimeout)
+		if err != nil {
+			outcome.rentalSyncErr = summarizeSyncError(err)
+		} else if completed {
 			outcome.refreshed++
 		}
 	}
 	return outcome
+}
+
+// jobAwaitsCloudEvidence follows physical rental custody even when an owner
+// draft hold makes the display assignment unplaced. Observing a completion
+// does not authorize another execution or clear the owner's hold.
+func jobAwaitsCloudEvidence(database *sql.DB, job *db.Job) (bool, error) {
+	if job == nil {
+		return false, nil
+	}
+	if job.Status == db.StatusDraft {
+		return db.NeedsCloudCompletionBackfill(database, job.ID)
+	}
+	if job.Status != db.StatusCanceled && job.Status != db.StatusKilled {
+		return false, nil
+	}
+	_, awaiting, err := db.LatestCloudAttemptAwaitingStopEvidence(database, job.ID)
+	return awaiting, err
 }
 
 func syncTargetedCloudCompletions(database *sql.DB, jobIDs []int64, timeout time.Duration) int {

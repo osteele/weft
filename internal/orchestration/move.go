@@ -53,7 +53,7 @@ type Option struct {
 
 var queueHostMoveJob = ops.QueueJobToRemote
 var sendMoveCancelAttempts = campaign.SendCancelAttempts
-var terminateMoveForcedSources = TerminateForcedSources
+var deliverMoveInventorySourceStops = ops.DeliverMoveInventorySourceStops
 
 type Result struct {
 	TargetDesc string
@@ -107,27 +107,8 @@ func BuildOptions(
 	return BuildOptionsWithSurvival(cloudClients, job, capacities, queuedCounts, sourceInstanceID, minReliability, nil, 0, nil)
 }
 
-func BuildMovePickerOptions(
-	database *sql.DB,
-	cfg *config.Config,
-	cloudClients []cloud.Client,
-	job *db.Job,
-	capacities []campaign.InstanceCapacity,
-	queuedCounts map[int64]int,
-	sourceInstanceID int64,
-	minReliability float64,
-) ([]Option, error) {
-	options := BuildMovePickerExistingOptions(database, cfg, job, capacities, queuedCounts, sourceInstanceID)
-	cloudOptions, err := BuildOptionsWithSurvivalAndTelemetry(database, cloudClients, job, capacities, queuedCounts, sourceInstanceID, minReliability, nil, 0, nil)
-	if err != nil {
-		return nil, err
-	}
-	options = append(options, cloudOptions...)
-	sortOptions(options)
-	return options, nil
-}
-
 func BuildMovePickerExistingOptions(
+	ctx context.Context,
 	database *sql.DB,
 	cfg *config.Config,
 	job *db.Job,
@@ -136,7 +117,7 @@ func BuildMovePickerExistingOptions(
 	sourceInstanceID int64,
 ) []Option {
 	var options []Option
-	options = append(options, BuildOnPremOptions(database, cfg, job)...)
+	options = append(options, BuildOnPremOptions(ctx, database, cfg, job)...)
 	options = append(options, BuildExistingOptions(job, capacities, queuedCounts, sourceInstanceID)...)
 	sortOptions(options)
 	return options
@@ -286,7 +267,7 @@ func BuildExistingOptions(
 	return options
 }
 
-func BuildOnPremOptions(database *sql.DB, cfg *config.Config, job *db.Job) []Option {
+func BuildOnPremOptions(ctx context.Context, database *sql.DB, cfg *config.Config, job *db.Job) []Option {
 	if database == nil || job == nil {
 		return nil
 	}
@@ -305,8 +286,8 @@ func BuildOnPremOptions(database *sql.DB, cfg *config.Config, job *db.Job) []Opt
 		return nil
 	}
 	constraints := placement.ConstraintsFromJob(job)
-	jobUsesGPU := constraints.GPUClass != "" || constraints.GPUMemGB > 0
-	scores, err := placement.ScoreHostsWithPredictor(database, constraints, metrics, nil)
+	jobUsesGPU := constraints.GPUClass != "" || constraints.GPUMemGB > 0 || constraints.GPUCapacityGB > 0
+	scores, err := placement.ScoreHostsWithPredictor(ctx, database, constraints, metrics, nil)
 	if err != nil {
 		return nil
 	}
@@ -421,14 +402,16 @@ func BuildNewOptionsWithSurvivalAndTelemetry(
 
 	provider, _ := db.RequestedProvider(job.Tags)
 	group := campaign.InstanceGroup{
-		GPUClass:      job.GPUClass,
-		Provider:      provider,
-		NumGPUs:       job.RequestedGPUCount(),
-		CPUCores:      job.RequestedCPUCores(),
-		Interconnect:  job.RequestedInterconnect(),
-		MaxComputeCap: campaign.GroupMaxComputeCap(nil, []*db.Job{job}),
-		MinComputeCap: campaign.GroupMinComputeCap([]*db.Job{job}),
-		Jobs:          []*db.Job{job},
+		RentalBudgetID: job.RentalBudgetID,
+		GPUClass:       job.GPUClass,
+		GPUCapacityGB:  job.RequestedGPUCapacityGB(),
+		Provider:       provider,
+		NumGPUs:        job.RequestedGPUCount(),
+		CPUCores:       job.RequestedCPUCores(),
+		Interconnect:   job.RequestedInterconnect(),
+		MaxComputeCap:  campaign.GroupMaxComputeCap(nil, []*db.Job{job}),
+		MinComputeCap:  campaign.GroupMinComputeCap([]*db.Job{job}),
+		Jobs:           []*db.Job{job},
 	}
 	if job.GPUMemGB != nil {
 		group.GPUMemGB = *job.GPUMemGB
@@ -482,18 +465,18 @@ func mergeJobMachineExclusions(database *sql.DB, job *db.Job, excludedMachineIDs
 	if database == nil || job == nil || job.ID <= 0 {
 		return excludedMachineIDs, nil
 	}
-	torchPreflightMachines, err := db.FailedTorchPreflightMachineIDs(database, job.ID)
+	gpuAdmissionMachines, err := db.FailedGPUAdmissionMachineIDs(database, job.ID)
 	if err != nil {
 		return nil, err
 	}
-	if len(torchPreflightMachines) == 0 {
+	if len(gpuAdmissionMachines) == 0 {
 		return excludedMachineIDs, nil
 	}
-	merged := make(map[string]struct{}, len(excludedMachineIDs)+len(torchPreflightMachines))
+	merged := make(map[string]struct{}, len(excludedMachineIDs)+len(gpuAdmissionMachines))
 	for machineID := range excludedMachineIDs {
 		merged[machineID] = struct{}{}
 	}
-	for machineID := range torchPreflightMachines {
+	for machineID := range gpuAdmissionMachines {
 		merged[machineID] = struct{}{}
 	}
 	return merged, nil
@@ -591,14 +574,16 @@ func LaunchNewForJob(
 
 	provider, _ := db.RequestedProvider(job.Tags)
 	group := campaign.InstanceGroup{
-		GPUClass:      job.GPUClass,
-		Provider:      provider,
-		NumGPUs:       job.RequestedGPUCount(),
-		CPUCores:      job.RequestedCPUCores(),
-		Interconnect:  job.RequestedInterconnect(),
-		MaxComputeCap: campaign.GroupMaxComputeCap(database, []*db.Job{job}),
-		MinComputeCap: campaign.GroupMinComputeCap([]*db.Job{job}),
-		Jobs:          []*db.Job{job},
+		RentalBudgetID: job.RentalBudgetID,
+		GPUClass:       job.GPUClass,
+		GPUCapacityGB:  job.RequestedGPUCapacityGB(),
+		Provider:       provider,
+		NumGPUs:        job.RequestedGPUCount(),
+		CPUCores:       job.RequestedCPUCores(),
+		Interconnect:   job.RequestedInterconnect(),
+		MaxComputeCap:  campaign.GroupMaxComputeCap(database, []*db.Job{job}),
+		MinComputeCap:  campaign.GroupMinComputeCap([]*db.Job{job}),
+		Jobs:           []*db.Job{job},
 	}
 	if job.GPUMemGB != nil {
 		group.GPUMemGB = *job.GPUMemGB
@@ -650,11 +635,12 @@ func executeWithIntent(
 	if job.LaunchID != nil {
 		sourceLaunchID = *job.LaunchID
 	}
-	// Snapshot any on-prem running source BEFORE the move runs. After
-	// claim transfer the DB no longer carries the source attempt's
-	// (host, start_time); we need this snapshot to SSH-kill the source
-	// process when the move commits.
-	sources := SnapshotForcedSources([]*db.Job{job})
+	// CreateMoveIntent pins the exact source host/job/run in its durable
+	// inventory outbox before the destination can change job authority.
+	if err := requireMoveSourceReceiver(database, intent.ID); err != nil {
+		_ = db.ResolveMoveIntent(database, intent.ID, db.MoveIntentStateCanceled, "inventory source receiver is not move-compatible")
+		return "", err
+	}
 
 	desc, err := executeMoveOptionForMove(ctx, database, r2Client, cfg, cloudClients, job, opt, intent)
 	if err != nil {
@@ -690,16 +676,51 @@ func executeWithIntent(
 		}
 	}
 	if !opt.IsNew {
-		TerminateForcedSources(database, sources, func(msg string) {
-			slog.Warn("terminate forced source", "component", "move", "job_id", job.ID, "msg", msg)
-		})
+		ops.ReportMoveInventorySourceStopForIntent(database, intent.ID)
 	}
 	return desc, nil
+}
+
+var requireMoveSourceReceiverProtocol = ops.RequireMoveSourceReceiverProtocol
+
+// The constructor positively snapshots source-free/unplaced custody. An
+// inventory source must have an observable exact-attempt cancellation receiver.
+func requireMoveSourceReceiver(database *sql.DB, intentID int64) error {
+	if intentID <= 0 {
+		return fmt.Errorf("move intent is unavailable for source receiver admission")
+	}
+	stop, err := db.GetMoveInventorySourceStop(database, intentID)
+	if err != nil {
+		return fmt.Errorf("read pinned move source: %w", err)
+	}
+	if stop == nil {
+		return nil
+	}
+	if stop.Host == "" || stop.JobID <= 0 || stop.RunID <= 0 {
+		return fmt.Errorf("move intent %d has incomplete pinned inventory source identity", intentID)
+	}
+	return requireMoveSourceReceiverProtocol(stop.Host, 30*time.Second)
+}
+
+// requirePoolIntentAllowsMove refuses a manual move that would take a job with
+// immutable pool authority outside its original pool: a host not among the
+// intent's candidates, or any rental (an existing instance or a new one).
+func requirePoolIntentAllowsMove(job *db.Job, opt Option) error {
+	if job == nil || !job.CLIResourceOverrides.BindsPoolIntent() {
+		return nil
+	}
+	if !opt.IsNew && (opt.Kind == OptionKindOnPrem || strings.TrimSpace(opt.Host) != "") {
+		return requireDestinationInOriginalPool(job, strings.TrimSpace(opt.Host))
+	}
+	return fmt.Errorf("job %s is bound to its original placement pool and cannot move to a rental instance", ids.FormatJobID(job.ID))
 }
 
 // openMoveIntent records the move attempt before any source-mutating action
 // runs. Rejects a second move on a job that already has one in flight.
 func openMoveIntent(database *sql.DB, job *db.Job, opt Option) (*db.MoveIntent, error) {
+	if err := requirePoolIntentAllowsMove(job, opt); err != nil {
+		return nil, err
+	}
 	params := db.CreateMoveIntentParams{
 		JobID:         job.ID,
 		TargetGPUName: opt.GPUName,
@@ -738,14 +759,21 @@ func executeHostMoveWithIntent(
 	if err != nil {
 		return "", err
 	}
-	sourceSnapshots := SnapshotForcedSources([]*db.Job{job})
-	var sourceAttemptID int64
-	if job.LatestRunID != nil {
-		sourceAttemptID = *job.LatestRunID
+	pinnedSource, err := db.GetMoveInventorySourceStop(database, intent.ID)
+	if err != nil {
+		_ = db.ResolveMoveIntent(database, intent.ID, db.MoveIntentStateCanceled, "source snapshot unavailable")
+		return "", fmt.Errorf("read move source snapshot: %w", err)
 	}
-	sourceLaunchID := int64(0)
-	if job.LaunchID != nil {
-		sourceLaunchID = *job.LaunchID
+	if err := requireMoveSourceReceiver(database, intent.ID); err != nil {
+		_ = db.ResolveMoveIntent(database, intent.ID, db.MoveIntentStateCanceled, "inventory source receiver is not move-compatible")
+		return "", err
+	}
+	var sourceAttemptID, sourceLaunchID int64
+	if intent.SourceAttemptID != nil {
+		sourceAttemptID = *intent.SourceAttemptID
+	}
+	if intent.SourceLaunchID != nil {
+		sourceLaunchID = *intent.SourceLaunchID
 	}
 
 	attemptID, err := db.CreateMoveTargetAttempt(database, intent.ID, job.ID, host, nil, db.StatusQueued)
@@ -767,19 +795,11 @@ func executeHostMoveWithIntent(
 		slog.Warn("set queued_at after host move", "component", "move", "job_id", job.ID, "attempt_id", attemptID, "error", err)
 	}
 	if err := db.ConfirmMoveTargetAccepted(database, intent.ID, "moved to host "+host); err != nil {
-		slog.Warn("resolve host move intent confirmed", "component", "move", "intent_id", intent.ID, "error", err)
+		return "", fmt.Errorf("confirm host destination acceptance: %w", err)
 	}
 	cancelAttemptIDs := make([]int64, 0, 1)
 	if sourceAttemptID > 0 {
 		cancelAttemptIDs = append(cancelAttemptIDs, sourceAttemptID)
-	}
-	if reset, err := campaign.ResetStrandedCloudAfterConsumers(database, job.ID, sourceLaunchID); err != nil {
-		slog.Warn("reset stranded cloud-after consumers",
-			"component", "move", "job_id", job.ID, "source_launch_id", sourceLaunchID, "error", err)
-	} else if len(reset.AttemptIDs) > 0 {
-		cancelAttemptIDs = append(cancelAttemptIDs, reset.AttemptIDs...)
-		slog.Info("reset stranded cloud-after consumers",
-			"component", "move", "job_id", job.ID, "source_launch_id", sourceLaunchID, "consumer_job_ids", reset.JobIDs)
 	}
 	if sourceLaunchID > 0 && len(cancelAttemptIDs) > 0 && r2Client != nil {
 		cancelCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -792,9 +812,11 @@ func executeHostMoveWithIntent(
 			slog.Warn("send source cancel-attempts marker", "component", "move", "job_id", job.ID, "source_launch_id", sourceLaunchID, "attempt_ids", cancelAttemptIDs, "error", err)
 		}
 	}
-	terminateMoveForcedSources(database, sourceSnapshots, func(msg string) {
-		slog.Warn("terminate forced source", "component", "move", "job_id", job.ID, "msg", msg)
-	})
+	if pinnedSource != nil {
+		if err := deliverMoveInventorySourceStops(database, pinnedSource.Host, 30*time.Second); err != nil {
+			slog.Warn("deliver exact move source stop", "component", "move", "job_id", job.ID, "host", pinnedSource.Host, "error", err)
+		}
+	}
 	return host, nil
 }
 
@@ -851,13 +873,15 @@ func executeMoveOption(
 
 	offer := *opt.Offer
 	group := campaign.InstanceGroup{
-		GPUClass:      job.GPUClass,
-		NumGPUs:       job.RequestedGPUCount(),
-		CPUCores:      job.RequestedCPUCores(),
-		Interconnect:  job.RequestedInterconnect(),
-		MaxComputeCap: campaign.GroupMaxComputeCap(database, []*db.Job{job}),
-		MinComputeCap: campaign.GroupMinComputeCap([]*db.Job{job}),
-		Jobs:          []*db.Job{job},
+		RentalBudgetID: job.RentalBudgetID,
+		GPUClass:       job.GPUClass,
+		GPUCapacityGB:  job.RequestedGPUCapacityGB(),
+		NumGPUs:        job.RequestedGPUCount(),
+		CPUCores:       job.RequestedCPUCores(),
+		Interconnect:   job.RequestedInterconnect(),
+		MaxComputeCap:  campaign.GroupMaxComputeCap(database, []*db.Job{job}),
+		MinComputeCap:  campaign.GroupMinComputeCap([]*db.Job{job}),
+		Jobs:           []*db.Job{job},
 	}
 	if job.GPUMemGB != nil {
 		group.GPUMemGB = *job.GPUMemGB
@@ -879,7 +903,11 @@ func executeMoveOption(
 
 	var r2Cfg cloud.R2Config
 	if cfg != nil {
-		r2Cfg = cfg.Vastai.R2.ToCloudR2Config()
+		resolved, err := cfg.R2Settings().ToCloudR2Config()
+		if err != nil {
+			return "", fmt.Errorf("resolve R2 credentials: %w", err)
+		}
+		r2Cfg = resolved
 	}
 	client := cloudClientForProvider(cloudClients, offer.Provider)
 	if client == nil {
@@ -1094,7 +1122,7 @@ func MoveQueuedJobToNewInstance(database *sql.DB, jobID int64, force bool) (Resu
 	return result, nil
 }
 
-func MoveQueuedJobsToNewInstances(database *sql.DB, jobs []*db.Job, separateEach bool, force bool, cb BulkCallbacks) (BulkResult, error) {
+func MoveQueuedJobsToNewInstances(ctx context.Context, database *sql.DB, jobs []*db.Job, separateEach bool, force bool, cb BulkCallbacks) (BulkResult, error) {
 	moveStarted := time.Now()
 	logPhase := func(phase string, started time.Time, detail string, err error) {
 		msg := "cmd=jobs move target=new phase=" + phase
@@ -1152,10 +1180,20 @@ func MoveQueuedJobsToNewInstances(database *sql.DB, jobs []*db.Job, separateEach
 	groupCandidates := jobsForGrouping(launchable)
 	if separateEach {
 		for _, job := range groupCandidates {
-			groups = append(groups, campaign.PrepareGroupsWithConfig([]*db.Job{job}, database, cfg, "", r2Client)...)
+			jobGroups, err := campaign.PrepareGroupsWithConfig(ctx, []*db.Job{job}, database, cfg, "", r2Client)
+			if err != nil {
+				logPhase("prepare_groups", groupStarted, "", err)
+				return BulkResult{}, err
+			}
+			groups = append(groups, jobGroups...)
 		}
 	} else {
-		groups = campaign.PrepareGroupsWithConfig(groupCandidates, database, cfg, "", r2Client)
+		var err error
+		groups, err = campaign.PrepareGroupsWithConfig(ctx, groupCandidates, database, cfg, "", r2Client)
+		if err != nil {
+			logPhase("prepare_groups", groupStarted, "", err)
+			return BulkResult{}, err
+		}
 	}
 	if len(groups) == 0 {
 		groupErr := fmt.Errorf("no launchable groups from provided jobs")
@@ -1210,7 +1248,7 @@ func MoveQueuedJobsToNewInstances(database *sql.DB, jobs []*db.Job, separateEach
 		overheadModel := buildOverheadModel(database)
 		survivalModel := buildSurvivalModel(database)
 		prep, planErr := campaign.PrepareNewInstanceLaunchPlan(
-			database, clients, nil, groups, nil,
+			ctx, database, clients, nil, groups, nil,
 			profile, 0.4, cfg.CampaignReliability(),
 			&predCfg, overheadModel, survivalModel, nil,
 		)
@@ -1287,13 +1325,17 @@ func MoveQueuedJobsToNewInstances(database *sql.DB, jobs []*db.Job, separateEach
 	// group via LaunchEventGroupDone / LaunchEventGroupFailed; matching by
 	// LaunchGroupSignature is stable across the goroutines that fire them.
 	groupOutcomes := newGroupOutcomeTracker(launchGroups)
+	r2Config, err := cfg.R2Settings().ToCloudR2Config()
+	if err != nil {
+		return BulkResult{}, fmt.Errorf("resolve R2 credentials: %w", err)
+	}
 	execution, err := executeNewInstanceLaunchWithMoveIntents(newInstanceLaunchExecutionOptions{
 		Database:   database,
 		Clients:    clients,
 		Groups:     launchGroups,
 		Offers:     launchOffers,
 		LaunchOpts: opts,
-		R2Config:   cfg.Vastai.R2.ToCloudR2Config(),
+		R2Config:   r2Config,
 		CreateOptions: func(provider cloud.Provider) (cloud.CreateOpts, error) {
 			return createOptsForProvider(cfg, provider)
 		},
@@ -1500,15 +1542,19 @@ func BuildR2Client(cfg *config.Config) (*r2.Client, error) {
 	if cfg == nil {
 		return nil, nil
 	}
-	r2Cfg := cfg.Vastai.R2
+	r2Cfg := cfg.R2Settings()
 	if r2Cfg.Bucket == "" || r2Cfg.AccessKeyID == "" {
 		return nil, nil
 	}
+	resolved, err := r2Cfg.Resolved()
+	if err != nil {
+		return nil, err
+	}
 	return r2.New(r2.Config{
-		AccountID:       r2Cfg.AccountID,
-		AccessKeyID:     r2Cfg.AccessKeyID,
-		SecretAccessKey: r2Cfg.SecretAccessKey,
-		Bucket:          r2Cfg.Bucket,
+		AccountID:       resolved.AccountID,
+		AccessKeyID:     resolved.AccessKeyID,
+		SecretAccessKey: resolved.SecretAccessKey,
+		Bucket:          resolved.Bucket,
 	})
 }
 

@@ -38,7 +38,7 @@ func RunQuickLaunch(
 	}
 
 	emit("Acquiring launch lease...")
-	acquired, err := db.AcquireAutoLease(database, scope, scopeOwner, 30*time.Second)
+	acquired, err := db.AcquireAutoLease(ctx, database, scope, scopeOwner, 30*time.Second)
 	if err != nil {
 		return QuickLaunchResult{}, err
 	}
@@ -81,7 +81,7 @@ func RunQuickLaunch(
 			capacities = append(capacities, cap)
 		}
 	}
-	plan, err := buildAutoPlacementPlan(database, cfg, scopedLaunchable, capacities)
+	plan, err := buildAutoPlacementPlan(ctx, database, cfg, scopedLaunchable, capacities)
 	if err != nil {
 		return QuickLaunchResult{}, err
 	}
@@ -89,7 +89,7 @@ func RunQuickLaunch(
 		return QuickLaunchResult{}, fmt.Errorf("queued jobs can be placed on existing instances")
 	}
 
-	_, launchJobID, relaunchResult, skipped, err := launchBestQuickLaunchGroup(database, cfg, scopedLaunchable, plan, emit)
+	_, launchJobID, relaunchResult, skipped, err := launchBestQuickLaunchGroup(ctx, database, cfg, scopedLaunchable, plan, emit)
 	if err != nil {
 		return QuickLaunchResult{}, err
 	}
@@ -140,6 +140,7 @@ func RunQuickLaunch(
 }
 
 func launchBestQuickLaunchGroup(
+	ctx context.Context,
 	database *sql.DB,
 	cfg *config.Config,
 	jobs []*db.Job,
@@ -177,7 +178,9 @@ func launchBestQuickLaunchGroup(
 			scope = []int64{launchJobID}
 		}
 		emit(fmt.Sprintf("Launching new instance for job #%d...", launchJobID))
-		relaunchResult, err := RelaunchOrphanedJobs(database, cfg, 0, nil, scope, "", false, true)
+		// Quick launch is a one-shot manual action that reports its own
+		// outcome, so it waits for its exact --needs classification.
+		relaunchResult, err := RelaunchOrphanedJobs(ctx, database, cfg, 0, nil, scope, "", false, true, campaign.AwaitNeeds())
 		if err != nil {
 			skipped = append(skipped, fmt.Sprintf("%s: %v", ids.FormatJobID(launchJobID), err))
 			continue

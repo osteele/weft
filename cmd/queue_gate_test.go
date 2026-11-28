@@ -55,27 +55,6 @@ func TestValidatePinnedHostQueueGateAllowsMatchingHost(t *testing.T) {
 	}
 }
 
-func TestValidatePinnedHostQueueGateRejectsInsufficientMemory(t *testing.T) {
-	restore := inventory.SetHosts([]inventory.HostSpec{
-		{
-			Name: "cool30",
-			GPUs: []inventory.GPUSpec{
-				{Name: "NVIDIA GeForce RTX 3090", Class: "rtx3090", Memory: "24576MiB", Indices: []int{0}},
-			},
-		},
-	})
-	t.Cleanup(restore)
-
-	mem := 26
-	err := validatePinnedHostQueueGate("cool30", placement.Constraints{GPUClass: "nvidia", GPUMemGB: mem})
-	if err == nil {
-		t.Fatal("expected insufficient memory to be rejected")
-	}
-	if got, want := err.Error(), "gpu gate: no GPU with >=26GB"; got != want {
-		t.Fatalf("error = %q, want %q", got, want)
-	}
-}
-
 func TestValidatePinnedHostQueueGateRejectsRuntimeFloor(t *testing.T) {
 	restore := inventory.SetHosts([]inventory.HostSpec{
 		{

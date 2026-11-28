@@ -1,13 +1,18 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/osteele/weft/internal/agentenv"
 	"github.com/osteele/weft/internal/oplog"
+	"github.com/osteele/weft/internal/opsqueue"
 )
 
 func TestOpsLogInitialization(t *testing.T) {
@@ -96,4 +101,93 @@ func TestParseRunQueueArgs(t *testing.T) {
 			t.Fatal("parseRunQueueArgs() error = nil, want error")
 		}
 	})
+}
+
+func TestRunQueueGracefulStopExitsSuccessfully(t *testing.T) {
+	const helperEnv = "WEFT_TEST_RUN_QUEUE_STOP_HELPER"
+	if os.Getenv(helperEnv) == "1" {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		queueDir := filepath.Join(home, ".cache", "weft", "queue")
+		if err := os.MkdirAll(queueDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		command, err := json.Marshal(opsqueue.NewStopCommand())
+		if err != nil {
+			t.Fatal(err)
+		}
+		command = append(command, '\n')
+		if err := os.WriteFile(filepath.Join(queueDir, opsqueue.CommandsFileName()), command, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if code := runAgentSubcommand("run-queue", nil); code != 0 {
+			t.Fatalf("run-queue graceful stop code = %d, want 0", code)
+		}
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRunQueueGracefulStopExitsSuccessfully$")
+	cmd.Env = append(os.Environ(), helperEnv+"=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("graceful stop process failed: %v\n%s", err, output)
+	}
+}
+
+func TestRunQueueWaiterSIGTERMExitsSuccessfullyWithoutLock(t *testing.T) {
+	const helperEnv = "WEFT_TEST_RUN_QUEUE_WAITER_HELPER"
+	const homeEnv = "WEFT_TEST_RUN_QUEUE_HOME"
+	if os.Getenv(helperEnv) == "1" {
+		t.Setenv("HOME", os.Getenv(homeEnv))
+		os.Exit(runAgentSubcommand("run-queue", nil))
+	}
+	// Pass the same temporary home explicitly because TestMain resets HOME in
+	// every subprocess, including this helper.
+	home := t.TempDir()
+	queueDir := filepath.Join(home, ".cache", "weft", "queue")
+	if err := os.MkdirAll(queueDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(queueDir, "runner.lock")
+	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := syscall.Flock(fd, syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRunQueueWaiterSIGTERMExitsSuccessfullyWithoutLock$")
+	cmd.Env = append(os.Environ(), helperEnv+"=1", homeEnv+"="+home)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		t.Fatalf("runner exited before SIGTERM while lock was held: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("waiting runner exit = %v, want success", err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("waiting runner did not exit after SIGTERM")
+	}
+	if err := syscall.Flock(fd, syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	probeFD, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(probeFD)
+	if err := syscall.Flock(probeFD, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("queue lock remained unavailable after waiter exit: %v", err)
+	}
 }

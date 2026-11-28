@@ -95,7 +95,7 @@ func TestProduceQueuedJobLogTailPinsHubNotice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := queuedJobLogNotice(database, job)
+	want := queuedJobLogNotice(t.Context(), database, job)
 	if string(body) != want {
 		t.Fatalf("body = %q, want %q", body, want)
 	}

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/osteele/weft/internal/artifacts"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/hosttelemetry"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/util"
 	"github.com/spf13/cobra"
@@ -23,15 +23,15 @@ var (
 
 var jobTelemetryCmd = &cobra.Command{
 	Use:   "telemetry <job-id> [job-id...]",
-	Short: "Show GPU telemetry summary for a job",
-	Long:  `Reads telemetry data for a job's latest attempt and summarises GPU temperature, utilisation, clock, and memory stats.`,
+	Short: "Show GPU and host telemetry for a job",
+	Long:  `Reads attempt-scoped GPU telemetry and independent host observations, including source coverage and diagnostics.`,
 	Args:  cobra.MinimumNArgs(1),
 	RunE:  runTelemetry,
 }
 
 var telemetryCmd = &cobra.Command{
 	Use:   "telemetry <job-id> [job-id...]",
-	Short: "Show GPU telemetry summary for a job",
+	Short: "Show GPU and host telemetry for a job",
 	Long:  jobTelemetryCmd.Long,
 	Args:  cobra.MinimumNArgs(1),
 	RunE:  runTelemetry,
@@ -66,16 +66,32 @@ type telemetryEnvelope struct {
 }
 
 type telemetryOutput struct {
-	JobID      int64                   `json:"job_id"`
-	Job        string                  `json:"job"`
-	AttemptID  int64                   `json:"attempt_id,omitempty"`
-	TimeMin    int64                   `json:"time_min"`
-	TimeMax    int64                   `json:"time_max"`
-	DurationS  float64                 `json:"duration_s"`
-	Samples    int                     `json:"samples"`
-	GPU        *db.GPUTelemetryStats   `json:"gpu,omitempty"`
-	Summary    *db.JobTelemetrySummary `json:"summary,omitempty"`
-	RawSamples *[]db.TelemetrySample   `json:"raw_samples,omitempty"`
+	JobID         int64                   `json:"job_id"`
+	Job           string                  `json:"job"`
+	AttemptID     int64                   `json:"attempt_id,omitempty"`
+	TimeMin       int64                   `json:"time_min"`
+	TimeMax       int64                   `json:"time_max"`
+	DurationS     float64                 `json:"duration_s"`
+	Samples       int                     `json:"samples"`
+	GPU           *db.GPUTelemetryStats   `json:"gpu,omitempty"`
+	Summary       *db.JobTelemetrySummary `json:"summary,omitempty"`
+	RawSamples    *[]db.TelemetrySample   `json:"raw_samples,omitempty"`
+	HostTelemetry *hostTelemetryOutput    `json:"host_telemetry"`
+	// RawObjects names the verified objects raw samples were read from.
+	RawObjects []rawObjectOutput `json:"raw_objects,omitempty"`
+}
+
+type hostTelemetryOutput struct {
+	Version             int                         `json:"version"`
+	Status              string                      `json:"status"`
+	Observed            bool                        `json:"observed"`
+	SampleCount         int                         `json:"sample_count"`
+	TimeMin             *int64                      `json:"time_min,omitempty"`
+	TimeMax             *int64                      `json:"time_max,omitempty"`
+	CoverageS           *float64                    `json:"coverage_s,omitempty"`
+	ObservationStatuses map[string]int              `json:"observation_statuses,omitempty"`
+	ObservationErrors   []hosttelemetry.Observation `json:"observation_errors,omitempty"`
+	RawSamples          *[]hosttelemetry.Sample     `json:"raw_samples,omitempty"`
 }
 
 func runTelemetry(cmd *cobra.Command, args []string) error {
@@ -258,45 +274,78 @@ func richRollupGPUStats(rollup *db.RichTelemetryRollup) *db.GPUTelemetryStats {
 	return rollup.GPUStats
 }
 
-func loadRawRichTelemetry(database *sql.DB, runID int64) ([]db.TelemetrySample, error) {
-	var objectErr error
+// loadRawRichTelemetry returns an attempt's known raw rich samples. A
+// registered object is authoritative and read through the verified cache/R2
+// path; its failure is returned, never replaced by empty or partial rows.
+// When SQLite holds observations the registered object does not cover, the
+// read is the verified union of the recorded prefix and those observations,
+// labeled r2+db — never the older snapshot alone. Relational rows serve
+// attempts whose raw stream has not been published yet. A summary that
+// reports samples with neither source is an error, not empty telemetry.
+func loadRawRichTelemetry(database *sql.DB, jobID, runID int64, expected int) ([]db.TelemetrySample, *rawObjectOutput, error) {
 	obj, err := db.GetRawTelemetryObject(database, runID, db.TelemetryRawKind)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if obj != nil {
-		if obj.StoredPath != "" && obj.SHA256 != "" {
-			data, err := artifacts.ReadSystemBlob(obj.StoredPath, obj.SizeBytes, obj.SHA256)
-			if err == nil {
-				return db.ParseTelemetrySamplesJSONL(string(data), 0), nil
-			}
-			objectErr = err
+		raw, provenance, err := readRegisteredRaw(database, jobID, runID, db.TelemetryRawKind)
+		if err != nil {
+			return nil, nil, err
 		}
-		if obj.R2Key != "" {
-			data, err := fetchR2TimeseriesObjectFunc(obj.R2Key)
-			if err == nil {
-				if obj.SHA256 == "" {
-					return db.ParseTelemetrySamplesJSONL(string(data), 0), nil
-				}
-				if err := artifacts.VerifyBlobBytes(data, obj.SizeBytes, obj.SHA256); err == nil {
-					return db.ParseTelemetrySamplesJSONL(string(data), 0), nil
-				} else {
-					objectErr = err
-				}
-			}
-			if err != nil {
-				objectErr = err
-			}
+		samples, parseErr := db.ParseTelemetrySamplesJSONL(raw.File, 0, db.JSONLComplete)
+		closeErr := raw.Close()
+		if parseErr != nil {
+			return nil, nil, fmt.Errorf("parse raw rich telemetry for attempt %d: %w", runID, parseErr)
 		}
+		if closeErr != nil {
+			return nil, nil, fmt.Errorf("close raw rich telemetry for attempt %d: %w", runID, closeErr)
+		}
+		return samples, &provenance, nil
 	}
 	samples, err := db.GetTelemetryByRun(database, runID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if len(samples) == 0 && objectErr != nil {
-		return nil, objectErr
+	if len(samples) == 0 && expected > 0 {
+		return nil, nil, fmt.Errorf("telemetry summary for attempt %d reports %d samples, but no raw object is registered and no relational samples remain", runID, expected)
 	}
-	return samples, nil
+	return samples, nil, nil
+}
+
+// loadRawHostTelemetry is loadRawRichTelemetry for host observations. A
+// registered snapshot is exposed as the verified union of its prefix and any
+// tail-only observations still in SQLite, labeled r2+db.
+func loadRawHostTelemetry(database *sql.DB, jobID, runID int64, sampleCount int) ([]hosttelemetry.Sample, *rawObjectOutput, error) {
+	obj, err := db.GetRawTelemetryObject(database, runID, db.HostTelemetryRawKind)
+	if err != nil {
+		return nil, nil, err
+	}
+	if obj != nil {
+		raw, provenance, err := readRegisteredRaw(database, jobID, runID, db.HostTelemetryRawKind)
+		if err != nil {
+			return nil, nil, err
+		}
+		samples, parseErr := hosttelemetry.ParseJSONL(raw.File)
+		closeErr := raw.Close()
+		if parseErr != nil {
+			return nil, nil, fmt.Errorf("parse raw host telemetry for attempt %d: %w", runID, parseErr)
+		}
+		if closeErr != nil {
+			return nil, nil, fmt.Errorf("close raw host telemetry for attempt %d: %w", runID, closeErr)
+		}
+		return samples, &provenance, nil
+	}
+	samples, err := db.GetHostTelemetryByRun(database, runID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(samples) == 0 && sampleCount > 0 {
+		return nil, nil, fmt.Errorf("host telemetry summary for attempt %d reports %d samples, but no raw object is registered and no relational observations remain", runID, sampleCount)
+	}
+	if samples == nil {
+		samples = []hosttelemetry.Sample{}
+	}
+	return samples, nil, nil
 }
 
 func collectTelemetryOutput(database *sql.DB, jobID int64) (telemetryOutput, error) {
@@ -312,10 +361,15 @@ func collectTelemetryOutputForRun(database *sql.DB, jobID, requestedRunID int64,
 		return telemetryOutput{}, fmt.Errorf("job not found")
 	}
 
-	out := telemetryOutput{JobID: jobID, Job: ids.FormatJobID(jobID)}
+	out := telemetryOutput{
+		JobID: jobID, Job: ids.FormatJobID(jobID),
+		HostTelemetry: &hostTelemetryOutput{Version: hosttelemetry.Version, Status: "not_observed"},
+	}
 	if includeSamples {
 		rawSamples := []db.TelemetrySample{}
 		out.RawSamples = &rawSamples
+		hostRaw := []hosttelemetry.Sample{}
+		out.HostTelemetry.RawSamples = &hostRaw
 	}
 
 	runID := requestedRunID
@@ -344,6 +398,34 @@ func collectTelemetryOutputForRun(database *sql.DB, jobID, requestedRunID int64,
 		return out, nil
 	}
 	out.AttemptID = runID
+	hostRollup, err := db.GetHostTelemetryRollup(database, runID)
+	if err != nil {
+		return telemetryOutput{}, err
+	}
+	if hostRollup != nil {
+		out.HostTelemetry.Observed = hostRollup.SampleCount > 0
+		out.HostTelemetry.SampleCount = hostRollup.SampleCount
+		if hostRollup.SampleCount > 0 {
+			out.HostTelemetry.Status = "observed"
+			tsMin, tsMax := hostRollup.TSMin, hostRollup.TSMax
+			coverage := hostRollup.ElapsedMaxS - hostRollup.ElapsedMinS
+			out.HostTelemetry.TimeMin = &tsMin
+			out.HostTelemetry.TimeMax = &tsMax
+			out.HostTelemetry.CoverageS = &coverage
+		}
+		out.HostTelemetry.ObservationStatuses = hostRollup.ObservationStatuses
+		out.HostTelemetry.ObservationErrors = hostRollup.ObservationErrors
+	}
+	if includeSamples {
+		hostSamples, provenance, err := loadRawHostTelemetry(database, jobID, runID, out.HostTelemetry.SampleCount)
+		if err != nil {
+			return telemetryOutput{}, fmt.Errorf("load raw host telemetry: %w", err)
+		}
+		out.HostTelemetry.RawSamples = &hostSamples
+		if provenance != nil {
+			out.RawObjects = append(out.RawObjects, *provenance)
+		}
+	}
 
 	sources, err := loadRunTelemetry(database, runID)
 	if err != nil {
@@ -352,9 +434,13 @@ func collectTelemetryOutputForRun(database *sql.DB, jobID, requestedRunID int64,
 	legacySummary, legacySamples, richSamples := sources.Rollup, sources.LegacySamples, sources.RichSamples
 	if includeSamples {
 		if len(richSamples) == 0 && sources.RichRollup != nil {
-			richSamples, err = loadRawRichTelemetry(database, runID)
+			var provenance *rawObjectOutput
+			richSamples, provenance, err = loadRawRichTelemetry(database, jobID, runID, sources.RichRollup.SampleCount)
 			if err != nil {
 				return telemetryOutput{}, fmt.Errorf("load raw telemetry: %w", err)
+			}
+			if provenance != nil {
+				out.RawObjects = append(out.RawObjects, *provenance)
 			}
 		}
 		out.RawSamples = &richSamples

@@ -2,11 +2,15 @@ package cmd
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
+	"github.com/osteele/weft/internal/placement"
 	"github.com/spf13/cobra"
 )
 
@@ -101,6 +105,40 @@ func TestRunDescribeUpdatesDraftLocally(t *testing.T) {
 	}
 }
 
+func TestRunDescribeClearsScriptGPUMemMaxOverride(t *testing.T) {
+	database := db.SetupTestDB(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("# /// script\n# [tool.weft]\n# gpu-mem-max = 80\n# ///\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := db.RecordQueued(database, "", dir, "python train.py", "test")
+	if err != nil {
+		t.Fatalf("record queued job: %v", err)
+	}
+	resetDescribeState()
+	t.Cleanup(resetDescribeState)
+	cmd := newDescribeTestCommand()
+	if err := cmd.Flags().Set("gpu-mem-max", "0"); err != nil {
+		t.Fatalf("set gpu-mem-max flag: %v", err)
+	}
+	captureStdout(t, func() {
+		if err := runDescribe(cmd, []string{fmt.Sprintf("%d", jobID)}); err != nil {
+			t.Fatalf("runDescribe: %v", err)
+		}
+	})
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("reload job: %v", err)
+	}
+	if job.GPUMemMaxGB != nil || job.CLIResourceOverrides == nil ||
+		job.CLIResourceOverrides.GPUMemMaxGB == nil || *job.CLIResourceOverrides.GPUMemMaxGB != 0 {
+		t.Fatalf("cleared ceiling state = persisted %v, overrides %#v; want nil persisted and explicit zero override", job.GPUMemMaxGB, job.CLIResourceOverrides)
+	}
+	if got := placement.ConstraintsFromJob(job).GPUMemMaxGB; got != 0 {
+		t.Fatalf("resolved GPUMemMaxGB = %d, want cleared despite script metadata", got)
+	}
+}
+
 func TestRunDescribeRejectsExternalExecutionFieldMutation(t *testing.T) {
 	database := db.SetupTestDB(t)
 	binding, _, err := db.UpsertExternalJobFromObservation(database, db.ExternalJobObservation{
@@ -110,22 +148,25 @@ func TestRunDescribeRejectsExternalExecutionFieldMutation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create external job: %v", err)
 	}
-	resetDescribeState()
 	t.Cleanup(resetDescribeState)
-	cmd := newDescribeTestCommand()
-	if err := cmd.Flags().Set("command", "echo changed"); err != nil {
-		t.Fatalf("set command: %v", err)
-	}
-	err = runDescribe(cmd, []string{fmt.Sprintf("%d", binding.JobID)})
-	if err == nil || !strings.Contains(err.Error(), "SkyPilot execution fields") {
-		t.Fatalf("runDescribe external error = %v", err)
-	}
-	job, err := db.GetJobByID(database, binding.JobID)
-	if err != nil {
-		t.Fatalf("reload job: %v", err)
-	}
-	if job.Command != "echo original" {
-		t.Fatalf("external command mutated to %q", job.Command)
+	for _, flag := range [][2]string{{"command", "echo changed"}, {"gpu-mem-max", "80"}} {
+		t.Run(flag[0], func(t *testing.T) {
+			resetDescribeState()
+			cmd := newDescribeTestCommand()
+			if err := cmd.Flags().Set(flag[0], flag[1]); err != nil {
+				t.Fatal(err)
+			}
+			if err := runDescribe(cmd, []string{ids.FormatJobID(binding.JobID)}); err == nil {
+				t.Fatal("external execution edit was accepted")
+			}
+			job, err := db.GetJobByID(database, binding.JobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.Command != "echo original" || job.GPUMemMaxGB != nil {
+				t.Fatalf("external execution fields mutated: command=%q GPU ceiling=%v", job.Command, job.GPUMemMaxGB)
+			}
+		})
 	}
 }
 
@@ -140,7 +181,7 @@ func TestRunDescribeUpdatesCPUResourceEdits(t *testing.T) {
 	resetDescribeState()
 	t.Cleanup(resetDescribeState)
 	cmd := newDescribeTestCommand()
-	for flag, value := range map[string]string{"cpu-cores": "8", "cpu-mem": "32", "cpu-reserve": "2"} {
+	for flag, value := range map[string]string{"cpu-cores": "8", "cpu-mem": "32", "host-mem": "32", "cpu-reserve": "2"} {
 		if err := cmd.Flags().Set(flag, value); err != nil {
 			t.Fatalf("set %s flag: %v", flag, err)
 		}
@@ -161,11 +202,34 @@ func TestRunDescribeUpdatesCPUResourceEdits(t *testing.T) {
 	if job.RequestedCPUMemGB() != 32+db.CPUMemHeadroomGB {
 		t.Fatalf("RequestedCPUMemGB = %d, want %d", job.RequestedCPUMemGB(), 32+db.CPUMemHeadroomGB)
 	}
+	if job.RequestedCPUWorkloadMemGB() != 32+db.CPUMemHeadroomGB {
+		t.Fatalf("RequestedCPUWorkloadMemGB = %d, want %d", job.RequestedCPUWorkloadMemGB(), 32+db.CPUMemHeadroomGB)
+	}
+	if job.RequestedHostMemGB() != 32 {
+		t.Fatalf("RequestedHostMemGB = %d, want 32", job.RequestedHostMemGB())
+	}
 	if job.CPUReserveCores == nil || *job.CPUReserveCores != 2 {
 		t.Fatalf("CPUReserveCores = %#v, want 2", job.CPUReserveCores)
 	}
 
 	// A zero value clears the reservation.
+	resetDescribeState()
+	cmd = newDescribeTestCommand()
+	if err := cmd.Flags().Set("host-mem", "0"); err != nil {
+		t.Fatalf("set host-mem clear flag: %v", err)
+	}
+	captureStdout(t, func() {
+		if err := runDescribe(cmd, []string{fmt.Sprintf("%d", jobID)}); err != nil {
+			t.Fatalf("runDescribe clear host-mem: %v", err)
+		}
+	})
+	job, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("get job after host-mem clear: %v", err)
+	}
+	if job.RequestedHostMemGB() != 0 || job.RequestedCPUWorkloadMemGB() != 32+db.CPUMemHeadroomGB {
+		t.Fatalf("clearing host-mem changed independent RAM requests: host=%d workload=%d", job.RequestedHostMemGB(), job.RequestedCPUWorkloadMemGB())
+	}
 	resetDescribeState()
 	cmd = newDescribeTestCommand()
 	if err := cmd.Flags().Set("cpu-reserve", "0"); err != nil {
@@ -193,9 +257,11 @@ func resetDescribeState() {
 	describeGPU = ""
 	describeGPUs = ""
 	describeGPUMem = 0
+	describeGPUMemMax = 0
 	describeCPU = 0
 	describeCPUCores = 0
 	describeCPUMem = 0
+	describeHostMem = 0
 	describeCPUReserve = 0
 	describeGPUClass = ""
 	describeProvider = ""
@@ -210,9 +276,11 @@ func newDescribeTestCommand() *cobra.Command {
 	cmd.Flags().StringVar(&describeGPU, "gpu", "", "Set GPU")
 	cmd.Flags().StringVar(&describeGPUs, "gpus", "", "Set GPUs")
 	cmd.Flags().IntVar(&describeGPUMem, "gpu-mem", 0, "Set GPU memory reservation in GB per device")
+	cmd.Flags().IntVar(&describeGPUMemMax, "gpu-mem-max", 0, "Set maximum GPU memory in GB per device (0 clears)")
 	cmd.Flags().IntVar(&describeCPU, "cpu", 0, "Set CPU allotment percent")
 	cmd.Flags().IntVar(&describeCPUCores, "cpu-cores", 0, "Set minimum CPU cores/vCPUs for rental placement")
 	cmd.Flags().IntVar(&describeCPUMem, "cpu-mem", 0, "Set host/system RAM floor in GB")
+	cmd.Flags().IntVar(&describeHostMem, "host-mem", 0, "Set reported host RAM capacity floor in GiB")
 	cmd.Flags().IntVar(&describeCPUReserve, "cpu-reserve", 0, "Set per-job CPU reservation in cores")
 	cmd.Flags().StringVar(&describeGPUClass, "gpu-class", "", "GPU class or generation")
 	cmd.Flags().StringVar(&describeProvider, "provider", "", "Cloud provider preference for rental placement")
@@ -277,5 +345,29 @@ func TestUpdateCudaVisibleDevices(t *testing.T) {
 				t.Errorf("updateCudaVisibleDevices(%q, %q) = %q, want %q", tt.cmd, tt.gpuValue, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRunDescribeDeferredUpdateReportsRunnerAcknowledgmentPending(t *testing.T) {
+	database := db.SetupTestDB(t)
+	job := recordPinnedInventoryJob(t, database, []string{"exp-7"})
+	host := installQueuedDescriptorHost(t, job)
+	host.suppressAcknowledgment = true
+	resetDescribeState()
+	t.Cleanup(resetDescribeState)
+	cmd := newDescribeTestCommand()
+	if err := cmd.Flags().Set("message", "edited description"); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() {
+		if err := runDescribe(cmd, []string{strconv.FormatInt(job.ID, 10)}); err != nil {
+			t.Fatalf("runDescribe: %v", err)
+		}
+	})
+	if !strings.Contains(out, "update published; awaiting runner acknowledgement") {
+		t.Fatalf("output did not report actual deferral cause: %q", out)
+	}
+	if strings.Contains(out, "not reachable") {
+		t.Fatalf("reachable runner was reported unreachable: %q", out)
 	}
 }

@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
@@ -69,9 +70,12 @@ func TestEnsureQueuedJobsOnRemote_TimeoutCountsAsWedge(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			database := db.SetupTestDB(t)
-			if _, err := db.RecordQueued(database, "wedge-host", "/tmp", "echo hi", "j"); err != nil {
-				t.Fatalf("record queued: %v", err)
-			}
+			// Record through the production queue recorder from a genuine
+			// repo-rooted project: the dispatch pass syncs sources under
+			// job-bound publication-use holds, which refuse a job whose row
+			// has no verified canonical project_root — that refusal must
+			// not shadow the injected sync outcome under test here.
+			recordDispatchQueuedJob(t, database, "wedge-host", dispatchProjectDir(t), "echo hi", "j")
 			t.Cleanup(srcsync.SetSyncFunc(func(_, _, _ string, _ []string) error {
 				return tc.syncErr
 			}))
@@ -82,7 +86,7 @@ func TestEnsureQueuedJobsOnRemote_TimeoutCountsAsWedge(t *testing.T) {
 				return "", "", 0
 			})
 
-			_, _, _ = ensureQueuedJobsOnRemote(database, "wedge-host", 5*time.Second, 5*time.Second, slog.Default())
+			_, _, _ = ensureQueuedJobsOnRemote(context.Background(), database, "wedge-host", 5*time.Second, 5*time.Second, slog.Default())
 
 			count, _, err := db.HostSourceSyncTimeoutStreak(database, "wedge-host")
 			if err != nil {
@@ -118,7 +122,7 @@ func TestEnsureQueuedJobsOnRemote_BacksOffWhileWedged(t *testing.T) {
 		return "", "", 0
 	})
 
-	_, _, err := ensureQueuedJobsOnRemote(database, "wedge-host", 5*time.Second, 5*time.Second, slog.Default())
+	_, _, err := ensureQueuedJobsOnRemote(context.Background(), database, "wedge-host", 5*time.Second, 5*time.Second, slog.Default())
 	if err != nil {
 		t.Fatalf("ensureQueuedJobsOnRemote: %v", err)
 	}
@@ -141,7 +145,7 @@ func TestMaybeHandleSourceSyncWedge_CordonsAndReplaces(t *testing.T) {
 	recordWedgeStreak(t, database, host, sourceSyncWedgeThreshold)
 	maybeHandleSourceSyncWedge(database, host, slog.Default())
 
-	cordoned, reason, err := db.IsInventoryExecutionTargetCordoned(database, host)
+	cordoned, reason, err := db.IsInventoryExecutionTargetCordoned(t.Context(), database, host)
 	if err != nil {
 		t.Fatalf("cordon lookup: %v", err)
 	}
@@ -179,7 +183,7 @@ func TestMaybeHandleSourceSyncWedge_DrainsManualCordonButKeepsReason(t *testing.
 	recordWedgeStreak(t, database, host, sourceSyncWedgeThreshold)
 	maybeHandleSourceSyncWedge(database, host, slog.Default())
 
-	cordoned, reason, err := db.IsInventoryExecutionTargetCordoned(database, host)
+	cordoned, reason, err := db.IsInventoryExecutionTargetCordoned(t.Context(), database, host)
 	if err != nil {
 		t.Fatalf("cordon lookup: %v", err)
 	}
@@ -248,7 +252,7 @@ func TestMaybeHandleSourceSyncWedge_SuppressedWhenMultipleHostsWedged(t *testing
 
 	maybeHandleSourceSyncWedge(database, hostA, slog.Default())
 
-	if cordoned, _, err := db.IsInventoryExecutionTargetCordoned(database, hostA); err != nil {
+	if cordoned, _, err := db.IsInventoryExecutionTargetCordoned(t.Context(), database, hostA); err != nil {
 		t.Fatalf("cordon lookup: %v", err)
 	} else if cordoned {
 		t.Fatal("host should not be auto-cordoned while multiple hosts are timing out simultaneously")
@@ -288,10 +292,10 @@ func TestAutoUncordonRecoveredSourceSyncHosts(t *testing.T) {
 	if lifted != 2 {
 		t.Fatalf("lifted = %d, want 2 (both auto-cordons)", lifted)
 	}
-	if c, _, _ := db.IsInventoryExecutionTargetCordoned(database, autoHost); c {
+	if c, _, _ := db.IsInventoryExecutionTargetCordoned(t.Context(), database, autoHost); c {
 		t.Error("auto-cordoned host should be uncordoned after cooldown")
 	}
-	if c, reason, _ := db.IsInventoryExecutionTargetCordoned(database, manualHost); !c || reason != "operator maintenance" {
+	if c, reason, _ := db.IsInventoryExecutionTargetCordoned(t.Context(), database, manualHost); !c || reason != "operator maintenance" {
 		t.Error("manual cordon should survive the sweep")
 	}
 
@@ -317,7 +321,7 @@ func TestRecordSourceSyncOKLiftsAutoCordon(t *testing.T) {
 		t.Fatalf("auto cordon: %v", err)
 	}
 	recordSourceSyncOK(database, "auto-host", slog.Default())
-	if c, _, _ := db.IsInventoryExecutionTargetCordoned(database, "auto-host"); c {
+	if c, _, _ := db.IsInventoryExecutionTargetCordoned(t.Context(), database, "auto-host"); c {
 		t.Error("auto-cordon should be lifted on recovery sync")
 	}
 
@@ -325,7 +329,7 @@ func TestRecordSourceSyncOKLiftsAutoCordon(t *testing.T) {
 		t.Fatalf("manual cordon: %v", err)
 	}
 	recordSourceSyncOK(database, "manual-host", slog.Default())
-	if c, _, _ := db.IsInventoryExecutionTargetCordoned(database, "manual-host"); !c {
+	if c, _, _ := db.IsInventoryExecutionTargetCordoned(t.Context(), database, "manual-host"); !c {
 		t.Error("manual cordon should survive a recovery sync")
 	}
 }

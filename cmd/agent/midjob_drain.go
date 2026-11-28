@@ -14,7 +14,7 @@ import (
 // controller can confirm a pending move and stop the source without waiting
 // for the current job to finish; execution of the accepted jobs still waits
 // behind the current job.
-const midJobDrainInterval = 45 * time.Second
+var midJobDrainInterval = 45 * time.Second
 
 // jobRequestPoller drains R2 grace jobs requests concurrently with job
 // execution. drain is mutex-serialized so the background ticker and the
@@ -85,8 +85,20 @@ func (p *jobRequestPoller) Take(onPhase func(string)) []cloud.AgentJob {
 	return out
 }
 
+// TakePending returns jobs a background drain already acknowledged, without
+// draining R2 again. Used when no new work may be admitted but accepted work
+// must not be dropped.
+func (p *jobRequestPoller) TakePending() []cloud.AgentJob {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := p.pending
+	p.pending = nil
+	return out
+}
+
 // Stop halts the background ticker and waits for any in-flight drain to
-// finish. Idempotent.
+// finish. Idempotent. Jobs a background drain accepted stay buffered for a
+// later Take or TakePending: stopping never discards acknowledged work.
 func (p *jobRequestPoller) Stop() {
 	p.stopOnce.Do(func() { close(p.stop) })
 	<-p.done

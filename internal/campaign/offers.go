@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -33,31 +34,42 @@ func parseCUDAVersionFloat(s string) float64 {
 }
 
 // OfferFilterStats tracks how many offers survived each filtering stage.
-// Fields are evaluated in order: VRAM → GPU count → host RAM → interconnect →
-// CUDA → TorchArch → hourly rate → Survival. A zero value means either "all filtered out at
-// this stage" or "stage not reached" (because an earlier stage already
-// eliminated everything).
+// Fields are evaluated in order: platform → authorized targets → SKU memory →
+// VRAM → GPU count → host RAM → interconnect → CUDA → TorchArch → hourly rate →
+// Survival. A zero After* value means either "all filtered out at this stage"
+// or "stage not reached" (because an earlier stage already eliminated
+// everything); the matching *Filtered counter is the evidence that a stage
+// actually removed offers.
 type OfferFilterStats struct {
-	RawCount          int // offers returned by provider search
-	AfterPlatform     int // remaining after execution OS/architecture requirements
-	PlatformFiltered  int
-	AfterSKUMemory    int // remaining after exact SKU memory filter
-	AfterVRAM         int // remaining after VRAM requirement filter
-	AfterGPUCount     int // remaining after GPU count requirement filter
-	AfterHostRAM      int // remaining after host/system RAM requirement filter
-	AfterInterconnect int // remaining after interconnect topology requirement filter
-	AfterCUDA         int // remaining after CUDA compatibility filter
-	AfterProvider     int // remaining after provider CUDA/driver compatibility filter
-	AfterForward      int // remaining after Vast.ai forward-compat driver guard
-	AfterTorchArch    int // remaining after torch arch compute-cap filter
-	AfterHourlyRate   int // remaining after per-job hourly-rate cap
-	AfterSurvival     int // remaining after survival probability filter
+	RawCount         int // offers returned by provider search
+	AfterPlatform    int // remaining after execution OS/architecture requirements
+	PlatformFiltered int
+	// AfterAuthorizedTarget is the count remaining after the jobs'
+	// authenticated execution-target grants; AuthorizedTargetFiltered is how
+	// many offers those grants excluded.
+	AfterAuthorizedTarget    int
+	AuthorizedTargetFiltered int
+	AfterSKUMemory           int // remaining after exact SKU memory filter
+	AfterVRAM                int // remaining after VRAM requirement filter
+	AfterGPUCount            int // remaining after GPU count requirement filter
+	AfterHostRAM             int // remaining after host/system RAM requirement filter
+	AfterInterconnect        int // remaining after interconnect topology requirement filter
+	AfterCUDA                int // remaining after CUDA compatibility filter
+	AfterProvider            int // remaining after provider CUDA/driver compatibility filter
+	AfterForward             int // remaining after Vast.ai forward-compat driver guard
+	AfterTorchArch           int // remaining after torch arch compute-cap filter
+	AfterHourlyRate          int // remaining after per-job hourly-rate cap
+	AfterSurvival            int // remaining after survival probability filter
 	// UnknownCompatibility tracks offers whose provider did not report
 	// CUDA/driver compatibility even though the group requires a floor.
-	UnknownCompatibility          int
-	SKUMemoryFiltered             int
-	SKUMemoryRequestedGB          int
-	VRAMFiltered                  int
+	UnknownCompatibility int
+	SKUMemoryFiltered    int
+	SKUMemoryRequestedGB int
+	VRAMFiltered         int
+	// VRAMUnknownFiltered counts VRAM rejections of offers whose provider
+	// reported no GPU memory. Unknown capacity fails closed under a floor,
+	// but it is not evidence that the card is too small.
+	VRAMUnknownFiltered           int
 	VRAMRequestedGB               int
 	BestRejectedVRAMGB            float64
 	GPUCountFiltered              int
@@ -114,7 +126,7 @@ func (s OfferFilterStats) KeptCount() int {
 		s.AfterSurvival, s.AfterHourlyRate, s.AfterTorchArch, s.AfterForward,
 		s.AfterProvider, s.AfterCUDA, s.AfterInterconnect, s.AfterHostRAM,
 		s.AfterGPUCount, s.AfterVRAM, s.AfterSKUMemory,
-		s.AfterPlatform,
+		s.AfterAuthorizedTarget, s.AfterPlatform,
 	} {
 		if stage > 0 {
 			return stage
@@ -174,10 +186,21 @@ func (s OfferFilterStats) NoOffersDetail(constraints string) string {
 		return fmt.Sprintf("%s; none met all requirements: %s", found, strings.Join(details, "; "))
 	}
 	switch {
+	case s.AuthorizedTargetFiltered > 0 && s.AfterAuthorizedTarget == 0:
+		// Target authorization runs before any memory check, so an offer it
+		// excludes was never evaluated for VRAM; naming VRAM here would
+		// fabricate a memory verdict.
+		return fmt.Sprintf("%s, all outside the jobs' authorized execution targets", found)
 	case s.SKUMemoryFiltered > 0 && s.AfterSKUMemory == 0:
 		return fmt.Sprintf("%s, all filtered by exact SKU memory (%dGB): a memory size inside a GPU class names a specific part, so only that part matches. Use >=%dGB for a floor instead",
 			found, s.SKUMemoryRequestedGB, s.SKUMemoryRequestedGB)
 	case s.AfterVRAM == 0:
+		if s.VRAMUnknownFiltered > 0 && s.VRAMUnknownFiltered == s.VRAMFiltered {
+			return fmt.Sprintf("%s, all filtered by VRAM requirement: provider reported no GPU memory, and unknown capacity cannot satisfy a memory floor", found)
+		}
+		if s.VRAMUnknownFiltered > 0 {
+			return fmt.Sprintf("%s, all filtered by VRAM requirement (%s with GPU memory not reported)", found, offerCount(s.VRAMUnknownFiltered))
+		}
 		return fmt.Sprintf("%s, all filtered by VRAM requirement", found)
 	case s.GPUCountFiltered > 0 && s.AfterGPUCount == 0:
 		return fmt.Sprintf("%s, %s passed VRAM but all filtered by GPU count requirement", found, offerCount(s.AfterVRAM))
@@ -252,9 +275,19 @@ func (s OfferFilterStats) rejectionStageDetails() []string {
 	}
 	appendDetail(s.SKUMemoryFiltered, fmt.Sprintf("exact SKU memory %dGB", s.SKUMemoryRequestedGB))
 	appendDetail(s.PlatformFiltered, "execution platform")
-	if s.VRAMFiltered > 0 && s.BestRejectedVRAMGB > 0 && s.VRAMRequestedGB > 0 {
+	appendDetail(s.AuthorizedTargetFiltered, "authorized execution targets")
+	unknownVRAM := ""
+	if s.VRAMUnknownFiltered > 0 {
+		unknownVRAM = fmt.Sprintf("%s with GPU memory not reported", offerCount(s.VRAMUnknownFiltered))
+	}
+	switch {
+	case s.VRAMFiltered > 0 && s.BestRejectedVRAMGB > 0 && s.VRAMRequestedGB > 0 && unknownVRAM != "":
+		appendDetail(s.VRAMFiltered, fmt.Sprintf("VRAM (best %.0fGB < required %dGB; %s)", s.BestRejectedVRAMGB, s.VRAMRequestedGB, unknownVRAM))
+	case s.VRAMFiltered > 0 && s.BestRejectedVRAMGB > 0 && s.VRAMRequestedGB > 0:
 		appendDetail(s.VRAMFiltered, fmt.Sprintf("VRAM (best %.0fGB < required %dGB)", s.BestRejectedVRAMGB, s.VRAMRequestedGB))
-	} else {
+	case unknownVRAM != "":
+		appendDetail(s.VRAMFiltered, "VRAM requirement ("+unknownVRAM+")")
+	default:
 		appendDetail(s.VRAMFiltered, "VRAM requirement")
 	}
 	appendDetail(s.GPUCountFiltered, "GPU count requirement")
@@ -462,7 +495,7 @@ func priceCentsCeil(pricePerHour float64) int {
 func offerConstraintsForGroup(group InstanceGroup, minReliability float64) cloud.OfferConstraints {
 	c := cloud.OfferConstraints{
 		GPUClass:         group.GPUClass,
-		MinGPUMemGB:      group.GPUMemGB,
+		MinGPUMemGB:      max(group.GPUCapacityGB, group.GPUMemGB),
 		MinDiskGB:        group.DiskGB,
 		MinReliability:   minReliability,
 		MinDriverVersion: group.MinDriverVersion,
@@ -471,9 +504,7 @@ func offerConstraintsForGroup(group InstanceGroup, minReliability float64) cloud
 		Interconnect:     strings.TrimSpace(group.Interconnect),
 		Platform:         group.Platform,
 		RunpodCloudType:  strings.TrimSpace(group.RunpodCloudType),
-		// Legacy GPU memory upper metadata is intentionally not passed to search.
-		// Offer selection relies on cost/runtime scoring after the hard
-		// minimum compatibility filters.
+		MaxGPUMemGB:      group.MaxGPUMemGB,
 	}
 	c.MinCPUCoresEffective = effectiveCPUCoresFloor(group.CPUCores, group.HasComputeIntensiveJob())
 	c.MinHostRAMGB = group.CPUMemGB
@@ -860,15 +891,15 @@ func filterOffersBySKUMemory(offers []cloud.Offer, group InstanceGroup) (kept []
 	return kept, removed, requestedGB
 }
 
-// filterOffersByVRAMReq applies a defensive local VRAM minimum filter.
+// filterOffersByVRAMReq applies defensive local VRAM bounds filtering.
 // We still rely on provider-side filtering, but this guards against provider
-// inconsistencies. Legacy GPU memory upper metadata is not enforced here.
+// inconsistencies and enforces GPU memory upper bounds.
 func filterOffersByVRAMReq(offers []cloud.Offer, group InstanceGroup) ([]cloud.Offer, int) {
 	if len(offers) == 0 {
 		return offers, 0
 	}
 
-	constraints := placement.Constraints{GPUMemGB: group.GPUMemGB}
+	constraints := placement.Constraints{GPUCapacityGB: group.GPUCapacityGB, GPUMemGB: group.GPUMemGB, GPUMemMaxGB: group.MaxGPUMemGB}
 	filtered := make([]cloud.Offer, 0, len(offers))
 	removed := 0
 	for _, o := range offers {
@@ -1063,7 +1094,8 @@ func rankOffer(group InstanceGroup, offers []cloud.Offer, survivalModel *bidding
 func applyEligibilityFilters(group InstanceGroup, offers []cloud.Offer, st *OfferFilterStats, survivalModel *bidding.SurvivalModel, minSurvival float64) ([]cloud.Offer, bool) {
 	offers, st.PlatformFiltered = filterOffersByPlatform(group, offers)
 	st.AfterPlatform = len(offers)
-	offers, _ = FilterOffersByAuthorizedTargets(group, offers)
+	offers, st.AuthorizedTargetFiltered = FilterOffersByAuthorizedTargets(group, offers)
+	st.AfterAuthorizedTarget = len(offers)
 	if len(offers) == 0 {
 		return offers, false
 	}
@@ -1081,13 +1113,18 @@ func applyEligibilityFilters(group InstanceGroup, offers []cloud.Offer, st *Offe
 	}
 	if vramFiltered, removed := filterOffersByVRAMReq(offers, group); removed > 0 {
 		slog.Debug("filtered offers by VRAM requirement",
-			"required_min_gb", group.GPUMemGB,
+			"required_min_gb", max(group.GPUCapacityGB, group.GPUMemGB),
 			"filtered", removed, "remaining", len(vramFiltered))
 		st.VRAMFiltered = removed
-		st.VRAMRequestedGB = group.GPUMemGB
-		constraints := placement.Constraints{GPUMemGB: group.GPUMemGB}
+		st.VRAMRequestedGB = max(group.GPUCapacityGB, group.GPUMemGB)
+		constraints := placement.Constraints{GPUCapacityGB: group.GPUCapacityGB, GPUMemGB: group.GPUMemGB}
 		for _, offer := range offers {
-			if !placement.EvaluateEligibility(constraints, TargetSpecFromOffer(offer)).Eligible && offer.GPUMemGB > st.BestRejectedVRAMGB {
+			if placement.EvaluateEligibility(constraints, TargetSpecFromOffer(offer)).Eligible {
+				continue
+			}
+			if offer.GPUMemGB <= 0 {
+				st.VRAMUnknownFiltered++
+			} else if offer.GPUMemGB > st.BestRejectedVRAMGB {
 				st.BestRejectedVRAMGB = offer.GPUMemGB
 			}
 		}
@@ -1452,6 +1489,16 @@ func SearchBestOfferForGroupWithProfileAndMachineExclusions(
 			return GroupOffer{Group: group, Err: ErrMachineAffinityUnsatisfied}
 		}
 	}
+	if jobsRequireMachineIdentity(group.Jobs) {
+		// Replacement and direct searches: a grouped unit only takes a
+		// machine it can identify. Callers pass the group's held machines in
+		// excludeMachineKeys; the claim transaction re-checks them.
+		beforeMachineFilter := len(offers)
+		offers = filterOffersForDistinctGroup(offers, excludeMachineKeys)
+		if beforeMachineFilter > 0 && len(offers) == 0 {
+			return GroupOffer{Group: group, Err: distinctGroupUnsatisfied(group.Jobs)}
+		}
+	}
 	if len(excludeMachineKeys) > 0 {
 		beforeMachineFilter := len(offers)
 		filtered := offers[:0]
@@ -1527,8 +1574,9 @@ func (s *offerSearchSession) SeedRawOffers(raw []GroupRawOffers) {
 		future := &offerSearchFuture{
 			done: make(chan struct{}),
 			result: offerSearchResult{
-				offers: append([]cloud.Offer(nil), groupRaw.Offers...),
-				err:    groupRaw.Err,
+				offers:         append([]cloud.Offer(nil), groupRaw.Offers...),
+				err:            groupRaw.Err,
+				providerErrors: groupRaw.ProviderErrors,
 			},
 		}
 		close(future.done)
@@ -1953,6 +2001,14 @@ func RankGroupOffersWithProfileAndMachineExclusions(raw []GroupRawOffers, surviv
 			results[i] = GroupOffer{Group: r.Group, Err: ErrMachineAffinityUnsatisfied}
 			continue
 		}
+		if jobsRequireMachineIdentity(r.Group.Jobs) {
+			identified := filterOffersForDistinctGroup(affinityOffers, nil)
+			if len(affinityOffers) > 0 && len(identified) == 0 {
+				results[i] = GroupOffer{Group: r.Group, Err: distinctGroupUnsatisfied(r.Group.Jobs)}
+				continue
+			}
+			affinityOffers = identified
+		}
 		availableOffers := filterOffersByClaim(affinityOffers, claimedMachines, claimedOffers, false)
 		if len(r.Offers) > 0 && len(availableOffers) == 0 && len(claimedMachines) > 0 {
 			results[i] = GroupOffer{Group: r.Group, Err: ErrDistinctMachinesExhausted}
@@ -2045,14 +2101,38 @@ type GroupingCandidate struct {
 // using each job's individual GPU memory requirements. This allows the scoring
 // function to evaluate running jobs concurrently on separate instances, each
 // sized to the individual job's needs.
-func FetchCandidateGroupings(clients []cloud.Client, splitGroups []InstanceGroup, minReliability float64) []GroupingCandidate {
+func FetchCandidateGroupings(clients []cloud.Client, splitGroups []InstanceGroup, minReliability float64) ([]GroupingCandidate, error) {
 	return fetchCandidateGroupingsWithSession(newOfferSearchSession(clients, minReliability), splitGroups, nil)
 }
 
-func fetchCandidateGroupingsWithSession(session *offerSearchSession, splitGroups []InstanceGroup, diskEstimator func(InstanceGroup) int) []GroupingCandidate {
-	mergedGroups := MergeCompatibleGroupsWithDisk(splitGroups, diskEstimator)
-	packedGroups := PackSingleGPUJobs(mergedGroups, diskEstimator)
-	parallelGroups := SplitToParallel(splitGroups)
+// CandidateGroupings derives the merged, packed and parallel groupings the
+// planner evaluates beside the split groups. The autopilot seeds its offer
+// snapshot from this same function: planning there is cached-only, so a
+// grouping the snapshot never fetched is a guaranteed cache miss (wb189).
+//
+// diskEstimator is error-aware: when a derived merged or packed group's disk
+// estimate fails, that candidate is refused and restored to its original
+// groups and floors, and the error is returned. The returned groupings never
+// carry an unknown disk floor, so callers that can degrade may still use the
+// healthy candidates; callers that require a fully qualified derived set must
+// treat a non-nil error as abort.
+func CandidateGroupings(splitGroups []InstanceGroup, diskEstimator GroupDiskEstimatorFunc) (merged, packed, parallel []InstanceGroup, err error) {
+	merged, err = MergeCompatibleGroupsWithDisk(splitGroups, diskEstimator)
+	packed, packErr := PackSingleGPUJobs(merged, diskEstimator)
+	parallel = SplitToParallel(splitGroups)
+	if err == nil {
+		err = packErr
+	} else if packErr != nil {
+		err = errors.Join(err, packErr)
+	}
+	return merged, packed, parallel, err
+}
+
+func fetchCandidateGroupingsWithSession(session *offerSearchSession, splitGroups []InstanceGroup, diskEstimator GroupDiskEstimatorFunc) ([]GroupingCandidate, error) {
+	mergedGroups, packedGroups, parallelGroups, groupingErr := CandidateGroupings(splitGroups, diskEstimator)
+	if groupingErr != nil && (mergedGroups == nil || errors.Is(groupingErr, context.Canceled) || errors.Is(groupingErr, context.DeadlineExceeded)) {
+		return nil, groupingErr
+	}
 
 	// Determine which candidates are distinct
 	hasMerged := len(mergedGroups) != len(splitGroups)
@@ -2063,7 +2143,7 @@ func fetchCandidateGroupingsWithSession(session *offerSearchSession, splitGroups
 		raw := session.fetchGroupRawOffers(splitGroups)
 		return []GroupingCandidate{
 			{Label: "split", Groups: splitGroups, Raw: raw},
-		}
+		}, groupingErr
 	}
 
 	// Build candidate list and fetch offers in parallel
@@ -2094,7 +2174,7 @@ func fetchCandidateGroupingsWithSession(session *offerSearchSession, splitGroups
 		r := <-ch
 		candidates[r.idx].Raw = r.raw
 	}
-	return candidates
+	return candidates, groupingErr
 }
 
 func groupsDifferInShape(a, b []InstanceGroup) bool {

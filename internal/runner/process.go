@@ -1,34 +1,66 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 // Process tracks a running job process.
 type Process struct {
-	Cmd  *exec.Cmd
-	PID  int
-	PGID int
+	cmd       *exec.Cmd
+	PID       int
+	PGID      int
+	inherited bool
+
+	// waitOwned remains true from registration through waiter finalization.
+	// Recovery must not Wait4 or finalize while that goroutine owns the child.
+	waitOwned       atomic.Bool
+	cancelRequested atomic.Bool
+	signalMu        sync.Mutex
+	stopOnce        sync.Once
+
+	groupObserver func(int) processGroupObservation
 }
 
 // StartProcess starts a job command as a new process group.
 // The command runs as `bash -c '<command>'` with stdout/stderr going to logFile.
 // Environment variables and working directory are applied.
 func StartProcess(command, workingDir string, envVars []string, logFile string) (*Process, error) {
+	return startProcess(command, workingDir, envVars, logFile, "")
+}
+
+// startProcessWithLimits starts a job under with-limits while preserving the
+// process-group contract used by PID/PGID recovery and group-wide signaling.
+func startProcessWithLimits(command, workingDir string, envVars []string, logFile, withLimitsPath string) (*Process, error) {
+	return startProcess(command, workingDir, envVars, logFile, withLimitsPath)
+}
+
+func startProcess(command, workingDir string, envVars []string, logFile, withLimitsPath string) (*Process, error) {
 	logF, err := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return nil, fmt.Errorf("open log file: %w", err)
 	}
 
-	cmd := exec.Command("bash", "-c", command)
+	var cmd *exec.Cmd
+	if withLimitsPath != "" {
+		// --foreground keeps the monitored child in this process group. The
+		// with-limits process remains the direct child and group leader, so
+		// PID==PGID and PPID remains the runner for adoption after restart.
+		cmd = exec.Command(withLimitsPath, "--foreground", "--quiet", "--", "bash", "-c", command)
+	} else {
+		cmd = exec.Command("bash", "-c", command)
+	}
 	cmd.Stdout = logF
 	cmd.Stderr = logF
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -41,6 +73,16 @@ func StartProcess(command, workingDir string, envVars []string, logFile string) 
 		} else if workingDir == "~" {
 			home, _ := os.UserHomeDir()
 			workingDir = home
+		}
+		// exec reports a missing Dir as the shell binary being missing
+		// ("fork/exec /bin/bash: no such file or directory"), which points
+		// the reader at the wrong file.
+		if info, err := os.Stat(workingDir); err != nil {
+			logF.Close()
+			return nil, fmt.Errorf("working directory %s: %w", workingDir, err)
+		} else if !info.IsDir() {
+			logF.Close()
+			return nil, fmt.Errorf("working directory %s is not a directory", workingDir)
 		}
 		cmd.Dir = workingDir
 	}
@@ -58,15 +100,14 @@ func StartProcess(command, workingDir string, envVars []string, logFile string) 
 	// Close the log file in the parent - the child has its own fd
 	logF.Close()
 
-	pid := cmd.Process.Pid
-	// With Setpgid, the child's PGID equals its PID
-	pgid := pid
+	return newOwnedProcess(cmd), nil
+}
 
-	return &Process{
-		Cmd:  cmd,
-		PID:  pid,
-		PGID: pgid,
-	}, nil
+func newOwnedProcess(cmd *exec.Cmd) *Process {
+	pid := cmd.Process.Pid
+	process := &Process{cmd: cmd, PID: pid, PGID: pid}
+	process.waitOwned.Store(true)
+	return process
 }
 
 // mergeEnvVars combines base and overlay env vars with last-writer-wins semantics.
@@ -107,32 +148,82 @@ func mergeEnvVars(base, overlay []string) []string {
 	return result
 }
 
-func ensureWritableTMPDIR(envVars []string, workingDir, logDir string, jobID int64) []string {
-	if envValue(envVars, "TMPDIR") != "" {
-		return envVars
-	}
+// AF_UNIX socket paths permit 103 bytes on macOS and 107 on Linux. Use the
+// portable lower bound, leaving room for a 36-byte UUID socket basename
+// even with a maximal int64 job ID.
+const unixSocketPathLimit = 103
 
-	candidates := make([]string, 0, 2)
-	if workingDir != "" {
-		candidates = append(candidates, filepath.Join(workingDir, "output", "tmp"))
-	}
-	if logDir != "" {
-		candidates = append(candidates, filepath.Join(logDir, "tmp", strconv.FormatInt(jobID, 10)))
-	}
+// Scratch directories are named "weft-job-<jobID>-<random>". The longest
+// possible leaf is one joining slash, the 9-byte prefix, a 19-digit job ID,
+// the separator dash, and a conservative 20-digit random-suffix reservation.
+const jobScratchLeafMaxLen = 1 + len("weft-job-") + 19 + 1 + 20
 
-	for _, dir := range candidates {
-		if err := os.MkdirAll(dir, 0o755); err == nil {
-			return append(envVars, "TMPDIR="+dir)
-		}
+// The shortest socket name worth guaranteeing room for is a 36-character
+// UUID-like basename plus its joining slash.
+const jobScratchChildNameLen = 36 + 1
+
+// maxJobScratchBaseLen is the longest inherited temp root still reused as the
+// base for default scratch directories; a deeper root could not host a
+// default UUID-named socket within the kernel limit.
+const maxJobScratchBaseLen = unixSocketPathLimit - jobScratchLeafMaxLen - jobScratchChildNameLen
+
+// jobScratchBase picks the base directory for default per-execution scratch.
+// The process's own temp root is reused when it is short enough to keep the
+// AF_UNIX budget above intact; otherwise the short system root "/tmp" is
+// used. Blindly inheriting a long base — a deeply nested attempt workdir,
+// say — would push every socket a job binds past the kernel limit no matter
+// how the scratch leaf is named, so a long base is deliberately not used.
+func jobScratchBase() string {
+	if base := os.TempDir(); len(base) <= maxJobScratchBaseLen {
+		return base
 	}
-	return envVars
+	return "/tmp"
 }
 
+// ensureWritableTMPDIR appends TMPDIR for this execution to envVars unless
+// the job environment already defines one. An explicit TMPDIR from dotenv,
+// direnv, or the job's own env wins outright and stays a user-owned
+// directory: Weft never creates it, chmods it, reuses it, or cleans it.
+//
+// The default is a private scratch directory created securely with
+// owner-only permissions (0700) under a short system temp root, named
+// "weft-job-<jobID>-<random>". MkdirTemp's random suffix keeps every physical
+// execution isolated — including reruns of the same logical job — instead of
+// sharing or reusing a job-ID-only directory, and keeps the literal TMPDIR
+// short enough to bind AF_UNIX sockets even from a deeply nested working
+// directory. The directory lives outside the working directory, so scratch
+// files can never surface as convention outputs.
+//
+// The returned release function removes only the directory this call created
+// and is a no-op when an explicit TMPDIR was honored. Failure to create a
+// usable default is returned, never silently swallowed into an unchanged env.
+func ensureWritableTMPDIR(envVars []string, jobID int64) ([]string, func(), error) {
+	release := func() {}
+	for _, variable := range envVars {
+		if strings.HasPrefix(variable, "TMPDIR=") {
+			return envVars, release, nil
+		}
+	}
+	base := jobScratchBase()
+	dir, err := os.MkdirTemp(base, fmt.Sprintf("weft-job-%d-", jobID))
+	if err != nil {
+		return envVars, release, fmt.Errorf("create private job scratch directory under %s: %w", base, err)
+	}
+	return append(envVars, "TMPDIR="+dir), func() {
+		if err := os.RemoveAll(dir); err != nil {
+			slog.Warn("failed to remove private job scratch directory",
+				"component", "runner", "job_id", jobID, "path", dir, "error", err)
+		}
+	}, nil
+}
+
+// envValue returns key's value in env. A later entry overrides an earlier
+// one, as in mergeEnvVars and in the environment a process receives.
 func envValue(env []string, key string) string {
 	prefix := key + "="
-	for _, ev := range env {
-		if strings.HasPrefix(ev, prefix) {
-			return strings.TrimPrefix(ev, prefix)
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return strings.TrimPrefix(env[i], prefix)
 		}
 	}
 	return ""
@@ -166,23 +257,97 @@ func (p *Process) WritePIDFiles(paths JobPaths) error {
 
 // Kill sends SIGKILL to the process group.
 func (p *Process) Kill() error {
-	return syscall.Kill(-p.PGID, syscall.SIGKILL)
+	return p.Signal(syscall.SIGKILL)
 }
 
 // Signal sends a signal to the process group.
 func (p *Process) Signal(sig syscall.Signal) error {
+	p.signalMu.Lock()
+	defer p.signalMu.Unlock()
+	if !p.waitOwned.Load() || (!p.inherited && (p.cmd == nil || p.cmd.Process == nil)) || p.PID <= 0 || p.PID != p.PGID {
+		return os.ErrProcessDone
+	}
 	return syscall.Kill(-p.PGID, sig)
 }
 
 // IsRunning checks if the process is still alive.
 func (p *Process) IsRunning() bool {
-	return p.Cmd.ProcessState == nil
+	return p.waitOwned.Load()
 }
 
 // CheckPIDAlive checks if a process with the given PID exists.
 func CheckPIDAlive(pid int) bool {
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+type processGroupObservation uint8
+
+const (
+	processGroupUnknown processGroupObservation = iota
+	processGroupAbsent
+	processGroupPresent
+)
+
+// CheckProcessGroupAlive conservatively retains occupancy when the group
+// census is unknown. Destructive actions require processGroupPresent instead.
+func CheckProcessGroupAlive(pgid int) bool {
+	return observeProcessGroup(pgid) != processGroupAbsent
+}
+
+func (p *Process) observeGroup() processGroupObservation {
+	if p.groupObserver != nil {
+		return p.groupObserver(p.PGID)
+	}
+	return observeProcessGroup(p.PGID)
+}
+
+func observeProcessGroup(pgid int) processGroupObservation {
+	if pgid <= 0 {
+		return processGroupUnknown
+	}
+	err := syscall.Kill(-pgid, 0)
+	if errors.Is(err, syscall.ESRCH) {
+		return processGroupAbsent
+	}
+	if err != nil && !errors.Is(err, syscall.EPERM) {
+		return processGroupUnknown
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-eo", "pgid=,stat=").Output()
+	if err != nil {
+		return processGroupUnknown
+	}
+	found, uncertain := false, false
+	for line := range strings.SplitSeq(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) != 2 {
+			uncertain = true
+			continue
+		}
+		group, parseErr := strconv.Atoi(fields[0])
+		if parseErr != nil {
+			uncertain = true
+			continue
+		}
+		if group != pgid {
+			continue
+		}
+		found = true
+		if !strings.Contains(fields[1], "Z") {
+			return processGroupPresent
+		}
+	}
+	// A missing group in a successful listing can race the earlier kernel
+	// probe. Only a complete zombie-only listing establishes physical exit.
+	if !found || uncertain {
+		return processGroupUnknown
+	}
+	return processGroupAbsent
 }
 
 // CheckProcessStopped checks if a process is in stopped state (T).
@@ -204,6 +369,21 @@ func CheckProcessZombie(pid int) bool {
 		return false
 	}
 	return strings.Contains(state, "Z")
+}
+
+// zombieProcessGroup binds zombie state and group identity in one observation.
+// Darwin getpgid returns ESRCH for zombies, although ps can still identify them.
+func zombieProcessGroup(pid int) (int, bool) {
+	out, err := exec.Command("ps", "-o", "stat=,pgid=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0, false
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) != 2 || !strings.Contains(fields[0], "Z") {
+		return 0, false
+	}
+	pgid, err := strconv.Atoi(fields[1])
+	return pgid, err == nil && pgid > 0
 }
 
 // processStateChar returns the ps `stat` column for pid, or false if the
@@ -273,6 +453,10 @@ func KillProcessGroup(pgid int) {
 // its exit, short enough that kills feel prompt.
 const DefaultKillGrace = 10 * time.Second
 
+// postKillDrainGrace bounds polling between finite native census calls while
+// the owned leader remains unreaped.
+const postKillDrainGrace = 2 * time.Second
+
 // KillProcessGroupWithGrace sends SIGTERM to the process group, then SIGKILL
 // after grace elapses. If reason is non-empty, it is written to the
 // kill-reason file first so diagnostics can report why the job was killed.
@@ -322,6 +506,8 @@ func WrapCommandWithExitCapture(command, statusFile string) string {
 	// If `$?` is empty (no foreground command was running and `$?` got reset
 	// — extremely rare), we fall back to the signal's exit code so the
 	// status file is never blank.
+	// A newline separates user shell text from capture code, including when
+	// the command ends in a comment, a separator, or a here-document delimiter.
 	return fmt.Sprintf(
 		`_weft_status_file=%s; `+
 			`_weft_on_signal() { _e=$?; if [ -z "$_e" ]; then _e=$1; fi; `+
@@ -329,7 +515,7 @@ func WrapCommandWithExitCapture(command, statusFile string) string {
 			`echo "$_e" > "$_weft_status_file"; exit "$_e"; }; `+
 			`trap '_weft_on_signal 143 SIGTERM' TERM; `+
 			`trap '_weft_on_signal 130 SIGINT' INT; `+
-			`%s; EXIT_CODE=$?; `+
+			"%s\nEXIT_CODE=$?; "+
 			`echo "=== END exit=$EXIT_CODE $(date) ==="; `+
 			`echo "$EXIT_CODE" > "$_weft_status_file"; `+
 			`exit "$EXIT_CODE"`,

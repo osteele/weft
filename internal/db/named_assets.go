@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -64,14 +65,14 @@ func UpsertNamedAsset(db *sql.DB, a NamedAsset) error {
 
 // GetNamedAssetByName returns the row for the given name, or
 // ErrNamedAssetNotFound if no such row exists.
-func GetNamedAssetByName(db *sql.DB, name string) (*NamedAsset, error) {
+func GetNamedAssetByName(ctx context.Context, db *sql.DB, name string) (*NamedAsset, error) {
 	var (
 		a           NamedAsset
 		createdAt   int64
 		updatedAt   int64
 		sourceJobID sql.NullInt64
 	)
-	err := db.QueryRow(`
+	err := db.QueryRowContext(ctx, `
 		SELECT id, name, content_hash, size_bytes, content_type, target_path, source_job_id, created_at, updated_at
 		FROM named_assets WHERE name = ?
 	`, name).Scan(&a.ID, &a.Name, &a.ContentHash, &a.SizeBytes, &a.ContentType, &a.TargetPath, &sourceJobID, &createdAt, &updatedAt)
@@ -103,7 +104,7 @@ func GetNamedAssetByContentHash(db *sql.DB, contentHash string) (*NamedAsset, er
 	if err != nil {
 		return nil, fmt.Errorf("lookup named asset hash %q: %w", contentHash, err)
 	}
-	return GetNamedAssetByName(db, name)
+	return GetNamedAssetByName(context.Background(), db, name)
 }
 
 // ListNamedAssets returns all named assets, ordered by name.

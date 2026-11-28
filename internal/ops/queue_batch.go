@@ -1,31 +1,49 @@
 package ops
 
 import (
+	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/osteele/weft/internal/db"
+	logutil "github.com/osteele/weft/internal/logging"
 	"github.com/osteele/weft/internal/opsqueue"
 	"github.com/osteele/weft/internal/ssh"
+	"github.com/osteele/weft/internal/transferbw"
 )
 
 type queueBatchStatus struct {
-	State         queueState
-	ExitCode      *int
-	Mtime         int64
-	RunID         int64
-	GPUDevices    string
-	FailureReason string
-	FailureDetail string
-	AgentVersion  string
-	Source        *db.JobSourceExecutionMetadata
-	FromR2        bool
+	State           queueState
+	ExitCode        *int
+	Mtime           int64
+	RunID           int64
+	GPUDevices      string
+	FailureReason   string
+	FailureDetail   string
+	StagingBytes    int64
+	StagingDuration int64
+	StagingOutcome  string
+	AdmissionReason string
+	AgentVersion    string
+	Source          *db.JobSourceExecutionMetadata
+	// Runtime is the worker's own physical runtime evidence for the exact
+	// attempt, when the agent's status line carried the explicitly versioned
+	// runtime block. nil means unknown: legacy lines without the block are
+	// never replaced by placement or controller-clock fallbacks.
+	Runtime      *db.AttemptRuntimeObservation
+	WorkerResult *db.CompletionSemanticOutcome
+	Completion   *sshCompletion
+	FromR2       bool
+	// AdmissionRunID is the attempt a queued observation's admission reason
+	// was evaluated for; 0 when the observation names no attempt.
+	AdmissionRunID int64
 }
 
 const r2CompletionMarkerGracePeriod = 2 * time.Minute
@@ -35,8 +53,16 @@ var syncJobStatusFromR2ForBatch = syncJobStatusFromR2
 // BatchSyncQueueRunnerJobs performs a batched sync for queue-runner jobs on one host/queue.
 // This avoids per-job SSH calls by fetching queue state in a single command.
 func BatchSyncQueueRunnerJobs(database *sql.DB, host string, jobs []*db.Job, timeout time.Duration) (int, error) {
+	updated, _, err := batchSyncQueueRunnerJobs(database, host, jobs, timeout)
+	return updated, err
+}
+
+// batchSyncQueueRunnerJobs also reports whether the runner's statuses were
+// observed. Independent completion records can update jobs when the runner
+// probe fails; those updates are not an observation of the other jobs.
+func batchSyncQueueRunnerJobs(database *sql.DB, host string, jobs []*db.Job, timeout time.Duration) (updated int, observed bool, err error) {
 	if len(jobs) == 0 {
-		return 0, nil
+		return 0, true, nil
 	}
 	jobIDs := make([]int64, 0, len(jobs))
 	jobByID := make(map[int64]*db.Job, len(jobs))
@@ -48,7 +74,7 @@ func BatchSyncQueueRunnerJobs(database *sql.DB, host string, jobs []*db.Job, tim
 		jobByID[job.ID] = job
 	}
 	if len(jobIDs) == 0 {
-		return 0, nil
+		return 0, true, nil
 	}
 
 	statuses, err := fetchQueueBatchStatus(host, jobIDs, timeout)
@@ -60,21 +86,45 @@ func BatchSyncQueueRunnerJobs(database *sql.DB, host string, jobs []*db.Job, tim
 		}
 		if hostUsesR2Queue(host) {
 			updated := syncMissingR2Completions(database, jobs, nil)
-			updated += syncInventoryPublicationReports(database, jobs)
+			updated += syncInventoryPublicationReports(context.Background(), database, jobs)
 			if updated > 0 {
-				return updated, nil
+				return updated, false, nil
 			}
 		}
-		return 0, err
+		return 0, false, err
 	}
 
-	updated, err := applyBatchStatuses(database, jobIDs, jobByID, statuses, timeout)
+	observed = statusesObserveCurrentAttempts(jobs, statuses)
+	updated, err = applyBatchStatuses(database, jobIDs, jobByID, statuses, timeout)
 	// Independent completion records remain useful when another row fails.
 	if hostUsesR2Queue(host) {
 		updated += syncMissingR2Completions(database, jobs, statuses)
-		updated += syncInventoryPublicationReports(database, jobs)
+		updated += syncInventoryPublicationReports(context.Background(), database, jobs)
 	}
-	return updated, err
+	return updated, observed, err
+}
+
+// statusesObserveCurrentAttempts reports false when an observation names an
+// attempt other than the job's current one (a running entry's run, or a
+// queued entry's pending payload): the runner reports an older attempt, so the
+// current attempt's status was not observed.
+func statusesObserveCurrentAttempts(jobs []*db.Job, statuses map[int64]queueBatchStatus) bool {
+	for _, job := range jobs {
+		if job == nil || job.LatestRunID == nil {
+			continue
+		}
+		status, ok := statuses[job.ID]
+		if !ok {
+			continue
+		}
+		if status.RunID != 0 && status.RunID != *job.LatestRunID {
+			return false
+		}
+		if status.State == queueStateQueued && status.AdmissionRunID != 0 && status.AdmissionRunID != *job.LatestRunID {
+			return false
+		}
+	}
+	return true
 }
 
 // syncMissingR2Completions closes jobs whose completion the runner's own state
@@ -121,6 +171,8 @@ func applyBatchStatuses(database *sql.DB, jobIDs []int64, jobByID map[int64]*db.
 }
 
 func applyBatchStatusesAt(database *sql.DB, jobIDs []int64, jobByID map[int64]*db.Job, statuses map[int64]queueBatchStatus, timeout, unknownAfter time.Duration, now time.Time) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	var updated int
 	var failures []error
 	recordError := func(jobID int64, err error) {
@@ -133,6 +185,11 @@ func applyBatchStatusesAt(database *sql.DB, jobIDs []int64, jobByID map[int64]*d
 		}
 		status, ok := statuses[jobID]
 		if !ok {
+			// A successful read that does not show the job is no longer
+			// evidence that the target holds it.
+			if err := db.ClearQueueAdmission(database, job.ID); err != nil {
+				slog.Warn("clear queue admission for an absent job", "component", "sync", "job_id", job.ID, "error", err)
+			}
 			if err := clearQueueOutcomeUnknown(database, job); err != nil {
 				recordError(jobID, err)
 				continue
@@ -147,7 +204,20 @@ func applyBatchStatusesAt(database *sql.DB, jobIDs []int64, jobByID map[int64]*d
 			slog.Debug("ignoring unfenced unresolved queue observation", "component", "sync", "job_id", job.ID)
 			continue
 		}
-		syncSourceExecutionMetadata(database, job, status)
+		if status.State == queueStateCapturePending {
+			slog.Debug("completion semantic capture is pending", "component", "sync", "job_id", job.ID)
+			continue
+		}
+		recordStagingObservation(database, job, status)
+		syncSourceExecutionMetadata(ctx, database, job, status)
+		syncAttemptRuntimeObservation(ctx, database, job, status)
+		if status.State == queueStateQueued {
+			job.QueueBlockedReason = status.AdmissionReason
+		} else {
+			// Admission evidence describes only the current queued observation.
+			job.QueueBlockedReason = ""
+		}
+		recordQueueAdmissionObservation(database, job, status)
 
 		switch status.State {
 		case queueStateQueued:
@@ -229,7 +299,7 @@ func applyBatchStatusesAt(database *sql.DB, jobIDs []int64, jobByID map[int64]*d
 				updated++
 			}
 			if status.GPUDevices != "" {
-				syncGPUDevicesToMetadata(database, job, status.GPUDevices)
+				syncGPUDevicesToMetadata(ctx, database, job, status.RunID, status.GPUDevices)
 			}
 		case queueStatePaused:
 			if err := clearQueueOutcomeUnknown(database, job); err != nil {
@@ -263,10 +333,10 @@ func applyBatchStatusesAt(database *sql.DB, jobIDs []int64, jobByID map[int64]*d
 				updated++
 			}
 			if status.GPUDevices != "" {
-				syncGPUDevicesToMetadata(database, job, status.GPUDevices)
+				syncGPUDevicesToMetadata(ctx, database, job, status.RunID, status.GPUDevices)
 			}
 		case queueStateUnresolvedCandidate:
-			becameUnresolved, err := observeQueueOutcomeUnresolved(database, job, now, unknownAfter)
+			becameUnresolved, err := observeQueueOutcomeUnresolved(database, job, now, unknownAfter, queueOutcomeUnresolvedReason)
 			if err != nil {
 				recordError(jobID, err)
 				continue
@@ -294,6 +364,17 @@ func applyBatchStatusesAt(database *sql.DB, jobIDs []int64, jobByID map[int64]*d
 				updated++
 			}
 		case queueStatePreflightRejected:
+			if status.FailureReason == db.FailureReasonStagingTimeout {
+				requeued, capped, err := db.RequeueStagingTimeoutToUnplaced(database, job.ID, status.RunID, status.Mtime)
+				if err != nil {
+					recordError(jobID, err)
+					continue
+				}
+				if requeued || capped {
+					updated++
+				}
+				continue
+			}
 			// Persist the reason while this is still the open attempt, then
 			// close it at rejection time without a process start or exit code.
 			// The dispatch event preserves the diagnostic for job inspection.
@@ -314,6 +395,11 @@ func applyBatchStatusesAt(database *sql.DB, jobIDs []int64, jobByID map[int64]*d
 			updated++
 		default:
 			if status.ExitCode != nil {
+				if job.LatestRunID != nil && status.RunID == *job.LatestRunID && db.IsTerminalStatus(job.Status) {
+					// Restart discovery also sees old finished runner entries. Its job is
+					// to notice a new run, not to re-harvest a terminal one.
+					continue
+				}
 				recordHostReportedFinish(database, job, status)
 				if status.FromR2 {
 					result, err := syncJobStatusFromR2ForBatch(database, job)
@@ -342,10 +428,7 @@ func applyBatchStatusesAt(database *sql.DB, jobIDs []int64, jobByID map[int64]*d
 						slog.Warn("R2 completion record unavailable; using attributed runner completion", "component", "sync", "job_id", job.ID, "run_id", attemptID, "exit_code", *status.ExitCode, "error", err)
 						recordQueueDispatchOK(database, job.ID)
 						endTime := status.Mtime
-						if endTime <= 0 {
-							endTime = now.Unix()
-						}
-						if recErr := RecordJobAttemptCompletion(database, job.ID, attemptID, *status.ExitCode, job.StartTime, endTime); recErr != nil {
+						if recErr := RecordJobAttemptCompletion(database, job.ID, attemptID, *status.ExitCode, job.StartTime, endTime, status.WorkerResult); recErr != nil {
 							recordError(jobID, recErr)
 							continue
 						}
@@ -361,24 +444,51 @@ func applyBatchStatusesAt(database *sql.DB, jobIDs []int64, jobByID map[int64]*d
 					slog.Debug("ignoring stale completed queue status", "component", "sync", "job_id", job.ID, "remote_run_id", status.RunID, "latest_run_id", *job.LatestRunID)
 					continue
 				}
-				recordQueueDispatchOK(database, job.ID)
-				metaEndTime, _, metaErr := UpdateTimesFromMetadata(database, job, timeout)
-				if metaErr != nil {
-					recordError(jobID, metaErr)
-					continue
+				capture := status.Completion
+				if capture == nil {
+					recovered, ready, captureErr := readSSHCompletion(job, *status.ExitCode, timeout)
+					if captureErr != nil {
+						recordError(jobID, captureErr)
+						continue
+					}
+					if !ready {
+						continue
+					}
+					capture = recovered
 				}
-				// Second evidence source: a failed/empty metadata read here is
-				// silent, and this may be the only tick that ever records this
-				// completion — without a start_time the attempt would keep
-				// end_time but NULL start_time forever (seen live: wj3871–73).
-				BackfillStartTimeFromCompletionRecord(database, job, timeout)
-				// Prefer end_time from metadata (system clock) over status file mtime (NFS clock)
+				recordQueueDispatchOK(database, job.ID)
+				var metaEndTime int64
+				if capture == nil || capture.StartTime == 0 || capture.EndTime == 0 {
+					var metaErr error
+					metaEndTime, _, metaErr = UpdateTimesFromMetadata(database, job, timeout)
+					if metaErr != nil {
+						recordError(jobID, metaErr)
+						continue
+					}
+				}
+				startTime := job.StartTime
 				endTime := status.Mtime
 				if metaEndTime > 0 {
 					endTime = metaEndTime
 				}
-				if err := RecordJobCompletion(database, job.ID, *status.ExitCode, endTime); err != nil {
-					recordError(jobID, err)
+				workerResult := status.WorkerResult
+				if capture != nil {
+					workerResult = capture.WorkerResult
+					if capture.StartTime > 0 {
+						startTime = capture.StartTime
+					}
+					if capture.EndTime > 0 {
+						endTime = capture.EndTime
+					}
+				}
+				var completionErr error
+				if job.LatestRunID != nil && *job.LatestRunID > 0 {
+					completionErr = RecordJobAttemptCompletion(database, job.ID, *job.LatestRunID, *status.ExitCode, startTime, endTime, workerResult)
+				} else {
+					completionErr = RecordJobCompletion(database, job.ID, *status.ExitCode, endTime)
+				}
+				if completionErr != nil {
+					recordError(jobID, completionErr)
 					continue
 				}
 				// Record failure reason if present, and surface as a dispatch
@@ -405,6 +515,9 @@ func applyBatchStatusesAt(database *sql.DB, jobIDs []int64, jobByID map[int64]*d
 				}
 				if err := syncJobTelemetry(database, job, timeout); err != nil {
 					slog.Warn("failed to sync telemetry", "component", "sync", "job_id", job.ID, "error", err)
+				}
+				if err := syncJobHostTelemetry(database, job, timeout); err != nil {
+					logutil.WarnDaemonCoalescedID(slog.Default(), logutil.SiteHostTelemetry, job.ID, "failed to sync host telemetry", "component", "sync", "job_id", job.ID, "error", err)
 				}
 				updated++
 			}
@@ -488,6 +601,27 @@ func attemptWindowStart(attempt db.JobAttempt) int64 {
 // Without it the refusal lived only in a slog.Debug, so a job in this state
 // reported `running` indefinitely with nothing for `weft status`, `weft
 // diagnose`, or `weft log --events` to show.
+func recordStagingObservation(database *sql.DB, job *db.Job, status queueBatchStatus) {
+	if database == nil || job == nil || !status.FromR2 || status.RunID <= 0 || status.StagingBytes <= 0 || status.StagingDuration <= 0 {
+		return
+	}
+	duration := time.Duration(status.StagingDuration) * time.Millisecond
+	attemptKey := fmt.Sprintf("inventory-staging:%s:%d", job.Host, status.RunID)
+	source, destination := transferbw.R2Endpoint(), transferbw.OnPremEndpoint(job.Host)
+	var err error
+	switch status.StagingOutcome {
+	case "success":
+		err = transferbw.RecordAttemptObservation(database, source, destination, status.StagingBytes, duration, attemptKey)
+	case "timeout":
+		err = transferbw.RecordCensoredObservation(database, source, destination, status.StagingBytes, duration, attemptKey)
+	default:
+		return
+	}
+	if err != nil {
+		slog.Warn("failed to record R2 staging bandwidth observation", "component", "sync", "job_id", job.ID, "host", job.Host, "error", err)
+	}
+}
+
 func recordUnattributableCompletion(database *sql.DB, jobID int64, reason string) {
 	detail := "host reports this job finished; the completion cannot be attributed to an attempt"
 	if reason != "" {
@@ -553,7 +687,14 @@ func fetchQueueBatchStatus(host string, jobIDs []int64, timeout time.Duration) (
 		}
 		for _, id := range state.Pending {
 			if _, ok := wanted[id]; ok {
-				results[id] = queueBatchStatus{State: queueStateQueued, FromR2: true}
+				idText := strconv.FormatInt(id, 10)
+				status := queueBatchStatus{State: queueStateQueued, AdmissionReason: state.PendingReasons[idText], FromR2: true}
+				// The pending payload names the attempt the runner holds, and so
+				// the attempt its admission reason was evaluated for.
+				if payload, ok := state.PendingPayloads[idText]; ok && payload.Observation == opsqueue.ObservationPresent && payload.RunID > 0 {
+					status.AdmissionRunID = payload.RunID
+				}
+				results[id] = status
 			}
 		}
 		if state.Current != nil {
@@ -574,6 +715,9 @@ func fetchQueueBatchStatus(host string, jobIDs []int64, timeout time.Duration) (
 				results[id] = queueBatchStatus{
 					State: observedState, RunID: running.RunID, Mtime: running.StartedAt,
 					GPUDevices: strings.Join(running.GPUDevices, ","), FromR2: true,
+					Runtime:      runnerStateRuntimeObservation(running.Runtime),
+					StagingBytes: running.StagingBytes, StagingDuration: running.StagingDuration,
+					StagingOutcome: running.StagingOutcome,
 				}
 			}
 		}
@@ -584,7 +728,8 @@ func fetchQueueBatchStatus(host string, jobIDs []int64, timeout time.Duration) (
 			}
 			if _, ok := wanted[id]; ok {
 				exitCode := finished.ExitCode
-				results[id] = queueBatchStatus{RunID: finished.RunID, ExitCode: &exitCode, Mtime: finished.FinishedAt, FromR2: true}
+				results[id] = queueBatchStatus{RunID: finished.RunID, ExitCode: &exitCode, Mtime: finished.FinishedAt,
+					FromR2: true, Runtime: runnerStateRuntimeObservation(finished.Runtime)}
 			}
 		}
 		for idText, rejected := range state.Rejected {
@@ -604,6 +749,8 @@ func fetchQueueBatchStatus(host string, jobIDs []int64, timeout time.Duration) (
 				State: queueStatePreflightRejected, RunID: rejected.RunID,
 				Mtime: rejected.RejectedAt, FailureReason: rejected.FailureReason,
 				FailureDetail: rejected.Detail, AgentVersion: state.AgentVersion, FromR2: true,
+				StagingBytes: rejected.StagingBytes, StagingDuration: rejected.StagingDuration,
+				StagingOutcome: rejected.StagingOutcome,
 			}
 		}
 		return results, nil
@@ -682,7 +829,41 @@ func parseQueueBatchStatusOutput(stdout string, capacity int) map[int64]queueBat
 			if failureReasonTrusted {
 				status.Source = parseBatchSourceExecution(parts, 7)
 			}
+			if len(parts) > 15 {
+				// The optional explicitly versioned runtime block sits
+				// immediately before the versioned completion capture; a
+				// legacy line without it keeps completion-v1 at field 15.
+				completionField := 15
+				if parts[15] == batchRuntimeProtocolV1 {
+					if len(parts) > 16 {
+						status.Runtime = parseBatchRuntimeObservation(parts[15:17])
+					} else {
+						slog.Warn("runtime status block is missing its payload", "job_id", id)
+					}
+					completionField = 17
+				}
+				if completionField+1 >= len(parts) || parts[completionField] != "completion-v1" {
+					status.State = queueStateCapturePending
+				} else if payload, decodeErr := base64.StdEncoding.DecodeString(parts[completionField+1]); decodeErr != nil {
+					status.State = queueStateCapturePending
+				} else if string(payload) != "null" {
+					rec, parseErr := parseSSHCompletion(payload)
+					if parseErr != nil || rec == nil || rec.ExitCode != exitCode ||
+						(runID != 0 && rec.RunID != runID) ||
+						(rec.WorkerResult != nil && rec.CompletionToken == "") {
+						status.State = queueStateCapturePending
+					} else {
+						status.Completion = rec
+						status.WorkerResult = rec.WorkerResult
+						if status.RunID == 0 {
+							status.RunID = rec.RunID
+						}
+					}
+				}
+			}
 			results[id] = status
+		case "CAPTURE_PENDING":
+			results[id] = queueBatchStatus{State: queueStateCapturePending}
 		case "PREFLIGHT_REJECTED":
 			// Format: JOB|<id>|PREFLIGHT_REJECTED|<ts>|<failure_reason>
 			var mtime int64
@@ -715,7 +896,7 @@ func parseQueueBatchStatusOutput(stdout string, capacity int) map[int64]queueBat
 			if len(parts) >= 4 {
 				gpuDevs = parts[3]
 			}
-			results[id] = queueBatchStatus{State: queueStateRunning, GPUDevices: gpuDevs, Source: parseBatchSourceExecution(parts, 4)}
+			results[id] = queueBatchStatus{State: queueStateRunning, RunID: parseActiveBatchRunID(parts), GPUDevices: gpuDevs, Source: parseBatchSourceExecution(parts, 4), Runtime: parseActiveBatchRuntime(parts)}
 		case "UNRESOLVED_CANDIDATE":
 			if len(parts) < 4 {
 				continue
@@ -730,15 +911,33 @@ func parseQueueBatchStatusOutput(stdout string, capacity int) map[int64]queueBat
 			if len(parts) >= 4 {
 				gpuDevs = parts[3]
 			}
-			results[id] = queueBatchStatus{State: queueStatePaused, GPUDevices: gpuDevs, Source: parseBatchSourceExecution(parts, 4)}
+			results[id] = queueBatchStatus{State: queueStatePaused, RunID: parseActiveBatchRunID(parts), GPUDevices: gpuDevs, Source: parseBatchSourceExecution(parts, 4), Runtime: parseActiveBatchRuntime(parts)}
 		case "QUEUED":
-			results[id] = queueBatchStatus{State: queueStateQueued}
+			reason := ""
+			if len(parts) >= 4 && parts[3] != "" {
+				if decoded, err := base64.RawURLEncoding.DecodeString(parts[3]); err == nil {
+					reason = string(decoded)
+				}
+			}
+			results[id] = queueBatchStatus{State: queueStateQueued, AdmissionReason: reason}
 		case "DEAD":
 			results[id] = queueBatchStatus{State: queueStateDead}
 		}
 	}
 
 	return results
+}
+
+func parseActiveBatchRunID(parts []string) int64 {
+	if len(parts) < 6 || parts[len(parts)-2] != "run-v1" {
+		return 0
+	}
+	runID, err := strconv.ParseInt(parts[len(parts)-1], 10, 64)
+	if err != nil || runID <= 0 {
+		slog.Warn("invalid active status run ID", "run_id", parts[len(parts)-1])
+		return 0
+	}
+	return runID
 }
 
 func parseBatchSourceExecution(parts []string, offset int) *db.JobSourceExecutionMetadata {
@@ -759,8 +958,104 @@ func parseBatchSourceExecution(parts []string, offset int) *db.JobSourceExecutio
 	}
 }
 
-func syncSourceExecutionMetadata(database *sql.DB, job *db.Job, status queueBatchStatus) {
-	if job == nil {
+// batchRuntimeProtocolV1 marks the explicitly versioned runtime block of a
+// batch status line. The block's payload is base64 of the JSON
+// db.AttemptRuntimeObservation, so it can never collide with a marker, and it
+// sits immediately before the line's existing versioned trailer, leaving the
+// source and run-v1 fields in their historical positions.
+const batchRuntimeProtocolV1 = "runtime-v1"
+
+// parseActiveBatchRuntime decodes the runtime block of an active status line
+// (JOB|id|STATE|gpu|<source>|runtime-v1|<payload>|run-v1|<runID>), which sits
+// immediately before the run-v1 trailer marker: marker at len-4, payload at
+// len-3. Absent legacy blocks are unknown runtime, not a placement or clock
+// fallback.
+func parseActiveBatchRuntime(parts []string) *db.AttemptRuntimeObservation {
+	if len(parts) < 8 || parts[len(parts)-4] != batchRuntimeProtocolV1 {
+		return nil
+	}
+	return parseBatchRuntimeObservation(parts[len(parts)-4 : len(parts)-2])
+}
+
+// parseBatchRuntimeObservation decodes one versioned runtime block. A
+// malformed, evidence-less, or unsupported-schema block is diagnosed and
+// dropped rather than partially trusted: half-decoded evidence must not
+// masquerade as an observed worker runtime.
+func parseBatchRuntimeObservation(block []string) *db.AttemptRuntimeObservation {
+	if len(block) < 2 || block[0] != batchRuntimeProtocolV1 {
+		return nil
+	}
+	payload, err := base64.StdEncoding.DecodeString(block[1])
+	if err != nil {
+		slog.Warn("malformed runtime status payload", "error", err)
+		return nil
+	}
+	var observed db.AttemptRuntimeObservation
+	if err := json.Unmarshal(payload, &observed); err != nil {
+		slog.Warn("malformed runtime status payload", "error", err)
+		return nil
+	}
+	if observed.SchemaVersion != db.AttemptRuntimeSchemaVersion {
+		slog.Warn("unsupported runtime status schema", "schema_version", observed.SchemaVersion)
+		return nil
+	}
+	if observed.Host == "" && observed.StartTime == 0 && observed.EndTime == 0 {
+		slog.Warn("runtime status block carries no evidence")
+		return nil
+	}
+	if observed.StartTime < 0 || observed.EndTime < 0 {
+		slog.Warn("runtime status block has negative timestamps")
+		return nil
+	}
+	return &observed
+}
+
+// runnerStateRuntimeObservation converts the host bridge's explicitly
+// versioned runtime block from a published running or finished entry into an
+// attempt runtime observation. Legacy entries without the block, unsupported
+// schema versions, and evidence-less or malformed blocks are unknown runtime,
+// never a placement or controller-clock fallback: an old agent's silence must
+// stay distinguishable from observed evidence.
+func runnerStateRuntimeObservation(block *opsqueue.RunnerJobRuntime) *db.AttemptRuntimeObservation {
+	if block == nil {
+		return nil
+	}
+	if block.SchemaVersion != db.AttemptRuntimeSchemaVersion {
+		slog.Warn("unsupported runner-state runtime schema", "component", "sync", "schema_version", block.SchemaVersion)
+		return nil
+	}
+	if block.Host == "" && block.StartTime == 0 {
+		slog.Warn("runner-state runtime block carries no evidence")
+		return nil
+	}
+	if block.StartTime < 0 {
+		slog.Warn("runner-state runtime block has a negative timestamp")
+		return nil
+	}
+	return &db.AttemptRuntimeObservation{
+		SchemaVersion: db.AttemptRuntimeSchemaVersion,
+		Host:          block.Host,
+		StartTime:     block.StartTime,
+	}
+}
+
+// syncAttemptRuntimeObservation records positive worker runtime evidence for
+// the exact physical attempt named by the status. Missing evidence stays
+// unknown — it is never taken from the attempt's requested placement or from
+// controller clocks — and contradictions are diagnosed by the DB write
+// rather than relabeled. A stale run never reaches this recorder: unfenced
+// statuses are dropped before it runs.
+func syncAttemptRuntimeObservation(ctx context.Context, database *sql.DB, job *db.Job, status queueBatchStatus) {
+	if job == nil || status.Runtime == nil || status.RunID <= 0 {
+		return
+	}
+	if _, err := db.RecordAttemptRuntimeObservation(ctx, database, job.ID, status.RunID, *status.Runtime); err != nil {
+		slog.Warn("failed to record attempt runtime evidence", "component", "sync", "job_id", job.ID, "run_id", status.RunID, "error", err)
+	}
+}
+
+func syncSourceExecutionMetadata(ctx context.Context, database *sql.DB, job *db.Job, status queueBatchStatus) {
+	if job == nil || status.RunID <= 0 {
 		return
 	}
 	execution := status.Source
@@ -788,49 +1083,45 @@ func syncSourceExecutionMetadata(database *sql.DB, job *db.Job, status queueBatc
 	if execution == nil {
 		return
 	}
-	copy := *execution
-	if job.Metadata != nil && job.Metadata.Source != nil && job.Metadata.Source.Pin != nil {
-		copy.SubmittedIdentityKind = db.SourceIdentityManifestV2
-		copy.SubmittedSHA256 = job.Metadata.Source.Pin.Hash
-		if copy.IdentityKind == copy.SubmittedIdentityKind {
-			if copy.DispatchedSHA256 != copy.SubmittedSHA256 || (copy.VerifiedSHA256 != "" && copy.VerifiedSHA256 != copy.SubmittedSHA256) {
-				copy.Verification = db.SourceVerificationMismatch
-			}
-		}
+	if _, err := db.RecordAttemptSourceExecution(ctx, database, job.ID, status.RunID, *execution); err != nil {
+		slog.Warn("failed to update source execution metadata", "component", "sync", "job_id", job.ID, "run_id", status.RunID, "error", err)
 	}
-	meta := job.Metadata
-	if meta == nil {
-		meta = &db.JobMetadata{}
-	}
-	if meta.Source == nil {
-		meta.Source = &db.JobSourceMetadata{}
-	}
-	if reflect.DeepEqual(meta.Source.Execution, &copy) {
-		return
-	}
-	meta.Source.Execution = &copy
-	if err := db.SetJobMetadata(database, job.ID, meta); err != nil {
-		slog.Warn("failed to update source execution metadata", "component", "sync", "job_id", job.ID, "error", err)
-		return
-	}
-	job.Metadata = meta
 }
 
-// syncGPUDevicesToMetadata persists the assigned GPU devices to the job's metadata
-// if they differ from what's already stored.
-func syncGPUDevicesToMetadata(database *sql.DB, job *db.Job, gpuDevices string) {
-	meta := job.Metadata
-	if meta == nil {
-		meta = &db.JobMetadata{}
+// syncGPUDevicesToMetadata patches only the observed physical attempt's devices.
+func syncGPUDevicesToMetadata(ctx context.Context, database *sql.DB, job *db.Job, runID int64, gpuDevices string) {
+	if job == nil || runID <= 0 {
+		return
 	}
-	if meta.Resource == nil {
-		meta.Resource = &db.ResourceUsage{}
+	if _, err := database.ExecContext(ctx, `UPDATE job_attempts
+		SET job_metadata = json_set(COALESCE(NULLIF(job_metadata, ''), '{}'),
+			'$.resource', json_set(COALESCE(json_extract(job_metadata, '$.resource'), '{}'),
+				'$.gpu_devices', ?))
+		WHERE job_id = ? AND id = ?
+			AND json_extract(job_metadata, '$.resource.gpu_devices') IS NOT ?`, gpuDevices, job.ID, runID, gpuDevices); err != nil {
+		slog.Warn("failed to update GPU devices metadata", "component", "sync", "job_id", job.ID, "run_id", runID, "error", err)
 	}
-	if meta.Resource.GPUDevices != gpuDevices {
-		meta.Resource.GPUDevices = gpuDevices
-		if err := db.SetJobMetadata(database, job.ID, meta); err != nil {
-			slog.Warn("failed to update GPU devices metadata", "component", "sync", "job_id", job.ID, "error", err)
-		}
-		job.Metadata = meta
+}
+
+// recordQueueAdmissionObservation persists the gate this observation reports
+// for the job's current attempt, so status surfaces that do not query hosts
+// can say why it waits. A job observed not queued has its record cleared. A
+// queued observation records its gate (or its absence) only when it names the
+// current attempt; otherwise the gate is recorded as unknown, since the reason
+// may belong to another attempt. A failed write leaves the previous record,
+// which names its attempt and is ignored once the attempt changes; it is
+// logged.
+func recordQueueAdmissionObservation(database *sql.DB, job *db.Job, status queueBatchStatus) {
+	var err error
+	switch {
+	case status.State != queueStateQueued || job.LatestRunID == nil:
+		err = db.ClearQueueAdmission(database, job.ID)
+	case status.AdmissionRunID == *job.LatestRunID:
+		err = db.RecordQueueAdmission(database, job.ID, *job.LatestRunID, status.AdmissionReason, time.Now())
+	default:
+		err = db.RecordQueueAdmissionUnknown(database, job.ID, *job.LatestRunID, time.Now())
+	}
+	if err != nil {
+		slog.Warn("record queue admission observation", "component", "sync", "job_id", job.ID, "error", err)
 	}
 }

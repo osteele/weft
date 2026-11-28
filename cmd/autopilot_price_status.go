@@ -1,16 +1,16 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"github.com/osteele/weft/internal/blockreason"
+	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/ids"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/osteele/weft/internal/blockreason"
-	"github.com/osteele/weft/internal/db"
-	"github.com/osteele/weft/internal/ids"
 )
 
 var offeredPriceRE = regexp.MustCompile(`offered \$([0-9]+(?:\.[0-9]+)?)/hr`)
@@ -29,7 +29,7 @@ type priceAuthBlockView struct {
 }
 
 func collectPriceAuthorizationBlocks(database *sql.DB) ([]priceAuthBlockView, error) {
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		return nil, fmt.Errorf("list unplaced jobs: %w", err)
 	}

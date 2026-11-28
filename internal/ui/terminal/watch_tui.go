@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -114,7 +115,7 @@ type watchModel struct {
 	projectStatus  string
 	projectOffset  int // top visible line (offset-based scroll)
 
-	// --- Auto-pilot mode ---
+	// --- Autopilot mode ---
 	autoLaunching     bool // true while an auto-launch is in progress
 	autoPlacing       bool // true while an auto-place is in progress
 	autoPassInFlight  bool
@@ -126,7 +127,7 @@ type watchModel struct {
 	// expandedBlocked records which unplaced job rows the user has opened for
 	// an in-place structured launch/reuse disclosure.
 	expandedBlocked map[int64]bool
-	// Auto-pilot diagnostics and relaunch backoff.
+	// Autopilot diagnostics and relaunch backoff.
 	autoNoopReasons         map[int64]string
 	autoLastUnplacedSig     string
 	autoLaunchBackoffUntil  time.Time
@@ -220,8 +221,8 @@ func newWatchModelWithMode(mode watchMode, database *sql.DB, instanceIDs []int64
 		go func() { <-ctx.Done(); sw.Stop() }()
 	}
 
-	unplaced, _ := db.ListUnplacedJobs(database)
-	orchestration.HydrateUnplacedBlockedReasons(database, unplaced)
+	unplaced, _ := listUnplacedJobsWithRoots(database)
+	orchestration.HydrateUnplacedBlockedReasons(ctx, database, unplaced)
 	onPremJobs, _ := db.ListActiveOnPremJobs(database)
 	queueblock.Apply(onPremJobs, queueblock.Fetch(onPremJobs, 5*time.Second))
 
@@ -293,7 +294,7 @@ func newSystemWatchModel(database *sql.DB, cfg *config.Config, flashMessage stri
 		planCache:              new(screenPlan),
 	}
 
-	snapshot, err := loadWatchSystemSnapshot(database, cfg, nil, false, nil)
+	snapshot, err := loadWatchSystemSnapshot(ctx, database, cfg, nil, false, nil)
 	if err != nil {
 		model.err = err
 		return model
@@ -361,11 +362,12 @@ func newProjectWatchModel(database *sql.DB, cfg *config.Config, recentWindow tim
 		planCache:              new(screenPlan),
 	}
 
-	// Load unplaced jobs so Init auto-pilot can act on them immediately.
-	if unplaced, err := db.ListUnplacedJobs(database); err == nil {
-		orchestration.HydrateUnplacedBlockedReasons(database, unplaced)
+	// Load unplaced jobs so Init autopilot can act on them immediately.
+	if unplaced, err := listUnplacedJobsWithRoots(database); err == nil {
+		orchestration.HydrateUnplacedBlockedReasons(ctx, database, unplaced)
 		model.unplacedJobs = filterInstanceModeUnplacedJobs(unplaced, projectFilter)
 	}
+	InstallProjectShortNames(cfg, model.unplacedJobs)
 
 	return model
 }
@@ -413,7 +415,7 @@ func (m watchModel) Init() tea.Cmd {
 		}
 	}
 
-	// Schedule an auto-pilot pass on startup; runAutoPilot self-gates on the
+	// Schedule an autopilot pass on startup; runAutoPilot self-gates on the
 	// global enabled state.
 	if len(m.unplacedJobs) > 0 {
 		if cmd := m.runAutoPilot(); cmd != nil {
@@ -448,7 +450,7 @@ func (m *watchModel) addInstance(instanceID int64) tea.Cmd {
 	}
 	ci, _ := db.GetLaunch(m.database, instanceID)
 	jobs, _ := db.GetLaunchJobsIncludingAttempts(m.database, instanceID)
-	orchestration.HydrateCloudQueuedRetryBlockedReasons(m.database, jobs)
+	orchestration.HydrateCloudQueuedRetryBlockedReasons(m.ctx, m.database, jobs)
 	outcomes, _ := db.GetAttemptOutcomesByLaunch(m.database, instanceID)
 	m.initInfo[instanceID] = initialInstanceInfo{ci: ci, jobs: jobs, outcomes: outcomes}
 	if m.campaignID == 0 {
@@ -565,7 +567,7 @@ func (m watchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case moveExecuteDoneMsg:
 		return m.handleMoveExecuteDone(msg)
 
-	// --- Auto-pilot messages ---
+	// --- Autopilot messages ---
 	case autoPlaceDoneMsg:
 		return m.handleAutoPlaceDone(msg)
 
@@ -634,7 +636,7 @@ func (m watchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		cmds := []tea.Cmd{
-			refreshWatchOnPrem(m.database),
+			refreshWatchOnPrem(m.ctx, m.database),
 			m.syncWorker.WaitForResult(m.ctx, func(r hostsync.Result) tea.Msg {
 				return watchSyncResultMsg{result: r}
 			}),
@@ -704,7 +706,7 @@ func (m watchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		cmds := []tea.Cmd{
 			m.reloadProjectGroups(),
-			refreshWatchUnplacedJobs(m.database),
+			refreshWatchUnplacedJobs(m.ctx, m.database),
 		}
 		if m.debouncePending {
 			m.debouncePending = false
@@ -729,7 +731,7 @@ func (m watchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// independent schedules via SyncWorker (10s) and the periodic tick (15s).
 		m.requestOnPremSyncs()
 		cmds := []tea.Cmd{
-			refreshWatchUnplacedJobs(m.database),
+			refreshWatchUnplacedJobs(m.ctx, m.database),
 			func() tea.Msg {
 				if _, err := db.ResetJobsOnTerminalLaunches(m.database); err != nil {
 					// log suppressed in TUI mode
@@ -764,10 +766,14 @@ func (m watchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // watchInstances runs the interactive TUI watch for one or more cloud instances.
 // Returns the final list of instance IDs (which may include auto-relaunched instances).
-func watchInstances(database *sql.DB, mode watchMode, instanceIDs []int64, estimateSummary *campaign.CostEstimateSummary, projectFilter string) ([]int64, error) {
+func watchInstances(ctx context.Context, database *sql.DB, mode watchMode, instanceIDs []int64, estimateSummary *campaign.CostEstimateSummary, projectFilter string) ([]int64, error) {
 	cfg, _ := config.Load()
+	InstallProjectShortNames(cfg, nil)
 	r2Client, _ := buildR2Client(cfg)
-	router := newInstanceWatchRouterModel(database, cfg, mode, instanceIDs, r2Client, projectFilter)
+	router := newInstanceWatchRouterModel(ctx, database, cfg, mode, instanceIDs, r2Client, projectFilter)
+	// Joins any list view's --needs observations before the caller closes
+	// the database.
+	defer router.needs.Close()
 	if estimateSummary != nil {
 		if w, ok := router.active.(watchModel); ok {
 			w.estimateSummaryLine = estimateSummary.FormatLine()
@@ -813,9 +819,25 @@ func renderWatchExitSnapshot(model tea.Model) string {
 	return view
 }
 
+// listUnplacedJobsWithRoots loads unplaced jobs with their project roots, so
+// a project filter can match a project-config short name. A failed root
+// lookup degrades to real-name and user-config matching and is logged.
+func listUnplacedJobsWithRoots(database *sql.DB) ([]*db.Job, error) {
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.PopulateProjectRoots(database, jobs); err != nil {
+		slog.Warn("load project roots for short names", "component", "ui.watch", "error", err)
+	}
+	return jobs, nil
+}
+
 func filterInstanceModeUnplacedJobs(jobs []*db.Job, projectFilter string) []*db.Job {
 	if projectFilter == "" {
 		return jobs
 	}
-	return db.FilterJobsByProject(jobs, projectFilter)
+	// Same matching as the list that handed over this filter: real or short
+	// name.
+	return FilterJobsByProjectDisplay(jobs, projectFilter)
 }

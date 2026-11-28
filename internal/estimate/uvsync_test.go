@@ -1,12 +1,17 @@
 package estimate
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/osteele/weft/internal/r2"
 )
 
 func TestLockfileHash(t *testing.T) {
@@ -40,12 +45,15 @@ func TestLockfileHash_MissingFile(t *testing.T) {
 	}
 }
 
+// wheelSizePtr builds a legacy manifest entry's known wheel size.
+func wheelSizePtr(n int64) *int64 { return &n }
+
 func TestEstimateUVSyncBytes_SingleManifest(t *testing.T) {
 	manifests := map[string]*UVManifestRef{
 		"/proj/a": {
 			Packages: []UVPackageRef{
-				{Name: "numpy", Version: "1.26.4", SizeBytes: 1000},
-				{Name: "torch", Version: "2.2.1", SizeBytes: 5000},
+				{Name: "numpy", Version: "1.26.4", InstalledBytes: 1000},
+				{Name: "torch", Version: "2.2.1", InstalledBytes: 5000},
 			},
 		},
 	}
@@ -56,18 +64,35 @@ func TestEstimateUVSyncBytes_SingleManifest(t *testing.T) {
 	}
 }
 
+// Positive legacy wheel-size facts recorded before wheel sizes became
+// unknown are still consumable as facts.
+func TestEstimateUVSyncBytes_LegacyWheelSizeStillCounted(t *testing.T) {
+	manifests := map[string]*UVManifestRef{
+		"/proj/a": {
+			Packages: []UVPackageRef{
+				{Name: "numpy", Version: "1.26.4", SizeBytes: wheelSizePtr(1000)},
+			},
+		},
+	}
+
+	total := EstimateUVSyncBytes(manifests)
+	if total != 1000 {
+		t.Errorf("total = %d, want 1000", total)
+	}
+}
+
 func TestEstimateUVSyncBytes_DeduplicatesSharedPackages(t *testing.T) {
 	manifests := map[string]*UVManifestRef{
 		"/proj/a": {
 			Packages: []UVPackageRef{
-				{Name: "numpy", Version: "1.26.4", SizeBytes: 1000},
-				{Name: "torch", Version: "2.2.1", SizeBytes: 5000},
+				{Name: "numpy", Version: "1.26.4", InstalledBytes: 1000},
+				{Name: "torch", Version: "2.2.1", InstalledBytes: 5000},
 			},
 		},
 		"/proj/b": {
 			Packages: []UVPackageRef{
-				{Name: "numpy", Version: "1.26.4", SizeBytes: 1000},
-				{Name: "pandas", Version: "2.1.0", SizeBytes: 2000},
+				{Name: "numpy", Version: "1.26.4", InstalledBytes: 1000},
+				{Name: "pandas", Version: "2.1.0", InstalledBytes: 2000},
 			},
 		},
 	}
@@ -84,12 +109,12 @@ func TestEstimateUVSyncBytes_DifferentVersionsNotDeduplicated(t *testing.T) {
 	manifests := map[string]*UVManifestRef{
 		"/proj/a": {
 			Packages: []UVPackageRef{
-				{Name: "numpy", Version: "1.26.4", SizeBytes: 1000},
+				{Name: "numpy", Version: "1.26.4", InstalledBytes: 1000},
 			},
 		},
 		"/proj/b": {
 			Packages: []UVPackageRef{
-				{Name: "numpy", Version: "2.0.0", SizeBytes: 1500},
+				{Name: "numpy", Version: "2.0.0", InstalledBytes: 1500},
 			},
 		},
 	}
@@ -112,12 +137,12 @@ func TestEstimateUVSyncBytes_PrefersInstalledBytes(t *testing.T) {
 	manifests := map[string]*UVManifestRef{
 		"/proj/a": {
 			Packages: []UVPackageRef{
-				{Name: "vllm", Version: "0.6.0", SizeBytes: 700, InstalledBytes: 3200},
+				{Name: "vllm", Version: "0.6.0", SizeBytes: wheelSizePtr(700), InstalledBytes: 3200},
 			},
 		},
 		"/proj/b": {
 			Packages: []UVPackageRef{
-				{Name: "vllm", Version: "0.6.0", SizeBytes: 800, InstalledBytes: 3000},
+				{Name: "vllm", Version: "0.6.0", SizeBytes: wheelSizePtr(800), InstalledBytes: 3000},
 			},
 		},
 	}
@@ -125,6 +150,42 @@ func TestEstimateUVSyncBytes_PrefersInstalledBytes(t *testing.T) {
 	total := EstimateUVSyncBytes(manifests)
 	if total != 3200 {
 		t.Errorf("total = %d, want 3200", total)
+	}
+}
+
+// Entries whose sizes are all unknown contribute nothing to the sum — and
+// manifestHasKnownSizes lets callers treat such a manifest as missing, so
+// its conservative fallbacks apply instead of a free zero-byte environment.
+func TestEstimateUVSyncBytes_UnknownSizesStayUnknown(t *testing.T) {
+	manifests := map[string]*UVManifestRef{
+		"/proj/a": {
+			Packages: []UVPackageRef{
+				{Name: "torch", Version: "2.2.1", InstalledBytes: 9000},
+				{Name: "mystery", Version: "1.0.0"},
+			},
+		},
+	}
+
+	total := EstimateUVSyncBytes(manifests)
+	if total != 9000 {
+		t.Errorf("total = %d, want 9000 (unknown entry contributes nothing, not a fabricated estimate)", total)
+	}
+
+	sizeless := map[string]*UVManifestRef{
+		"/proj/b": {
+			Packages: []UVPackageRef{
+				{Name: "mystery", Version: "1.0.0"},
+			},
+		},
+	}
+	if EstimateUVSyncBytes(sizeless) != 0 {
+		t.Errorf("sizeless manifest total = %d, want 0", EstimateUVSyncBytes(sizeless))
+	}
+	if manifestHasKnownSizes(sizeless["/proj/b"].Packages) {
+		t.Error("manifestHasKnownSizes = true for a manifest without any known size")
+	}
+	if !manifestHasKnownSizes(manifests["/proj/a"].Packages) {
+		t.Error("manifestHasKnownSizes = false for a manifest with known installed sizes")
 	}
 }
 
@@ -159,7 +220,7 @@ func TestFetchUVManifests_EmptyCachedManifestTreatedAsMissing(t *testing.T) {
 		t.Fatalf("write cache: %v", err)
 	}
 
-	manifests := FetchUVManifests(nil, hashes, "linux-amd64")
+	manifests := FetchUVManifests(context.Background(), nil, hashes, "linux-amd64")
 	if len(manifests) != 0 {
 		t.Fatalf("expected empty manifest to be treated as missing, got %d", len(manifests))
 	}
@@ -175,5 +236,44 @@ func TestEstimateUVSyncBytes_EmptyManifests(t *testing.T) {
 	total := EstimateUVSyncBytes(manifests)
 	if total != 0 {
 		t.Errorf("total = %d, want 0", total)
+	}
+}
+
+func TestFetchUVManifestsCancelsInFlightR2Read(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	started, canceled := make(chan struct{}, 1), make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		started <- struct{}{}
+		<-request.Context().Done()
+		canceled <- struct{}{}
+	}))
+	defer server.Close()
+	client, err := r2.New(r2.Config{Endpoint: server.URL, Bucket: "fixture", AccessKeyID: "test", SecretAccessKey: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		FetchUVManifests(ctx, client, map[string]string{"project": "sha256:" + strings.Repeat("a", 64)}, "linux-amd64")
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("R2 request never entered the controlled endpoint")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("manifest fetch ignored caller cancellation")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("fetch returned without canceling its in-flight R2 request")
 	}
 }

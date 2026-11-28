@@ -8,7 +8,7 @@ import (
 func TestAcquireAutoLease_ContentionAndRelease(t *testing.T) {
 	database := setupTestDB(t)
 
-	ok, err := AcquireAutoLease(database, "scope-a", "owner-1", 30*time.Second)
+	ok, err := AcquireAutoLease(t.Context(), database, "scope-a", "owner-1", 30*time.Second)
 	if err != nil {
 		t.Fatalf("AcquireAutoLease(owner-1): %v", err)
 	}
@@ -16,7 +16,7 @@ func TestAcquireAutoLease_ContentionAndRelease(t *testing.T) {
 		t.Fatalf("AcquireAutoLease(owner-1) = false, want true")
 	}
 
-	ok, err = AcquireAutoLease(database, "scope-a", "owner-2", 30*time.Second)
+	ok, err = AcquireAutoLease(t.Context(), database, "scope-a", "owner-2", 30*time.Second)
 	if err != nil {
 		t.Fatalf("AcquireAutoLease(owner-2): %v", err)
 	}
@@ -28,7 +28,7 @@ func TestAcquireAutoLease_ContentionAndRelease(t *testing.T) {
 		t.Fatalf("ReleaseAutoLease(owner-1): %v", err)
 	}
 
-	ok, err = AcquireAutoLease(database, "scope-a", "owner-2", 30*time.Second)
+	ok, err = AcquireAutoLease(t.Context(), database, "scope-a", "owner-2", 30*time.Second)
 	if err != nil {
 		t.Fatalf("AcquireAutoLease(owner-2) after release: %v", err)
 	}

@@ -76,8 +76,15 @@ func recordShadowFailedJob(t *testing.T, database *sql.DB, command, logContent s
 		t.Fatalf("RecordCompletionByID: %v", err)
 	}
 	if logContent != "" {
-		if err := logcache.Write(id, logContent); err != nil {
-			t.Fatalf("logcache.Write: %v", err)
+		job, err := db.GetJobByID(database, id)
+		if err != nil {
+			t.Fatalf("GetJobByID: %v", err)
+		}
+		if job.LatestRunID == nil || *job.LatestRunID <= 0 {
+			t.Fatal("failed job fixture has no current physical run identity")
+		}
+		if err := logcache.WriteForRun(id, *job.LatestRunID, logContent); err != nil {
+			t.Fatalf("logcache.WriteForRun: %v", err)
 		}
 	}
 	return id

@@ -20,14 +20,20 @@ import (
 
 type fakeDataPublishR2 struct {
 	objects map[string][]byte
+	// Calls observed at the external R2 boundary, so a test can prove that
+	// retrying local registration never repeats blob probing or uploading.
+	existsCalls int
+	putCalls    int
 }
 
 func (f *fakeDataPublishR2) ObjectExists(_ context.Context, key string) (bool, error) {
+	f.existsCalls++
 	_, ok := f.objects[key]
 	return ok, nil
 }
 
 func (f *fakeDataPublishR2) PutObject(_ context.Context, key string, body io.Reader, _ string) error {
+	f.putCalls++
 	var buf bytes.Buffer
 	if _, err := io.Copy(&buf, body); err != nil {
 		return err
@@ -43,6 +49,7 @@ func setupDataPublishTest(t *testing.T, r2Client dataPublishR2Client) {
 	oldTargetPath := dataPublishTargetPath
 	oldHost := dataPublishHost
 	oldBuildR2 := dataPublishBuildR2Client
+	oldOpenDB := dataPublishOpenDB
 	oldCopyFrom := dataPublishCopyFrom
 	oldDigestFromHost := dataPublishDigestFromHost
 	oldPutFromHost := dataPublishPutFromHost
@@ -51,6 +58,7 @@ func setupDataPublishTest(t *testing.T, r2Client dataPublishR2Client) {
 		dataPublishTargetPath = oldTargetPath
 		dataPublishHost = oldHost
 		dataPublishBuildR2Client = oldBuildR2
+		dataPublishOpenDB = oldOpenDB
 		dataPublishCopyFrom = oldCopyFrom
 		dataPublishDigestFromHost = oldDigestFromHost
 		dataPublishPutFromHost = oldPutFromHost
@@ -135,7 +143,7 @@ func TestRunDataFetchRecordsCompletedRequest(t *testing.T) {
 		t.Fatalf("status = %s, want %s", requests[0].Status, dataloc.RequestCompleted)
 	}
 
-	entries, err := dataloc.FindAssetHosts(database, dataloc.DataAsset{Kind: dataloc.AssetHFModel, ID: "bert-base-uncased"})
+	entries, err := dataloc.FindAssetHosts(context.Background(), database, dataloc.DataAsset{Kind: dataloc.AssetHFModel, ID: "bert-base-uncased"})
 	if err != nil {
 		t.Fatalf("FindAssetHosts: %v", err)
 	}
@@ -213,7 +221,7 @@ func TestRunDataAddRegistersCheckpoint(t *testing.T) {
 		t.Fatalf("output missing host: %q", out)
 	}
 
-	entries, err := dataloc.FindAssetHosts(database, dataloc.DataAsset{Kind: dataloc.AssetCheckpoint, ID: "test-checkpoint"})
+	entries, err := dataloc.FindAssetHosts(context.Background(), database, dataloc.DataAsset{Kind: dataloc.AssetCheckpoint, ID: "test-checkpoint"})
 	if err != nil {
 		t.Fatalf("FindAssetHosts: %v", err)
 	}
@@ -261,7 +269,7 @@ func TestRunDataAddRegistersDirectoryCheckpointDigestAndSize(t *testing.T) {
 		t.Fatalf("runDataAdd: %v", err)
 	}
 
-	entries, err := dataloc.FindAssetHosts(database, dataloc.DataAsset{Kind: dataloc.AssetCheckpoint, ID: "dir-checkpoint"})
+	entries, err := dataloc.FindAssetHosts(context.Background(), database, dataloc.DataAsset{Kind: dataloc.AssetCheckpoint, ID: "dir-checkpoint"})
 	if err != nil {
 		t.Fatalf("FindAssetHosts: %v", err)
 	}
@@ -358,7 +366,7 @@ func TestRunDataPublishDefaultsToRelativeRepoPath(t *testing.T) {
 		t.Fatalf("db.Open: %v", err)
 	}
 	defer database.Close()
-	asset, err := db.GetNamedAssetByName(database, "training-script")
+	asset, err := db.GetNamedAssetByName(context.Background(), database, "training-script")
 	if err != nil {
 		t.Fatalf("GetNamedAssetByName: %v", err)
 	}
@@ -444,7 +452,7 @@ func TestRunDataPublishRemoteHostFlag(t *testing.T) {
 		t.Fatalf("db.Open: %v", err)
 	}
 	defer database.Close()
-	asset, err := db.GetNamedAssetByName(database, "remote-trace")
+	asset, err := db.GetNamedAssetByName(context.Background(), database, "remote-trace")
 	if err != nil {
 		t.Fatalf("GetNamedAssetByName: %v", err)
 	}
@@ -518,7 +526,7 @@ func TestRunDataPublishRemoteSkipsUploadWhenContentAlreadyInR2(t *testing.T) {
 		t.Fatalf("db.Open: %v", err)
 	}
 	defer database.Close()
-	asset, err := db.GetNamedAssetByName(database, "remote-trace")
+	asset, err := db.GetNamedAssetByName(context.Background(), database, "remote-trace")
 	if err != nil {
 		t.Fatalf("GetNamedAssetByName: %v", err)
 	}
@@ -553,7 +561,7 @@ func TestRunDataPublishDirectoryUploadsArchiveAndRecordsDirectoryAsset(t *testin
 		t.Fatalf("db.Open: %v", err)
 	}
 	defer database.Close()
-	asset, err := db.GetNamedAssetByName(database, "dir-asset")
+	asset, err := db.GetNamedAssetByName(context.Background(), database, "dir-asset")
 	if err != nil {
 		t.Fatalf("GetNamedAssetByName: %v", err)
 	}
@@ -600,7 +608,7 @@ func TestRunDataPublishCheckpointPromotesRegisteredDirectory(t *testing.T) {
 		t.Fatalf("runDataPublish: %v", err)
 	}
 
-	asset, err := db.GetNamedAssetByName(database, "ckpt-v1")
+	asset, err := db.GetNamedAssetByName(context.Background(), database, "ckpt-v1")
 	if err != nil {
 		t.Fatalf("GetNamedAssetByName: %v", err)
 	}

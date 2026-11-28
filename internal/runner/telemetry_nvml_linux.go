@@ -5,11 +5,15 @@ package runner
 import (
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 )
 
-type nvmlGPUCollector struct{}
+type nvmlGPUCollector struct {
+	mu     sync.Mutex
+	events gpuXidEvents
+}
 
 func newNVMLGPUCollector() (gpuTelemetryCollector, bool) {
 	ret := nvml.Init()
@@ -17,6 +21,8 @@ func newNVMLGPUCollector() (gpuTelemetryCollector, bool) {
 }
 
 func (c *nvmlGPUCollector) Collect(assignedGPUDevices []string, includeAdvanced bool) ([]TelemetryGPUSample, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	count, ret := nvml.DeviceGetCount()
 	if ret != nvml.SUCCESS {
 		return nil, nil
@@ -24,7 +30,7 @@ func (c *nvmlGPUCollector) Collect(assignedGPUDevices []string, includeAdvanced 
 
 	filter := gpuFilterSet(assignedGPUDevices)
 	var samples []TelemetryGPUSample
-	for i := 0; i < count; i++ {
+	for i := range count {
 		index := strconv.Itoa(i)
 		if len(filter) > 0 {
 			if _, ok := filter[index]; !ok {
@@ -71,9 +77,18 @@ func (c *nvmlGPUCollector) Collect(assignedGPUDevices []string, includeAdvanced 
 				value := uint32(clock)
 				sample.GPUMemClockMHz = &value
 			}
+			collectGPUHardwareCounters(device, &sample)
+			c.events.register(i, device)
 		}
 
 		samples = append(samples, sample)
+	}
+	if includeAdvanced {
+		c.events.poll()
+		for i := range samples {
+			index, _ := strconv.Atoi(samples[i].GPUIndex)
+			c.events.annotate(index, &samples[i])
+		}
 	}
 
 	return samples, nil

@@ -127,9 +127,8 @@ func (m Model) startLLMInit() tea.Cmd {
 		return nil
 	}
 	return func() tea.Msg {
-		return llmGeneratorLoadedMsg{
-			generator: m.llmInitFn(m.database, m.appConfig),
-		}
+		generator, err := m.llmInitFn(m.database, m.appConfig)
+		return llmGeneratorLoadedMsg{generator: generator, err: err}
 	}
 }
 

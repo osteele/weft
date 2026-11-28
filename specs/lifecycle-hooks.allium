@@ -20,6 +20,9 @@ entity JobLifecycleEvent {
     project: String
     project_root: String
     submitter_session: String
+    -- The job's opaque client attributes, populated at delivery time from the
+    -- job's stored metadata. Weft attaches no behaviour to any key.
+    attributes: Map<String, String>
 }
 
 entity LifecycleHook {
@@ -33,6 +36,9 @@ entity HookDelivery {
     hook: LifecycleHook
     state: DeliveryState
     attempts: Integer
+    -- Failed invocations since the hook last acknowledged; an acknowledged
+    -- retry resets it.
+    consecutive_failed_attempts: Integer
     next_attempt_at: Timestamp
     lease_token: String?
     lease_until: Timestamp?
@@ -72,7 +78,8 @@ rule DeliverEventToHook {
         HookAcknowledgesVersion("weft-hook-ack/v1")
         Acknowledgement(handled) implies delivery.state = delivered
         Acknowledgement(ignored) implies delivery.state = delivered
-        Acknowledgement(retry) implies delivery.state = pending
+        Acknowledgement(retry) and not DeliveryPendingPastMaxAge(delivery)
+            implies delivery.state = pending
         Acknowledgement(rejected) implies delivery.state = rejected
         StaleLeaseCannotFinishDelivery(lease_token)
 }
@@ -85,8 +92,44 @@ invariant HookFailureIsIsolated {
 
 invariant DeliveryIsAtLeastOnce {
     for delivery in HookDelivery where delivery.state = pending:
-        DeliveryRetainedDurablyUntilFinalAcknowledgement(delivery)
+        DeliveryRetainedDurablyUntilFinalAcknowledgementOrAbandonment(delivery)
         DeliveryMayBeInvokedMoreThanOnce(delivery)
+}
+
+-- A failed invocation exited nonzero, timed out, or returned no valid
+-- acknowledgement. Any acknowledgement resets the consecutive-failure count,
+-- so this bound applies only to a hook Weft cannot get an answer from.
+rule AbandonPersistentlyFailingDelivery {
+    when: HookInvocationFailed(delivery)
+    requires:
+        delivery.state = pending
+        delivery.consecutive_failed_attempts >= 32
+        now - delivery.event.occurred_at >= 24.hours
+    ensures:
+        delivery.state = rejected
+        AbandonmentReasonRecordsAttemptsAndLastFailure(delivery)
+}
+
+-- A consumer that keeps answering retry for a week is stuck rather than
+-- behind; the bound applies whatever the hook answers.
+rule AbandonDeliveryPendingPastMaxAge {
+    when: HookInvocationEndsWithoutFinalAcknowledgement(delivery)
+    requires:
+        delivery.state = pending
+        now - delivery.event.occurred_at >= 7.days
+    ensures:
+        delivery.state = rejected
+        AbandonmentReasonRecordsPendingAgeAndLastAnswer(delivery)
+}
+
+-- A retry acknowledgement's requested delay, capped at 5 minutes so a hook
+-- cannot defer its own delivery out of sight, is a lower bound on the next
+-- attempt rather than its schedule.
+rule RetryAcknowledgementDelayIsAFloor {
+    when: RetryAcknowledged(delivery, requested_delay)
+    ensures:
+        delivery.next_attempt_at >=
+            now + max(min(requested_delay, 5.minutes), RetryBackoff(delivery.attempts))
 }
 
 rule RetryDueDeliveries {
@@ -94,6 +137,26 @@ rule RetryDueDeliveries {
     ensures:
         EveryDuePendingStructuredHookDeliveryIsEligibleForClaim()
         LegacyNotificationDeliveryIsNotDrainedOutsideItsTerminalTransition()
+        -- No hook claims a delivery once the pass budget has elapsed, and
+        -- each hook also stops at an equal share of it; unclaimed deliveries
+        -- stay due for the next pass. The invocation in flight at the
+        -- deadline may overrun it by one command timeout. The pass duration
+        -- includes this dispatch.
+        DispatchClaimsNoDeliveryAfterBudget(30.seconds)
+        EachHookStopsAtAnEqualShareOfTheBudget()
+        -- Without this, deliveries a hook keeps asking to retry, which are
+        -- always due again, would take the whole budget every pass.
+        DeliveriesAreClaimedLongestDueFirst()
+}
+
+-- A transition-triggered dispatch runs inside the sync or command that
+-- committed the transition, so its latency must not depend on other jobs'
+-- deliveries. The daemon owns the backlog.
+rule DeliverTransitionEventsPromptly {
+    when: LifecycleTransitionCommitted(event)
+    ensures:
+        OnlyDeliveriesForJobAreClaimed(event.job)
+        OtherJobsDeliveriesRemainAvailableToDaemon()
 }
 
 rule CompleteReadOnlyCLICommand {
@@ -110,6 +173,20 @@ rule CompleteExplicitLifecycleMutation {
         CommandSpecificImmediateDeliverySemanticsArePreserved(event)
         HookFailureDoesNotRollBackCommittedMutation(event)
         PendingHookDeliveriesRemainAvailableToDaemon()
+}
+
+-- The legacy command's only delivery opportunity is the terminal transition
+-- that dispatches it. The daemon never runs it, so once that moment has
+-- passed the daemon closes the delivery instead of leaving it pending.
+rule SettleLegacyNotificationAfterItsTransition {
+    when: WeftDaemonReconciliationPass()
+    for delivery in HookDelivery where delivery.hook.id = "notifications/legacy"
+        and delivery.state = pending
+        and now - delivery.event.occurred_at >= 1.hour:
+    ensures:
+        delivery.attempts = 0 implies Acknowledgement(ignored)
+        delivery.attempts > 0 implies delivery.state = rejected
+        LegacyCommandIsNotInvoked(delivery)
 }
 
 rule LegacyNotificationCompatibility {

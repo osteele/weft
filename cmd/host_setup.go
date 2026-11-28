@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -97,6 +98,12 @@ func runHostSetup(cmd *cobra.Command, args []string) error {
 	fmt.Fprintf(os.Stderr, " %s\n", formatDiscoverySummary(spec))
 	fmt.Fprintf(os.Stderr, "        Wrote %s\n", yamlPath)
 
+	deployLock, err := agentdeploy.AcquireDeploymentLock(host)
+	if err != nil {
+		return err
+	}
+	defer deployLock.Close()
+
 	// Step 3: Deploy the full CLI. This is independent of the prerequisite
 	// step: --skip-prerequisites skips system packages, not the executable an
 	// edge needs to mint its private key.
@@ -114,17 +121,35 @@ func runHostSetup(cmd *cobra.Command, args []string) error {
 	// Step 4: Deploy agent binary
 	fmt.Fprintf(os.Stderr, "  [%d/%d] Deploying agent...", nextStep(), totalSteps)
 	agentOpts := agentdeploy.EnsureAgentOptions{Output: os.Stderr}
+	var agentDatabase *sql.DB
+	var agentTargetVersion string
+	var agentExpected *db.HostAgentState
+	var agentErr error
 	if database, dbErr := db.Open(); dbErr == nil {
-		defer database.Close()
+		agentDatabase = database
+		defer agentDatabase.Close()
+		agentExpected, agentErr = db.GetHostAgentState(cmd.Context(), agentDatabase, host)
+		if agentErr != nil {
+			agentErr = fmt.Errorf("read agent deployment state: %w", agentErr)
+		}
+		agentOpts.OnDesiredVersion = func(version string) {
+			agentTargetVersion = version
+		}
 		agentOpts.OnVerified = func(version string) {
-			if err := db.RecordHostAgentDeployment(database, host, version, time.Now()); err != nil {
+			if err := db.RecordHostAgentDeployment(agentDatabase, host, version, time.Now()); err != nil {
 				fmt.Fprintf(os.Stderr, " warning: failed to cache verified agent: %v;", err)
 			}
 		}
 	} else {
-		fmt.Fprintf(os.Stderr, " warning: provenance cache unavailable: %v;", dbErr)
+		agentErr = fmt.Errorf("open agent deployment database: %w", dbErr)
 	}
-	deployed, agentErr := agentdeploy.EnsureAgentUpToDateWithOptions(host, spec, agentOpts)
+	deployed := false
+	if agentErr == nil {
+		deployed, agentErr = agentdeploy.EnsureAgentUpToDateWithOptions(host, spec, agentOpts)
+		if agentErr != nil {
+			recordAgentDeployFailure(agentDatabase, host, agentTargetVersion, agentErr)
+		}
+	}
 	agentReady := agentErr == nil
 	if agentErr != nil {
 		if errors.Is(agentErr, agentdeploy.ErrAgentNotAvailable) {
@@ -133,9 +158,8 @@ func runHostSetup(cmd *cobra.Command, args []string) error {
 			fmt.Fprintf(os.Stderr, " warning: %v\n", agentErr)
 		}
 	} else if deployed {
-		ver, _ := agentdeploy.LocalAgentVersionForTarget(spec.OS, spec.Arch)
-		if ver != "" {
-			fmt.Fprintf(os.Stderr, " deployed (version %s)\n", ver)
+		if agentTargetVersion != "" {
+			fmt.Fprintf(os.Stderr, " deployed (version %s)\n", agentTargetVersion)
 		} else {
 			fmt.Fprintf(os.Stderr, " deployed\n")
 		}
@@ -146,12 +170,15 @@ func runHostSetup(cmd *cobra.Command, args []string) error {
 	// Step 5: Deploy rclone config (if R2 configured)
 	fmt.Fprintf(os.Stderr, "  [%d/%d] Deploying rclone config...", nextStep(), totalSteps)
 	var r2Bucket, r2QueueHost string
-	if cfg, cfgErr := config.Load(); cfgErr == nil && cfg.Vastai.R2.Bucket != "" {
-		r2Bucket = cfg.Vastai.R2.Bucket
+	if cfg, cfgErr := config.Load(); cfgErr == nil && cfg.R2Settings().Bucket != "" {
+		r2Bucket = cfg.R2Settings().Bucket
 		if cfg.HostQueueTransport(host) == "r2_pull" {
 			r2QueueHost = host
 		}
-		r2Cfg := cfg.Vastai.R2.ToCloudR2Config()
+		r2Cfg, err := cfg.R2Settings().ToCloudR2Config()
+		if err != nil {
+			return fmt.Errorf("deploy rclone config: %w", err)
+		}
 		if rcloneErr := agentdeploy.EnsureRcloneConfig(host, r2Cfg); rcloneErr != nil {
 			fmt.Fprintf(os.Stderr, " warning: %v\n", rcloneErr)
 		} else {
@@ -163,7 +190,10 @@ func runHostSetup(cmd *cobra.Command, args []string) error {
 
 	// Step 6: Deploy Slack notify script
 	fmt.Fprintf(os.Stderr, "  [%d/%d] Deploying Slack notifications...", nextStep(), totalSteps)
-	slackWebhook := slack.GetWebhook()
+	slackWebhook, err := slack.GetWebhook()
+	if err != nil {
+		return fmt.Errorf("deploy Slack notifications: %w", err)
+	}
 	slack.DeployNotifyScript(host, slackWebhook)
 	if slackWebhook != "" {
 		fmt.Fprintf(os.Stderr, " ok\n")
@@ -181,10 +211,17 @@ func runHostSetup(cmd *cobra.Command, args []string) error {
 			envVars += spec.BenchmarkEnvPrefix()
 			runner := queuerunner.NewRunner(host)
 			started, runnerErr := runner.EnsureStartedForHost(envVars, r2Bucket, r2QueueHost, spec.SetupTimeoutDuration())
+			if runnerErr == nil {
+				runnerErr = finishAgentDeployRecovery(agentDatabase, host, agentTargetVersion, agentExpected, deployed, started, runner.SendRestartSignal)
+			} else {
+				recordAgentDeployFailure(agentDatabase, host, agentTargetVersion, runnerErr)
+			}
 			if runnerErr != nil {
 				fmt.Fprintf(os.Stderr, " warning: %v\n", runnerErr)
 			} else if started {
 				fmt.Fprintf(os.Stderr, " started\n")
+			} else if deployed || agentExpected != nil && agentExpected.DeployLastError != "" {
+				fmt.Fprintf(os.Stderr, " restart signaled\n")
 			} else {
 				fmt.Fprintf(os.Stderr, " already running\n")
 			}
@@ -315,8 +352,9 @@ func ensureUVOnHost(host string) (bool, error) {
 	return true, nil
 }
 
-// discoverHost probes a host via SSH and writes its inventory YAML file.
-// Returns the discovered HostSpec and the path to the written YAML file.
+// discoverHost probes a host via SSH and writes its inventory YAML file,
+// retaining enrollment and operator-maintained fields from an existing file.
+// Returns the persisted HostSpec and the path to the written YAML file.
 func discoverHost(host string) (inventory.HostSpec, string, error) {
 	stdout, stderr, err := ssh.Run(host, hostinfo.HostInfoCommand)
 	if err != nil {
@@ -335,8 +373,36 @@ func discoverHost(host string) (inventory.HostSpec, string, error) {
 
 	spec := inventory.HostSpecFromHostInfo(host, info, hfCacheDir)
 
-	// Ensure hosts directory exists
+	// Discovery refreshes measured hardware. Enrollment (capabilities,
+	// agent_concurrency) and operator-maintained fields that discovery does
+	// not probe stay owned by the existing inventory file. A prior file that
+	// cannot be read or parsed is reported rather than replaced as if absent.
 	hostsDir := inventory.HostsDir()
+	outPath := filepath.Join(hostsDir, host+".yaml")
+	previous, err := os.ReadFile(outPath)
+	if err == nil {
+		var enrolled inventory.HostSpec
+		if unmarshalErr := yaml.Unmarshal(previous, &enrolled); unmarshalErr != nil {
+			return inventory.HostSpec{}, "", fmt.Errorf("parse existing inventory %s: %w", outPath, unmarshalErr)
+		}
+		spec.Capabilities = enrolled.Capabilities
+		spec.AgentConcurrency = enrolled.AgentConcurrency
+		spec.NetworkBW = enrolled.NetworkBW
+		spec.SetupTimeout = enrolled.SetupTimeout
+		spec.Benchmark = enrolled.Benchmark
+		// Performance factors are seeded by discovery and then tuned by hand;
+		// an unset (zero) prior factor keeps the freshly seeded value.
+		if enrolled.CPUFactor != 0 {
+			spec.CPUFactor = enrolled.CPUFactor
+		}
+		if enrolled.GPUFactor != 0 {
+			spec.GPUFactor = enrolled.GPUFactor
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return inventory.HostSpec{}, "", fmt.Errorf("read existing inventory %s: %w", outPath, err)
+	}
+
+	// Ensure hosts directory exists
 	if err := os.MkdirAll(hostsDir, 0755); err != nil {
 		return inventory.HostSpec{}, "", fmt.Errorf("create hosts dir: %w", err)
 	}
@@ -348,7 +414,6 @@ func discoverHost(host string) (inventory.HostSpec, string, error) {
 	}
 
 	header := "# Auto-generated by `weft host discover`. Adjust cpu_factor/gpu_factor manually.\n"
-	outPath := filepath.Join(hostsDir, host+".yaml")
 	if err := os.WriteFile(outPath, []byte(header+string(data)), 0644); err != nil {
 		return inventory.HostSpec{}, "", fmt.Errorf("write %s: %w", outPath, err)
 	}

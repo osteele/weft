@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/campaign"
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
 	dashboard "github.com/osteele/weft/internal/ui/dashboard"
@@ -19,11 +21,11 @@ import (
 
 // watchAndReport runs the appropriate watch mode (TUI or plain) and prints
 // an exit report when all instances reach terminal state.
-func watchAndReport(database *sql.DB, useTUI bool, mode terminal.Mode, instanceIDs []int64, estimateSummary *campaign.CostEstimateSummary, projectFilter string) error {
+func watchAndReport(ctx context.Context, database *sql.DB, useTUI bool, mode terminal.Mode, instanceIDs []int64, estimateSummary *campaign.CostEstimateSummary, projectFilter string) error {
 	var finalIDs []int64
 	var err error
 	if useTUI {
-		finalIDs, err = terminal.WatchInstances(database, mode, instanceIDs, estimateSummary, projectFilter)
+		finalIDs, err = terminal.WatchInstances(ctx, database, mode, instanceIDs, estimateSummary, projectFilter)
 	} else {
 		err = terminal.WatchInstancesPlain(database, mode, instanceIDs, estimateSummary, projectFilter)
 		finalIDs = instanceIDs
@@ -38,6 +40,8 @@ func printWatchExitReport(database *sql.DB, instanceIDs []int64) {
 	if len(instanceIDs) == 0 {
 		return
 	}
+	cfg, _ := config.Load()
+	terminal.InstallProjectShortNames(cfg, nil)
 
 	now := time.Now()
 	var totalCost float64
@@ -84,18 +88,26 @@ func printWatchExitReport(database *sql.DB, instanceIDs []int64) {
 		if err != nil {
 			continue
 		}
-		outcomes, _ := db.GetAttemptOutcomesByLaunch(database, id)
 		for _, j := range instanceJobs {
 			if j == nil || seenJobs[j.ID] {
 				continue
 			}
+			authoritative, err := db.GetJobByID(database, j.ID)
+			if err != nil || authoritative == nil {
+				fmt.Fprintf(os.Stderr, "Warning: authoritative job %s unavailable: %v\n", ids.FormatJobID(j.ID), err)
+				continue
+			}
+			var assignedInstanceID int64
+			if authoritative.LaunchID != nil {
+				assignedInstanceID = *authoritative.LaunchID
+			}
 			seenJobs[j.ID] = true
 			jobs = append(jobs, jobRow{
 				id:              j.ID,
-				status:          campaign.AttemptDisplayStatus(j, outcomes),
-				instanceID:      id,
-				project:         campaign.JobProjectLabel(j),
-				fullDescription: j.EffectiveDescription(),
+				status:          authoritative.Status,
+				instanceID:      assignedInstanceID,
+				project:         terminal.DisplayProjectName(authoritative),
+				fullDescription: authoritative.EffectiveDescription(),
 			})
 		}
 	}
@@ -217,8 +229,12 @@ func printWatchExitReport(database *sql.DB, instanceIDs []int64) {
 		w = tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 		fmt.Fprintf(w, "  JOB\tSTATUS\tINSTANCE\tPROJECT\tDESCRIPTION\n")
 		for _, j := range jobs {
+			instanceLabel := "—"
+			if j.instanceID > 0 {
+				instanceLabel = ids.FormatInstanceID(j.instanceID)
+			}
 			fmt.Fprintf(w, "  %s\t%s\t%s\t%s\t%s\n",
-				ids.FormatJobID(j.id), j.status, ids.FormatInstanceID(j.instanceID), util.Truncate(j.project, projectWidth), util.Truncate(j.fullDescription, descWidth))
+				ids.FormatJobID(j.id), j.status, instanceLabel, util.Truncate(j.project, projectWidth), util.Truncate(j.fullDescription, descWidth))
 		}
 		w.Flush()
 	}

@@ -149,7 +149,11 @@ func TestNewClientDefaultMaxOutputTokensLeavesRoomForToolJSON(t *testing.T) {
 
 func TestLookupProviderAPIKeyPrefersOpenRouterEnvironment(t *testing.T) {
 	t.Setenv("OPENROUTER_API_KEY", "from-env")
-	if got := LookupProviderAPIKey(ProviderOpenRouter, "from-config"); got != "from-env" {
+	got, err := LookupProviderAPIKey(ProviderOpenRouter, "from-config")
+	if err != nil {
+		t.Fatalf("LookupProviderAPIKey: %v", err)
+	}
+	if got != "from-env" {
 		t.Fatalf("key = %q, want env", got)
 	}
 }

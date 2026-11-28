@@ -46,7 +46,7 @@ func TestRepairSweepConvergenceContracts(t *testing.T) {
 
 	assertRepairSweepConverges(t, "stale move intent prune", func(t *testing.T) func(t *testing.T) int {
 		database := setupTestDB(t)
-		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued)
+		insertTestJob(t, database, 100, "echo hi", "/tmp", StatusQueued, withHost("host-alpha"))
 		intent, err := CreateMoveIntent(database, CreateMoveIntentParams{
 			JobID:      100,
 			TargetKind: MoveTargetNew,

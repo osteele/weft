@@ -108,7 +108,14 @@ func collectJobLogs(database *sql.DB, instances []*db.Launch) map[int64]string {
 			if _, exists := logs[job.ID]; exists {
 				continue
 			}
-			content, err := logcache.Read(job.ID)
+			var content string
+			if job.LatestRunID != nil && *job.LatestRunID > 0 {
+				content, err = logcache.ReadForRun(job.ID, *job.LatestRunID)
+			} else if hedged, hedgeErr := db.IsHedgedJob(database, job.ID); hedgeErr == nil && !hedged {
+				content, err = logcache.Read(job.ID)
+			} else {
+				continue
+			}
 			if err != nil || content == "" {
 				continue
 			}

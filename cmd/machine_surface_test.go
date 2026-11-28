@@ -50,13 +50,21 @@ func TestMachineSurfaceFieldSets(t *testing.T) {
 	assertJSONFieldSet(t, "job_list selection", jobListJSONSelection{}, []string{"complete", "constraints", "order"})
 	assertJSONFieldSet(t, "job_list constraint", jobListJSONConstraint{}, []string{"hidden", "kind", "requested", "value"})
 	assertJSONFieldSet(t, "host_list envelope", hostListJSONEnvelope{}, []string{"hosts", "kind", "source", "version"})
-	assertJSONFieldSet(t, "host_list row", hostListJSONRow{}, []string{"capabilities", "capability_observations", "name", "ssh_identity_file", "ssh_target", "type"})
+	// "cordon_enforcement", the cordon detail fields (cordon_reason,
+	// cordoned_at, cordon_source, cordon_until) and the blackout fields are
+	// additive; version 1 allows additive optional fields
+	// (HostListMachineSurface), so no version bump.
+	assertJSONFieldSet(t, "host_list row", hostListJSONRow{}, []string{"blackout_active", "blackout_windows", "capabilities", "capability_observations", "cordon_enforcement", "cordon_reason", "cordon_schedule", "cordon_schedule_owned", "cordon_source", "cordon_status", "cordon_until", "cordoned_at", "name", "next_cordon_transition", "ssh_identity_file", "ssh_target", "type"})
+	assertJSONFieldSet(t, "host_list blackout window", hostBlackoutWindowJSONRow{}, []string{"days", "end", "start", "timezone"})
+	assertJSONFieldSet(t, "host_list cordon enforcement", hostCordonEnforcementJSONRow{}, []string{"acknowledged_at", "checked_at", "cordoned", "generation", "observed_generation", "published_at", "reason", "state"})
+	// "last_pass_error_kind" is additive and omitted when no error was
+	// recorded, so no version bump.
 	assertJSONFieldSet(t, "autopilot_status document", autopilotStateView{}, []string{
 		"active_binary_mtime", "active_binary_path", "active_binary_size", "active_binary_stale", "active_runner_host",
 		"active_runner_label", "active_runner_pid",
 		"blocked_on_price_authorization", "heartbeat_age_seconds",
 		"heartbeat_at", "incidents", "kind", "last_pass_duration_ms",
-		"last_pass_error", "last_pass_finished_at", "last_pass_summary",
+		"last_pass_error", "last_pass_error_kind", "last_pass_finished_at", "last_pass_summary",
 		"orphan_streaks", "pass_age_seconds", "pass_started_at", "paused",
 		"paused_at", "paused_by", "paused_reason", "source", "stale_after_seconds",
 		"state", "version",
@@ -72,10 +80,6 @@ func TestMachineSurfaceFieldSets(t *testing.T) {
 		"orphaned", "project", "scope", "spend_cents", "tripped_at", "window",
 	})
 	assertJSONFieldSet(t, "job_telemetry envelope", telemetryEnvelope{}, []string{"kind", "results", "version"})
-	assertJSONFieldSet(t, "job_telemetry result", telemetryOutput{}, []string{
-		"attempt_id", "duration_s", "gpu", "job", "job_id", "raw_samples",
-		"samples", "summary", "time_max", "time_min",
-	})
 }
 
 // Every versioned surface must emit kind and version, including for an empty

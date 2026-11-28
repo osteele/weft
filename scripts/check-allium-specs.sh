@@ -2,10 +2,12 @@
 
 set -euo pipefail
 
-required_version="3.5.3"
+min_version="3.5.3"
+max_version="4.0.0"
+required_version_spec=">= ${min_version}, < ${max_version}"
 
 if ! command -v allium >/dev/null 2>&1; then
-    echo "error: allium ${required_version} is required; see specs/README.md" >&2
+    echo "error: allium (${required_version_spec}) is required; see specs/README.md" >&2
     exit 2
 fi
 if ! command -v jq >/dev/null 2>&1; then
@@ -13,9 +15,33 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 2
 fi
 
+version_ge() {
+    local IFS=.
+    local -a v1=(${1%%[-+]*})
+    local -a v2=(${2%%[-+]*})
+    local i
+    for ((i=0; i<${#v2[@]} || i<${#v1[@]}; i++)); do
+        local n1="${v1[i]:-0}"
+        n1="${n1//[^0-9]/}"
+        n1="${n1#"${n1%%[!0]*}"}"
+        n1="${n1:-0}"
+        local n2="${v2[i]:-0}"
+        n2="${n2//[^0-9]/}"
+        n2="${n2#"${n2%%[!0]*}"}"
+        n2="${n2:-0}"
+        if (( n1 > n2 )); then return 0; fi
+        if (( n1 < n2 )); then return 1; fi
+    done
+    [[ "${1%%+*}" != *-* ]]
+}
+
+version_lt() {
+    ! version_ge "$1" "$2"
+}
+
 installed_version="$(allium --version | awk '{print $2}')"
-if [[ "${installed_version}" != "${required_version}" ]]; then
-    echo "error: allium ${required_version} is required (found ${installed_version})" >&2
+if version_lt "${installed_version}" "${min_version}" || version_ge "${installed_version}" "${max_version}"; then
+    echo "error: allium ${required_version_spec} is required (found ${installed_version})" >&2
     exit 2
 fi
 
@@ -48,7 +74,7 @@ read -r spec_count error_count warning_count info_count unexpected_warning_count
     ' "${diagnostics}"
 )
 
-echo "Allium ${required_version}: ${spec_count} specs, ${error_count} errors, ${warning_count} warnings, ${info_count} infos"
+echo "Allium ${installed_version}: ${spec_count} specs, ${error_count} errors, ${warning_count} warnings, ${info_count} infos"
 
 if (( error_count > 0 )); then
     jq -sr -r '

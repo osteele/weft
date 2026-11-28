@@ -18,7 +18,7 @@ func ParseProducesSpec(spec string) ArtifactSpec {
 }
 
 // ParseNeedsSpec parses a --needs spec. Accepts two forms:
-//   - "path:version" — producer-job artifact (version is the producer job ID).
+//   - "path:version" — job artifact keyed by an immutable version label.
 //   - "asset:NAME"   — named asset published via `weft data publish`.
 func ParseNeedsSpec(spec string) (ArtifactSpec, error) {
 	return artifactspec.ParseNeedsSpec(spec)
@@ -78,7 +78,18 @@ func RecordDeclaredArtifacts(jobID int64, produces, outputs []string) error {
 	for _, raw := range produces {
 		parsed := ParseProducesSpec(raw)
 		path := strings.TrimSpace(parsed.Path)
-		if path == "" || seen[path] {
+		if path == "" {
+			continue
+		}
+		if seen[path] {
+			// A --produces path is a contract with downstream consumers, so
+			// it is never optional even if a script declared it so.
+			for i := range manifest.Artifacts {
+				if strings.TrimSpace(manifest.Artifacts[i].Path) == path && manifest.Artifacts[i].Optional {
+					manifest.Artifacts[i].Optional = false
+					changed = true
+				}
+			}
 			continue
 		}
 		manifest.Artifacts = append(manifest.Artifacts, artifacts.ArtifactSpec{Path: path})

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -139,7 +140,7 @@ func TestRunInstanceAuditReportsRemainingProviderResource(t *testing.T) {
 		if launch.ID != instanceID {
 			t.Fatalf("observed launch %d, want %d", launch.ID, instanceID)
 		}
-		return instanceAuditProviderObservation{status: cloud.ProviderStatusRunning}
+		return instanceAuditProviderObservation{status: cloud.ProviderStatusRunning, providerID: "vast-123", attempted: true, observedAt: time.Now()}
 	}
 	t.Cleanup(func() {
 		instanceAuditObserveProvider = origObserve
@@ -161,7 +162,7 @@ func TestRunInstanceAuditReportsRemainingProviderResource(t *testing.T) {
 		"provider_status=running",
 		"resource=remaining",
 		"teardown_started_at=" + formatUnixTime(started),
-		"Summary: 1 instance(s), 1 remaining, 0 unknown",
+		"Summary: 1 instance(s), 1 remaining, 0 gone, 0 unknown",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("audit output missing %q:\n%s", want, got)
@@ -169,22 +170,85 @@ func TestRunInstanceAuditReportsRemainingProviderResource(t *testing.T) {
 	}
 }
 
-func TestAuditResourceStateRequiresPositiveProviderEvidence(t *testing.T) {
-	tests := []struct {
-		name string
-		obs  instanceAuditProviderObservation
-		want string
+func TestRunInstanceAuditRequiresBoundTeardown(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		teardownID string
+		want       string
 	}{
-		{"provider id not recorded", instanceAuditProviderObservation{status: "not_recorded"}, "unknown"},
-		{"provider lookup returned nil", instanceAuditProviderObservation{status: "unknown"}, "unknown"},
-		{"provider lookup failed", instanceAuditProviderObservation{err: cloud.ErrInstanceNotFound}, "unknown"},
-		{"confirmed absent", instanceAuditProviderObservation{status: "not_found"}, "gone"},
-		{"confirmed running", instanceAuditProviderObservation{status: cloud.ProviderStatusRunning}, "remaining"},
+		{"missing binding", "", "unknown"},
+		{"wrong binding", "another-pod", "unknown"},
+		{"exact binding", "test-pod", "gone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			instanceID, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusFailed, Provider: "runpod"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetLaunchProviderID(database, instanceID, "test-pod"); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpdateLaunchTerminationIntent(database, instanceID, &instanceintent.Marker{
+				State: instanceintent.StateSucceeded, ProviderInstanceID: tc.teardownID,
+				DestroySucceededAtUnix: 100,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			jobID, err := db.RecordQueuedWithGPU(database, "", "/tmp", "true", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetJobLaunchID(database, jobID, instanceID); err != nil {
+				t.Fatal(err)
+			}
+			oldObserve, oldJSON := instanceAuditObserveProvider, instanceAuditJSON
+			t.Cleanup(func() { instanceAuditObserveProvider, instanceAuditJSON = oldObserve, oldJSON })
+			instanceAuditObserveProvider = func(*db.Launch) instanceAuditProviderObservation {
+				return instanceAuditProviderObservation{status: "not_found", attempted: true, observedAt: time.Unix(101, 0)}
+			}
+			for _, jsonMode := range []bool{false, true} {
+				instanceAuditJSON = jsonMode
+				var out bytes.Buffer
+				command := &cobra.Command{}
+				command.SetOut(&out)
+				if err := runInstanceAudit(command, []string{ids.FormatJobID(jobID)}); err != nil {
+					t.Fatal(err)
+				}
+				if jsonMode {
+					var report instanceAuditJSONReport
+					if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+						t.Fatal(err)
+					}
+					if len(report.Instances) != 1 || report.Instances[0].Resource != tc.want {
+						t.Fatalf("JSON cleanup report: %+v, want %s", report, tc.want)
+					}
+				} else if !strings.Contains(out.String(), "resource="+tc.want) {
+					t.Fatalf("text cleanup report: %s, want %s", out.String(), tc.want)
+				}
+			}
+		})
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := auditResourceState(tt.obs); got != tt.want {
-				t.Fatalf("auditResourceState(%+v) = %q, want %q", tt.obs, got, tt.want)
+}
+
+func TestAuditJSONResourceRequiresBoundFreshTeardownEvidence(t *testing.T) {
+	marker := &instanceintent.Marker{State: instanceintent.StateSucceeded, ProviderInstanceID: "exact-id", DestroySucceededAtUnix: 100}
+	cases := []struct {
+		name   string
+		marker *instanceintent.Marker
+		obs    instanceAuditProviderObservation
+		want   string
+	}{
+		{"fresh bound not found", marker, instanceAuditProviderObservation{status: "not_found", attempted: true, observedAt: time.Unix(101, 0)}, "gone"},
+		{"stale not found", marker, instanceAuditProviderObservation{status: "not_found", attempted: true, observedAt: time.Unix(99, 0)}, "unknown"},
+		{"unbound not found", nil, instanceAuditProviderObservation{status: "not_found", attempted: true, observedAt: time.Unix(101, 0)}, "unknown"},
+		{"dead is unknown", marker, instanceAuditProviderObservation{status: cloud.ProviderStatusDead, providerID: "exact-id", attempted: true, observedAt: time.Now()}, "unknown"},
+		{"matching live instance", marker, instanceAuditProviderObservation{status: cloud.ProviderStatusRunning, providerID: "exact-id", attempted: true, observedAt: time.Now()}, "remaining"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := auditResourceState(tc.marker, "exact-id", tc.obs); got != tc.want {
+				t.Fatalf("resource=%q want %q", got, tc.want)
 			}
 		})
 	}

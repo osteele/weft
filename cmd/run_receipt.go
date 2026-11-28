@@ -1,16 +1,18 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"strings"
-	"unicode/utf8"
-
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/hostcap"
 	"github.com/osteele/weft/internal/ids"
+	"github.com/osteele/weft/internal/issuer"
 	"github.com/spf13/cobra"
+	"os"
+	"strings"
+	"unicode/utf8"
 )
 
 const runReceiptAPIVersion = "weft.run.receipt.v1"
@@ -29,6 +31,11 @@ type runSubmissionReceipt struct {
 	IdempotencyKey      string                         `json:"idempotency_key,omitempty"`
 	Payloads            []runPayloadReceipt            `json:"payloads,omitempty"`
 	Rejection           *runRejection                  `json:"rejection,omitempty"`
+	// Issuer names the control plane (host and ledger namespace) that holds
+	// job_id. It scopes the acceptance; it grants no execution authority and
+	// is unrelated to SelectedHost, the execution target. Absent means
+	// unknown: no handle, an unresolvable ledger, or an older publisher.
+	Issuer *issuer.Envelope `json:"issuer,omitempty"`
 }
 
 type runPayloadReceipt struct {
@@ -69,6 +76,16 @@ func emitRunReceipt(cmd *cobra.Command, receipt runSubmissionReceipt) error {
 			return fmt.Errorf("invalid run receipt: rejection detail must be valid UTF-8 and at most %d bytes", runRejectionDetailMaxBytes)
 		}
 	}
+	if receipt.Issuer != nil {
+		// The issuer scopes a durable job_id; a receipt naming no job has
+		// nothing for it to scope.
+		if receipt.JobID == "" {
+			return fmt.Errorf("invalid run receipt: issuer requires a durable job_id")
+		}
+		if err := receipt.Issuer.Validate(); err != nil {
+			return fmt.Errorf("invalid run receipt: %w", err)
+		}
+	}
 	receipt.APIVersion = runReceiptAPIVersion
 	return json.NewEncoder(cmd.OutOrStdout()).Encode(receipt)
 }
@@ -79,6 +96,19 @@ func emitRunReceiptForJob(cmd *cobra.Command, database *sql.DB, job *db.Job, dec
 		return err
 	}
 	return emitRunReceipt(cmd, receipt)
+}
+
+// emitAdmittedRunReceipt reads the durable identity before acknowledging it.
+// Read-back failure retains submission custody for token-based recovery.
+func emitAdmittedRunReceipt(cmd *cobra.Command, database *sql.DB, jobID int64, key string) error {
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		return fmt.Errorf("read admitted job %s: %w", ids.FormatJobID(jobID), err)
+	}
+	if job == nil {
+		return fmt.Errorf("job %d disappeared after admission; submission status unknown", jobID)
+	}
+	return emitRunReceiptForJob(cmd, database, job, "queued", false, false, key)
 }
 
 func runReceiptForJob(database *sql.DB, job *db.Job, decision string, accepted, deduplicated bool, key string) (runSubmissionReceipt, error) {
@@ -94,7 +124,10 @@ func runReceiptForJob(database *sql.DB, job *db.Job, decision string, accepted, 
 	receipt.JobID = ids.FormatJobID(job.ID)
 	receipt.SelectedHost = job.Host
 	if database != nil {
-		payloads, err := db.ListJobPayloads(database, job.ID)
+		// Observed from the handle that recorded or found the job, so the
+		// scope is this process's own ledger and host, never job.Host.
+		receipt.Issuer = observeLedgerIssuer(context.Background(), database, "", os.Stderr)
+		payloads, err := db.ListJobPayloads(context.Background(), database, job.ID)
 		if err != nil {
 			return runSubmissionReceipt{}, err
 		}

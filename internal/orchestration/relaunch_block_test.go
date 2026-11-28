@@ -1,12 +1,12 @@
 package orchestration
 
 import (
+	"context"
+	"github.com/osteele/weft/internal/db"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/osteele/weft/internal/db"
 )
 
 func TestHydrateRelaunchBlockedReasons_AppliesToQueuedUnplacedJobs(t *testing.T) {
@@ -26,11 +26,11 @@ func TestHydrateRelaunchBlockedReasons_AppliesToQueuedUnplacedJobs(t *testing.T)
 		t.Fatalf("InsertLifecycleEvent: %v", err)
 	}
 
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
-	HydrateRelaunchBlockedReasons(database, jobs)
+	HydrateRelaunchBlockedReasons(t.Context(), database, jobs)
 
 	if len(jobs) != 1 {
 		t.Fatalf("ListUnplacedJobs returned %d jobs, want 1", len(jobs))
@@ -59,7 +59,7 @@ func TestHydrateRelaunchBlockedReasons_DoesNotApplyToInventoryQueuedJobs(t *test
 	if err != nil {
 		t.Fatalf("ListQueued: %v", err)
 	}
-	HydrateRelaunchBlockedReasons(database, jobs)
+	HydrateRelaunchBlockedReasons(t.Context(), database, jobs)
 
 	if len(jobs) != 1 {
 		t.Fatalf("ListQueued returned %d jobs, want 1", len(jobs))
@@ -94,11 +94,11 @@ func TestHydrateRelaunchBlockedReasons_IgnoresStalePriorQueueEpoch(t *testing.T)
 		t.Fatalf("set new queued_at: %v", err)
 	}
 
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
-	HydrateRelaunchBlockedReasons(database, jobs)
+	HydrateRelaunchBlockedReasons(t.Context(), database, jobs)
 
 	if len(jobs) != 1 {
 		t.Fatalf("ListUnplacedJobs returned %d jobs, want 1", len(jobs))
@@ -141,11 +141,11 @@ func TestHydrateRelaunchBlockedReasons_SurfacesWaitingOnProducer(t *testing.T) {
 		t.Fatalf("InsertLifecycleEvent: %v", err)
 	}
 
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
-	HydrateRelaunchBlockedReasons(database, jobs)
+	HydrateRelaunchBlockedReasons(t.Context(), database, jobs)
 
 	if len(jobs) != 1 {
 		t.Fatalf("ListUnplacedJobs returned %d jobs, want 1", len(jobs))
@@ -195,11 +195,11 @@ func TestHydrateRelaunchBlockedReasons_IgnoresStaleWaitingOnProducer(t *testing.
 		t.Fatalf("InsertLifecycleEvent: %v", err)
 	}
 
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
-	HydrateRelaunchBlockedReasons(database, jobs)
+	HydrateRelaunchBlockedReasons(t.Context(), database, jobs)
 
 	if len(jobs) != 1 {
 		t.Fatalf("ListUnplacedJobs returned %d jobs, want 1", len(jobs))
@@ -231,11 +231,11 @@ func TestHydrateRelaunchBlockedReasons_IgnoresStaleOfferError(t *testing.T) {
 		t.Fatalf("InsertLifecycleEvent stale offer_error: %v", err)
 	}
 
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
-	HydrateRelaunchBlockedReasons(database, jobs)
+	HydrateRelaunchBlockedReasons(t.Context(), database, jobs)
 
 	if len(jobs) != 1 {
 		t.Fatalf("ListUnplacedJobs returned %d jobs, want 1", len(jobs))
@@ -269,14 +269,14 @@ func TestHydrateRelaunchBlockedReasons_KeepsFreshOfferError(t *testing.T) {
 		t.Fatalf("InsertLifecycleEvent fresh offer_error: %v", err)
 	}
 
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}
 	if len(jobs) != 1 {
 		t.Fatalf("ListUnplacedJobs returned %d jobs, want 1", len(jobs))
 	}
-	HydrateRelaunchBlockedReasons(database, jobs)
+	HydrateRelaunchBlockedReasons(t.Context(), database, jobs)
 
 	if jobs[0].QueueBlockedReason == "" {
 		t.Fatalf("QueueBlockedReason empty, want fresh offer_error to surface")
@@ -328,7 +328,7 @@ func TestHydrateCloudQueuedRetryBlockedReasons_SurfacesRunawayAfterOrphanedMove(
 	if err != nil {
 		t.Fatalf("GetJobByID: %v", err)
 	}
-	HydrateCloudQueuedRetryBlockedReasons(database, []*db.Job{job})
+	HydrateCloudQueuedRetryBlockedReasons(t.Context(), database, []*db.Job{job})
 
 	want := "new-instance retry paused: repeated launch failures without progress"
 	if job.QueueBlockedReason != want {
@@ -388,7 +388,7 @@ func TestHydrateCloudQueuedRetryBlockedReasons_ResetClearsRunawayDisplay(t *test
 	if err != nil {
 		t.Fatalf("GetJobByID: %v", err)
 	}
-	HydrateCloudQueuedRetryBlockedReasons(database, []*db.Job{job})
+	HydrateCloudQueuedRetryBlockedReasons(t.Context(), database, []*db.Job{job})
 
 	if job.QueueBlockedReason != "" {
 		t.Fatalf("QueueBlockedReason = %q, want empty after reset", job.QueueBlockedReason)
@@ -420,7 +420,7 @@ func TestHydrateCloudQueuedRetryBlockedReasons_IgnoresNormalQueuedCloudJob(t *te
 	if err != nil {
 		t.Fatalf("GetJobByID: %v", err)
 	}
-	HydrateCloudQueuedRetryBlockedReasons(database, []*db.Job{job})
+	HydrateCloudQueuedRetryBlockedReasons(t.Context(), database, []*db.Job{job})
 
 	if job.QueueBlockedReason != "" {
 		t.Fatalf("QueueBlockedReason = %q, want empty", job.QueueBlockedReason)
@@ -472,7 +472,7 @@ func TestHydrateCloudQueuedRetryBlockedReasons_IgnoresFreshRetryLaunch(t *testin
 	if err != nil {
 		t.Fatalf("GetJobByID: %v", err)
 	}
-	HydrateCloudQueuedRetryBlockedReasons(database, []*db.Job{job})
+	HydrateCloudQueuedRetryBlockedReasons(t.Context(), database, []*db.Job{job})
 
 	if job.QueueBlockedReason != "" {
 		t.Fatalf("QueueBlockedReason = %q, want empty for fresh retry launch", job.QueueBlockedReason)

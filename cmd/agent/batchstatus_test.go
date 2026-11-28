@@ -151,7 +151,7 @@ func TestBatchStatus_PrefersQueuedOverFinishedState(t *testing.T) {
 		t.Fatalf("mkdir queue dir: %v", err)
 	}
 	stateFile := filepath.Join(queueDir, "default.state.json")
-	stateJSON := `{"pending":[42],"finished":{"42":{"exit_code":0,"finished_at":123}}}`
+	stateJSON := `{"pending":[42],"pending_reasons":{"42":"cpu gate: load 5|wait\nthen retry"},"finished":{"42":{"exit_code":0,"finished_at":123}}}`
 	if err := os.WriteFile(stateFile, []byte(stateJSON), 0644); err != nil {
 		t.Fatalf("write state file: %v", err)
 	}
@@ -160,8 +160,9 @@ func TestBatchStatus_PrefersQueuedOverFinishedState(t *testing.T) {
 		batchStatus([]int64{42})
 	})
 
-	if strings.TrimSpace(output) != "JOB|42|QUEUED" {
-		t.Fatalf("batchStatus output = %q, want %q", strings.TrimSpace(output), "JOB|42|QUEUED")
+	want := "JOB|42|QUEUED|" + encodeBatchField("cpu gate: load 5|wait\nthen retry")
+	if strings.TrimSpace(output) != want {
+		t.Fatalf("batchStatus output = %q, want %q", strings.TrimSpace(output), want)
 	}
 }
 
@@ -311,8 +312,8 @@ func TestBatchStatus_StaleCompletionDoesNotOverrideActiveAttempt(t *testing.T) {
 		batchStatus([]int64{42})
 	})
 
-	if got := strings.TrimSpace(output); got != "JOB|42|CURRENT|" {
-		t.Fatalf("batchStatus output = %q, want current attempt", got)
+	if got := strings.TrimSpace(output); !strings.HasPrefix(got, "JOB|42|CURRENT|") || !strings.HasSuffix(got, "|run-v1|1042") {
+		t.Fatalf("stale completion replaced the active physical owner: %q", got)
 	}
 }
 
@@ -385,7 +386,7 @@ func TestCheckProcessState_UsesPortableStoppedDetection(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_ = proc.Kill()
-		_ = proc.Cmd.Wait()
+		_ = proc.Wait()
 	})
 
 	if err := proc.Signal(syscall.SIGSTOP); err != nil {
@@ -459,8 +460,49 @@ func TestBatchStatus_UnreadablePIDDoesNotClaimWorkerAbsent(t *testing.T) {
 	}
 
 	output := captureStdout(t, func() { batchStatus([]int64{42}) })
-	if got := strings.TrimSpace(output); got != "JOB|42|CURRENT|" {
-		t.Fatalf("batchStatus output = %q, want unknown evidence preserved as current", got)
+	if got := strings.TrimSpace(output); !strings.HasPrefix(got, "JOB|42|CURRENT|") || !strings.HasSuffix(got, "|run-v1|1042") {
+		t.Fatalf("unreadable PID lost active physical ownership: %q", got)
+	}
+}
+
+func TestBatchStatusSourceSidecarRequiresSamePhysicalRun(t *testing.T) {
+	for _, metaRunID := range []int64{0, 1041, 1042} {
+		t.Run(fmt.Sprint(metaRunID), func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			queueDir := filepath.Join(home, ".cache", "weft", "queue")
+			logDir := filepath.Join(home, ".cache", "weft", "logs")
+			if err := os.MkdirAll(queueDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(logDir, "42.pid"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			current := int64(42)
+			state := runner.NewState()
+			state.Current = &current
+			state.Running["42"] = runner.RunningJobState{RunID: 1042, GPUDevices: []string{"2"}}
+			if err := state.Save(filepath.Join(queueDir, "default.state.json")); err != nil {
+				t.Fatal(err)
+			}
+			hash := strings.Repeat("a", 64)
+			if err := runner.WriteMetaFile(runner.JobPaths{Meta: filepath.Join(logDir, "42.meta")}, 42, metaRunID,
+				"/private/attempt", "true", "", 100, hash, &runner.SourceExecutionMetadata{
+					DispatchMode: "pinned_inventory_manifest", IdentityKind: db.SourceIdentityManifestV2,
+					DispatchedSHA256: hash, VerifiedSHA256: hash,
+					Verification: db.SourceVerificationVerified, VerifiedAt: 100, RootCount: 1,
+				}); err != nil {
+				t.Fatal(err)
+			}
+			output := strings.TrimSpace(captureStdout(t, func() { batchStatus([]int64{42}) }))
+			if !strings.HasPrefix(output, "JOB|42|CURRENT|2") || !strings.HasSuffix(output, "|run-v1|1042") {
+				t.Fatalf("active physical device ownership lost: %q", output)
+			}
+			attested := strings.Contains(output, "|"+hash+"|"+hash+"|")
+			if attested != (metaRunID == 1042) {
+				t.Fatalf("sidecar owner %d attested=%t for current run 1042: %q", metaRunID, attested, output)
+			}
+		})
 	}
 }
 
@@ -490,4 +532,51 @@ func captureStdout(t *testing.T, fn func()) string {
 		t.Fatalf("close reader: %v", err)
 	}
 	return buf.String()
+}
+
+func TestBatchStatusRequiresMatchingCompletionToken(t *testing.T) {
+	logDir := t.TempDir()
+	meta := "completion_token=current"
+	if err := os.WriteFile(filepath.Join(logDir, "42.meta"), []byte(meta), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statusPath := filepath.Join(logDir, "42.status")
+	if err := os.WriteFile(statusPath, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	output := captureStdout(t, func() {
+		if !reportCompletedStatusFile(logDir, 42, 7) {
+			t.Fatal("reportCompletedStatusFile returned false for pending capture")
+		}
+	})
+	if strings.TrimSpace(output) != "JOB|42|CAPTURE_PENDING" {
+		t.Fatalf("pending output = %q", strings.TrimSpace(output))
+	}
+
+	record, err := json.Marshal(runner.CompletionRecord{
+		RunID:           7,
+		CompletionToken: "current",
+		ExitCode:        0,
+		EndTime:         1700000000,
+		WorkerResult: &db.CompletionSemanticOutcome{
+			SchemaVersion: db.AgentExecutionWorkerResultSchema,
+			Status:        db.WorkerResultStatusHarnessFailed,
+			Failure:       "harness failed",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "42.completion.json"), record, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	output = captureStdout(t, func() {
+		if !reportCompletedStatusFile(logDir, 42, 7) {
+			t.Fatal("reportCompletedStatusFile returned false for matching capture")
+		}
+	})
+	fields := strings.Split(strings.TrimSpace(output), "|")
+	if len(fields) < 17 || fields[3] != "0" || fields[15] != "completion-v1" {
+		t.Fatalf("completion output = %q, want completion-v1 extension with factual exit zero", strings.TrimSpace(output))
+	}
 }

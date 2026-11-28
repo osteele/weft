@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"time"
@@ -30,7 +31,7 @@ func ListUnprocessedTerminalJobs(db *sql.DB, maxAgeDays int, submitterSession st
 		return UnprocessedTerminalJobs{Jobs: []*Job{}}, nil
 	}
 	query, args := unprocessedTerminalJobsQuery(maxAgeDays, submitterSession)
-	jobs, err := queryJobs(db, query, args...)
+	jobs, err := queryJobs(context.Background(), db, query, args...)
 	if err != nil {
 		return UnprocessedTerminalJobs{}, err
 	}
@@ -47,7 +48,7 @@ func ListUnprocessedTerminalJobs(db *sql.DB, maxAgeDays int, submitterSession st
 func ListAllUnprocessedTerminalJobs(db *sql.DB, maxAgeDays int) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status JOIN jobs AS inbox_jobs ON inbox_jobs.id = job_status.id WHERE job_status.tombstoned = 0`, qualifiedJobSelectColumns("job_status"))
 	query, args := appendUnprocessedTerminalPredicate(query, nil, maxAgeDays)
-	jobs, err := queryJobs(db, query, args...)
+	jobs, err := queryJobs(context.Background(), db, query, args...)
 	if err != nil {
 		return nil, err
 	}

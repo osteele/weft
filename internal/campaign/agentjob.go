@@ -9,6 +9,8 @@ import (
 
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/cloudneeds"
+	"github.com/osteele/weft/internal/commandintent"
+	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/dataplane"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
@@ -25,16 +27,19 @@ func newAgentJob(job *db.Job, remoteDir string) cloud.AgentJob {
 	if job.LatestRunID != nil {
 		runID = *job.LatestRunID
 	}
+	// A pinned command is compared with the recorded source root, not a
+	// directory inferred from the command's own cd target.
 	agentJob := cloud.AgentJob{
 		ID:                          job.ID,
 		RunID:                       runID,
-		Command:                     job.EffectiveCommand(),
+		Command:                     job.Command,
 		Dir:                         remoteDir,
 		Tags:                        append([]string(nil), job.Tags...),
 		Priority:                    job.Priority,
 		UsesGPU:                     job.UsesGPU(),
 		GPUClass:                    job.GPUClass,
 		GPUCount:                    job.RequestedGPUCount(),
+		GPUCapacityGB:               job.RequestedGPUCapacityGB(),
 		Interconnect:                job.RequestedInterconnect(),
 		Platform:                    job.RequestedPlatform(),
 		CPUCores:                    job.RequestedCPUCores(),
@@ -50,8 +55,37 @@ func newAgentJob(job *db.Job, remoteDir string) cloud.AgentJob {
 		BestEffortInputs:            append([]string(nil), job.BestEffortInputs...),
 		Env:                         append([]string(nil), job.EnvVars...),
 	}
+	if job.CLIResourceOverrides != nil && job.CLIResourceOverrides.MaxSpendCents != nil {
+		value := *job.CLIResourceOverrides.MaxSpendCents
+		agentJob.MaxSpendCents = &value
+	}
+	if job.Metadata != nil && job.Metadata.Source != nil && job.Metadata.Source.Pin != nil {
+		agentJob.Command = dataloc.StripRedundantSourceRootCd(job.Command, job.WorkingDir)
+		agentJob.SourceManifestSHA256 = job.Metadata.Source.Pin.Hash
+		agentJob.SourceRootCount = len(job.Metadata.Source.Pin.Roots)
+	} else {
+		agentJob.Command = job.EffectiveCommand()
+	}
+	if job.Metadata != nil && job.Metadata.AllocationCheckpoint != nil {
+		spec := *job.Metadata.AllocationCheckpoint
+		agentJob.AllocationCheckpoint = &spec
+		agentJob.Command = commandintent.RentalAllocationCheckpointProtocolGuard + agentJob.Command
+	}
+	if job.Metadata != nil && job.Metadata.CheckpointRequirement != nil {
+		requirement := *job.Metadata.CheckpointRequirement
+		agentJob.CheckpointRequirement = &requirement
+		agentJob.Command = commandintent.RentalAllocationCheckpointAdmissionGuard + agentJob.Command
+	}
+	if agentJob.GPUCapacityGB > 0 {
+		// A previously deployed agent that ignores gpu_capacity_gb must not
+		// execute the workload. Only the current runner sets this after preflight.
+		agentJob.Command = commandintent.RentalGPUCapacityGuard + agentJob.Command
+	}
 	if job.GPUMemGB != nil {
 		agentJob.GPUMemGB = *job.GPUMemGB
+	}
+	if agentJob.MaxSpendCents != nil && *agentJob.MaxSpendCents > 0 {
+		agentJob.Command = commandintent.JobSpendProtocolGuard + agentJob.Command
 	}
 	return agentJob
 }
@@ -79,7 +113,7 @@ func attachAgentJobPayloads(database *sql.DB, jobID int64, agentJob *cloud.Agent
 	if agentJob == nil {
 		return fmt.Errorf("agent job is nil")
 	}
-	rows, err := db.ListJobPayloads(database, jobID)
+	rows, err := db.ListJobPayloads(context.Background(), database, jobID)
 	if err != nil {
 		return err
 	}
@@ -91,21 +125,34 @@ func attachAgentJobPayloads(database *sql.DB, jobID int64, agentJob *cloud.Agent
 	return nil
 }
 
-func remoteDirForAgentJob(job *db.Job, localToRemote map[string]string) string {
-	localDir := workdir.ResolveLocal(job.EffectiveWorkingDir())
-	if mapped, ok := localToRemote[localDir]; ok {
-		return mapped
+// remoteDirForAttempt returns the rental project directory for the job's
+// claimed physical attempt: <attempt tree>/<project basename>, where the
+// attempt tree is cloud.AttemptRootDir(job.ID, run). Sibling and extra source
+// roots are materialized adjacent to it inside the same attempt tree
+// (sourceMountsFromManifest, sourceMappingsFromManifest), so every launch,
+// reuse, move, retry, hedge, and packed-slot payload executes in a tree no
+// other job or physical attempt shares. The physical identity must already be
+// claimed: a missing or zero latest_run_id is rejected, never replaced by a
+// job-only or shared directory. A job without local source uses a private
+// project directory inside its own attempt tree.
+func remoteDirForAttempt(job *db.Job) (string, error) {
+	if job == nil {
+		return "", fmt.Errorf("job is nil")
 	}
+	if job.LatestRunID == nil || *job.LatestRunID <= 0 {
+		return "", fmt.Errorf("job %s missing non-zero latest_run_id for its exact-attempt tree", ids.FormatJobID(job.ID))
+	}
+	localDir := workdir.ResolveLocal(sourceWorkingDirForJob(job))
 	if localDir == "" {
-		return ""
+		return cloud.AttemptSourceDir(job.ID, *job.LatestRunID, "project")
 	}
-	return path.Join(cloud.ProjectRootDir, path.Base(localDir))
+	return cloud.AttemptSourceDir(job.ID, *job.LatestRunID, path.Base(localDir))
 }
 
-// resolveCloudNeedsForJob classifies the consumer's --needs specs against the
-// current state of each producer and the target rental instance. Specs
-// pointing at a producer co-located on targetInstanceID (status running/grace)
-// become CloudAfter refs; all others fall through to R2 staging.
+// resolveCloudNeedsForJob resolves the consumer's --needs specs into exact
+// R2-backed CloudNeeds against the current state of each producer. A producer
+// sharing the consumer's rental is treated like any other: its artifact must
+// be published by its authoritative attempt before the consumer is admitted.
 //
 // The consumer job is re-read from the database so that a stale in-memory
 // struct cannot drop Needs captured after submission.
@@ -114,69 +161,59 @@ func resolveCloudNeedsForJob(
 	database *sql.DB,
 	client *r2.Client,
 	job *db.Job,
-	targetInstanceID int64,
-) ([]cloud.CloudNeed, []cloud.CloudAfterRef, error) {
+) ([]cloud.CloudNeed, error) {
 	if job == nil {
-		return nil, nil, fmt.Errorf("job is nil")
+		return nil, fmt.Errorf("job is nil")
 	}
-	if fresh, err := db.GetJobByID(database, job.ID); err == nil && fresh != nil {
-		job.Needs = fresh.Needs
-		job.Metadata = fresh.Metadata
-	}
-	cloudNeeds, cloudAfter, onPrem, err := ClassifyNeedsForLaunch(ctx, database, client, job, targetInstanceID)
+	fresh, err := db.GetJobByID(database, job.ID)
 	if err != nil {
-		return nil, nil, err
+		return nil, fmt.Errorf("read job %s before dependency resolution: %w", ids.FormatJobID(job.ID), err)
 	}
-	if err := assertNeedsClassified(job, cloudNeeds, cloudAfter, onPrem); err != nil {
-		return nil, nil, err
+	if fresh == nil {
+		return nil, fmt.Errorf("job %s is no longer available for dependency resolution", ids.FormatJobID(job.ID))
 	}
-	return cloudNeeds, cloudAfter, nil
+	if err := cloudConsumerWithdrawal(fresh); err != nil {
+		return nil, err
+	}
+	job.Needs = fresh.Needs
+	job.Metadata = fresh.Metadata
+	cloudNeeds, err := ClassifyNeedsForLaunch(ctx, database, client, job)
+	if err != nil {
+		return nil, err
+	}
+	if err := assertNeedsClassified(job, cloudNeeds); err != nil {
+		return nil, err
+	}
+	return cloudNeeds, nil
 }
 
-// assertNeedsClassified is a defense-in-depth invariant against silently
-// dropped --needs metadata. The wj1213/wj1231/wj1240 incident shipped jobs
-// to rental instances with empty cloud_needs manifests because submission
-// wrote attempt-scoped metadata to job rows that had no job_attempts row
-// yet. The classifier was later fixed to read jobs.needs directly; this
-// check ensures any future regression that lets a rental-bound need fall
-// out of classification fails at launch instead of crashing inside the
-// user's command.
-func assertNeedsClassified(
-	job *db.Job,
-	cloudNeeds []cloud.CloudNeed,
-	cloudAfter []cloud.CloudAfterRef,
-	onPremSpecs []string,
-) error {
+// assertNeedsClassified refuses a rental launch unless every declared need
+// has an exact R2 backing. A producer reference, a shared launch, an equal
+// source pin, or local producer bytes are never a substitute for a staged
+// CloudNeed.
+func assertNeedsClassified(job *db.Job, cloudNeeds []cloud.CloudNeed) error {
 	if len(job.Needs) == 0 {
 		return nil
 	}
-	resolvedSpecs := make(map[string]bool, len(cloudNeeds)+len(onPremSpecs))
+	resolvedSpecs := make(map[string]bool, len(cloudNeeds))
 	for _, n := range cloudNeeds {
+		if n.R2Key == "" {
+			continue
+		}
 		resolvedSpecs[n.Spec] = true
-	}
-	for _, spec := range onPremSpecs {
-		resolvedSpecs[spec] = true
-	}
-	resolvedAfter := make(map[int64]bool, len(cloudAfter))
-	for _, a := range cloudAfter {
-		resolvedAfter[a.JobID] = true
 	}
 	for _, spec := range job.Needs {
 		if resolvedSpecs[spec] {
 			continue
 		}
-		parsed, err := runner.ParseNeedsSpec(spec)
-		if err != nil {
+		if _, err := runner.ParseNeedsSpec(spec); err != nil {
 			return fmt.Errorf("invariant check parse --needs %q: %w", spec, err)
 		}
-		if resolvedAfter[parsed.Version] {
-			continue
-		}
 		return fmt.Errorf(
-			"--needs %q for job %s was not classified (cloudNeeds=%d, cloudAfter=%d, onPrem=%d): "+
+			"--needs %q for job %s has no R2-backed CloudNeed (cloudNeeds=%d): "+
 				"this indicates dropped dependency metadata; "+
 				"refusing to launch because the user command would crash on missing input",
-			spec, ids.FormatJobID(job.ID), len(cloudNeeds), len(cloudAfter), len(onPremSpecs),
+			spec, ids.FormatJobID(job.ID), len(cloudNeeds),
 		)
 	}
 	return nil

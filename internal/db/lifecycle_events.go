@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -56,12 +57,22 @@ const (
 	// job that targets that host. See ops.HostSourceSyncTimeoutStreak callers.
 	EventSourceSyncTimeout = "source_sync.timeout"
 	EventSourceSyncOK      = "source_sync.ok"
+	// EventHostConnectivityStale records, per host (name in Detail), that a
+	// pass found the host's runner state unobserved beyond the connectivity
+	// cordon bound. Its latest time is the flap clock for the matching release.
+	EventHostConnectivityStale = "host.connectivity_stale"
 
 	// EventPlacementIntentPruned records that the autopilot canceled a stale
 	// open placement intent (orchestrator died before resolving it). The
 	// detail field carries the intent id, originating operation, and the
 	// intent's age at prune time so leak patterns are diagnosable.
 	EventPlacementIntentPruned = "placement_intent.pruned"
+
+	// EventAutomaticPoolMoveRefused records, per job, that automatic pool
+	// relocation was asked to move a queued pool job and was refused before a
+	// handoff opened. The relocation pass cools such a job down so a refusing
+	// destination is not asked again every pass.
+	EventAutomaticPoolMoveRefused = "placement.auto_pool_move_refused"
 
 	// Launch progress (provider-specific bootstrap phases that can otherwise
 	// look like an inert launching row).
@@ -116,6 +127,9 @@ const (
 	// dispatchBlockedReasonsFromEvents treats a fresher .deferred as
 	// superseding an older .failed.
 	EventQueueDispatchDeferred = "queue.dispatch.deferred"
+	// EventQueueDispatchBackoff is machine-owned retry-cadence bookkeeping,
+	// distinct from a genuine deferred dispatch blocker.
+	EventQueueDispatchBackoff = "queue.dispatch.backoff"
 	// EventQueueDispatchAutoReplanned records an automatic move from an
 	// inventory-host queue back to the unplaced pool after sustained dispatch
 	// failures made the current target a poor placement.
@@ -310,8 +324,13 @@ func ListLifecycleEventsAfterID(database *sql.DB, afterID int64, limit int) ([]L
 	return scanLifecycleEvents(rows)
 }
 
-// ListLifecycleEvents returns events matching the filter, ordered by occurred_at DESC.
-func ListLifecycleEvents(database *sql.DB, filter LifecycleEventFilter) ([]LifecycleEvent, error) {
+// ListLifecycleEvents returns events matching the filter, ordered by occurred_at
+// DESC, id DESC. IDs break same-second ties; imports do not override event time.
+// ctx is the owning observation's context (a subscriber, command, or
+// reconciliation pass): it governs the query and row iteration, so a canceled
+// caller releases its pooled connection instead of finishing an observation
+// nobody will read.
+func ListLifecycleEvents(ctx context.Context, database *sql.DB, filter LifecycleEventFilter) ([]LifecycleEvent, error) {
 	var conditions []string
 	var args []any
 
@@ -363,11 +382,11 @@ func ListLifecycleEvents(database *sql.DB, filter LifecycleEventFilter) ([]Lifec
 			COALESCE(detail, ''), COALESCE(error_text, ''),
 			COALESCE(attempt_number, 0), COALESCE(max_attempts, 0), COALESCE(disk_gb, 0)
 		FROM lifecycle_events%s
-		ORDER BY occurred_at DESC
+		ORDER BY occurred_at DESC, id DESC
 		LIMIT ?`, where)
 	args = append(args, limit)
 
-	rows, err := database.Query(query, args...)
+	rows, err := database.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -398,9 +417,9 @@ func scanLifecycleEvents(rows *sql.Rows) ([]LifecycleEvent, error) {
 // nil if none found. Convenience wrapper over ListLifecycleEvents with
 // Limit=1. Intended for "what is the autopilot doing right now?" queries
 // where only the most recent event matters.
-func LatestLifecycleEvent(database *sql.DB, filter LifecycleEventFilter) (*LifecycleEvent, error) {
+func LatestLifecycleEvent(ctx context.Context, database *sql.DB, filter LifecycleEventFilter) (*LifecycleEvent, error) {
 	filter.Limit = 1
-	events, err := ListLifecycleEvents(database, filter)
+	events, err := ListLifecycleEvents(ctx, database, filter)
 	if err != nil || len(events) == 0 {
 		return nil, err
 	}
@@ -480,32 +499,67 @@ type DispatchRun struct {
 	OccurredAt      time.Time // most recent event in the run (attempt clock)
 	FirstOccurredAt time.Time // oldest event in the run (run start)
 	RetryCount      int
+	Backoff         *LifecycleEvent // dated bookkeeping observation, not a live countdown
+	LookupError     error           // history unavailable, never confirmed absence
 }
 
 // LatestDispatchDisplayRun returns the run used to explain a queued job's
 // current dispatch blocker to a human (weft job diagnose / TUI). It treats
-// EventQueueDispatchFailed and EventQueueDispatchDeferred as block events: a
-// fresher event of either kind with a different detail masks an older one,
-// so a transient "host unreachable" deferral supersedes a stale hard
-// failure once dispatch has moved past it.
+// EventQueueDispatchFailed and genuine EventQueueDispatchDeferred rows as
+// block events. Automatic cadence bookkeeping has its own event kind and
+// cannot mask a cause; a fresher genuine deferral with different detail still
+// supersedes a stale failure. Backoff is a historical observation, not proof
+// of current retry eligibility. Callers must check LookupError even when !ok.
 func LatestDispatchDisplayRun(database *sql.DB, jobID int64, floor int64, now time.Time) (DispatchRun, bool) {
-	return latestDispatchRun(database, jobID, floor, now, EventQueueDispatchFailed, EventQueueDispatchDeferred)
+	if database == nil {
+		return DispatchRun{LookupError: errors.New("dispatch database unavailable")}, false
+	}
+	run, ok := latestDispatchRun(context.Background(), database, jobID, floor, now, EventQueueDispatchFailed, EventQueueDispatchDeferred)
+	if !ok || run.LookupError != nil {
+		return run, ok
+	}
+	observation := &LifecycleEvent{JobID: jobID, EventKind: EventQueueDispatchBackoff}
+	err := database.QueryRow(`
+		SELECT b.id, b.occurred_at, COALESCE(b.detail, '') FROM lifecycle_events b
+		WHERE b.job_id = ? AND b.event_kind = ? AND (? <= 0 OR b.occurred_at >= ?)
+		  AND NOT EXISTS (SELECT 1 FROM lifecycle_events e
+		    WHERE e.job_id = b.job_id AND e.event_kind IN (?, ?, ?)
+		      AND (? <= 0 OR e.occurred_at >= ?)
+		      AND (e.occurred_at > b.occurred_at OR (e.occurred_at = b.occurred_at AND e.id > b.id)))
+		ORDER BY b.occurred_at DESC, b.id DESC LIMIT 1`, jobID, EventQueueDispatchBackoff, floor, floor,
+		EventQueueDispatchFailed, EventQueueDispatchDeferred, EventQueueDispatchOK, floor, floor).
+		Scan(&observation.ID, &observation.OccurredAt, &observation.Detail)
+	switch {
+	case err == nil:
+		observation.Detail = strings.TrimSpace(observation.Detail)
+		run.Backoff = observation
+	case errors.Is(err, sql.ErrNoRows):
+		// No observation newer than the current causal transition.
+	default:
+		run.LookupError = fmt.Errorf("dispatch backoff history: %w", err)
+	}
+	return run, ok
 }
 
 // LatestDispatchAttemptRun returns the run of consecutive real dispatch
 // attempts (EventQueueDispatchFailed only) for a job, ignoring
 // EventQueueDispatchDeferred. Used by the dispatch backoff gate.
 //
-// This must not include EventQueueDispatchDeferred: the gate itself emits a
-// deferred event on every pass it skips, carrying a detail ("N remaining")
-// that changes each time. If that event were a block candidate here, it
+// This must not include deferrals or EventQueueDispatchBackoff: the gate
+// emits typed backoff bookkeeping when it skips (legacy rows used Deferred),
+// carrying a detail that changes each time. If it were a block candidate here, it
 // would become the freshest row on the very next read and mask the real
 // failure detail with a one-off, single-occurrence run — collapsing
 // FirstOccurredAt back to "just now" on every check and never letting the
 // backoff escalate. Restricting to Failed+OK keeps this run anchored to
 // real attempts regardless of how the gate's own bookkeeping is recorded.
-func LatestDispatchAttemptRun(database *sql.DB, jobID int64, floor int64, now time.Time) (DispatchRun, bool) {
-	return latestDispatchRun(database, jobID, floor, now, EventQueueDispatchFailed)
+func LatestDispatchAttemptRun(ctx context.Context, database *sql.DB, jobID int64, floor int64, now time.Time) (DispatchRun, bool) {
+	if database == nil {
+		return DispatchRun{LookupError: errors.New("dispatch database unavailable")}, false
+	}
+	run, ok := latestDispatchRun(ctx, database, jobID, floor, now, EventQueueDispatchFailed)
+	run.LookupError = withContextCause(ctx, run.LookupError)
+	return run, ok
 }
 
 // latestDispatchRun computes the run described by DispatchRun. blockKinds
@@ -514,7 +568,7 @@ func LatestDispatchAttemptRun(database *sql.DB, jobID int64, floor int64, now ti
 // detail): a changed detail (or an event kind outside blockKinds) starts a
 // new run and closes the old one; EventQueueDispatchOK ends it; floor
 // bounds it from below.
-func latestDispatchRun(database *sql.DB, jobID int64, floor int64, now time.Time, blockKinds ...string) (DispatchRun, bool) {
+func latestDispatchRun(ctx context.Context, database *sql.DB, jobID int64, floor int64, now time.Time, blockKinds ...string) (DispatchRun, bool) {
 	kinds := make([]string, 0, len(blockKinds)+1)
 	kinds = append(kinds, EventQueueDispatchOK)
 	kinds = append(kinds, blockKinds...)
@@ -536,18 +590,19 @@ func latestDispatchRun(database *sql.DB, jobID int64, floor int64, now time.Time
 		floorClause = "\n\t\t  AND occurred_at >= ?"
 		args = append(args, floor)
 	}
-	rows, err := database.Query(fmt.Sprintf(`SELECT id, occurred_at, event_kind, COALESCE(detail, '')
+	rows, err := database.QueryContext(ctx, fmt.Sprintf(`SELECT id, occurred_at, event_kind, COALESCE(detail, '')
 		FROM lifecycle_events
 		WHERE job_id = ?
 		  AND event_kind IN (%s)%s
 		ORDER BY occurred_at DESC, id DESC`, strings.Join(placeholders, ", "), floorClause),
 		args...)
 	if err != nil {
-		return DispatchRun{}, false
+		return DispatchRun{LookupError: fmt.Errorf("dispatch cause history: %w", err)}, false
 	}
 	defer rows.Close()
 
 	var run DispatchRun
+	var lookupErr error
 	closed := false
 	var latestOK int64
 	for rows.Next() {
@@ -556,6 +611,7 @@ func latestDispatchRun(database *sql.DB, jobID int64, floor int64, now time.Time
 		var kind string
 		var detail string
 		if err := rows.Scan(&eventID, &occurredAt, &kind, &detail); err != nil {
+			lookupErr = fmt.Errorf("dispatch cause history: %w", err)
 			continue
 		}
 		if floor > 0 && occurredAt < floor {
@@ -604,8 +660,14 @@ func latestDispatchRun(database *sql.DB, jobID int64, floor int64, now time.Time
 			closed = true
 		}
 	}
+	if err := rows.Err(); err != nil {
+		lookupErr = fmt.Errorf("dispatch cause history: %w", err)
+	}
+	// Preserve the legacy attempt gate's partial-run behavior on read errors.
+	// Diagnostics must not treat that partial result as confirmed evidence.
+	run.LookupError = lookupErr
 	if run.Detail == "" {
-		return DispatchRun{}, false
+		return run, false
 	}
 	return run, true
 }
@@ -615,11 +677,9 @@ func dispatchFailurePersistsAfterOK(detail string) bool {
 }
 
 // DispatchRunFloor returns the lower time bound (unix seconds) for a job's
-// dispatch run: QueuedAt when set, else CreatedAt. QueuedAt moves forward on
-// every fresh attempt — verified in createAttemptTx (internal/db/attempts.go),
-// which stamps queued_at = now() unconditionally on insert, including for
-// the attempt a `weft retry` / requeue creates — so this floor naturally
-// resets a stale run without a second reset mechanism.
+// dispatch run: QueuedAt when set, else CreatedAt. queued_at is stamped on a
+// fresh attempt and when an unplaced job receives a new inventory placement,
+// so retry and replan naturally reset stale dispatch evidence.
 func DispatchRunFloor(job *Job) int64 {
 	if job == nil {
 		return 0
@@ -705,6 +765,20 @@ func ReuseFailureStreak(database *sql.DB, jobID int64) (count int, lastFailureAt
 		jobID, EventReuseSubmitFailed, jobID, EventReuseSubmitOK,
 	).Scan(&count, &lastFailureAt)
 	return count, lastFailureAt, err
+}
+
+// LastHostEventAt returns the time of the most recent host-level event of kind
+// for host (name in Detail), or 0 when there is none.
+func LastHostEventAt(database *sql.DB, kind, host string) (int64, error) {
+	host = strings.TrimSpace(host)
+	if database == nil || host == "" {
+		return 0, nil
+	}
+	var at int64
+	err := database.QueryRow(`
+		SELECT COALESCE(MAX(occurred_at), 0) FROM lifecycle_events
+		WHERE event_kind = ? AND detail = ?`, kind, host).Scan(&at)
+	return at, err
 }
 
 // HostSourceSyncTimeoutStreak returns the number of source_sync.timeout events
@@ -818,4 +892,41 @@ func CountLifecycleEventsByKind(database *sql.DB, filter LifecycleEventFilter) (
 		counts = append(counts, kc)
 	}
 	return counts, rows.Err()
+}
+
+// JobHasEventSince reports whether jobID has an event of kind recorded at or
+// after since (Unix seconds).
+func JobHasEventSince(database *sql.DB, kind string, jobID, since int64) (bool, error) {
+	if database == nil {
+		return false, nil
+	}
+	var n int
+	err := database.QueryRow(`
+		SELECT COUNT(*) FROM lifecycle_events
+		WHERE event_kind = ? AND job_id = ? AND occurred_at >= ?`, kind, jobID, since).Scan(&n)
+	return n > 0, err
+}
+
+// JobIDsWithRecentEvent returns the jobs that have an event of kind at or
+// after since.
+func JobIDsWithRecentEvent(database *sql.DB, kind string, since time.Time) (map[int64]struct{}, error) {
+	out := map[int64]struct{}{}
+	if database == nil {
+		return out, nil
+	}
+	rows, err := database.Query(`
+		SELECT DISTINCT job_id FROM lifecycle_events
+		WHERE event_kind = ? AND job_id IS NOT NULL AND occurred_at >= ?`, kind, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = struct{}{}
+	}
+	return out, rows.Err()
 }

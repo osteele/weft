@@ -1,12 +1,14 @@
 package ops
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/retrypolicy"
@@ -134,7 +136,7 @@ func maybeHandleSourceSyncWedge(database *sql.DB, host string, syncLog *slog.Log
 		return
 	}
 
-	cordoned, _, err := db.IsInventoryExecutionTargetCordoned(database, host)
+	cordoned, _, err := db.IsInventoryExecutionTargetCordoned(context.Background(), database, host)
 	if err != nil {
 		syncLog.Debug("source-sync wedge: cordon lookup failed", "host", host, "error", err)
 		return
@@ -158,6 +160,35 @@ func maybeHandleSourceSyncWedge(database *sql.DB, host string, syncLog *slog.Log
 // the unplaced pool so the autopilot re-places it; the host's cordon keeps the
 // re-placement off the wedged host. Returns the number moved.
 func unplaceQueuedInventoryJobsOnHost(database *sql.DB, host string, syncLog *slog.Logger) int {
+	return unplaceQueuedInventoryJobsOnHostFor(database, host, syncLog, "source sync wedged", "host filesystem unresponsive")
+}
+
+// avoidDuplicateRuns reports whether the GLOBAL duplicate_run_risk policy is
+// "avoid". It is "avoid" when the configuration cannot be read: a job is not
+// re-placed at the risk of running twice on the strength of a setting Weft
+// could not see. A job's own duplicate-run-risk overrides it (see
+// resolveDuplicateRunRisk). Overridden only by tests; it is the single seam
+// for the global value.
+var avoidDuplicateRuns = func() bool {
+	cfg, err := config.Load()
+	if err != nil {
+		return true
+	}
+	return cfg.DuplicateRunRiskPolicy() == config.DuplicateRunRiskAvoid
+}
+
+// unplaceQueuedInventoryJobsOnHostFor is the drain shared by every health
+// auto-cordon. held names the condition on a job left queued; detail explains
+// the re-placement to the job's owner. Each job's duplicate-run policy is its
+// own duplicate-run-risk when it has one, else the global setting. Under
+// "avoid" a job the database lists as queued may already have been
+// dispatched, and even started, on a host Weft cannot observe, so only a job
+// with no successful queue dispatch recorded since its current attempt was
+// created is re-placed; any other job stays queued, and so does one whose
+// dispatch history cannot be read. Under "accept" the job is re-placed. A
+// pool-bound job is never re-placed here, whatever the policy.
+func unplaceQueuedInventoryJobsOnHostFor(database *sql.DB, host string, syncLog *slog.Logger, held, detail string) int {
+	global := &globalDuplicateRunRisk{read: avoidDuplicateRuns}
 	jobs, err := db.ListJobs(database, db.StatusQueued, host, 0, nil, "unprocessed")
 	if err != nil {
 		syncLog.Debug("source-sync wedge: list queued jobs failed", "host", host, "error", err)
@@ -168,10 +199,31 @@ func unplaceQueuedInventoryJobsOnHost(database *sql.DB, host string, syncLog *sl
 		if job == nil || job.Host != host || !job.HasInventoryHost() || job.UsesSlurm() {
 			continue
 		}
+		// A pool-intent job is moved only by the qualified automatic relocation;
+		// unplacing it here would let ordinary placement choose any host without
+		// qualification. It stays queued and its placement reason says why.
+		if job.CLIResourceOverrides.BindsPoolIntent() {
+			if err := db.AppendJobPlacementReason(database, job.ID, db.PoolIntentHeldReason(host, held)); err != nil {
+				syncLog.Debug("source-sync wedge: record held reason failed", "job_id", job.ID, "host", host, "error", err)
+			}
+			continue
+		}
+		// Checked before the policy so a job that is no longer queued (a
+		// pending kill, say) is not told it was held for duplicate-run risk.
 		if job.EffectiveStatus() != db.StatusQueued {
 			continue
 		}
-		reason := fmt.Sprintf("re-placed from %s: source sync wedged (host filesystem unresponsive)", host)
+		if policy := resolveDuplicateRunRisk(job, global); policy.avoid {
+			dispatched, eventErr := db.JobHasEventSince(database, db.EventQueueDispatchOK, job.ID, job.QueuedAt)
+			if eventErr != nil || dispatched {
+				reason := fmt.Sprintf("held on %s: %s; the job may already be running there and %s, so it was not re-placed", host, held, policy.why)
+				if err := db.AppendJobPlacementReason(database, job.ID, reason); err != nil {
+					syncLog.Debug("source-sync wedge: record held reason failed", "job_id", job.ID, "host", host, "policy_source", string(policy.source), "error", err)
+				}
+				continue
+			}
+		}
+		reason := fmt.Sprintf("re-placed from %s: %s (%s)", host, held, detail)
 		opts := OptionsForMode(TimeoutFast)
 		opts.UnplaceReason = reason
 		if _, err := UnplaceQueuedJob(database, job, opts); err != nil {
@@ -226,7 +278,7 @@ func AutoUncordonRecoveredSourceSyncHosts(database *sql.DB, now time.Time) (int,
 // liftSourceSyncAutoCordon clears a host's cordon only when it is a wedge
 // auto-cordon. Returns true when a cordon was lifted.
 func liftSourceSyncAutoCordon(database *sql.DB, host string) (bool, error) {
-	cordoned, reason, err := db.IsInventoryExecutionTargetCordoned(database, host)
+	cordoned, reason, err := db.IsInventoryExecutionTargetCordoned(context.Background(), database, host)
 	if err != nil || !cordoned || !strings.HasPrefix(reason, sourceSyncAutoCordonReason) {
 		return false, err
 	}

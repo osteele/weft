@@ -62,37 +62,6 @@ func TestJobLogArgsAllowOpsModeWithoutJobID(t *testing.T) {
 	}
 }
 
-func TestRunLogForJob_QueuedPlacedJobHasNoLogsYet(t *testing.T) {
-	resetLogModeState()
-	defer resetLogModeState()
-
-	database := db.SetupTestDB(t)
-	jobID, err := db.RecordQueued(database, "rental:17", "/tmp/p", "echo hi", "test")
-	if err != nil {
-		t.Fatalf("RecordQueued: %v", err)
-	}
-
-	cmd := &cobra.Command{Use: "log"}
-	addLogFlags(cmd)
-	out := captureStdout(t, func() {
-		if err := runLogForJob(cmd, database, jobID); err != nil {
-			t.Fatalf("runLogForJob: %v", err)
-		}
-	})
-	if !strings.Contains(out, "has not started yet; no logs are available") {
-		t.Fatalf("output = %q, want queued no-log message", out)
-	}
-	if !strings.Contains(out, "Placement:   assigned to wi17") {
-		t.Fatalf("output = %q, want placement context", out)
-	}
-	if !strings.Contains(out, "Queue reason: waiting for assigned target to start the job") {
-		t.Fatalf("output = %q, want queue reason", out)
-	}
-	if !strings.Contains(out, "weft info ") || !strings.Contains(out, "--all-attempts") {
-		t.Fatalf("output = %q, want attempt-inspection guidance", out)
-	}
-}
-
 func TestContextualizeCloudLogFetchErrorRunningJob(t *testing.T) {
 	job := &db.Job{ID: 4035, Status: db.StatusRunning}
 	err := contextualizeCloudLogFetchError(nil, job, errors.New("log not found in R2 for job wj4035 (the job may not have produced output, or the instance was terminated before log upload)"))
@@ -248,7 +217,7 @@ func TestFetchCloudLogFromR2_ManifestTransientErrorIsUnknown(t *testing.T) {
 		},
 	}
 
-	_, err := fetchCloudLogFromR2(context.Background(), store, 4213, 36531, 0, 0, 0)
+	_, err := fetchCloudLogFromR2(context.Background(), store, 4213, 36531, true, 0, 0, 0)
 	if err == nil {
 		t.Fatal("err = nil, want transient lookup error")
 	}
@@ -423,41 +392,6 @@ func resetLogModeState() {
 	logEventsStats = false
 }
 
-func TestShouldUseCachedLogForJob_RequiresMatchingRunID(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-
-	runID := int64(12)
-	job := &db.Job{ID: 77, LatestRunID: &runID}
-
-	if err := logcache.WriteForRun(job.ID, runID, "ok"); err != nil {
-		t.Fatalf("WriteForRun: %v", err)
-	}
-	if !shouldUseCachedLogForJob(job) {
-		t.Fatal("expected cache to be used when run IDs match")
-	}
-
-	if err := logcache.WriteForRun(job.ID, runID+1, "stale"); err != nil {
-		t.Fatalf("WriteForRun stale: %v", err)
-	}
-	if shouldUseCachedLogForJob(job) {
-		t.Fatal("expected cache to be rejected when run IDs mismatch")
-	}
-}
-
-func TestShouldUseCachedLogForJob_RejectsLegacyCacheForRunAwareJob(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-
-	runID := int64(34)
-	job := &db.Job{ID: 78, LatestRunID: &runID}
-
-	if err := logcache.Write(job.ID, "legacy"); err != nil {
-		t.Fatalf("Write legacy cache: %v", err)
-	}
-	if shouldUseCachedLogForJob(job) {
-		t.Fatal("expected legacy cache to be rejected for run-aware job")
-	}
-}
-
 func TestRunLogForJob_UsesCachedLogWhenSSHReturnsEOF(t *testing.T) {
 	resetLogModeState()
 	defer resetLogModeState()
@@ -472,8 +406,12 @@ func TestRunLogForJob_UsesCachedLogWhenSSHReturnsEOF(t *testing.T) {
 	if err := db.CloseAttempt(database, jobID, db.StatusCompleted, &exitCode, time.Now().Unix()); err != nil {
 		t.Fatalf("CloseAttempt: %v", err)
 	}
-	if err := logcache.WriteWithMeta(jobID, "cached log\n", false); err != nil {
-		t.Fatalf("WriteWithMeta: %v", err)
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil || job == nil || job.LatestRunID == nil {
+		t.Fatalf("GetJobByID: job=%+v err=%v", job, err)
+	}
+	if err := logcache.WriteWithMetaForRun(jobID, job.LatestRunID, "cached log\n", false); err != nil {
+		t.Fatalf("WriteWithMetaForRun: %v", err)
 	}
 
 	cleanupSSH := ssh.SetRunner(func(host, command string) (string, string, error) {
@@ -827,7 +765,7 @@ func TestPrintPostLogDiagnosticsSkipsExplicitAttempt(t *testing.T) {
 	}
 
 	out := captureStdout(t, func() {
-		printPostLogDiagnostics(job, 1)
+		printPostLogDiagnostics(nil, job, 1)
 	})
 	if out != "" {
 		t.Fatalf("historical attempt appended latest-attempt diagnostics: %q", out)

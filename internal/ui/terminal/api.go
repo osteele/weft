@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"io"
@@ -43,8 +44,11 @@ type LaunchResult struct {
 	InlineWatchUsed bool
 }
 
-func RunWatchLoop(database *sql.DB, cfg *config.Config) error {
-	router := newWatchRouterModel(database, cfg, "")
+func RunWatchLoop(ctx context.Context, database *sql.DB, cfg *config.Config) error {
+	router := newWatchRouterModel(ctx, database, cfg, "")
+	// Joins any list view's --needs observations before the caller closes
+	// the database.
+	defer router.needs.Close()
 
 	stdio := InstallTUIStdioCapture()
 	p := tea.NewProgram(router, stdio.Option, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithReportFocus())
@@ -73,7 +77,7 @@ func RunWatchLoop(database *sql.DB, cfg *config.Config) error {
 	return nil
 }
 
-func RunLaunchProgram(database *sql.DB, cfg *config.Config, groups []campaign.InstanceGroup, opts campaign.LaunchOpts, gpuFilter string, jobIDFilter map[int64]bool, reconciling bool, fromWatch bool, inlineWatchEnabled bool) (LaunchResult, error) {
+func RunLaunchProgram(ctx context.Context, database *sql.DB, cfg *config.Config, groups []campaign.InstanceGroup, opts campaign.LaunchOpts, gpuFilter string, jobIDFilter map[int64]bool, reconciling bool, fromWatch bool, inlineWatchEnabled bool) (LaunchResult, error) {
 	clients, providerErr := buildCloudClients(cfg)
 	if len(opts.AffinityMachines) > 0 && providerErr == nil {
 		clients, providerErr = campaign.MachineIDClients(clients, "machine-constrained launches")
@@ -84,7 +88,7 @@ func RunLaunchProgram(database *sql.DB, cfg *config.Config, groups []campaign.In
 		return LaunchResult{Err: providerErr}, nil
 	}
 	predCfg := buildPredictorConfig(cfg)
-	model := newLaunchModel(database, clients, nil, cfg, groups, opts, &predCfg, gpuFilter, "", jobIDFilter, reconciling, fromWatch, inlineWatchEnabled)
+	model := newLaunchModel(ctx, database, clients, nil, cfg, groups, opts, &predCfg, gpuFilter, "", jobIDFilter, reconciling, fromWatch, inlineWatchEnabled)
 
 	stdio := InstallTUIStdioCapture()
 	p := tea.NewProgram(model, stdio.Option, tea.WithAltScreen(), tea.WithMouseCellMotion())
@@ -106,8 +110,8 @@ func RunLaunchProgram(database *sql.DB, cfg *config.Config, groups []campaign.In
 	}, nil
 }
 
-func WatchInstances(database *sql.DB, mode Mode, instanceIDs []int64, estimateSummary *campaign.CostEstimateSummary, projectFilter string) ([]int64, error) {
-	return watchInstances(database, mode, instanceIDs, estimateSummary, projectFilter)
+func WatchInstances(ctx context.Context, database *sql.DB, mode Mode, instanceIDs []int64, estimateSummary *campaign.CostEstimateSummary, projectFilter string) ([]int64, error) {
+	return watchInstances(ctx, database, mode, instanceIDs, estimateSummary, projectFilter)
 }
 
 func WatchInstancesPlain(database *sql.DB, mode Mode, instanceIDs []int64, estimateSummary *campaign.CostEstimateSummary, projectFilter string) error {
@@ -126,8 +130,9 @@ func RunCampaignListTUI(database *sql.DB, campaigns []*db.Campaign) error {
 	return runCampaignListTUI(database, campaigns)
 }
 
-func RunProjectWatchTUI(database *sql.DB, cfg *config.Config, recentWindow time.Duration, syncEnabled bool, projectFilter string) error {
-	router := newProjectWatchRouterModel(database, cfg, recentWindow, syncEnabled, projectFilter)
+func RunProjectWatchTUI(ctx context.Context, database *sql.DB, cfg *config.Config, recentWindow time.Duration, syncEnabled bool, projectFilter string) error {
+	router := newProjectWatchRouterModel(ctx, database, cfg, recentWindow, syncEnabled, projectFilter)
+	defer router.needs.Close()
 
 	stdio := InstallTUIStdioCapture()
 	defer stdio.Restore()
@@ -144,8 +149,8 @@ func RunProjectWatchTUI(database *sql.DB, cfg *config.Config, recentWindow time.
 	return nil
 }
 
-func RunListTUI(database *sql.DB, args []string, jobs []*db.Job, title string, syncEnabled bool, groupedByStatus bool, projectFilter string) error {
-	return runListTUI(database, args, jobs, title, syncEnabled, groupedByStatus, projectFilter)
+func RunListTUI(ctx context.Context, database *sql.DB, args []string, jobs []*db.Job, title string, syncEnabled bool, groupedByStatus bool, projectFilter string) error {
+	return runListTUI(ctx, database, args, jobs, title, syncEnabled, groupedByStatus, projectFilter)
 }
 
 // DashboardOptions controls initial state of the dashboard view (start tab,
@@ -158,8 +163,9 @@ type DashboardOptions struct {
 // RunDashboardTUI launches the tabbed dashboard as the initial panel of a
 // watchRouter so the user can press 'L' to seamlessly swap to the list TUI
 // (and 'D' from the list to come back) without re-entering alt-screen.
-func RunDashboardTUI(database *sql.DB, cfg *config.Config, opts DashboardOptions) error {
-	router := newDashboardWatchRouterModel(database, cfg, opts)
+func RunDashboardTUI(ctx context.Context, database *sql.DB, cfg *config.Config, opts DashboardOptions) error {
+	router := newDashboardWatchRouterModel(ctx, database, cfg, opts)
+	defer router.needs.Close()
 
 	stdio := InstallTUIStdioCapture()
 	defer stdio.Restore()
@@ -177,8 +183,9 @@ func RunDashboardTUI(database *sql.DB, cfg *config.Config, opts DashboardOptions
 
 // RunHostsTUI launches the hosts TUI as the initial panel of a watchRouter,
 // so the user can navigate to jobs/instances views via the usual switch keys.
-func RunHostsTUI(database *sql.DB, cfg *config.Config) error {
-	router := newHostsWatchRouterModel(database, cfg)
+func RunHostsTUI(ctx context.Context, database *sql.DB, cfg *config.Config) error {
+	router := newHostsWatchRouterModel(ctx, database, cfg)
+	defer router.needs.Close()
 
 	stdio := InstallTUIStdioCapture()
 	defer stdio.Restore()
@@ -296,16 +303,16 @@ func RenderProjectJobsPlain(groups []ProjectGroup, width int) string {
 	return renderProjectJobsPlainSurface(groups, width, true)
 }
 
-func RenderProjectWatchPlain(groups []ProjectGroup, width int, now time.Time, recentWindow time.Duration) string {
-	return renderProjectWatchPlain(groups, width, now, recentWindow)
+func RenderProjectWatchPlain(ctx context.Context, groups []ProjectGroup, width int, now time.Time, recentWindow time.Duration) string {
+	return renderProjectWatchPlain(ctx, groups, width, now, recentWindow)
 }
 
-func PrepareLaunchExecutionPlan(database *sql.DB, clients []cloud.Client, providerErr error, groups []campaign.InstanceGroup, selected map[int64]bool, profile bidding.ScoreProfile, minSurvival float64, minReliability float64, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, survivalModel *bidding.SurvivalModel) (LaunchExecutionPlan, error) {
-	return campaign.PrepareLaunchExecutionPlan(database, clients, providerErr, groups, selected, profile, minSurvival, minReliability, predCfg, overheadModel, survivalModel)
+func PrepareLaunchExecutionPlan(ctx context.Context, database *sql.DB, clients []cloud.Client, providerErr error, groups []campaign.InstanceGroup, selected map[int64]bool, profile bidding.ScoreProfile, minSurvival float64, minReliability float64, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, survivalModel *bidding.SurvivalModel) (LaunchExecutionPlan, error) {
+	return campaign.PrepareLaunchExecutionPlan(ctx, database, clients, providerErr, groups, selected, profile, minSurvival, minReliability, predCfg, overheadModel, survivalModel)
 }
 
-func PrepareLaunchExecutionPlanWithProgress(database *sql.DB, clients []cloud.Client, providerErr error, groups []campaign.InstanceGroup, selected map[int64]bool, profile bidding.ScoreProfile, minSurvival float64, minReliability float64, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, survivalModel *bidding.SurvivalModel, onProgress campaign.PlanProgressFunc) (LaunchExecutionPlan, error) {
-	return campaign.PrepareLaunchExecutionPlanWithProgress(database, clients, providerErr, groups, selected, profile, minSurvival, minReliability, predCfg, overheadModel, survivalModel, onProgress)
+func PrepareLaunchExecutionPlanWithProgress(ctx context.Context, database *sql.DB, clients []cloud.Client, providerErr error, groups []campaign.InstanceGroup, selected map[int64]bool, profile bidding.ScoreProfile, minSurvival float64, minReliability float64, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, survivalModel *bidding.SurvivalModel, onProgress campaign.PlanProgressFunc) (LaunchExecutionPlan, error) {
+	return campaign.PrepareLaunchExecutionPlanWithProgress(ctx, database, clients, providerErr, groups, selected, profile, minSurvival, minReliability, predCfg, overheadModel, survivalModel, onProgress)
 }
 
 func ObserveLaunch(ci *db.Launch, inst *cloud.Instance, now time.Time) CloudInstanceObservability {
@@ -320,8 +327,8 @@ func FormatUploadSummary(timings *db.JobPhaseTimings) string {
 	return formatUploadSummary(timings)
 }
 
-func ReadCachedJobFailureExcerpt(jobID int64) string {
-	return readCachedJobFailureExcerpt(jobID)
+func ReadCachedJobFailureExcerpt(database *sql.DB, job *db.Job) string {
+	return readCachedJobFailureExcerpt(database, job)
 }
 
 func CollectReplacementChain(ci *db.Launch, getCI func(int64) *db.Launch) []*db.Launch {

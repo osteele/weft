@@ -112,6 +112,7 @@ func TestPrepareLaunchExecutionPlan_RevalidatesReusableInstances(t *testing.T) {
 	}
 
 	prep, err := prepareLaunchExecutionPlan(
+		t.Context(),
 		database,
 		[]cloud.Client{client},
 		nil,

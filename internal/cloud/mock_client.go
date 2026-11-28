@@ -1,6 +1,9 @@
 package cloud
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 // MockClient is a test double for cloud.Client.
 type MockClient struct {
@@ -16,9 +19,20 @@ type MockClient struct {
 	ChangeBidFunc                  func(string, float64) error
 	CopyBetweenInstancesFunc       func(string, string, string, string) error
 	SelfDestructCmdVal             string
+	// AccountIdentityVal is the mock's AccountIdentity. Empty means the
+	// identity is unknown, so remembered per-account state is never shared.
+	AccountIdentityVal string
 }
 
 var _ Client = (*MockClient)(nil)
+var _ AccountIdentifier = (*MockClient)(nil)
+
+func (m *MockClient) AccountIdentity() (string, error) {
+	if m.AccountIdentityVal == "" {
+		return "", errors.New("mock client has no account identity")
+	}
+	return m.AccountIdentityVal, nil
+}
 
 func (m *MockClient) Provider() Provider {
 	if m.ProviderVal != "" {
@@ -97,7 +111,7 @@ func (m *MockClient) CopyBetweenInstances(srcID, srcPath, dstID, dstPath string)
 	return nil
 }
 
-func (m *MockClient) SelfDestructCmd(providerInstanceID string) string {
+func (m *MockClient) SelfDestructCmd(providerInstanceID, _ string) string {
 	if m.SelfDestructCmdVal != "" {
 		return m.SelfDestructCmdVal
 	}

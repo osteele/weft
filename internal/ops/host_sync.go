@@ -2,10 +2,12 @@ package ops
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/artifacts"
+	"github.com/osteele/weft/internal/artifactspec"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
@@ -76,7 +79,13 @@ func effectiveSourceSyncTimeout(opts HostSyncOptions) time.Duration {
 }
 
 // HostSyncOptions configures a full host sync.
+const maxRestartDiscoveryJobsPerPass = 10
+
 type HostSyncOptions struct {
+	// Context bounds the whole host sync. When it ends, the sync stops at its
+	// next stage boundary or cancelable statement and reports the host's
+	// state as unknown; nil means context.Background().
+	Context       context.Context
 	Timeout       time.Duration
 	SourceTimeout time.Duration
 	SkipSamples   bool
@@ -104,6 +113,24 @@ func (o HostSyncOptions) logger() *slog.Logger {
 		return o.Logger
 	}
 	return slog.Default()
+}
+
+func (o HostSyncOptions) syncContext() context.Context {
+	if o.Context != nil {
+		return o.Context
+	}
+	return context.Background()
+}
+
+// hostSyncStopped reports a host sync whose context ended before it
+// finished. The host's remaining state is unknown: the error deliberately
+// does not read as a connection failure, so callers never infer that the
+// host or its runner is down from an interrupted local sync.
+func hostSyncStopped(ctx context.Context, host string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("sync of %s stopped before completion; remaining host state unknown: %w", host, err)
+	}
+	return nil
 }
 
 func (o HostSyncOptions) mode() SyncMode {
@@ -137,21 +164,80 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 	seenJobs := make(map[int64]bool)
 	timeout := effectiveSyncTimeout(opts.Timeout)
 	sourceTimeout := effectiveSourceSyncTimeout(opts)
+	ctx := opts.syncContext()
+	if err := hostSyncStopped(ctx, host); err != nil {
+		return result, err
+	}
+
+	// The runner's own liveness publication is observed before any
+	// reconciliation stage, so a slow or stalled later stage cannot keep the
+	// persisted runner observation from advancing.
+	if mode != SyncModeRepair && hostUsesR2Queue(host) {
+		observeR2RunnerRuntime(ctx, database, host, syncLog)
+		if err := hostSyncStopped(ctx, host); err != nil {
+			return result, err
+		}
+	}
+
+	// Accepted move sources may no longer be visible as active jobs on this
+	// host. Drain their intent-owned outbox independently of job reconciliation.
+	if mode != SyncModeRepair {
+		if err := DeliverMoveInventorySourceStops(database, host, timeout); err != nil {
+			syncLog.Warn("move inventory source stop remains outstanding", "host", host, "error", err)
+		}
+		// Automatic-drain destinations on this host: exact target
+		// cancellation after source_won/canceled, exact release after
+		// cutover. Automatic sources never enter the manual stop outbox.
+		if err := DeliverAutomaticMoveTargetObligations(ctx, database, host, timeout); err != nil {
+			syncLog.Warn("automatic move target obligation remains outstanding", "host", host, "error", err)
+		}
+	}
+
+	// The host's durable admission policy (manual, scheduled or automatic
+	// cordon/uncordon) precedes any queued dispatch this pass appends, so the
+	// runner applies it before later adds. A cordoned host is delivered to
+	// like any other: the delivered cordon is the remote drain fence. Only
+	// exact fresh runner evidence acknowledges it.
+	if mode != SyncModeRepair {
+		if err := DeliverHostAdmission(ctx, database, host, timeout); err != nil {
+			syncLog.Warn("host admission policy remains unacknowledged", "host", host, "error", err)
+		}
+		if err := hostSyncStopped(ctx, host); err != nil {
+			return result, err
+		}
+	}
 
 	queueOpsResult, err := ProcessDeferredQueueOps(database, host, timeout)
 	if err != nil {
-		return result, err
+		// Keep deferred intent and report its queue-stage failure without
+		// blocking independent observations of other jobs on this host.
+		result.QueueDispatchError = err.Error()
+		syncLog.Debug("deferred queue operations remain pending", "host", host, "error", err)
 	}
 	if queueOpsResult.HostContacted {
 		result.HostContacted = true
 	}
+	if err := hostSyncStopped(ctx, host); err != nil {
+		return result, err
+	}
 
 	var activeJobs []*db.Job
+	// statusComplete stays true only while every active job's status on this
+	// host is observed in this sync; repair mode observes none.
+	statusComplete := mode != SyncModeRepair
 	if mode != SyncModeRepair {
 		// Step 1: Sync active jobs
-		activeJobs, err = db.ListJobsForReconciliation(database, host)
+		activeJobs, err = db.ListJobsForReconciliation(ctx, database, host)
 		if err != nil {
+			if stopped := hostSyncStopped(ctx, host); stopped != nil {
+				return result, stopped
+			}
 			return result, err
+		}
+		// With no active job there is no status to observe; contact alone
+		// (deferred queue operations) is not a status sync.
+		if len(activeJobs) == 0 {
+			statusComplete = false
 		}
 
 		if opts.UseBatchSync {
@@ -160,15 +246,24 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 			// so they go through SyncAndReconcile to apply pending operations.
 			var queueRunnerJobs, tmuxJobs []*db.Job
 			for _, job := range activeJobs {
+				if err := hostSyncStopped(ctx, host); err != nil {
+					return result, err
+				}
 				seenJobs[job.ID] = true
 				if job.PendingStatus != nil {
-					res, err := SyncAndReconcile(database, job, ReconcileOptions{Timeout: syncOpts.Timeout})
+					res, err := syncAndReconcileForHost(database, job, ReconcileOptions{Timeout: syncOpts.Timeout})
 					if err != nil {
+						statusComplete = false
 						syncLog.Debug("failed to reconcile job", "job_id", job.ID, "host", host, "error", err)
 						continue
 					}
 					if res != nil {
-						result.HostContacted = true
+						if res.StatusUnobserved {
+							statusComplete = false
+						}
+						if !res.NoRemoteContact {
+							result.HostContacted = true
+						}
 						result.Updated++
 					}
 				} else if job.UsesQueueRunner() {
@@ -178,8 +273,15 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 				}
 			}
 			if len(queueRunnerJobs) > 0 {
-				updatedCount, err := BatchSyncQueueRunnerJobs(database, host, queueRunnerJobs, timeout)
+				if err := hostSyncStopped(ctx, host); err != nil {
+					return result, err
+				}
+				updatedCount, observed, err := syncActiveQueueRunnerJobs(database, host, queueRunnerJobs, timeout)
+				if !observed {
+					statusComplete = false
+				}
 				if err != nil {
+					statusComplete = false
 					syncLog.Debug("batch sync failed", "host", host, "error", err)
 				} else {
 					result.Updated += updatedCount
@@ -188,13 +290,22 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 				// Don't fail entire sync for batch error
 			}
 			for _, job := range tmuxJobs {
+				if err := hostSyncStopped(ctx, host); err != nil {
+					return result, err
+				}
 				syncResult, err := SyncJob(database, job, syncOpts)
 				if err != nil {
+					statusComplete = false
 					syncLog.Debug("failed to sync job", "job_id", job.ID, "host", host, "error", err)
 					continue
 				}
 				if syncResult.HostContacted {
 					result.HostContacted = true
+				} else {
+					statusComplete = false
+				}
+				if syncResult.StatusUnobserved {
+					statusComplete = false
 				}
 				if syncResult.Updated {
 					result.Updated++
@@ -204,14 +315,23 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 			// Full mode: sync each job individually, using SyncAndReconcile for pending ops
 			consecutiveFailures := 0
 			for _, job := range activeJobs {
+				if err := hostSyncStopped(ctx, host); err != nil {
+					return result, err
+				}
 				seenJobs[job.ID] = true
 				if job.PendingStatus != nil {
-					_, err := SyncAndReconcile(database, job, ReconcileOptions{Timeout: syncOpts.Timeout})
+					res, err := syncAndReconcileForHost(database, job, ReconcileOptions{Timeout: syncOpts.Timeout})
 					if err != nil {
+						statusComplete = false
 						syncLog.Debug("failed to reconcile job", "job_id", job.ID, "host", host, "error", err)
 						continue
 					}
-					result.HostContacted = true
+					if res == nil || res.StatusUnobserved {
+						statusComplete = false
+					}
+					if res == nil || !res.NoRemoteContact {
+						result.HostContacted = true
+					}
 					result.Updated++
 					consecutiveFailures = 0
 				} else {
@@ -219,10 +339,14 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 					if err != nil {
 						return result, err
 					}
+					if syncResult.StatusUnobserved {
+						statusComplete = false
+					}
 					if syncResult.HostContacted {
 						result.HostContacted = true
 						consecutiveFailures = 0
 					} else {
+						statusComplete = false
 						consecutiveFailures++
 						// If we've never contacted the host and have consecutive failures,
 						// the host is likely unreachable — bail out early
@@ -237,20 +361,36 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 			}
 		}
 
+		if err := hostSyncStopped(ctx, host); err != nil {
+			return result, err
+		}
+		if hostUsesR2Queue(host) {
+			settleCtx, cancelSettle := context.WithTimeout(ctx, settlingStageBudget(ctx, time.Now()))
+			result.Updated += syncSettlingInventoryPublications(settleCtx, database, host, seenJobs, time.Now())
+			cancelSettle()
+			if err := hostSyncStopped(ctx, host); err != nil {
+				return result, err
+			}
+		}
+
 		// Ensure locally-queued jobs exist on the remote queue.
 		// This catches jobs that were recorded locally while the host was
 		// unreachable, or that the batch status path couldn't detect.
 		// Runs regardless of HostContacted so brand-new jobs with no other
 		// active jobs on the host can still be pushed.
 		if mode == SyncModeFull {
-			ensured, contacted, err := ensureQueuedJobsOnRemote(database, host, timeout, sourceTimeout, syncLog)
+			ensured, contacted, err := ensureQueuedJobsOnRemote(ctx, database, host, timeout, sourceTimeout, syncLog)
 			result.Updated += ensured
 			if contacted {
 				result.HostContacted = true
 			}
 			if err != nil {
 				if !ssh.IsConnectionError(err.Error()) {
-					result.QueueDispatchError = err.Error()
+					if result.QueueDispatchError == "" {
+						result.QueueDispatchError = err.Error()
+					} else {
+						result.QueueDispatchError += "; " + err.Error()
+					}
 					syncLog.Debug("failed to dispatch queued jobs", "host", host, "error", err)
 				}
 			}
@@ -259,22 +399,33 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 		// Step 2: Reconcile jobs with pending operations (kill, cancel, draft→queued, etc.)
 		// This runs before the host-contacted guard so that draft→queued transitions
 		// (which have no active jobs) can contact the host and proceed.
-		pendingJobs, err := db.ListJobsPendingReconciliation(database, host)
+		if err := hostSyncStopped(ctx, host); err != nil {
+			return result, err
+		}
+		pendingJobs, err := db.ListJobsPendingReconciliation(ctx, database, host)
 		if err != nil {
+			if stopped := hostSyncStopped(ctx, host); stopped != nil {
+				return result, stopped
+			}
 			return result, err
 		}
 		for _, job := range pendingJobs {
 			if seenJobs[job.ID] {
 				continue
 			}
+			if err := hostSyncStopped(ctx, host); err != nil {
+				return result, err
+			}
 			seenJobs[job.ID] = true
-			res, err := SyncAndReconcile(database, job, ReconcileOptions{Timeout: syncOpts.Timeout})
+			res, err := syncAndReconcileForHost(database, job, ReconcileOptions{Timeout: syncOpts.Timeout})
 			if err != nil {
 				syncLog.Debug("failed to reconcile pending job", "job_id", job.ID, "host", host, "error", err)
 				continue
 			}
 			if res != nil {
-				result.HostContacted = true
+				if !res.NoRemoteContact {
+					result.HostContacted = true
+				}
 				result.Updated++
 			}
 		}
@@ -285,6 +436,12 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 	if !result.HostContacted {
 		return result, nil
 	}
+	if err := hostSyncStopped(ctx, host); err != nil {
+		return result, err
+	}
+	// Status freshness describes the completed active-job observation, not
+	// whether subsequent maintenance work finishes within this pass.
+	recordHostStatusSync(database, host, statusComplete, syncLog)
 	// An R2-pull inventory host is contacted through its fresh state object and
 	// inbox writes. Everything below this point is optional SSH maintenance
 	// (restart discovery, draft cleanup, runner startup, cache scanning), which
@@ -303,9 +460,7 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 				}
 			}
 		}
-		if err := db.RecordHostSync(database, host, time.Now()); err != nil {
-			syncLog.Debug("failed to record host sync time", "host", host, "error", err)
-		}
+		recordHostSyncTimes(database, host, statusComplete, syncLog)
 		return result, nil
 	}
 
@@ -323,13 +478,16 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 		if !lastCheck.IsZero() && len(restartedJobs) > 0 {
 			sshHost := remote.NewSSHHost(host, timeout)
 			recentJobIDs, err := sshHost.GetRecentlyModifiedJobIDs(lastCheck)
-			if err == nil && recentJobIDs != nil {
+			if err == nil {
 				recentSet := make(map[int64]bool)
 				for _, id := range recentJobIDs {
 					recentSet[id] = true
 				}
 				var filtered []*db.Job
 				for _, job := range restartedJobs {
+					if err := hostSyncStopped(ctx, host); err != nil {
+						return result, err
+					}
 					if recentSet[job.ID] {
 						filtered = append(filtered, job)
 					}
@@ -338,10 +496,16 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 			}
 		}
 
+		if len(restartedJobs) > maxRestartDiscoveryJobsPerPass {
+			restartedJobs = restartedJobs[:maxRestartDiscoveryJobsPerPass]
+		}
 		if opts.UseBatchSync {
 			// Batch mode for restarted jobs
 			var restartedQueueJobs []*db.Job
 			for _, job := range restartedJobs {
+				if err := hostSyncStopped(ctx, host); err != nil {
+					return result, err
+				}
 				if seenJobs[job.ID] {
 					continue
 				}
@@ -349,7 +513,7 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 				restartedQueueJobs = append(restartedQueueJobs, job)
 			}
 			if len(restartedQueueJobs) > 0 {
-				updatedCount, err := BatchSyncQueueRunnerJobs(database, host, restartedQueueJobs, timeout)
+				updatedCount, err := syncRestartedQueueRunnerJobs(database, host, restartedQueueJobs, timeout)
 				if err != nil {
 					syncLog.Debug("batch sync of restarted jobs failed", "host", host, "error", err)
 				} else {
@@ -359,6 +523,9 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 			}
 		} else {
 			for _, job := range restartedJobs {
+				if err := hostSyncStopped(ctx, host); err != nil {
+					return result, err
+				}
 				if seenJobs[job.ID] {
 					continue
 				}
@@ -385,6 +552,9 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 		}
 
 		// Step 4: Sync draft jobs
+		if err := hostSyncStopped(ctx, host); err != nil {
+			return result, err
+		}
 		if mode == SyncModeFull {
 			drafts, err := db.ListDraftJobsPendingSync(database, host)
 			if err != nil {
@@ -432,9 +602,12 @@ func SyncHost(database *sql.DB, host string, opts HostSyncOptions, ensureQueueRu
 	}
 
 	// Step 6: Record host sync time and scan HF caches
+	if err := hostSyncStopped(ctx, host); err != nil {
+		return result, err
+	}
 	if result.HostContacted {
 		if err := db.RecordHostSync(database, host, time.Now()); err != nil {
-			syncLog.Debug("failed to record host sync time", "host", host, "error", err)
+			syncLog.Debug("failed to record host contact time", "host", host, "error", err)
 		}
 		if mode == SyncModeFull {
 			scanHFCacheDuringSync(database, host, timeout)
@@ -452,7 +625,7 @@ func ensureR2RunnerCapabilities(database *sql.DB, host string, activeJobs []*db.
 		if job == nil || !job.UsesQueueRunner() || job.Status != db.StatusQueued {
 			continue
 		}
-		payloads, listErr := db.ListJobPayloads(database, job.ID)
+		payloads, listErr := db.ListJobPayloads(context.Background(), database, job.ID)
 		if listErr != nil {
 			return false, false, listErr
 		}
@@ -519,7 +692,7 @@ func fetchRemoteRunnerState(host string, timeout time.Duration) (*opsqueue.Runne
 // should still run) is more expensive, so we err on the side of leaving
 // ambiguous entries in place.
 func pruneStaleRunnerPendings(database *sql.DB, host string, state *opsqueue.RunnerState, jobs, syncedJobs []*db.Job, timeout time.Duration, syncLog *slog.Logger) {
-	if state == nil || len(state.Pending) == 0 {
+	if state == nil || (len(state.Pending) == 0 && len(state.Rejected) == 0) {
 		return
 	}
 	// Build the set of IDs we expect the runner to legitimately hold.
@@ -549,12 +722,46 @@ func pruneStaleRunnerPendings(database *sql.DB, host string, state *opsqueue.Run
 		if !shouldPrune {
 			continue
 		}
+		// The held destination of an open automatic handoff is queued on this
+		// host while the job's authoritative host is still the source, so it
+		// looks stale here. The handoff ledger, not this sweep, cancels it.
+		// An unreadable intent is unknown, never permission to cancel.
+		intent, intentErr := db.GetOpenMoveIntent(database, pendingID)
+		if intentErr != nil {
+			syncLog.Debug("prune: move intent lookup failed; leaving entry", "host", host, "job_id", pendingID, "error", intentErr)
+			continue
+		}
+		if intent != nil && intent.CutoverPolicy == db.MoveCutoverAutomaticDrain && intent.TargetHost == host {
+			syncLog.Debug("prune: keeping held automatic-handoff destination", "host", host, "job_id", pendingID, "intent_id", intent.ID)
+			continue
+		}
 		if err := removeFromQueueFile(host, pendingID, timeout); err != nil {
 			syncLog.Debug("prune: cancel op failed; will retry next sync", "host", host, "job_id", pendingID, "error", err)
 			continue
 		}
 		pruned++
 		syncLog.Debug("prune: removed stale runner pending entry", "host", host, "job_id", pendingID, "reason", reason)
+	}
+	// A staging-timeout rejection is keyed by its attempt run ID. Once the DB
+	// has advanced to a different attempt, retire the stale rejection so a
+	// later placement on this host cannot be hidden by old runner state.
+	for jobIDStr, rejected := range state.Rejected {
+		jobID, err := strconv.ParseInt(jobIDStr, 10, 64)
+		if err != nil || slices.Contains(state.Pending, jobID) {
+			continue
+		}
+		job, err := db.GetJobByID(database, jobID)
+		if err != nil || job == nil {
+			continue
+		}
+		if job.LatestRunID != nil && *job.LatestRunID == rejected.RunID {
+			continue
+		}
+		if err := removeFromQueueFile(host, jobID, timeout); err != nil {
+			syncLog.Debug("prune: stale rejection cleanup failed", "host", host, "job_id", jobID, "error", err)
+			continue
+		}
+		pruned++
 	}
 	if pruned > 0 {
 		syncLog.Info("pruned stale runner pending entries", "host", host, "count", pruned)
@@ -817,7 +1024,7 @@ func lastPublicationRedispatchAt(database *sql.DB, jobID int64) time.Time {
 	if database == nil || jobID == 0 {
 		return time.Time{}
 	}
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
+	events, err := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{
 		JobID: jobID, Kind: db.EventQueueDispatchDeferred, Limit: 50,
 	})
 	if err != nil {
@@ -831,15 +1038,18 @@ func lastPublicationRedispatchAt(database *sql.DB, jobID int64) time.Time {
 	return time.Time{}
 }
 
-// runnerConsumedRedispatch reports whether the runner has positively consumed
-// the queue commands weft issued up to its last re-dispatch of this job.
+// runnerConsumedRedispatch reports whether the last observed runner snapshot
+// positively confirms consumption of the queue commands weft issued up to its
+// last re-dispatch of this job. A false result is lack of confirming evidence,
+// not proof about the runner's current consumption or progress.
 //
 // The runner's cursor is the timestamp of the last queue command it applied,
 // and every command's timestamp is stamped by this machine when the command is
-// created (opsqueue.NewAddCommand), so the comparison is skew-free. A runner
-// that has not yet reached that point has not had the chance to materialize
-// the payload weft is about to declare missing: the dispatch is in flight, not
-// lost. A missing, empty, or unparseable cursor is unknown, never consumed.
+// created (opsqueue.NewAddCommand), so the comparison is skew-free. A snapshot
+// whose cursor has not reached that point cannot confirm that the payload was
+// materialized. A missing, empty, or unparseable cursor is likewise unknown.
+// Callers retain the durable dispatch until a confirming observation rather
+// than resetting and appending again based on unknown evidence.
 //
 // A job with no prior re-dispatch has nothing to wait on, so the first
 // observation of a genuinely absent payload still repairs immediately.
@@ -873,11 +1083,11 @@ func runnerConsumedRedispatch(state *opsqueue.RunnerState, lastRedispatch time.T
 //   - A failed transport, omitted row, malformed row, or R2 snapshot without a
 //     payload observation is unknown, never absence. Leave the durable dispatch
 //     in place and surface that uncertainty.
-//   - An observation the runner made before it consumed weft's previous
-//     re-dispatch of this job is unknown too: it reports the queue as it stood
-//     before that dispatch could land. Acting on it resets a dispatch that is
-//     still in flight and re-appends it, which is the shape of the observed
-//     re-dispatch loop (wj8973: 16 identical add commands in 33 minutes).
+//   - A last-observed snapshot whose cursor does not confirm consumption of
+//     weft's previous re-dispatch is unknown: it cannot establish whether the
+//     current runner has consumed that dispatch. Acting on this lack of evidence
+//     by resetting and re-appending could duplicate a dispatch, so the existing
+//     durable dispatch is retained pending a confirming observation.
 //
 // The payload probe is consulted ONLY for the Pending branch. A failed probe
 // must never veto the state-only Finished/Running/Current branches: doing so
@@ -899,7 +1109,7 @@ func shouldRedispatchSyncedJob(job *db.Job, state *opsqueue.RunnerState, payload
 		return false
 	}
 	if !runnerConsumedRedispatch(state, lastRedispatch) {
-		return false // the previous dispatch has not reached the runner yet
+		return false // the last observed cursor does not confirm consumption
 	}
 	if state != nil && slices.Contains(state.Pending, job.ID) {
 		if !payload.exists {
@@ -929,8 +1139,8 @@ func syncedJobPublicationUnknownReason(job *db.Job, state *opsqueue.RunnerState,
 	}
 	if !runnerConsumedRedispatch(state, lastRedispatch) {
 		return fmt.Sprintf(
-			"remote queue publication status unknown: runner has not consumed queue commands through the re-dispatch at %s (cursor %s); holding until it catches up",
-			lastRedispatch.UTC().Format(time.RFC3339), runnerCursorDescription(state))
+			"remote queue publication status unknown: last observed runner snapshot cursor %s does not confirm consumption of the re-dispatch at %s; runner consumption/progress is unknown, retaining durable dispatch pending a confirming observation",
+			runnerCursorDescription(state), lastRedispatch.UTC().Format(time.RFC3339))
 	}
 	if payload.exists {
 		if !payload.runIDOK && payload.detail != "" {
@@ -950,13 +1160,124 @@ func runnerCursorDescription(state *opsqueue.RunnerState) string {
 	return "unpublished"
 }
 
+// jobExplicitlyPinsInventoryHost reports whether the job must wait while host is
+// cordoned instead of being dispatched there: its Host override names host, or
+// it carries immutable pool authority and host is its current inventory host.
+// Admission clears a pool-intent job's Host override, so the override alone
+// would let it be appended to a cordoned host; only the qualified automatic
+// relocation may take it elsewhere.
+func jobExplicitlyPinsInventoryHost(job *db.Job, host string) bool {
+	if job == nil || !job.HasInventoryHost() || job.CLIResourceOverrides == nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if job.CLIResourceOverrides.BindsPoolIntent() {
+		return strings.TrimSpace(job.Host) == host
+	}
+	return strings.TrimSpace(job.CLIResourceOverrides.Host) == host
+}
+
+// holdPinnedDispatchJobs gates only new/re-dispatched queue writes. Read
+// failures are unknown, so explicitly pinned jobs stay queued rather than
+// being sent to a host whose cordon state cannot be established.
+func holdPinnedDispatchJobs(ctx context.Context, database *sql.DB, host string, jobs []*db.Job, syncLog *slog.Logger) []*db.Job {
+	return holdPinnedDispatchJobsWithLookup(ctx, database, host, jobs, syncLog, db.IsInventoryExecutionTargetCordoned)
+}
+
+func holdPinnedDispatchJobsWithLookup(
+	ctx context.Context,
+	database *sql.DB,
+	host string,
+	jobs []*db.Job,
+	syncLog *slog.Logger,
+	readCordon func(context.Context, *sql.DB, string) (bool, string, error),
+) []*db.Job {
+	ready := jobs[:0]
+	for _, job := range jobs {
+		if err := pinnedDispatchCordonGate(ctx, database, job, syncLog, readCordon); err != nil {
+			continue
+		}
+		ready = append(ready, job)
+	}
+	return ready
+}
+
+// pinnedDispatchCordonGate is the shared admission gate immediately before
+// any inventory-host queue append or Slurm submission. It also refreshes the
+// visible blocker, clearing only reasons owned by this gate after uncordon.
+func pinnedDispatchCordonGate(
+	ctx context.Context,
+	database *sql.DB,
+	job *db.Job,
+	syncLog *slog.Logger,
+	readCordon func(context.Context, *sql.DB, string) (bool, string, error),
+) error {
+	if job == nil || !jobExplicitlyPinsInventoryHost(job, job.Host) {
+		return nil
+	}
+	if syncLog == nil {
+		syncLog = slog.Default()
+	}
+	host := strings.TrimSpace(job.Host)
+	cordoned, cordonReason, cordonErr := readCordon(ctx, database, host)
+	blockReason := ""
+	switch {
+	case cordonErr != nil:
+		blockReason = fmt.Sprintf("held: host %s cordon state unknown", host)
+	case cordoned:
+		blockReason = fmt.Sprintf("held: host %s cordoned", host)
+		if strings.TrimSpace(cordonReason) != "" {
+			blockReason += " (" + strings.TrimSpace(cordonReason) + ")"
+		}
+	}
+	if blockReason != "" {
+		if err := updatePinnedDispatchBlocker(ctx, database, job.ID, host, blockReason); err != nil {
+			syncLog.Warn("failed to record pinned-host dispatch blocker", "job_id", job.ID, "host", host, "error", err)
+		}
+		if cordonErr != nil {
+			syncLog.Warn("pinned-host dispatch held because cordon state is unknown", "host", host, "error", cordonErr)
+		}
+		return fmt.Errorf("%w: %s", ErrPinnedHostDispatchHeld, blockReason)
+	}
+	if err := updatePinnedDispatchBlocker(ctx, database, job.ID, host, ""); err != nil {
+		syncLog.Warn("failed to clear pinned-host dispatch blocker", "job_id", job.ID, "host", host, "error", err)
+	}
+	return nil
+}
+
+func updatePinnedDispatchBlocker(ctx context.Context, database *sql.DB, jobID int64, host, blocker string) error {
+	reasons, err := db.GetJobPlacementReasons(ctx, database, jobID)
+	if err != nil {
+		return err
+	}
+	host = strings.TrimSpace(host)
+	knownBlocker := "held: host " + host + " cordoned"
+	unknownBlocker := "held: host " + host + " cordon state unknown"
+	updated := make([]string, 0, len(reasons)+1)
+	for _, reason := range reasons {
+		if reason != unknownBlocker && reason != knownBlocker && !strings.HasPrefix(reason, knownBlocker+" (") {
+			updated = append(updated, reason)
+		}
+	}
+	if blocker != "" {
+		updated = append(updated, blocker)
+	}
+	if slices.Equal(reasons, updated) {
+		return nil
+	}
+	return db.SetJobPlacementReasons(database, jobID, updated)
+}
+
 // ensureQueuedJobsOnRemote pushes locally-queued jobs to the remote host.
 // It fetches its own job list via ListUnsyncedQueuedJobs, resolves the backend
 // once per host, syncs sources (deduplicated by working directory), and appends
 // jobs to the remote queue (or submits via sbatch for Slurm hosts).
+// Both queued dispatch scans run under ctx, so a host sync whose budget or
+// lifetime ends interrupts them instead of holding a pool connection to
+// completion.
 // Returns (ensured count, host contacted, error).
-func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTimeout time.Duration, syncLog *slog.Logger) (int, bool, error) {
-	jobs, err := db.ListUnsyncedQueuedJobs(database, host)
+func ensureQueuedJobsOnRemote(ctx context.Context, database *sql.DB, host string, timeout, sourceTimeout time.Duration, syncLog *slog.Logger) (int, bool, error) {
+	jobs, err := db.ListUnsyncedQueuedJobs(ctx, database, host)
 	if err != nil {
 		return 0, false, err
 	}
@@ -964,7 +1285,7 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 	// Check jobs that were previously dispatched (last_synced_status='queued') but
 	// may be missing from the runner's live state (runner crashed, glibc mismatch, etc.).
 	// These are safe to re-dispatch because AppendJobToQueue / AddPending is idempotent.
-	syncedJobs, err := db.ListSyncedQueuedJobs(database, host)
+	syncedJobs, err := db.ListSyncedQueuedJobs(ctx, database, host)
 	if err != nil {
 		return 0, false, err
 	}
@@ -1049,6 +1370,12 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 		pruneStaleRunnerPendings(database, host, state, jobs, syncedJobs, timeout, syncLog)
 	}
 
+	// New dispatches to explicitly pinned inventory hosts honor the persisted
+	// cordon. This is deliberately after forward reconciliation: jobs already
+	// present in the runner remain untouched, while a confirmed-missing queued
+	// job is gated again before it can be appended or submitted.
+	jobs = holdPinnedDispatchJobs(ctx, database, host, jobs, syncLog)
+
 	var r2Client *r2.Client
 	var r2ClientErr error
 	r2ClientLoaded := false
@@ -1121,7 +1448,7 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 		}
 		backingOff[job.ID] = true
 		_, _ = db.InsertLifecycleEventDedup(database, &db.LifecycleEvent{
-			EventKind: db.EventQueueDispatchDeferred,
+			EventKind: db.EventQueueDispatchBackoff,
 			JobID:     job.ID,
 			Detail:    truncateDispatchDetail(fmt.Sprintf("dispatch backoff: retrying in %s", remaining.Round(time.Second))),
 		}, dispatchEventDedupeWindow)
@@ -1130,36 +1457,102 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 		allQueued = excludeJobsByID(allQueued, backingOff)
 		jobs = excludeJobsByID(jobs, backingOff)
 	}
-	stageFailures := make(map[int64]error)
-	if !hostUsesR2Queue(host) {
-		stageFailures = stageArtifactNeedsForHost(database, host, allQueued, timeout, getR2Client)
+	// Resolve the host backend before choosing canonical or per-job runtime
+	// delivery. Slurm needs the canonical files even before its backend has
+	// been stored on the queued job.
+	backendJobs := jobs
+	if len(backendJobs) == 0 {
+		backendJobs = allQueued
 	}
-	for jobID, err := range stageFailures {
-		syncLog.Debug("artifact needs staging failed", "job_id", jobID, "host", host, "error", err)
-		recordFailure(jobID, "artifact needs staging failed", err)
-		oplog.LogJob(oplog.OpJobStartFailed, jobID, host,
-			oplog.WithDetail("artifact needs staging failed"),
-			oplog.WithError(err),
-		)
+	configured := configuredBackend(host)
+	backend := configured
+	contacted := stateErr == nil
+	if len(backendJobs) > 0 {
+		if backend == "" {
+			backend = backendJobs[0].Backend
+		}
+		if backend == "" {
+			var err error
+			backend, err = probeBackend(host, timeout)
+			if err != nil {
+				if ssh.IsConnectionError(err.Error()) {
+					return 0, false, nil
+				}
+				return 0, false, err
+			}
+			contacted = true
+		}
+	}
+
+	// Explicit source reuse must run from its recorded closure. The backend
+	// above may be a row default, so resolve the destination from config or
+	// positive probe evidence and hold refused jobs back before any source
+	// write, artifact staging, queue append, sbatch, or backend rewrite.
+	// They stay queued; the refusal is their recorded dispatch cause.
+	if slices.ContainsFunc(jobs, jobReusesRecordedSource) {
+		destination, destinationErr := configured, error(nil)
+		if destination == "" {
+			destination, destinationErr = probeBackendEvidence(host, timeout)
+		}
+		refused := make(map[int64]bool)
+		for _, job := range jobs {
+			if !jobReusesRecordedSource(job) {
+				continue
+			}
+			if destinationErr != nil {
+				// An unreachable destination is a deferral, not a failure.
+				refused[job.ID] = true
+				_, _ = db.InsertLifecycleEventDedup(database, &db.LifecycleEvent{
+					EventKind: db.EventQueueDispatchDeferred,
+					JobID:     job.ID,
+					Detail:    truncateDispatchDetail("source reuse destination backend unresolved: " + destinationErr.Error()),
+				}, dispatchEventDedupeWindow)
+				continue
+			}
+			err := sourceReuseAdmissionError(job, destination)
+			if err == nil && backend != destination {
+				// This pass would route by a stored backend that disagrees
+				// with the destination (e.g. a Slurm row on a host now
+				// showing a queue runner); never reroute through it.
+				err = fmt.Errorf("%w: host %s resolves to %s but this dispatch pass routes through %s",
+					ErrSourceReuseUnsupported, host, destination, backend)
+			}
+			if err != nil {
+				refused[job.ID] = true
+				recordFailure(job.ID, "source reuse refused", err)
+			}
+		}
+		if len(refused) > 0 {
+			allQueued = excludeJobsByID(allQueued, refused)
+			jobs = excludeJobsByID(jobs, refused)
+		}
+	}
+
+	stageFailures := make(map[int64]error)
+	recordStageFailures := func(failed map[int64]error) {
+		for jobID, err := range failed {
+			if errors.Is(err, errArtifactNeedsInFlight) {
+				continue
+			}
+			syncLog.Debug("artifact needs staging failed", "job_id", jobID, "host", host, "error", err)
+			recordFailure(jobID, "artifact needs staging failed", err)
+			oplog.LogJob(oplog.OpJobStartFailed, jobID, host,
+				oplog.WithDetail("artifact needs staging failed"),
+				oplog.WithError(err),
+			)
+		}
+	}
+	if backend != db.BackendSlurm && !hostUsesR2Queue(host) {
+		stageFailures = stageArtifactNeedsForHost(database, host, backend, allQueued, timeout, getR2Client, nil)
+		recordStageFailures(stageFailures)
 	}
 
 	if len(jobs) == 0 {
-		return 0, false, nil
-	}
-
-	// Resolve backend once for this host (all jobs share the same backend).
-	backend := jobs[0].Backend
-	contacted := stateErr == nil
-	if backend == "" {
-		var err error
-		backend, err = ResolveBackend(host, timeout)
-		if err != nil {
-			if ssh.IsConnectionError(err.Error()) {
-				return 0, false, nil
-			}
-			return 0, false, err
+		if backend == db.BackendSlurm {
+			stageFailures = stageArtifactNeedsForHost(database, host, backend, allQueued, timeout, getR2Client, nil)
+			recordStageFailures(stageFailures)
 		}
-		contacted = true
+		return 0, false, nil
 	}
 
 	ensured := 0
@@ -1167,6 +1560,17 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 	sourceSyncFailedDirs := make(map[string]error)
 	sourceSyncDeferredDirs := make(map[string]string)
 	sourceSHAByDir := make(map[string]string)
+	// allQueued owns an independent slice, so the consumed jobs prefix can
+	// hold Slurm submissions without allocating a second dispatch batch.
+	slurmReady := jobs[:0]
+	var sourceWrites map[string]bool
+	var beforeSourceWrite func(string)
+	if backend == db.BackendSlurm {
+		sourceWrites = make(map[string]bool)
+		beforeSourceWrite = func(remotePath string) {
+			sourceWrites[path.Clean(workdir.ToTildeRelative(remotePath))] = true
+		}
+	}
 	recordDispatchOK := func(jobID int64) {
 		recordQueueDispatchOK(database, jobID)
 	}
@@ -1207,8 +1611,8 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 			continue
 		}
 
-		// Set backend if not yet stored
-		if job.Backend == "" {
+		// Explicit host configuration takes precedence over legacy row defaults.
+		if job.Backend != backend {
 			if err := db.SetJobBackend(database, job.ID, backend); err != nil {
 				return ensured, contacted, err
 			}
@@ -1220,8 +1624,8 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 				recordFailure(job.ID, "payload capability check failed", payloadListErr)
 				continue
 			}
-			if len(jobPayloads) > 0 {
-				if unknown := capabilityUnobservedDetail(host, state); unknown != "" {
+			if RequiresRunnerStateForPayloadCount(len(jobPayloads)) {
+				if unknown := CapabilityUnobservedDetail(host, state); unknown != "" {
 					recordDeferred(job.ID, unknown, nil)
 					continue
 				}
@@ -1275,7 +1679,7 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 				return
 			}
 			uploadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			key, uploadErr := srcsync.UploadSourceToR2ForInputs(uploadCtx, r2c, localDir, job.Inputs)
+			key, uploadErr := srcsync.UploadSourceToR2ForInputs(uploadCtx, database, []int64{job.ID}, r2c, localDir, job.Inputs)
 			cancel()
 			if uploadErr != nil {
 				syncLog.Debug("R2 source upload failed; falling back to normal sync", "job_id", job.ID, "error", uploadErr)
@@ -1314,7 +1718,7 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 					syncLog.Debug("prior provenance failure detail missing expected SHA; falling through to legacy escalation", "job_id", job.ID, "detail", detail)
 				} else {
 					localDir := workdir.ResolveLocal(job.WorkingDir)
-					currentSHA, hashErr := srcsync.ComputeSourceSHA256(localDir)
+					currentSHA, hashErr := srcsync.ComputeSourceSHA256(context.Background(), database, localDir, job.ID)
 					switch {
 					case hashErr != nil:
 						syncLog.Debug("source SHA recompute failed; falling through to legacy escalation", "job_id", job.ID, "error", hashErr)
@@ -1348,7 +1752,7 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 		}
 
 		if hasNamedAssetNeed(job.Needs) && (hostUsesR2Queue(host) || useR2Source) {
-			if unknown := capabilityUnobservedDetail(host, state); unknown != "" {
+			if unknown := CapabilityUnobservedDetail(host, state); unknown != "" {
 				recordDeferred(job.ID, unknown, nil)
 				continue
 			}
@@ -1384,14 +1788,14 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 			}
 			if !syncedDirs[remoteDir] {
 				sourceSHA256 := ""
-				if hash, hashErr := srcsync.ComputeSourceSHA256(localDir); hashErr != nil {
+				if hash, hashErr := srcsync.ComputeSourceSHA256(context.Background(), database, localDir, job.ID); hashErr != nil {
 					syncLog.Debug("source fingerprint unavailable", "job_id", job.ID, "working_dir", job.WorkingDir, "host", job.Host, "error", hashErr)
 				} else {
 					sourceSHA256 = hash
 				}
 				leaseScope := sourceSyncLeaseScope(job.Host, remoteDir)
 				leaseOwner := sourceSyncLeaseOwner()
-				acquired, leaseErr := db.AcquireAutoLease(database, leaseScope, leaseOwner, sourceSyncLeaseTTLFor(sourceTimeout))
+				acquired, leaseErr := db.AcquireAutoLease(context.Background(), database, leaseScope, leaseOwner, sourceSyncLeaseTTLFor(sourceTimeout))
 				if leaseErr != nil {
 					recordFailure(job.ID, "source sync lease failed", leaseErr)
 					continue
@@ -1413,7 +1817,7 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 					leaseReleased = true
 					_ = db.ReleaseAutoLease(database, leaseScope, leaseOwner)
 				}
-				if err := srcsync.SyncSourcesToHostWithTimeout(job.Host, localDir, remoteDir, job.Inputs, sourceTimeout); err != nil {
+				if err := srcsync.SyncSourcesToHostWithTimeout(context.Background(), database, job.Host, localDir, remoteDir, job.Inputs, sourceTimeout, beforeSourceWrite, job.ID); err != nil {
 					releaseLease()
 					if ssh.IsConnectionError(err.Error()) {
 						// Host is offline — bail out silently, but
@@ -1458,64 +1862,10 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 			}
 		}
 
-		if job.Backend != db.BackendSlurm {
-			skipped, err := ensureHFInputsAvailable(database, job.Host, job.Inputs, job.BestEffortInputs, timeout)
-			for _, skip := range skipped {
-				// Inferred inputs are staged opportunistically; the job runs
-				// without them and fails on its own if it really needed one.
-				syncLog.Warn("dispatching without best-effort input", "job_id", job.ID, "host", job.Host, "error", skip)
-				oplog.LogJob(oplog.OpJobSync, job.ID, job.Host,
-					oplog.WithDetail("best-effort input not staged; dispatching without it"),
-					oplog.WithError(skip),
-				)
-			}
-			if err != nil {
-				if ssh.IsConnectionError(err.Error()) {
-					recordDeferred(job.ID, "input staging deferred (host unreachable)", err)
-					return ensured, contacted, nil
-				}
-				syncLog.Debug("skipping job, HF input ensure failed", "job_id", job.ID, "host", job.Host, "error", err)
-				oplog.LogJob(oplog.OpJobStartFailed, job.ID, job.Host,
-					oplog.WithDetail("input staging failed"),
-					oplog.WithError(err),
-				)
-				recordFailure(job.ID, "input staging failed", err)
-				continue
-			}
-		}
-		// Route Slurm jobs to sbatch
+		// A later source sync can rewrite a sibling root used by an earlier
+		// job. Materialize canonical inputs only after every source write.
 		if job.Backend == db.BackendSlurm {
-			outcome, err := requestJobStatus(database, job, db.StatusQueued, ExecuteOptions{Timeout: timeout})
-			if err != nil {
-				// The job finished while this pass was mid-dispatch. Nothing
-				// was submitted and nothing failed, so this must not feed the
-				// dispatch-failure counters that drive backoff and cordoning.
-				if errors.Is(err, db.ErrAttemptAlreadyTerminal) {
-					recordSettledDuringDispatch(job.ID, err)
-					_ = db.ClearPendingStatus(database, job.ID)
-					continue
-				}
-				recordFailure(job.ID, "slurm submission failed", err)
-				continue
-			}
-			if !outcome.hostAvailable {
-				return ensured, contacted, nil
-			}
-			contacted = true
-			if outcome.resolved {
-				if err := db.ClearPendingAndUpdateStatus(database, job.ID, db.StatusQueued); err != nil {
-					if errors.Is(err, db.ErrAttemptAlreadyTerminal) {
-						recordSettledDuringDispatch(job.ID, err)
-						continue
-					}
-					return ensured, contacted, err
-				}
-				if err := db.SetQueuedAtNow(database, job.ID); err != nil {
-					return ensured, contacted, err
-				}
-				recordDispatchOK(job.ID)
-				ensured++
-			}
+			slurmReady = append(slurmReady, job)
 			continue
 		}
 
@@ -1533,7 +1883,7 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 			recordDeferred(job.ID, "queue runner state unavailable", stateErr)
 			continue
 		}
-		if protocolErr := queueProtocolCompatibilityError(host, state); protocolErr != nil {
+		if protocolErr := queueProtocolCompatibilityError(host, state, opsqueue.RequiredQueueProtocolVersion(job.RequestedGPUCapacityGB())); protocolErr != nil {
 			recordDeferred(job.ID, protocolErr.Error(), nil)
 			continue
 		}
@@ -1554,6 +1904,9 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 			}
 		}
 		if err := appendJobToQueueWithSourceManifest(database, job, timeout, sourceSHA256, sourceR2Key, nil, state, getR2Client); err != nil {
+			if errors.Is(err, ErrPinnedHostDispatchHeld) {
+				continue
+			}
 			if ssh.IsConnectionError(err.Error()) {
 				recordDeferred(job.ID, "queue append deferred (host unreachable)", err)
 				return ensured, contacted, nil
@@ -1575,6 +1928,59 @@ func ensureQueuedJobsOnRemote(database *sql.DB, host string, timeout, sourceTime
 		recordDispatchOK(job.ID)
 		ensured++
 	}
+	if backend == db.BackendSlurm {
+		stageJobs := allQueued[:0]
+		clear(seenStage)
+		for _, batch := range [][]*db.Job{slurmReady, syncedJobs} {
+			for _, job := range batch {
+				if job == nil || backingOff[job.ID] || seenStage[job.ID] {
+					continue
+				}
+				seenStage[job.ID] = true
+				stageJobs = append(stageJobs, job)
+			}
+		}
+		if len(stageJobs) > 0 {
+			stageFailures = stageArtifactNeedsForHost(database, host, backend, stageJobs, timeout, getR2Client, sourceWrites)
+			recordStageFailures(stageFailures)
+		}
+	}
+	for _, job := range slurmReady {
+		if len(holdPinnedDispatchJobs(ctx, database, host, []*db.Job{job}, syncLog)) == 0 {
+			continue
+		}
+		if _, blocked := stageFailures[job.ID]; blocked {
+			continue
+		}
+		outcome, err := requestJobStatus(database, job, db.StatusQueued, ExecuteOptions{Timeout: timeout})
+		if err != nil {
+			if errors.Is(err, db.ErrAttemptAlreadyTerminal) {
+				recordSettledDuringDispatch(job.ID, err)
+				_ = db.ClearPendingStatus(database, job.ID)
+				continue
+			}
+			recordFailure(job.ID, "slurm submission failed", err)
+			continue
+		}
+		if !outcome.hostAvailable {
+			return ensured, contacted, nil
+		}
+		contacted = true
+		if outcome.resolved {
+			if err := db.ClearPendingAndUpdateStatus(database, job.ID, db.StatusQueued); err != nil {
+				if errors.Is(err, db.ErrAttemptAlreadyTerminal) {
+					recordSettledDuringDispatch(job.ID, err)
+					continue
+				}
+				return ensured, contacted, err
+			}
+			if err := db.SetQueuedAtNow(database, job.ID); err != nil {
+				return ensured, contacted, err
+			}
+			recordDispatchOK(job.ID)
+			ensured++
+		}
+	}
 	// Past the wedge threshold this auto-cordons the host and unplaces its
 	// queued inventory jobs so the autopilot re-places them on a healthy host.
 	// Runs each pass that reached here (i.e. the host had queued work): cheap,
@@ -1593,11 +1999,15 @@ func defaultR2Client() (*r2.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load config for R2: %w", err)
 	}
+	resolved, err := cfg.R2Settings().Resolved()
+	if err != nil {
+		return nil, fmt.Errorf("resolve R2 credentials: %w", err)
+	}
 	return r2.New(r2.Config{
-		AccountID:       cfg.Vastai.R2.AccountID,
-		AccessKeyID:     cfg.Vastai.R2.AccessKeyID,
-		SecretAccessKey: cfg.Vastai.R2.SecretAccessKey,
-		Bucket:          cfg.Vastai.R2.Bucket,
+		AccountID:       resolved.AccountID,
+		AccessKeyID:     resolved.AccessKeyID,
+		SecretAccessKey: resolved.SecretAccessKey,
+		Bucket:          resolved.Bucket,
 	})
 }
 
@@ -1737,20 +2147,44 @@ type pendingNeed struct {
 	spec        string
 	path        string
 	producerID  int64
-	latestRun   *int64
+	version     int64
 	markerName  string
 	remotePath  string
 	contentType string
 	// preResolvedR2Key is set for named-asset needs whose R2 key is known at
 	// parse time (assets/<content_hash>). When set, stageMissingNeeds skips
-	// r2resolve.NeedR2Key and uses this key directly.
+	// producer publication resolution and uses this key directly.
 	preResolvedR2Key string
+	// Replacement keys are exact-attempt keys, resolved through the same
+	// authoritative publication gate as portable needs before any marker reuse.
+	publishedR2Key string
+	publisherStamp string
 }
 
-// collectPendingNeeds parses one job's --needs without SSH or R2 IO.
-// SSH consumers skip inventory producers whose runner writes the satisfied
-// marker; R2-pull consumers need explicit keys even for inventory producers.
-func collectPendingNeeds(database *sql.DB, job *db.Job) ([]pendingNeed, error) {
+func (n pendingNeed) isReplacement() bool {
+	return n.producerID != 0 && n.producerID != n.version
+}
+
+func (n pendingNeed) publicationStamp(key string) string {
+	// The exact key includes the physical attempt. Bind the destination too:
+	// a version marker in the host-wide log directory is not a tree-wide cache.
+	identity, _ := json.Marshal([]any{n.producerID, n.version, n.path, n.remotePath, key})
+	return fmt.Sprintf("weft-publisher-v1:%x:%x", sha256.Sum256([]byte(n.remotePath)), sha256.Sum256(identity))
+}
+
+type needStateKey struct {
+	markerName string
+	remotePath string
+}
+
+func (n pendingNeed) stateKey() needStateKey {
+	return needStateKey{markerName: n.markerName, remotePath: n.remotePath}
+}
+
+// collectPendingNeeds parses --needs without SSH or R2 I/O. Portable runtimes
+// require published inventory-producer objects. Only non-replacement shared-tree
+// consumers can use the original co-located producer runner's satisfied marker.
+func collectPendingNeeds(database *sql.DB, job *db.Job, portableRuntime bool) ([]pendingNeed, error) {
 	if job == nil || len(job.Needs) == 0 || strings.TrimSpace(job.Host) == "" {
 		return nil, nil
 	}
@@ -1775,30 +2209,46 @@ func collectPendingNeeds(database *sql.DB, job *db.Job) ([]pendingNeed, error) {
 			})
 			continue
 		}
-		parsed, err := parseCloudNeedSpec(spec)
+		parsed, err := artifactspec.ParseNeedsSpec(spec)
 		if err != nil {
 			return nil, fmt.Errorf("parse --needs %q: %w", spec, err)
 		}
-		producer, err := db.GetJobByID(database, parsed.Version)
+		// The queue-append path is a timeout-bounded dispatch step with no
+		// owning request context; Background preserves that boundary instead
+		// of inventing a lifecycle around it.
+		producer, err := db.ResolveArtifactProducer(context.Background(), database, parsed.Path, parsed.Version)
 		if err != nil {
 			return nil, fmt.Errorf("lookup producer job %s for %q: %w", ids.FormatJobID(parsed.Version), spec, err)
 		}
 		if producer == nil {
 			return nil, fmt.Errorf("producer job %s for %q not found", ids.FormatJobID(parsed.Version), spec)
 		}
-		if producer.HasInventoryHost() && !hostUsesR2Queue(job.Host) {
+		// Per-job runtimes cannot consume another working tree's marker.
+		if producer.HasInventoryHost() && !portableRuntime && producer.ID == parsed.Version {
 			continue
 		}
 		pending = append(pending, pendingNeed{
 			spec:       spec,
 			path:       parsed.Path,
 			producerID: producer.ID,
-			latestRun:  producer.LatestRunID,
+			version:    parsed.Version,
 			markerName: fmt.Sprintf("artifact-%d-%s.satisfied", parsed.Version, url.PathEscape(parsed.Path)),
 			remotePath: strings.TrimSuffix(remoteBase, "/") + "/" + strings.TrimPrefix(parsed.Path, "/"),
 		})
 	}
 	return pending, nil
+}
+
+// jobRunsSourceIsolated identifies materialized delivery known before source
+// sync: R2-pull hosts and submitted source pins. Slurm uses the shared tree.
+// Legacy R2 escalation is selected during sync, so its earlier canonical
+// pre-staging remains unchanged; dispatch resolves its explicit source key.
+func jobRunsSourceIsolated(job *db.Job) bool {
+	if job == nil || job.UsesSlurm() {
+		return false
+	}
+	return hostUsesR2Queue(job.Host) ||
+		job.Metadata != nil && job.Metadata.Source != nil && job.Metadata.Source.Pin != nil
 }
 
 // parseAssetNeedSpec returns (name, true) if spec matches "asset:NAME".
@@ -1820,7 +2270,7 @@ func resolveNamedAssetNeed(database *sql.DB, spec string) (opsqueue.ArtifactNeed
 	if !ok {
 		return opsqueue.ArtifactNeed{}, false, nil
 	}
-	asset, err := db.GetNamedAssetByName(database, name)
+	asset, err := db.GetNamedAssetByName(context.Background(), database, name)
 	if err != nil {
 		return opsqueue.ArtifactNeed{}, true, fmt.Errorf("resolve --needs %q: %w", spec, err)
 	}
@@ -1832,27 +2282,15 @@ func resolveNamedAssetNeed(database *sql.DB, spec string) (opsqueue.ArtifactNeed
 	}, true, nil
 }
 
-func resolveNamedAssetNeeds(database *sql.DB, specs []string) ([]opsqueue.ArtifactNeed, error) {
-	var needs []opsqueue.ArtifactNeed
-	for _, spec := range specs {
-		need, ok, err := resolveNamedAssetNeed(database, spec)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			needs = append(needs, need)
-		}
-	}
-	return needs, nil
-}
-
-// resolveR2QueueNeeds resolves every need before publishing an R2-pull entry.
+// resolveR2QueueNeeds resolves every need before publishing a queue entry
+// that executes from a source-isolated runtime: an R2-pull transport host, a
+// submit-time-pinned source closure, or a legacy R2-isolated tarball.
 // Named assets carry their immutable key in the DB. Producer artifacts are
 // admitted only from the authoritative completed attempt's publication state;
 // object presence alone is not enough evidence because an older attempt may
 // have left bytes under the same logical job.
 func resolveR2QueueNeeds(database *sql.DB, job *db.Job, getR2Client func() (*r2.Client, error)) ([]opsqueue.ArtifactNeed, error) {
-	pending, err := collectPendingNeeds(database, job)
+	pending, err := collectPendingNeeds(database, job, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1874,7 +2312,14 @@ func resolveR2QueueNeeds(database *sql.DB, job *db.Job, getR2Client func() (*r2.
 }
 
 func resolvePublishedProducerNeed(database *sql.DB, need pendingNeed, getR2Client func() (*r2.Client, error)) ([]opsqueue.ArtifactNeed, error) {
-	producer, err := db.GetJobByID(database, need.producerID)
+	parsed, err := artifactspec.ParseNeedsSpec(need.spec)
+	if err != nil {
+		return nil, err
+	}
+	// The queue-append path is a timeout-bounded dispatch step with no owning
+	// request context; Background preserves that boundary instead of inventing
+	// a lifecycle around it.
+	producer, err := db.ResolveArtifactProducer(context.Background(), database, parsed.Path, parsed.Version)
 	if err != nil {
 		return nil, fmt.Errorf("lookup producer job %s: %w", ids.FormatJobID(need.producerID), err)
 	}
@@ -1911,7 +2356,7 @@ func resolvePublishedProducerNeed(database *sql.DB, need pendingNeed, getR2Clien
 			publication = refreshed
 		}
 	}
-	if publication == nil || publication.AttemptID != runID || publication.JobID != producer.ID {
+	if publication == nil || publication.Sequence <= 0 || publication.AttemptID != runID || publication.JobID != producer.ID {
 		return nil, fmt.Errorf(
 			"producer job %s attempt %d publication unavailable: no attempt-scoped evidence",
 			ids.FormatJobID(producer.ID), runID,
@@ -1924,17 +2369,9 @@ func resolvePublishedProducerNeed(database *sql.DB, need pendingNeed, getR2Clien
 		)
 	}
 
-	wanted := cleanPublishedArtifactPath(need.path)
-	var matched *db.AttemptPublicationArtifact
-	for i := range publication.Artifacts {
-		artifact := &publication.Artifacts[i]
-		if cleanPublishedArtifactPath(artifact.Path) != wanted {
-			continue
-		}
-		if matched != nil {
-			return nil, fmt.Errorf("producer job %s attempt %d artifact %q publication is ambiguous", ids.FormatJobID(producer.ID), runID, need.path)
-		}
-		matched = artifact
+	matched, err := r2resolve.PublicationArtifact(publication, need.path)
+	if err != nil {
+		return nil, fmt.Errorf("producer job %s attempt %d: %w", ids.FormatJobID(producer.ID), runID, err)
 	}
 	if matched != nil {
 		switch matched.State {
@@ -1942,6 +2379,8 @@ func resolvePublishedProducerNeed(database *sql.DB, need pendingNeed, getR2Clien
 			return nil, fmt.Errorf("producer job %s attempt %d artifact %q publication pending", ids.FormatJobID(producer.ID), runID, need.path)
 		case db.PublicationStateFailed:
 			return nil, fmt.Errorf("producer job %s attempt %d artifact %q publication failed: %s", ids.FormatJobID(producer.ID), runID, need.path, matched.Detail)
+		case db.PublicationStateAbsent:
+			return nil, fmt.Errorf("producer job %s attempt %d artifact %q was declared optional and not produced", ids.FormatJobID(producer.ID), runID, need.path)
 		case db.PublicationStateReady:
 			key := strings.TrimSpace(matched.PayloadKey)
 			if key != "" && !publishedKeyBelongsToAttempt(key, producer.ID, runID) {
@@ -1999,12 +2438,12 @@ func publicationTerminallyDecidesNeed(publication *db.AttemptPublicationState, j
 	if publication.ExecutionState != db.PublicationExecutionComplete {
 		return false
 	}
-	wanted := cleanPublishedArtifactPath(artifactPath)
-	for _, artifact := range publication.Artifacts {
-		if cleanPublishedArtifactPath(artifact.Path) != wanted {
-			continue
-		}
-		return artifact.State == db.PublicationStateReady || artifact.State == db.PublicationStateFailed
+	artifact, err := r2resolve.PublicationArtifact(publication, artifactPath)
+	if err != nil {
+		return true // Conflicting evidence must not be replaced by an arbitrary report.
+	}
+	if artifact != nil {
+		return artifact.State == db.PublicationStateReady || artifact.State == db.PublicationStateFailed || artifact.State == db.PublicationStateAbsent
 	}
 	return publication.DrainState == db.PublicationStateReady ||
 		publication.DrainState == db.PublicationStateFailed
@@ -2079,15 +2518,21 @@ func hasNamedAssetNeed(specs []string) bool {
 // stageArtifactNeedsForHost ensures rental-produced --needs artifacts for
 // every queued job on the host are present on the host: bytes are scp'd into
 // the working dir and a satisfied marker is written under ~/.cache/weft/logs/
-// so the queue runner's CheckDependencies passes. On-prem-producer needs are
-// skipped (the producer's own queue runner writes the marker on completion).
-// Idempotent — needs whose marker already exists are skipped.
+// so the queue runner's CheckDependencies passes. Non-replacement on-prem
+// producer needs are skipped (their own runner writes the completion marker).
+// Replacement publishers use this path regardless of producer host kind.
+// Non-Slurm pinned closures and R2-pull jobs use agent-side structured needs
+// instead; a canonical-directory probe cannot gate their runtime materialization.
+// Slurm uses the canonical working directory even when its source is pinned.
+// The backend is selected by the dispatch path, independently of stored job rows.
+// Ordinary needs retain marker-first reuse; replacements require an exact
+// publication stamp and positively observed matching destination bytes.
 //
 // All jobs' marker/file presence is probed in a single SSH round-trip,
 // regardless of how many jobs or specs there are; the per-job staging loop
 // then reuses that state map. Each job's failures are reported via failed,
 // without aborting the rest of the pass.
-func stageArtifactNeedsForHost(database *sql.DB, host string, jobs []*db.Job, timeout time.Duration, getR2Client func() (*r2.Client, error)) (failed map[int64]error) {
+func stageArtifactNeedsForHost(database *sql.DB, host, backend string, jobs []*db.Job, timeout time.Duration, getR2Client func() (*r2.Client, error), sourceWrites map[string]bool) (failed map[int64]error) {
 	failed = make(map[int64]error)
 	if strings.TrimSpace(host) == "" || len(jobs) == 0 {
 		return
@@ -2096,12 +2541,37 @@ func stageArtifactNeedsForHost(database *sql.DB, host string, jobs []*db.Job, ti
 	pendingByJob := make(map[int64][]pendingNeed)
 	var allPending []pendingNeed
 	for _, job := range jobs {
-		pending, err := collectPendingNeeds(database, job)
+		if backend != db.BackendSlurm && jobRunsSourceIsolated(job) {
+			continue
+		}
+		pending, err := collectPendingNeeds(database, job, false)
 		if err != nil {
 			failed[job.ID] = err
 			continue
 		}
 		if len(pending) == 0 {
+			continue
+		}
+		// A version marker alone cannot attest a newly selected replacement.
+		// Validate its current publication even when bytes are already staged.
+		for i := range pending {
+			need := &pending[i]
+			if !need.isReplacement() {
+				continue // Preserve legacy marker-first staging, including unfinished producers.
+			}
+			resolved, err := resolvePublishedProducerNeed(database, *need, getR2Client)
+			if err != nil {
+				failed[job.ID] = err
+				break
+			}
+			if len(resolved) != 1 || resolved[0].Path != cleanPublishedArtifactPath(need.path) {
+				failed[job.ID] = fmt.Errorf("%q: expanded directory needs require a source-isolated runtime", need.spec)
+				break
+			}
+			need.publishedR2Key = resolved[0].R2Key
+			need.publisherStamp = need.publicationStamp(need.publishedR2Key)
+		}
+		if failed[job.ID] != nil {
 			continue
 		}
 		pendingByJob[job.ID] = pending
@@ -2119,6 +2589,22 @@ func stageArtifactNeedsForHost(database *sql.DB, host string, jobs []*db.Job, ti
 		}
 		return
 	}
+	if len(sourceWrites) > 0 {
+		if state == nil {
+			state = make(map[needStateKey]remoteNeedState, len(allPending))
+		}
+		for _, need := range allPending {
+			for remotePath := path.Clean(need.remotePath); ; remotePath = path.Dir(remotePath) {
+				if sourceWrites[remotePath] {
+					state[need.stateKey()] = remoteNeedState{fileSize: -1, stagingSize: -1}
+					break
+				}
+				if parent := path.Dir(remotePath); parent == remotePath || remotePath == "." {
+					break
+				}
+			}
+		}
+	}
 
 	for _, job := range jobs {
 		pending := pendingByJob[job.ID]
@@ -2127,8 +2613,12 @@ func stageArtifactNeedsForHost(database *sql.DB, host string, jobs []*db.Job, ti
 		}
 		var todo []pendingNeed
 		for _, n := range pending {
-			ent := state[n.markerName]
-			if !ent.markerExists || ent.fileSize < 0 {
+			ent, observed := state[n.stateKey()]
+			ready := observed && ent.markerExists && ent.fileSize >= 0
+			if n.isReplacement() {
+				ready = ready && ent.publisherStamp == n.publisherStamp
+			}
+			if !ready && !(ent.materialized && (!n.isReplacement() || ent.publisherStamp == n.publisherStamp)) {
 				todo = append(todo, n)
 			}
 		}
@@ -2147,6 +2637,8 @@ func stageArtifactNeedsForHost(database *sql.DB, host string, jobs []*db.Job, ti
 // ~1 MB/s still fits, short enough that a wedged caller doesn't hold
 // the lock forever.
 const needsStageLeaseTTL = 15 * time.Minute
+
+var errArtifactNeedsInFlight = errors.New("artifact staging in flight")
 
 func needsStageLeaseScope(host, markerName string) string {
 	return fmt.Sprintf("needs-stage:%s:%s", host, markerName)
@@ -2190,7 +2682,7 @@ func needsStageLeaseOwner() string {
 // concurrent transfers of the same artifact into the same host staging
 // destination. The TTL is generous (15m) so slower transfers do not
 // accidentally double-spawn after lease expiry.
-func stageMissingNeeds(database *sql.DB, job *db.Job, todo []pendingNeed, state map[string]remoteNeedState, timeout time.Duration, getR2Client func() (*r2.Client, error)) error {
+func stageMissingNeeds(database *sql.DB, job *db.Job, todo []pendingNeed, state map[needStateKey]remoteNeedState, timeout time.Duration, getR2Client func() (*r2.Client, error)) error {
 	// Lazy-init the R2 client and tmp dir: only pay the cost when at
 	// least one need actually transfers (lease acquired + bytes
 	// missing). All-skipped passes — every need locked by a peer
@@ -2228,18 +2720,23 @@ func stageMissingNeeds(database *sql.DB, job *db.Job, todo []pendingNeed, state 
 		}
 	}()
 
+	deferred := false
 	oplog.LogJob(oplog.OpJobSync, job.ID, job.Host,
 		oplog.WithDetailf("artifact needs staging start (%d artifact%s)", len(todo), pluralize(len(todo))))
 	for _, n := range todo {
+		if ent := state[n.stateKey()]; ent.materialized && (!n.isReplacement() || ent.publisherStamp == n.publisherStamp) {
+			continue
+		}
 		oplog.LogJob(oplog.OpJobSync, job.ID, job.Host,
 			oplog.WithDetailf("artifact needs staging attempt: %s", n.spec))
 
 		leaseScope := needsStageLeaseScope(job.Host, n.markerName)
-		acquired, leaseErr := db.AcquireAutoLease(database, leaseScope, needsStageLeaseOwner(), needsStageLeaseTTL)
+		acquired, leaseErr := db.AcquireAutoLease(context.Background(), database, leaseScope, needsStageLeaseOwner(), needsStageLeaseTTL)
 		if leaseErr != nil {
 			return fmt.Errorf("%q: acquire staging lease: %w", n.spec, leaseErr)
 		}
 		if !acquired {
+			deferred = true
 			oplog.LogJob(oplog.OpJobSync, job.ID, job.Host,
 				oplog.WithDetailf("artifact needs staging skipped (in flight): %s", n.spec))
 			_ = db.InsertLifecycleEvent(database, &db.LifecycleEvent{
@@ -2268,26 +2765,41 @@ func stageMissingNeeds(database *sql.DB, job *db.Job, todo []pendingNeed, state 
 		}
 
 		var key string
-		if n.preResolvedR2Key != "" {
+		if n.publishedR2Key != "" {
+			key = n.publishedR2Key
+		} else if n.preResolvedR2Key != "" {
 			key = n.preResolvedR2Key
 		} else {
-			resolved, err := r2resolve.NeedR2Key(context.Background(), r2Client, n.producerID, n.latestRun, n.path)
+			resolved, err := resolvePublishedProducerNeed(database, n, getR2Client)
 			if err != nil {
 				releaseLease()
 				return fmt.Errorf("%q: %w", n.spec, err)
 			}
-			key = resolved
+			if len(resolved) != 1 || resolved[0].Path != cleanPublishedArtifactPath(n.path) {
+				releaseLease()
+				return fmt.Errorf("%q: expanded directory needs require a source-isolated runtime", n.spec)
+			}
+			key = resolved[0].R2Key
 		}
 		stagingPath := n.remotePath + ".weft-staging"
-		ent := state[n.markerName]
+		ent, observed := state[n.stateKey()]
+		if !observed || n.isReplacement() {
+			// Unstamped bytes (including a complete old staging sibling) cannot
+			// attest this publisher/attempt, regardless of byte-count equality.
+			ent = remoteNeedState{fileSize: -1, stagingSize: -1}
+		}
+		if n.isReplacement() {
+			n.publisherStamp = n.publicationStamp(key)
+		}
 
-		// Pick the cheapest path that produces a complete file at the final
-		// remote path. File presence alone is not proof of completeness — only
-		// byte-count parity with R2 is. The two skip cases (already in place,
+		// Preserve the legacy size optimization for non-replacements. It is
+		// not publication provenance and must never certify a replacement.
+		// The two skip cases (already in place,
 		// or staging-file complete) avoid a 500MB re-transfer when a prior
 		// sync left bytes on disk.
 		mvStaging := false
 		needsTransfer := true
+		payloadSHA256 := ""
 		if ent.fileSize >= 0 || ent.stagingSize >= 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			expected, err := r2Client.ObjectSize(ctx, key)
@@ -2322,6 +2834,7 @@ func stageMissingNeeds(database *sql.DB, job *db.Job, todo []pendingNeed, state 
 				}, dispatchEventDedupeWindow)
 				oplog.LogJob(oplog.OpJobSync, job.ID, job.Host,
 					oplog.WithDetailf("artifact needs staging skipped (peer scp in flight): %s", n.spec))
+				deferred = true
 				continue
 			}
 			localPath := filepath.Join(tmpDir, filepath.FromSlash(strings.TrimPrefix(n.path, "/")))
@@ -2335,6 +2848,21 @@ func stageMissingNeeds(database *sql.DB, job *db.Job, todo []pendingNeed, state 
 			if _, err := r2Client.DownloadObjectToFileWithIdleTimeout(context.Background(), key, localPath, 5*time.Minute); err != nil {
 				releaseLease()
 				return fmt.Errorf("download %s for %q: %w", key, n.spec, err)
+			}
+			if n.isReplacement() {
+				file, err := os.Open(localPath)
+				if err != nil {
+					releaseLease()
+					return fmt.Errorf("open downloaded %q for provenance: %w", n.spec, err)
+				}
+				digest := sha256.New()
+				_, hashErr := io.Copy(digest, file)
+				closeErr := file.Close()
+				if err := errors.Join(hashErr, closeErr); err != nil {
+					releaseLease()
+					return fmt.Errorf("hash downloaded %q: %w", n.spec, err)
+				}
+				payloadSHA256 = fmt.Sprintf("%x", digest.Sum(nil))
 			}
 			if err := ensureRemoteParentDir(job.Host, n.remotePath, timeout); err != nil {
 				releaseLease()
@@ -2354,18 +2882,26 @@ func stageMissingNeeds(database *sql.DB, job *db.Job, todo []pendingNeed, state 
 				releaseLease()
 				return fmt.Errorf("finalize %q: %w", n.spec, err)
 			}
+			ent.materialized = true
+			state[n.stateKey()] = ent
 			releaseLease()
 			oplog.LogJob(oplog.OpJobSync, job.ID, job.Host,
 				oplog.WithDetailf("artifact needs staging success: %s", n.spec))
 			continue
 		}
-		if err := finalizeRemoteNeed(job.Host, mvStaging, stagingPath, n.remotePath, n.markerName, timeout); err != nil {
+		if err := finalizeRemoteNeed(job.Host, mvStaging, stagingPath, n.remotePath, n.markerName, timeout, n.publisherStamp, payloadSHA256); err != nil {
 			releaseLease()
 			return fmt.Errorf("finalize %q: %w", n.spec, err)
 		}
+		ent.publisherStamp = n.publisherStamp
+		ent.materialized = true
+		state[n.stateKey()] = ent
 		releaseLease()
 		oplog.LogJob(oplog.OpJobSync, job.ID, job.Host,
 			oplog.WithDetailf("artifact needs staging success: %s", n.spec))
+	}
+	if deferred {
+		return errArtifactNeedsInFlight
 	}
 	oplog.LogJob(oplog.OpJobSync, job.ID, job.Host,
 		oplog.WithDetailf("artifact needs staging complete (%d artifact%s)", len(todo), pluralize(len(todo))))
@@ -2375,12 +2911,26 @@ func stageMissingNeeds(database *sql.DB, job *db.Job, todo []pendingNeed, state 
 // finalizeRemoteNeed atomically renames the staging file (if requested) and
 // writes the satisfied marker in a single SSH round-trip, halving the per-need
 // SSH cost on the cold-transfer path.
-func finalizeRemoteNeed(host string, mvStaging bool, stagingPath, remotePath, markerName string, timeout time.Duration) error {
+func finalizeRemoteNeed(host string, mvStaging bool, stagingPath, remotePath, markerName string, timeout time.Duration, publisherStamp, payloadSHA256 string) error {
 	var sb strings.Builder
 	if mvStaging {
 		sb.WriteString(fmt.Sprintf("mv -f -- %s %s && ", shellQuote(stagingPath), shellQuote(remotePath)))
 	}
-	sb.WriteString(fmt.Sprintf("mkdir -p ~/.cache/weft/logs && printf '0\\n' > ~/.cache/weft/logs/%s", shellQuote(markerName)))
+	if publisherStamp != "" {
+		if len(payloadSHA256) != sha256.Size*2 {
+			return errors.New("replacement finalization requires a downloaded payload digest")
+		}
+		// Keep the exit code on line one for native/Slurm marker consumers.
+		// Subsequent lines bind publication identity to installed bytes, one
+		// per destination. The host/marker lease serializes updates so jobs in
+		// different trees do not evict each other's provenance on every pass.
+		// Hashing detects same-size source writes even from earlier failed passes.
+		stampPrefix := fmt.Sprintf("weft-publisher-v1:%x:", sha256.Sum256([]byte(remotePath)))
+		sb.WriteString("{ " + remoteNeedDigestShell + "; ")
+		sb.WriteString(fmt.Sprintf(`fp=$(eval echo %s); digest=$(need_digest "$fp") && [ "$digest" = %s ] && mkdir -p ~/.cache/weft/logs && marker=~/.cache/weft/logs/%s && tmp="$marker.tmp.$$" && { printf '0\n'; if [ -f "$marker" ]; then sed %s "$marker"; fi; printf '%%s:%%s\n' %s "$digest"; } > "$tmp" && mv -f -- "$tmp" "$marker"; }`, shellQuote(remotePath), shellQuote(payloadSHA256), shellQuote(markerName), shellQuote("1d; /^"+stampPrefix+"/d"), shellQuote(publisherStamp)))
+	} else {
+		sb.WriteString(fmt.Sprintf("mkdir -p ~/.cache/weft/logs && printf '0\\n' > ~/.cache/weft/logs/%s", shellQuote(markerName)))
+	}
 	if _, stderr, err := ssh.RunWithTimeout(host, sb.String(), timeout); err != nil {
 		return fmt.Errorf("ssh finalize %s: %s: %w", markerName, stderr, err)
 	}
@@ -2402,13 +2952,21 @@ func finalizeRemoteDirectoryNeed(host string, stagingPath, remotePath, markerNam
 	return nil
 }
 
-// remoteNeedState carries the marker presence + file/staging sizes captured
-// by a single probe round-trip. Sizes are -1 when the path is missing.
+// remoteNeedState combines a destination's probed state with positive
+// materialization during this pass. Probed sizes are -1 when missing.
 type remoteNeedState struct {
-	markerExists bool
-	fileSize     int64
-	stagingSize  int64
+	markerExists   bool
+	fileSize       int64
+	stagingSize    int64
+	materialized   bool
+	publisherStamp string // populated only after matching identity AND destination digest
 }
+
+// Hash only replacement destinations, never ordinary marker-first needs. Use
+// stdin so the output is independent of filenames (spaces, escapes, etc.).
+// Unlike size/mtime, this detects an in-place same-size source overwrite even
+// when rsync preserves timestamps. Failure is unknown, never positive evidence.
+const remoteNeedDigestShell = `need_digest() { [ -f "$1" ] || return 1; sum=$(sha256sum < "$1" 2>/dev/null || shasum -a 256 < "$1" 2>/dev/null) || return 1; sum=${sum%% *}; [ "${#sum}" -eq 64 ] || return 1; case "$sum" in *[!0-9a-f]*) return 1;; esac; printf '%s' "$sum"; }`
 
 // probeRemoteNeedsStateFunc is the test seam for probeRemoteNeedsState. Tests
 // override it to assert call count and shape without parsing shell.
@@ -2416,71 +2974,87 @@ var probeRemoteNeedsStateFunc = probeRemoteNeedsState
 
 // probeRemoteNeedsState reports each need's marker presence and the byte
 // sizes of its final-path file and `.weft-staging` sibling, in one SSH
-// round-trip. Per spec the script emits exactly one line:
+// round-trip. Each row binds its state to the requested destination by index:
 //
-//	<markerName>\t<markerExists 0|1>\t<fileSize|-1>\t<stagingSize|-1>
+//	<index>\t<markerName>\t<markerExists 0|1>\t<fileSize|-1>\t<stagingSize|-1>
 //
-// Reporting sizes here lets the size-match transfer-skip path skip a
-// per-spec stat round-trip later.
-func probeRemoteNeedsState(host string, needs []pendingNeed, timeout time.Duration) (map[string]remoteNeedState, error) {
+// Replacement rows append a mandatory sixth column: 1 only when the exact
+// publication stamp and destination digest match, 0 for absent/stale evidence.
+// Unreadable digests are unknown and fail the probe, not a reason to transfer.
+// Reporting sizes here preserves the ordinary size-match transfer-skip path.
+func probeRemoteNeedsState(host string, needs []pendingNeed, timeout time.Duration) (map[needStateKey]remoteNeedState, error) {
 	if len(needs) == 0 {
 		return nil, nil
 	}
 	var sb strings.Builder
 	sb.WriteString(`logs=~/.cache/weft/logs; statsz() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1" 2>/dev/null || echo -1; }; `)
-	for _, n := range needs {
+	sb.WriteString(remoteNeedDigestShell + "; ")
+	for index, n := range needs {
 		// eval so a leading "~/" in remotePath expands.
 		sb.WriteString(fmt.Sprintf(
-			`m=0; [ -e "$logs"/%s ] && m=1; fp=$(eval echo %s); fs=-1; [ -e "$fp" ] && fs=$(statsz "$fp"); sp=$(eval echo %s); ss=-1; [ -e "$sp" ] && ss=$(statsz "$sp"); printf '%%s\t%%s\t%%s\t%%s\n' %s "$m" "$fs" "$ss"; `,
-			shellQuote(n.markerName),
-			shellQuote(n.remotePath),
-			shellQuote(n.remotePath+".weft-staging"),
-			shellQuote(n.markerName),
+			`m=0; marker="$logs"/%s; [ -e "$marker" ] && m=1; fp=$(eval echo %s); fs=-1; [ -e "$fp" ] && fs=$(statsz "$fp"); sp=$(eval echo %s); ss=-1; [ -e "$sp" ] && ss=$(statsz "$sp"); `,
+			shellQuote(n.markerName), shellQuote(n.remotePath), shellQuote(n.remotePath+".weft-staging"),
 		))
+		if n.publisherStamp != "" {
+			sb.WriteString(fmt.Sprintf(`p=0; if [ "$m" = 1 ] && [ "$fs" -ge 0 ] && [ "$(head -n 1 "$marker")" = 0 ]; then stamp=$(grep %s "$marker"); case "$stamp" in %s:*) if digest=$(need_digest "$fp"); then [ "$stamp" = %s:"$digest" ] && p=1; else p=unknown; fi;; esac; fi; printf '%%d\t%%s\t%%s\t%%s\t%%s\t%%s\n' %d %s "$m" "$fs" "$ss" "$p"; `,
+				shellQuote("^"+n.publisherStamp+":"), shellQuote(n.publisherStamp), shellQuote(n.publisherStamp), index, shellQuote(n.markerName)))
+		} else {
+			sb.WriteString(fmt.Sprintf(`printf '%%d\t%%s\t%%s\t%%s\t%%s\n' %d %s "$m" "$fs" "$ss"; `, index, shellQuote(n.markerName)))
+		}
 	}
 	sb.WriteString(`exit 0`)
 	out, _, err := ssh.RunWithTimeout(host, sb.String(), timeout)
 	if err != nil {
 		return nil, err
 	}
-	state := make(map[string]remoteNeedState)
+	state := make(map[needStateKey]remoteNeedState, len(needs))
+	observed := 0
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimRight(line, "\r")
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 4)
-		if len(parts) != 4 {
-			continue
+		parts := strings.Split(line, "\t")
+		if observed >= len(needs) {
+			return nil, fmt.Errorf("invalid needs probe row %d", observed)
 		}
-		entry := remoteNeedState{fileSize: -1, stagingSize: -1}
-		entry.markerExists = parts[1] == "1"
-		if v, err := strconv.ParseInt(parts[2], 10, 64); err == nil {
-			entry.fileSize = v
+		columns := 5
+		if needs[observed].publisherStamp != "" {
+			columns = 6
 		}
-		if v, err := strconv.ParseInt(parts[3], 10, 64); err == nil {
-			entry.stagingSize = v
+		if len(parts) != columns {
+			return nil, fmt.Errorf("invalid needs probe row %d", observed)
 		}
-		state[parts[0]] = entry
+		index, err := strconv.Atoi(parts[0])
+		if err != nil || index != observed || parts[1] != needs[index].markerName {
+			return nil, fmt.Errorf("needs probe row %d has unknown destination", observed)
+		}
+		if parts[2] != "0" && parts[2] != "1" {
+			return nil, fmt.Errorf("needs probe row %d has unknown marker state", observed)
+		}
+		fileSize, fileErr := strconv.ParseInt(parts[3], 10, 64)
+		stagingSize, stagingErr := strconv.ParseInt(parts[4], 10, 64)
+		if fileErr != nil || stagingErr != nil || fileSize < -1 || stagingSize < -1 {
+			return nil, fmt.Errorf("needs probe row %d has unknown file sizes", observed)
+		}
+		stamp := ""
+		if columns == 6 {
+			if parts[5] != "0" && parts[5] != "1" {
+				return nil, fmt.Errorf("needs probe row %d has unknown publisher state", observed)
+			}
+			if parts[5] == "1" && parts[2] == "1" && fileSize >= 0 {
+				stamp = needs[index].publisherStamp
+			}
+		}
+		state[needs[index].stateKey()] = remoteNeedState{
+			markerExists: parts[2] == "1", fileSize: fileSize, stagingSize: stagingSize, publisherStamp: stamp,
+		}
+		observed++
+	}
+	if observed != len(needs) {
+		return nil, fmt.Errorf("incomplete needs probe: received %d of %d destinations", observed, len(needs))
 	}
 	return state, nil
-}
-
-type cloudNeedSpec struct {
-	Path    string
-	Version int64
-}
-
-func parseCloudNeedSpec(spec string) (cloudNeedSpec, error) {
-	idx := strings.LastIndex(spec, ":")
-	if idx < 0 {
-		return cloudNeedSpec{}, fmt.Errorf("needs spec %q must include :version suffix", spec)
-	}
-	version, err := strconv.ParseInt(spec[idx+1:], 10, 64)
-	if err != nil || version <= 0 {
-		return cloudNeedSpec{}, fmt.Errorf("needs spec %q has invalid version", spec)
-	}
-	return cloudNeedSpec{Path: spec[:idx], Version: version}, nil
 }
 
 func ensureRemoteParentDir(host, remotePath string, timeout time.Duration) error {
@@ -2521,10 +3095,25 @@ func ensureHFInputsAvailable(database *sql.DB, host string, inputs, bestEffort [
 		bestEffortSet[ref] = true
 	}
 	var hfInputs []dataloc.DataAsset
+	var hfFileRefs []dataloc.HFFileRef
 	optional := make(map[string]bool)
 	for _, ref := range inputs {
 		asset, ok := dataloc.ParseAssetRef(ref)
 		if !ok {
+			continue
+		}
+		if asset.Kind == dataloc.AssetHFFile {
+			// Exact pinned file. A malformed ref reaching dispatch means
+			// submission validation was bypassed; it must fail loudly, never
+			// skip silently and never fall through to a whole-repo download.
+			parsed, perr := dataloc.ParseHFFileRef(asset.ID)
+			if perr != nil {
+				return nil, fmt.Errorf("input %s: %w", ref, perr)
+			}
+			hfFileRefs = append(hfFileRefs, parsed)
+			if bestEffortSet[ref] {
+				optional[parsed.ID()] = true
+			}
 			continue
 		}
 		if asset.Kind != dataloc.AssetHFModel && asset.Kind != dataloc.AssetHFDataset {
@@ -2539,7 +3128,7 @@ func ensureHFInputsAvailable(database *sql.DB, host string, inputs, bestEffort [
 			optional[asset.String()] = true
 		}
 	}
-	if len(hfInputs) == 0 {
+	if len(hfInputs) == 0 && len(hfFileRefs) == 0 {
 		return nil, nil
 	}
 
@@ -2565,7 +3154,7 @@ func ensureHFInputsAvailable(database *sql.DB, host string, inputs, bestEffort [
 	}
 
 	for _, asset := range hfInputs {
-		entries, err := dataloc.FindAssetHosts(database, asset)
+		entries, err := dataloc.FindAssetHosts(context.Background(), database, asset)
 		if err != nil {
 			return skipped, err
 		}
@@ -2576,10 +3165,62 @@ func ensureHFInputsAvailable(database *sql.DB, host string, inputs, bestEffort [
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), stageTimeout)
-		entry, err := dataloc.DownloadAssetToHost(ctx, host, asset, "main")
+		runID, runIDErr := dataloc.NewRemoteRunID()
+		if runIDErr != nil {
+			cancel()
+			return skipped, fmt.Errorf("allocate remote run id for %s on %s: %w", asset, host, runIDErr)
+		}
+		entry, err := dataloc.DownloadAssetToHost(ctx, host, asset, "main", runID)
 		cancel()
 		if err != nil {
 			if optional[asset.String()] && !ssh.IsConnectionError(err.Error()) {
+				skipped = append(skipped, fmt.Errorf("best-effort input %s not staged: %w", asset.String(), err))
+				continue
+			}
+			return skipped, err
+		}
+		entry.LastSeen = time.Now().UTC().Truncate(time.Second)
+		if err := dataloc.RecordAsset(database, entry); err != nil {
+			return skipped, err
+		}
+	}
+
+	for _, ref := range hfFileRefs {
+		asset := ref.Asset()
+		// A repo-level cache row (hf:whole-repo) or a stale row proves
+		// nothing here: readiness for an exact-file input is the verified
+		// snapshot file for this exact revision.
+		verifyCtx, verifyCancel := context.WithTimeout(context.Background(), stageTimeout)
+		presence, verr := dataloc.VerifyHFFileOnHost(verifyCtx, host, ref)
+		verifyCancel()
+		if verr != nil && ssh.IsConnectionError(verr.Error()) {
+			return skipped, fmt.Errorf("verify %s on %s: %w", asset, host, verr)
+		}
+		if verr == nil && presence.Present {
+			// Refresh the locality row from the verified file itself.
+			entry := dataloc.HostDataEntry{
+				Host:      host,
+				Asset:     asset,
+				Path:      presence.Path,
+				SizeBytes: presence.SizeBytes,
+				LastSeen:  time.Now().UTC().Truncate(time.Second),
+			}
+			if err := dataloc.RecordAsset(database, entry); err != nil {
+				return skipped, err
+			}
+			continue
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), stageTimeout)
+		runID, runIDErr := dataloc.NewRemoteRunID()
+		if runIDErr != nil {
+			cancel()
+			return skipped, fmt.Errorf("allocate remote run id for %s on %s: %w", asset, host, runIDErr)
+		}
+		entry, err := dataloc.DownloadAssetToHost(ctx, host, asset, "", runID)
+		cancel()
+		if err != nil {
+			if optional[ref.ID()] && !ssh.IsConnectionError(err.Error()) {
 				skipped = append(skipped, fmt.Errorf("best-effort input %s not staged: %w", asset.String(), err))
 				continue
 			}
@@ -2633,7 +3274,7 @@ func capabilityRemedy(host, capability string) string {
 		fmt.Sprintf("run `weft queue update %s` to deploy a current agent", host))
 }
 
-// capabilityUnobservedDetail reports that weft could not read the host's
+// CapabilityUnobservedDetail reports that weft could not read the host's
 // runner state, and is empty once a state has been observed.
 //
 // A nil state means the publication was absent, unreadable, or stale — never
@@ -2647,13 +3288,19 @@ func capabilityRemedy(host, capability string) string {
 //
 // Dispatch still waits — fail closed on unknown — but the recorded reason says
 // which of the two it is.
-func capabilityUnobservedDetail(host string, state *opsqueue.RunnerState) string {
+func CapabilityUnobservedDetail(host string, state *opsqueue.RunnerState) string {
 	if state != nil {
 		return ""
 	}
 	return fmt.Sprintf(
 		"%s has not published readable runner state; its capabilities are unknown, so dispatch is held until the host publishes again",
 		host)
+}
+
+// RequiresRunnerStateForPayloadCount reports whether dispatch needs an observed
+// runner state before it can process a job's payloads.
+func RequiresRunnerStateForPayloadCount(payloadCount int) bool {
+	return payloadCount > 0
 }
 
 // needsProducerArtifact reports whether any resolved need refers to another
@@ -2666,4 +3313,28 @@ func needsProducerArtifact(needs []opsqueue.ArtifactNeed) bool {
 		}
 	}
 	return false
+}
+
+// syncAndReconcileForHost reconciles one job with a pending status during
+// host sync; tests substitute it.
+var syncAndReconcileForHost = SyncAndReconcile
+var syncActiveQueueRunnerJobs = batchSyncQueueRunnerJobs
+var syncRestartedQueueRunnerJobs = BatchSyncQueueRunnerJobs
+
+// recordHostSyncTimes records host contact and, when every active-job status
+// on the host was observed in this sync, the status-sync time that status
+// surfaces report as the freshness of those jobs.
+func recordHostStatusSync(database *sql.DB, host string, statusComplete bool, syncLog *slog.Logger) {
+	if statusComplete {
+		if err := db.RecordHostStatusSync(database, host, time.Now()); err != nil {
+			syncLog.Warn("failed to record host status sync time", "host", host, "error", err)
+		}
+	}
+}
+
+func recordHostSyncTimes(database *sql.DB, host string, statusComplete bool, syncLog *slog.Logger) {
+	if err := db.RecordHostSync(database, host, time.Now()); err != nil {
+		syncLog.Debug("failed to record host sync time", "host", host, "error", err)
+	}
+	recordHostStatusSync(database, host, statusComplete, syncLog)
 }

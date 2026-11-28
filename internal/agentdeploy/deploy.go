@@ -24,16 +24,19 @@ const remoteBinDir = "~/.cache/weft/bin"
 //   - OnProgress receives coarse phase events ("starting fly builder",
 //     "syncing source", "building", "downloading"). Use this to render a
 //     status line.
+//   - OnDesiredVersion receives the target fingerprint before remote work,
+//     allowing failures to be retried immediately when the target changes.
 //   - OnVerified receives the fingerprint after the installed binary has run
 //     and matched the desired build.
 //   - OnIndeterminate receives the local and remote identities when this
-//     process cannot judge the deployed binary, so the caller can say why
-//     nothing was deployed.
+//     process cannot judge the deployed binary, so the caller can explain why
+//     no deployment was attempted.
 type EnsureAgentOptions struct {
-	Output          io.Writer
-	OnProgress      BuildProgressFunc
-	OnVerified      func(version string)
-	OnIndeterminate func(localVersion, remoteVersion string)
+	Output           io.Writer
+	OnProgress       BuildProgressFunc
+	OnDesiredVersion func(version string)
+	OnVerified       func(version string)
+	OnIndeterminate  func(localVersion, remoteVersion string)
 }
 
 // agentDeployDecision is what a comparison of the local and remote agent
@@ -97,6 +100,9 @@ func EnsureAgentUpToDateWithOptions(host string, spec inventory.HostSpec, opts E
 	if err != nil {
 		return false, fmt.Errorf("local agent version: %w", err)
 	}
+	if opts.OnDesiredVersion != nil {
+		opts.OnDesiredVersion(localVer)
+	}
 
 	remoteVer, err := RemoteAgentVersion(host)
 	if errors.Is(err, ErrAgentIncompatible) {
@@ -123,8 +129,14 @@ func EnsureAgentUpToDateWithOptions(host string, spec inventory.HostSpec, opts E
 		return false, nil
 	}
 
-	binaryPath, err := EnsureBuiltWithProgress(localVer, spec.OS, spec.Arch, output, onProgress)
+	binary, err := AcquireBuiltWithProgress(localVer, spec.OS, spec.Arch, output, onProgress)
+	if binary != nil {
+		defer binary.Close()
+	}
 	if errors.Is(err, ErrAgentNotAvailable) {
+		if err := errNativeBuildUnsigned(spec.OS, spec.Arch); err != nil {
+			return false, fmt.Errorf("agent for %s: %w", host, err)
+		}
 		// No pre-built binary — build natively on the remote host.
 		onProgress("no compatible cached agent; building natively")
 		if err := BuildOnHostWithProgress(host, localVer, spec.OS, spec.Arch, onProgress); err != nil {
@@ -134,6 +146,12 @@ func EnsureAgentUpToDateWithOptions(host string, spec inventory.HostSpec, opts E
 	} else if err != nil {
 		return false, err
 	} else {
+		deployPath, cleanup, err := prepareForDeploy(binary.Path, spec.OS)
+		if err != nil {
+			return false, fmt.Errorf("prepare agent for %s: %w", host, err)
+		}
+		defer cleanup()
+
 		// Ensure remote bin directory exists.
 		mkdirCmd := fmt.Sprintf("mkdir -p %s", remoteBinDir)
 		if _, stderr, err := ssh.Run(host, mkdirCmd); err != nil {
@@ -142,7 +160,7 @@ func EnsureAgentUpToDateWithOptions(host string, spec inventory.HostSpec, opts E
 
 		// Deploy via temp file + atomic rename to avoid partial writes.
 		tmpPath := remoteAgentPath + ".tmp"
-		if err := ssh.CopyTo(binaryPath, host, tmpPath); err != nil {
+		if err := ssh.CopyTo(deployPath, host, tmpPath); err != nil {
 			return false, fmt.Errorf("deploy agent to %s: %w", host, err)
 		}
 
@@ -158,6 +176,9 @@ func EnsureAgentUpToDateWithOptions(host string, spec inventory.HostSpec, opts E
 		// Cross-compiled binary doesn't run (e.g. GLIBC mismatch). Fall back to native build.
 		slog.Debug("cross-compiled agent incompatible, building natively", "component", "agentdeploy", "host", host, "error", err)
 		onProgress("cached agent is not runnable there; building natively")
+		if err := errNativeBuildUnsigned(spec.OS, spec.Arch); err != nil {
+			return false, fmt.Errorf("agent for %s: %w", host, err)
+		}
 		if err := ensureCurrentBuildVersionMatchesInstalledIdentity(localVer, spec.OS, spec.Arch); err != nil {
 			return false, fmt.Errorf(
 				"cached agent for %s/%s is not runnable on %s; native rebuild refused: %w",

@@ -1,14 +1,9 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
-	"log/slog"
-	"sort"
-	"strings"
-	"sync"
-	"time"
-
 	"github.com/osteele/weft/internal/bidding"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/dataloc"
@@ -16,6 +11,11 @@ import (
 	"github.com/osteele/weft/internal/predictor"
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/transferbw"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"time"
 )
 
 var estimateJobDurationsDetailedForCosts = estimate.EstimateJobDurationsDetailed
@@ -48,16 +48,37 @@ type EstimateProgressFunc func(phase string, resolved, total int)
 // EstimateCosts computes per-group cost estimates using predictor-backed
 // durations when available. Without predictions, feasible GPUs default to the
 // same runtime baseline instead of local DLPerf scaling.
-func EstimateCosts(database *sql.DB, groupOffers []GroupOffer, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, r2Client *r2.Client, survivalModel *bidding.SurvivalModel, onProgress EstimateProgressFunc) []CostEstimate {
-	return estimateCosts(database, groupOffers, nil, predCfg, overheadModel, r2Client, survivalModel, onProgress)
+func EstimateCosts(requestCtx context.Context, database *sql.DB, groupOffers []GroupOffer, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, r2Client *r2.Client, survivalModel *bidding.SurvivalModel, onProgress EstimateProgressFunc) []CostEstimate {
+	return estimateCosts(requestCtx, database, groupOffers, nil, predCfg, overheadModel, r2Client, survivalModel, onProgress)
 }
 
-func EstimateCostsWithRuntimePredictions(database *sql.DB, groupOffers []GroupOffer, runtimePredictions []offerRuntimePrediction, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, r2Client *r2.Client, survivalModel *bidding.SurvivalModel, onProgress EstimateProgressFunc) []CostEstimate {
-	return estimateCosts(database, groupOffers, runtimePredictions, predCfg, overheadModel, r2Client, survivalModel, onProgress)
+func EstimateCostsWithRuntimePredictions(requestCtx context.Context, database *sql.DB, groupOffers []GroupOffer, runtimePredictions []offerRuntimePrediction, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, r2Client *r2.Client, survivalModel *bidding.SurvivalModel, onProgress EstimateProgressFunc) []CostEstimate {
+	return estimateCosts(requestCtx, database, groupOffers, runtimePredictions, predCfg, overheadModel, r2Client, survivalModel, onProgress)
 }
 
-func estimateCosts(database *sql.DB, groupOffers []GroupOffer, runtimePredictions []offerRuntimePrediction, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, r2Client *r2.Client, survivalModel *bidding.SurvivalModel, onProgress EstimateProgressFunc) []CostEstimate {
+func estimateCosts(requestCtx context.Context, database *sql.DB, groupOffers []GroupOffer, runtimePredictions []offerRuntimePrediction, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, r2Client *r2.Client, survivalModel *bidding.SurvivalModel, onProgress EstimateProgressFunc) []CostEstimate {
 	estimates := make([]CostEstimate, len(groupOffers))
+
+	// Blocked groups need no historical, model-size, or prediction work.
+	anySelected := false
+	for i := range groupOffers {
+		if groupOffers[i].Offer != nil {
+			anySelected = true
+			break
+		}
+	}
+	if !anySelected {
+		for i, go_ := range groupOffers {
+			estimates[i] = CostEstimate{
+				Group:                go_.Group,
+				Offer:                go_,
+				JobDurations:         map[int64]time.Duration{},
+				JobDurationQuantiles: map[int64]*predictor.QuantilePrediction{},
+				JobRuntimeMetadata:   map[int64]predictor.RuntimeMetadata{},
+			}
+		}
+		return estimates
+	}
 
 	// Collect inputs for all three estimation steps (fast, in-memory)
 	allInputs := collectAllInputs(groupOffers)
@@ -119,7 +140,7 @@ func estimateCosts(database *sql.DB, groupOffers []GroupOffer, runtimePrediction
 	go func() {
 		defer wg.Done()
 		allLockfileHashes := estimate.LockfileHash(uniqueDirs)
-		allManifests = estimate.FetchUVManifests(r2Client, allLockfileHashes, "linux-amd64")
+		allManifests = estimate.FetchUVManifests(requestCtx, r2Client, allLockfileHashes, "linux-amd64")
 	}()
 
 	// Step 3: Job duration predictions (subprocess call to ML predictor)
@@ -170,7 +191,7 @@ func estimateCosts(database *sql.DB, groupOffers []GroupOffer, runtimePrediction
 		startup := estimate.EstimateStartupWithModel(string(go_.Offer.Provider), overheadModel, ctx)
 		sshSetup := estimate.EstimateSSHSetup(overheadModel, ctx)
 
-		downloadBytes, _, err := dataloc.ResolveInputSizes(go_.Group.AllInputs(), database)
+		downloadBytes, _, err := dataloc.ResolveInputSizes(requestCtx, go_.Group.AllInputs(), database)
 		if err != nil {
 			slog.Warn("some input sizes could not be resolved", "component", "cost", "error", err)
 		}
@@ -188,7 +209,7 @@ func estimateCosts(database *sql.DB, groupOffers []GroupOffer, runtimePrediction
 		}
 
 		staticBW := cloud.MbpsToBytesPerSec(go_.Offer.DownloadBandwidth)
-		bytesPerSec := effectiveDownloadBandwidth(database, go_.Offer, staticBW)
+		bytesPerSec := effectiveDownloadBandwidth(requestCtx, database, go_.Offer, staticBW)
 		provision := estimate.EstimateProvision(estimate.ProvisionInput{
 			ModelDownloadBytes:   downloadBytes,
 			UVSyncBytes:          uvSyncBytes,
@@ -318,7 +339,7 @@ func selectedRuntimePredictionComplete(runtimePredictions []offerRuntimePredicti
 // setup functions using the overhead model, learned download bandwidth, and
 // per-group download sizes (resolved from declared inputs). Returns nil if
 // overheadModel is nil (callers fall back to a constant 0.5h).
-func OfferSetupOverheadFactory(database *sql.DB, overheadModel *estimate.OverheadModel) SetupOverheadFactory {
+func OfferSetupOverheadFactory(requestCtx context.Context, database *sql.DB, overheadModel *estimate.OverheadModel) SetupOverheadFactory {
 	if overheadModel == nil {
 		return nil
 	}
@@ -329,14 +350,14 @@ func OfferSetupOverheadFactory(database *sql.DB, overheadModel *estimate.Overhea
 		if cached, ok := downloadBytesCache.Load(key); ok {
 			downloadBytes = cached.(int64)
 		} else {
-			totalBytes, _, err := dataloc.ResolveInputSizes(group.AllInputs(), database)
+			totalBytes, _, err := dataloc.ResolveInputSizes(requestCtx, group.AllInputs(), database)
 			if err != nil {
 				slog.Warn("some input sizes could not be resolved for setup estimate", "component", "cost", "error", err)
 			}
 			downloadBytes = totalBytes
 			downloadBytesCache.Store(key, downloadBytes)
 		}
-		return offerSetupFunc(database, overheadModel, downloadBytes)
+		return offerSetupFunc(requestCtx, database, overheadModel, downloadBytes)
 	}
 }
 
@@ -351,7 +372,7 @@ func groupInputCacheKey(inputs []string) string {
 
 // offerSetupFunc builds an OfferSetupFunc that estimates total setup overhead
 // (startup + SSH + job setup + provision) in hours for a given offer.
-func offerSetupFunc(database *sql.DB, overheadModel *estimate.OverheadModel, downloadBytes int64) bidding.OfferSetupFunc {
+func offerSetupFunc(requestCtx context.Context, database *sql.DB, overheadModel *estimate.OverheadModel, downloadBytes int64) bidding.OfferSetupFunc {
 	return func(o cloud.Offer) float64 {
 		ctx := estimate.InstanceContext{
 			DataCenter:   o.DataCenter,
@@ -364,7 +385,7 @@ func offerSetupFunc(database *sql.DB, overheadModel *estimate.OverheadModel, dow
 		jobSetup := estimate.EstimateJobSetup(overheadModel, ctx)
 		total := startup.Mean + sshSetup.Mean + jobSetup.Mean
 		if downloadBytes > 0 {
-			bw := effectiveDownloadBandwidth(database, &o, cloud.MbpsToBytesPerSec(o.DownloadBandwidth))
+			bw := effectiveDownloadBandwidth(requestCtx, database, &o, cloud.MbpsToBytesPerSec(o.DownloadBandwidth))
 			provision := estimate.TransferTime(downloadBytes, bw)
 			total += provision.Mean
 		}
@@ -375,13 +396,13 @@ func offerSetupFunc(database *sql.DB, overheadModel *estimate.OverheadModel, dow
 // effectiveDownloadBandwidth returns the learned HF download bandwidth for the
 // offer's datacenter if available (≥2 observations), otherwise the static
 // offer bandwidth.
-func effectiveDownloadBandwidth(database *sql.DB, offer *cloud.Offer, staticBW float64) float64 {
+func effectiveDownloadBandwidth(requestCtx context.Context, database *sql.DB, offer *cloud.Offer, staticBW float64) float64 {
 	if database == nil || offer == nil || offer.DataCenter == "" {
 		return staticBW
 	}
 	src := transferbw.HFEndpoint()
 	dst := transferbw.CloudEndpoint(string(offer.Provider), offer.DataCenter, "")
-	return transferbw.EffectiveBandwidth(database, src.Key(), dst.Key(), staticBW)
+	return transferbw.EffectiveBandwidth(requestCtx, database, src.Key(), dst.Key(), staticBW)
 }
 
 // CollectGroupInputs gathers all unique HF inputs across groups.

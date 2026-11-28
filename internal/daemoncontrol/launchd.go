@@ -33,6 +33,8 @@ var plistTemplate = template.Must(template.New("daemon-plist").Parse(`<?xml vers
 		<string>{{.XDGStateHome}}</string>{{end}}
 		{{if .XDGDataHome}}<key>XDG_DATA_HOME</key>
 		<string>{{.XDGDataHome}}</string>{{end}}
+		{{if .XDGCacheHome}}<key>XDG_CACHE_HOME</key>
+		<string>{{.XDGCacheHome}}</string>{{end}}
 	</dict>
 	<key>RunAtLoad</key>
 	<true/>
@@ -53,6 +55,7 @@ type plistData struct {
 	XDGConfigHome string
 	XDGStateHome  string
 	XDGDataHome   string
+	XDGCacheHome  string
 	StdoutLog     string
 	StderrLog     string
 }
@@ -154,6 +157,7 @@ func writeLaunchdPlist(paths Paths, binary string) error {
 		XDGConfigHome: absoluteEnvDir("XDG_CONFIG_HOME"),
 		XDGStateHome:  absoluteEnvDir("XDG_STATE_HOME"),
 		XDGDataHome:   absoluteEnvDir("XDG_DATA_HOME"),
+		XDGCacheHome:  absoluteEnvDir("XDG_CACHE_HOME"),
 		StdoutLog:     paths.StdoutLog,
 		StderrLog:     paths.StderrLog,
 	}); err != nil {

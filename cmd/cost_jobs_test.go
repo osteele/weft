@@ -11,6 +11,37 @@ import (
 	"github.com/osteele/weft/internal/ids"
 )
 
+func TestJobCostRejectsPositionalIDsBeforeReporting(t *testing.T) {
+	db.SetupTestDB(t)
+	previousArgs := rootCmd.Flags().Args()
+	previousOut, previousErr := rootCmd.OutOrStdout(), rootCmd.ErrOrStderr()
+	t.Cleanup(func() {
+		rootCmd.SetArgs(previousArgs)
+		rootCmd.SetOut(previousOut)
+		rootCmd.SetErr(previousErr)
+	})
+	rootCmd.SetOut(nil)
+	rootCmd.SetErr(nil)
+	for _, route := range [][]string{{"cost", "jobs"}, {"job", "cost"}} {
+		t.Run(strings.Join(route, " "), func(t *testing.T) {
+			rootCmd.SetArgs(append(append([]string(nil), route...), "wj17691", "wj17709"))
+			var runErr error
+			var stdout string
+			captureStderr(t, func() {
+				stdout = captureStdout(t, func() {
+					_, runErr = rootCmd.ExecuteC()
+				})
+			})
+			if runErr == nil || !strings.Contains(runErr.Error(), "wj17691") {
+				t.Fatalf("positional IDs must be rejected: error=%v output=%q", runErr, stdout)
+			}
+			if strings.Contains(stdout, "Selection:") || strings.Contains(stdout, "Total:") {
+				t.Fatalf("rejected selection emitted a cost report: %q", stdout)
+			}
+		})
+	}
+}
+
 const (
 	costTestLaunchedAt = int64(10_000)
 	costTestEndedAt    = int64(13_600) // one hour of uptime

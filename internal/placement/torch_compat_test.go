@@ -674,3 +674,70 @@ func writeScript(t *testing.T, path, content string) {
 		t.Fatalf("write script: %v", err)
 	}
 }
+
+// a job that declared it owns its environment (setup policy "none")
+// does not inherit the inspected project's CUDA/driver floor unless a command
+// step provably imports the project environment. PEP 723 script floors and
+// explicit overrides bind regardless.
+func TestMinRuntimeFloorForSetupPolicyScopesProjectPin(t *testing.T) {
+	newProject := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		dataloc.WriteTestTorchPin(t, dir, "2.6.0", "cu124")
+		return dir
+	}
+
+	t.Run("self-owned worker command inherits nothing", func(t *testing.T) {
+		dir := newProject(t)
+		rf, err := MinRuntimeFloorForSetupPolicy(dir, "review-worker --serve", "none")
+		if err != nil {
+			t.Fatalf("MinRuntimeFloorForSetupPolicy: %v", err)
+		}
+		if rf.Req.MinCUDAVersion != "" || rf.Req.MinDriverVersion != 0 {
+			t.Fatalf("floors = %+v, want no project CUDA/driver floor", rf.Req)
+		}
+		if rf.ProjectTorchPinCUDA != "" {
+			t.Fatalf("ProjectTorchPinCUDA = %q, want empty", rf.ProjectTorchPinCUDA)
+		}
+	})
+
+	t.Run("proven project python keeps the floor", func(t *testing.T) {
+		dir := newProject(t)
+		for _, command := range []string{"uv run train.py", ".venv/bin/python train.py"} {
+			rf, err := MinRuntimeFloorForSetupPolicy(dir, command, "none")
+			if err != nil {
+				t.Fatalf("MinRuntimeFloorForSetupPolicy(%q): %v", command, err)
+			}
+			if rf.Req.MinCUDAVersion != "12.0" || rf.Req.MinDriverVersion != 525 {
+				t.Fatalf("%q floors = %+v, want torch 2.6.0+cu124 family floor 12.0/525", command, rf.Req)
+			}
+		}
+	})
+
+	t.Run("auto policy stays conservative", func(t *testing.T) {
+		dir := newProject(t)
+		rf, err := MinRuntimeFloorForJob(dir, "review-worker --serve")
+		if err != nil {
+			t.Fatalf("MinRuntimeFloorForJob: %v", err)
+		}
+		if rf.Req.MinCUDAVersion != "12.0" || rf.Req.MinDriverVersion != 525 {
+			t.Fatalf("floors = %+v, want the conservative project family floor", rf.Req)
+		}
+	})
+
+	t.Run("script-owned torch binds the owned job", func(t *testing.T) {
+		dir := newProject(t)
+		writeScript(t, filepath.Join(dir, "entry.py"), `# /// script
+# dependencies = ["torch==2.9.1"]
+# ///
+import torch
+`)
+		rf, err := MinRuntimeFloorForSetupPolicy(dir, "uv run entry.py", "none")
+		if err != nil {
+			t.Fatalf("MinRuntimeFloorForSetupPolicy: %v", err)
+		}
+		if rf.Req.MinCUDAVersion != "12.8" || rf.Req.MinDriverVersion != 570 {
+			t.Fatalf("floors = %+v, want the script's own 2.9.1+cu128 floor 12.8/570", rf.Req)
+		}
+	})
+}

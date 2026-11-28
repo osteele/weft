@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"sort"
@@ -115,11 +116,10 @@ func projectGroupLabel(job *db.Job) string {
 	if job == nil {
 		return "(no project)"
 	}
-	if project := strings.TrimSpace(job.Project); project != "" {
+	// JobProjectLabel falls back to the directory tail, which is "—" for a
+	// job with no working directory; that is no project, not a project.
+	if project := strings.TrimSpace(displayProjectName(job)); project != "" && project != "—" {
 		return project
-	}
-	if dir := strings.TrimSpace(job.DirectoryTailDisplay()); dir != "" && dir != "—" {
-		return dir
 	}
 	return "(no project)"
 }
@@ -280,7 +280,7 @@ func renderProjectJobsPlainSurface(groups []projectGroup, width int, cli bool) s
 	return strings.TrimRight(b.String(), "\n") + "\n"
 }
 
-func renderProjectWatchPlain(groups []projectGroup, width int, now time.Time, recentWindow time.Duration) string {
+func renderProjectWatchPlain(ctx context.Context, groups []projectGroup, width int, now time.Time, recentWindow time.Duration) string {
 	if len(groups) == 0 {
 		return "No project activity\n"
 	}
@@ -311,21 +311,21 @@ func renderProjectWatchPlain(groups []projectGroup, width int, now time.Time, re
 		if len(group.Running) > 0 {
 			b.WriteString("  Running\n")
 			for _, job := range group.Running {
-				b.WriteString(truncateDisplayWidth("    "+formatProjectWatchRow(job, "running", now), width))
+				b.WriteString(truncateDisplayWidth("    "+formatProjectWatchRow(ctx, job, "running", now), width))
 				b.WriteString("\n")
 			}
 		}
 		if len(group.Queued) > 0 {
 			b.WriteString("  Queued\n")
 			for _, job := range group.Queued {
-				b.WriteString(truncateDisplayWidth("    "+formatProjectWatchRow(job, "queued", now), width))
+				b.WriteString(truncateDisplayWidth("    "+formatProjectWatchRow(ctx, job, "queued", now), width))
 				b.WriteString("\n")
 			}
 		}
 		if len(group.Unplaced) > 0 {
 			b.WriteString("  Unplaced\n")
 			for _, job := range group.Unplaced {
-				row := formatProjectWatchRow(job, "queued", now) + "  " + formatWatchGPUConstraint(job)
+				row := formatProjectWatchRow(ctx, job, "queued", now) + "  " + formatWatchGPUConstraint(job)
 				b.WriteString(truncateDisplayWidth("    "+row, width))
 				b.WriteString("\n")
 			}
@@ -340,7 +340,7 @@ func renderProjectWatchPlain(groups []projectGroup, width int, now time.Time, re
 		if len(group.Recent) > 0 {
 			b.WriteString("  Recent\n")
 			for _, job := range group.Recent {
-				b.WriteString(truncateDisplayWidth("    "+formatProjectWatchRow(job, "recent", now), width))
+				b.WriteString(truncateDisplayWidth("    "+formatProjectWatchRow(ctx, job, "recent", now), width))
 				b.WriteString("\n")
 			}
 		}
@@ -348,7 +348,11 @@ func renderProjectWatchPlain(groups []projectGroup, width int, now time.Time, re
 	return strings.TrimRight(b.String(), "\n") + "\n"
 }
 
-func formatProjectWatchRow(job *db.Job, bucket string, now time.Time) string {
+// formatProjectWatchRow renders one project-watch job row. ctx is the owning
+// session's context: the blocker summary re-runs the job explanation, which
+// resolves producer declarations, so rendering observes session teardown
+// instead of outliving it.
+func formatProjectWatchRow(ctx context.Context, job *db.Job, bucket string, now time.Time) string {
 	status := formatJobListStatus(job)
 	host := formatJobListHost(job)
 	dir := job.DirectoryTailDisplay()
@@ -359,7 +363,7 @@ func formatProjectWatchRow(job *db.Job, bucket string, now time.Time) string {
 	}
 	row := fmt.Sprintf("#%-5d %-16s %-12s %-14s %-12s %s", job.ID, status, host, dir, when, desc)
 	if display := queueblock.Display(job, nil); display.Kind != "" {
-		if summary := explain.SummaryLine(explain.ForJob(nil, job, now)); summary != "" {
+		if summary := explain.SummaryLine(explain.ForJob(ctx, nil, job, now)); summary != "" {
 			row += "  " + summary
 		} else {
 			row += "  " + display.Reason

@@ -35,8 +35,7 @@ func TestSystemWatchModelViewShowsSectionsAndDirectoryTails(t *testing.T) {
 		GPUSpec:  "A100",
 	}
 
-	m := watchModel{
-		mode:   watchModeSystem,
+	m := watchModel{ctx: t.Context(), mode: watchModeSystem,
 		width:  120,
 		height: 20,
 		cloudInstances: []*db.Launch{
@@ -64,8 +63,7 @@ func TestSystemWatchModelViewShowsSectionsAndDirectoryTails(t *testing.T) {
 			{ID: 123, Status: db.StatusQueued, WorkingDir: "/tmp/project-gamma", Project: "GAMMA", Description: "benchmark", GPUClass: "A100"},
 		},
 		jobProgressHWM: map[int64]int{},
-		cloudReason:    degraded.CloudLastKnownRentalsReason(),
-	}
+		cloudReason:    degraded.CloudLastKnownRentalsReason()}
 
 	out := stripANSI(m.View())
 	for _, expected := range []string{
@@ -134,9 +132,7 @@ func TestWatchRunAutoPilotKeepsSessionRunRateTarget(t *testing.T) {
 	restore := config.SetConfigPathsForTesting(cfgPath, filepath.Join(dir, "config.yaml"))
 	defer restore()
 
-	m := watchModel{
-		autoRunRateTargetCents: 250,
-	}
+	m := watchModel{ctx: t.Context(), autoRunRateTargetCents: 250}
 	_ = m.runAutoPilot()
 	if m.autoRunRateTargetCents != 250 {
 		t.Fatalf("autoRunRateTargetCents = %d, want 250", m.autoRunRateTargetCents)
@@ -144,10 +140,8 @@ func TestWatchRunAutoPilotKeepsSessionRunRateTarget(t *testing.T) {
 }
 
 func TestWatchModelUpdate_OnPremRefreshFiltersUnplacedJobsByProjectInInstanceMode(t *testing.T) {
-	m := watchModel{
-		mode:          watchModeInstances,
-		projectFilter: "ALPHA",
-	}
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
+		projectFilter: "ALPHA"}
 
 	next, _ := m.Update(watchOnPremRefreshedMsg{
 		updateUnplacedJobs: true,
@@ -396,8 +390,7 @@ func TestUpdateWatchJobProgressHWMPrunesDisappearedJobs(t *testing.T) {
 func TestSystemWatchModelViewShowsCloudSummaryRate(t *testing.T) {
 	launchedAt := time.Now().Add(-2 * time.Hour).Unix()
 	instanceID := int64(51)
-	m := watchModel{
-		mode:   watchModeSystem,
+	m := watchModel{ctx: t.Context(), mode: watchModeSystem,
 		width:  120,
 		height: 16,
 		cloudInstances: []*db.Launch{
@@ -423,8 +416,7 @@ func TestSystemWatchModelViewShowsCloudSummaryRate(t *testing.T) {
 				},
 			},
 		},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 
 	out := stripANSI(m.View())
 	if !strings.Contains(out, "Summary:  cost:") {
@@ -436,7 +428,7 @@ func TestSystemWatchModelViewShowsCloudSummaryRate(t *testing.T) {
 }
 
 func TestFormatOnPremJobRowQueuedUsesDashDuration(t *testing.T) {
-	m := watchModel{mode: watchModeSystem}
+	m := watchModel{ctx: t.Context(), mode: watchModeSystem}
 	row := stripANSI(m.formatOnPremJobRow(&db.Job{
 		ID:          41,
 		Status:      db.StatusQueued,
@@ -457,8 +449,7 @@ func TestFormatOnPremJobRowQueuedUsesDashDuration(t *testing.T) {
 }
 
 func TestSystemWatchModelUnplaceDoneMovesJobImmediately(t *testing.T) {
-	m := watchModel{
-		mode: watchModeSystem,
+	m := watchModel{ctx: t.Context(), mode: watchModeSystem,
 		onPremHosts: []onPremHostSummary{
 			{
 				Name: "cool30",
@@ -468,8 +459,7 @@ func TestSystemWatchModelUnplaceDoneMovesJobImmediately(t *testing.T) {
 			},
 		},
 		updates:        map[int64]campaign.InstanceUpdate{},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 
 	msg := watchUnplaceDoneMsg{
 		job: &db.Job{
@@ -509,8 +499,7 @@ func TestSystemWatchModelViewExpandsBlockedDisclosure(t *testing.T) {
 		},
 	}).Marshal()
 	newModel := func(expanded map[int64]bool) watchModel {
-		return watchModel{
-			mode:   watchModeSystem,
+		return watchModel{ctx: t.Context(), mode: watchModeSystem,
 			width:  180,
 			height: 24,
 			cursor: 0,
@@ -525,8 +514,7 @@ func TestSystemWatchModelViewExpandsBlockedDisclosure(t *testing.T) {
 			},
 			updates:         map[int64]campaign.InstanceUpdate{},
 			jobProgressHWM:  map[int64]int{},
-			expandedBlocked: expanded,
-		}
+			expandedBlocked: expanded}
 	}
 
 	expanded := stripANSI(newModel(map[int64]bool{189: true}).View())
@@ -547,8 +535,7 @@ func TestSystemWatchModelViewExpandsBlockedDisclosure(t *testing.T) {
 }
 
 func TestSystemWatchModelViewShowsSelectedUnplacedReasonInFooter(t *testing.T) {
-	m := watchModel{
-		mode:   watchModeSystem,
+	m := watchModel{ctx: t.Context(), mode: watchModeSystem,
 		width:  180,
 		height: 12,
 		cursor: 0,
@@ -563,8 +550,7 @@ func TestSystemWatchModelViewShowsSelectedUnplacedReasonInFooter(t *testing.T) {
 			},
 		},
 		updates:        map[int64]campaign.InstanceUpdate{},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 
 	out := stripANSI(m.View())
 	for _, want := range []string{
@@ -578,8 +564,7 @@ func TestSystemWatchModelViewShowsSelectedUnplacedReasonInFooter(t *testing.T) {
 }
 
 func TestSystemWatchModelViewTruncatesSelectedUnplacedReasonInFooter(t *testing.T) {
-	m := watchModel{
-		mode:   watchModeSystem,
+	m := watchModel{ctx: t.Context(), mode: watchModeSystem,
 		width:  120,
 		height: 12,
 		cursor: 0,
@@ -594,8 +579,7 @@ func TestSystemWatchModelViewTruncatesSelectedUnplacedReasonInFooter(t *testing.
 			},
 		},
 		updates:        map[int64]campaign.InstanceUpdate{},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 
 	out := stripANSI(m.View())
 	if !strings.Contains(out, "#189 u") {
@@ -619,8 +603,7 @@ func TestSystemWatchModelSelectedCloudJob(t *testing.T) {
 	job88 := &db.Job{ID: 88, Status: db.StatusRunning, WorkingDir: "/workspace/proj", Description: "train"}
 	job89 := &db.Job{ID: 89, Status: db.StatusQueued, WorkingDir: "/workspace/proj", Description: "eval"}
 
-	m := watchModel{
-		mode:           watchModeSystem,
+	m := watchModel{ctx: t.Context(), mode: watchModeSystem,
 		width:          120,
 		height:         20,
 		cloudInstances: []*db.Launch{cloudInstance},
@@ -631,8 +614,7 @@ func TestSystemWatchModelSelectedCloudJob(t *testing.T) {
 				Jobs:   []*db.Job{job88, job89},
 			},
 		},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 
 	// cursor 0 = instance header → no cloud job selected
 	m.cursor = 0
@@ -667,8 +649,7 @@ func TestSystemWatchModelSelectableRowCountIncludesCloudJobs(t *testing.T) {
 		GPUSpec:  "A100",
 	}
 
-	m := watchModel{
-		mode:           watchModeSystem,
+	m := watchModel{ctx: t.Context(), mode: watchModeSystem,
 		width:          120,
 		height:         20,
 		cloudInstances: []*db.Launch{cloudInstance},
@@ -686,8 +667,7 @@ func TestSystemWatchModelSelectableRowCountIncludesCloudJobs(t *testing.T) {
 			{Name: "cool30", Jobs: []*db.Job{{ID: 41, Status: db.StatusRunning, Host: "cool30"}}},
 		},
 		unplacedJobs:   []*db.Job{{ID: 123, Status: db.StatusQueued}},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 
 	// 1 instance header + 2 job rows + 1 on-prem job + 1 unplaced = 5
 	if got := m.selectableRowCount(); got != 5 {
@@ -703,8 +683,7 @@ func TestInstanceWatchModelViewShowsInventoryHosts(t *testing.T) {
 		GPUSpec:  "A100",
 	}
 
-	m := watchModel{
-		mode:        watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		width:       120,
 		height:      20,
 		instanceIDs: []int64{5},
@@ -724,8 +703,7 @@ func TestInstanceWatchModelViewShowsInventoryHosts(t *testing.T) {
 				},
 			},
 		},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 
 	out := stripANSI(m.View())
 	for _, want := range []string{
@@ -749,8 +727,7 @@ func TestInstanceWatchModelSelectableRowCountIncludesOnPremJobs(t *testing.T) {
 		GPUSpec:  "A100",
 	}
 
-	m := watchModel{
-		mode:        watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		width:       120,
 		height:      20,
 		instanceIDs: []int64{5},
@@ -767,8 +744,7 @@ func TestInstanceWatchModelSelectableRowCountIncludesOnPremJobs(t *testing.T) {
 			{Name: "cool30", Jobs: []*db.Job{{ID: 41, Status: db.StatusRunning, Host: "cool30"}}},
 		},
 		unplacedJobs:   []*db.Job{{ID: 123, Status: db.StatusQueued}},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 
 	// 1 instance header + 2 cloud jobs + 1 on-prem job + 1 unplaced
 	if got := m.selectableRowCount(); got != 5 {
@@ -786,8 +762,7 @@ func TestInstanceWatchModelSelectedOnPremJob(t *testing.T) {
 	job88 := &db.Job{ID: 88, Status: db.StatusRunning, WorkingDir: "/workspace/proj", Description: "train"}
 	onPremJob := &db.Job{ID: 41, Status: db.StatusQueued, Host: "cool30", WorkingDir: "/tmp/project-beta", Description: "eval"}
 
-	m := watchModel{
-		mode:        watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		width:       120,
 		height:      20,
 		instanceIDs: []int64{5},
@@ -798,8 +773,7 @@ func TestInstanceWatchModelSelectedOnPremJob(t *testing.T) {
 			},
 		},
 		onPremHosts:    []onPremHostSummary{{Name: "cool30", Jobs: []*db.Job{onPremJob}}},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 
 	m.cursor = 2 // cloud header + one cloud job, then first on-prem job
 	if got := m.selectedOnPremJob(); got == nil || got.ID != onPremJob.ID {
@@ -808,13 +782,11 @@ func TestInstanceWatchModelSelectedOnPremJob(t *testing.T) {
 }
 
 func TestInstanceWatchModelUpdate_OnPremRefreshUpdatesHosts(t *testing.T) {
-	m := watchModel{
-		mode:           watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		updates:        map[int64]campaign.InstanceUpdate{},
 		channels:       map[int64]<-chan campaign.InstanceUpdate{},
 		clients:        map[int64]cloud.Client{},
-		jobProgressHWM: map[int64]int{},
-	}
+		jobProgressHWM: map[int64]int{}}
 
 	updatedModel, _ := m.Update(watchOnPremRefreshedMsg{
 		updateOnPremHosts: true,
@@ -835,16 +807,14 @@ func TestInstanceWatchModelUpdate_OnPremRefreshUpdatesHosts(t *testing.T) {
 }
 
 func TestInstanceWatchModelUpdate_UnplacedOnlyRefreshPreservesOnPremHosts(t *testing.T) {
-	m := watchModel{
-		mode: watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		onPremHosts: []onPremHostSummary{
 			{Name: "cool30", Jobs: []*db.Job{{ID: 41, Status: db.StatusQueued, Host: "cool30"}}},
 		},
 		unplacedJobs: []*db.Job{{ID: 88, Status: db.StatusQueued}},
 		updates:      map[int64]campaign.InstanceUpdate{},
 		channels:     map[int64]<-chan campaign.InstanceUpdate{},
-		clients:      map[int64]cloud.Client{},
-	}
+		clients:      map[int64]cloud.Client{}}
 
 	updatedModel, _ := m.Update(watchOnPremRefreshedMsg{
 		updateUnplacedJobs: true,
@@ -862,8 +832,7 @@ func TestInstanceWatchModelUpdate_UnplacedOnlyRefreshPreservesOnPremHosts(t *tes
 
 func TestWatchModelHandleKey_BudgetRetryDoublesInstanceMultiplier(t *testing.T) {
 	failedID := int64(88)
-	m := watchModel{
-		mode:        watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		instanceIDs: []int64{failedID},
 		cursor:      0, // instance header row
 		updates: map[int64]campaign.InstanceUpdate{
@@ -876,8 +845,7 @@ func TestWatchModelHandleKey_BudgetRetryDoublesInstanceMultiplier(t *testing.T) 
 			},
 		},
 		retryBudgetMultiplier: map[int64]float64{},
-		budgetBlockedFailed:   map[int64]bool{failedID: true},
-	}
+		budgetBlockedFailed:   map[int64]bool{failedID: true}}
 
 	updated, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
 	got := updated.(watchModel)
@@ -900,8 +868,7 @@ func TestWatchModelHandleToggleAutoPilot_TriggersImmediateRetryForExistingRetrya
 	if _, err := db.PauseAutopilot(database, "tester", ""); err != nil {
 		t.Fatalf("PauseAutopilot: %v", err)
 	}
-	m := watchModel{
-		mode:            watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		database:        database,
 		autopilotPaused: true,
 		instanceIDs:     []int64{retryableID, nonRetryableID},
@@ -920,8 +887,7 @@ func TestWatchModelHandleToggleAutoPilot_TriggersImmediateRetryForExistingRetrya
 					TerminationReason: db.TerminationReasonJobFailure,
 				},
 			},
-		},
-	}
+		}}
 
 	updated, cmd := m.handleToggleAutoPilot()
 	got := updated.(watchModel)
@@ -941,8 +907,7 @@ func TestWatchModelView_RetryStatusCountsOnlyRetryableFailures(t *testing.T) {
 	retryableID := int64(465)
 	jobFailureA := int64(464)
 	jobFailureB := int64(466)
-	m := watchModel{
-		mode:        watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		width:       120,
 		height:      20,
 		retrying:    true,
@@ -969,8 +934,7 @@ func TestWatchModelView_RetryStatusCountsOnlyRetryableFailures(t *testing.T) {
 					TerminationReason: db.TerminationReasonJobFailure,
 				},
 			},
-		},
-	}
+		}}
 
 	out := stripANSI(m.View())
 	if !strings.Contains(out, "Retrying 1 retryable failed instance(s)...") {
@@ -982,12 +946,10 @@ func TestWatchModelView_RetryStatusCountsOnlyRetryableFailures(t *testing.T) {
 }
 
 func TestWatchModelHandleKey_TogglesHelpOverlayInInstanceMode(t *testing.T) {
-	m := watchModel{
-		mode:                  watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		width:                 120,
 		height:                20,
-		retryBudgetMultiplier: map[int64]float64{},
-	}
+		retryBudgetMultiplier: map[int64]float64{}}
 	updated, _ := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	got := updated.(watchModel)
 	if !got.projectHelp {
@@ -1006,13 +968,11 @@ func TestWatchModelHandleKey_TogglesHelpOverlayInInstanceMode(t *testing.T) {
 }
 
 func TestWatchHelpUsesTwoColumnsOnShortWideTerminal(t *testing.T) {
-	m := watchModel{
-		mode:                  watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		width:                 100,
 		height:                16,
 		projectHelp:           true,
-		retryBudgetMultiplier: map[int64]float64{},
-	}
+		retryBudgetMultiplier: map[int64]float64{}}
 
 	out := stripANSI(m.View())
 	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
@@ -1030,9 +990,7 @@ func TestWatchHelpUsesTwoColumnsOnShortWideTerminal(t *testing.T) {
 }
 
 func TestWatchModelHandleKey_JAndU_RequestListSwitch(t *testing.T) {
-	m := watchModel{
-		mode: watchModeInstances,
-	}
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances}
 
 	next, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}})
 	_ = next.(watchModel)
@@ -1069,11 +1027,9 @@ func TestSelectedStatusDetail_PrefersAutoNoopReasonForUnplacedJob(t *testing.T) 
 		Status:           db.StatusQueued,
 		PlacementReasons: []string{"cloud instance unavailable"},
 	}
-	m := watchModel{
-		mode:            watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		unplacedJobs:    []*db.Job{job},
-		autoNoopReasons: map[int64]string{123: "auto-launch skipped: retry budget exceeded"},
-	}
+		autoNoopReasons: map[int64]string{123: "auto-launch skipped: retry budget exceeded"}}
 
 	detail := m.selectedStatusDetail()
 	if !strings.Contains(detail, "#123 auto: auto-launch skipped: retry budget exceeded") {
@@ -1082,13 +1038,11 @@ func TestSelectedStatusDetail_PrefersAutoNoopReasonForUnplacedJob(t *testing.T) 
 }
 
 func TestWatchModelRunAutoPilot_NoReusableInventoryJobsShowsNoopReason(t *testing.T) {
-	m := watchModel{
-		mode: watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		unplacedJobs: []*db.Job{
 			{ID: 91, Status: db.StatusQueued, Tags: []string{db.TagInventory}},
 		},
-		autoNoopReasons: map[int64]string{},
-	}
+		autoNoopReasons: map[int64]string{}}
 
 	cmd := m.runAutoPilot()
 	if cmd != nil {
@@ -1107,16 +1061,14 @@ func TestWatchModelRunAutoPilot_NoReusableInventoryJobsShowsNoopReason(t *testin
 
 func TestHandleAutoLaunchDone_SetsBackoffAndNoopReasonsOnSkip(t *testing.T) {
 	now := time.Now()
-	m := watchModel{
-		mode:   watchModeInstances,
+	m := watchModel{ctx: t.Context(), mode: watchModeInstances,
 		width:  120,
 		height: 20,
 		unplacedJobs: []*db.Job{
 			{ID: 596, Status: db.StatusQueued},
 			{ID: 614, Status: db.StatusQueued},
 		},
-		autoNoopReasons: map[int64]string{},
-	}
+		autoNoopReasons: map[int64]string{}}
 
 	updated, cmd := m.handleAutoLaunchDone(autoLaunchDoneMsg{
 		skipped:    2,
@@ -1146,12 +1098,10 @@ func watchTestInt64Ptr(v int64) *int64 { return &v }
 func watchTestIntPtr(v int) *int { return &v }
 
 func TestWatchAutoPilotStatusLineShowsDisabledState(t *testing.T) {
-	m := watchModel{
-		autopilotPaused:       true,
+	m := watchModel{ctx: t.Context(), autopilotPaused: true,
 		autopilotPausedReason: "manual relaunch",
 		autoPassInFlight:      true,
-		autoPersistentBlocked: "no offers from providers",
-	}
+		autoPersistentBlocked: "no offers from providers"}
 
 	line := m.autoPilotStatusLine()
 	if !strings.Contains(line, "off") || !strings.Contains(line, "manual relaunch") {
@@ -1161,7 +1111,7 @@ func TestWatchAutoPilotStatusLineShowsDisabledState(t *testing.T) {
 		t.Fatalf("auto-pilot line = %q, want disabled to override transient states", line)
 	}
 
-	if hint := m.autoModeHint(); !strings.Contains(hint, "OFF") {
-		t.Fatalf("auto mode hint = %q, want OFF", hint)
+	if hint := m.autoModeHint(); !strings.Contains(hint, "off") {
+		t.Fatalf("auto mode hint = %q, want off", hint)
 	}
 }

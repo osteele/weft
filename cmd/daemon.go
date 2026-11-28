@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/osteele/weft/internal/app/dbwatch"
+	hostsyncapp "github.com/osteele/weft/internal/app/hostsync"
 	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/config"
@@ -21,10 +23,12 @@ import (
 	"github.com/osteele/weft/internal/daemoncontrol"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/localmutate"
+	logutil "github.com/osteele/weft/internal/logging"
 	"github.com/osteele/weft/internal/notify"
 	"github.com/osteele/weft/internal/orchestration"
 	"github.com/osteele/weft/internal/secrets"
 	"github.com/osteele/weft/internal/syncorch"
+	"github.com/osteele/weft/internal/sysload"
 	"github.com/osteele/weft/internal/util"
 	"github.com/spf13/cobra"
 )
@@ -125,24 +129,20 @@ func init() {
 func runDaemonRun(cmd *cobra.Command, args []string) error {
 	paths := daemoncontrol.DefaultPaths()
 	pid := os.Getpid()
-	lock, err := daemoncontrol.AcquireLock(paths)
+	release, err := daemoncontrol.ClaimIdentity(paths, pid, Version)
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
-	if err := daemoncontrol.EnsureSocketAvailable(paths, 100*time.Millisecond); err != nil {
-		return err
+	defer release()
+	finishCoalescing := logutil.EnableDaemonCoalescing(slog.Default())
+	defer finishCoalescing()
+
+	rotation, rotateErr := logutil.StartDaemonStdioRotation(paths.StdoutLog, paths.StderrLog)
+	if rotateErr != nil {
+		slog.Error("daemon log rotation unavailable; retaining existing output descriptors", "error", rotateErr)
+	} else {
+		defer rotation.Stop()
 	}
-	if err := daemoncontrol.WritePIDFile(paths.PIDFile, pid); err != nil {
-		return err
-	}
-	if err := daemoncontrol.WriteMetadata(paths, pid, Version); err != nil {
-		return err
-	}
-	defer func() {
-		_ = daemoncontrol.RemovePIDFileIfOwn(paths.PIDFile, pid)
-		_ = daemoncontrol.RemoveMetadataFileIfOwn(paths, pid)
-	}()
 
 	database, err := db.Open()
 	if err != nil {
@@ -157,9 +157,15 @@ func runDaemonRun(cmd *cobra.Command, args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// The autopilot loop below owns rental --needs observation for its passes. Close cancels and joins every observation; it is deferred after the database close so it runs first.
+	needsObserver := campaign.NewNeedsObserver(ctx, campaign.NeedsObserverOptions{})
+	defer needsObserver.Close()
+	info := daemonInfo(pid, Version)
+	health := newDaemonHealthRecorder(info)
 	writeExecutor := daemonapi.NewWriteExecutor(ctx, database)
 	watchServer, err := daemonapi.StartServerWithOptions(ctx, database, paths.SocketFile, daemonapi.ServerOptions{
-		Info:     daemonInfo(pid, Version),
+		Info:     info,
+		Health:   health.snapshot,
 		Shutdown: stop,
 		Mutate:   localmutate.Handler,
 		Writer:   writeExecutor,
@@ -170,6 +176,21 @@ func runDaemonRun(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("start daemon watch socket: %w", err)
 	}
 	defer watchServer.Close()
+	if address := cfg.Daemon.ActivityHTTPListen; address != "" {
+		stopActivityHTTP, httpErr := watchServer.StartActivityHTTP(ctx, database, address)
+		if httpErr != nil {
+			slog.Error("activity HTTP listener not started", "error", httpErr)
+		} else {
+			defer func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), daemonStopTimeout)
+				defer cancel()
+				if err := stopActivityHTTP(shutdownCtx); err != nil {
+					slog.Warn("activity HTTP listener shutdown incomplete", "error", err)
+				}
+			}()
+			slog.Info("activity HTTP listener started", "address", address)
+		}
+	}
 	changeSource := openDBChangeSource("daemon")
 	if changeSource != nil {
 		defer changeSource.Close()
@@ -187,38 +208,96 @@ func runDaemonRun(cmd *cobra.Command, args []string) error {
 	if shouldRenewEdgeKeys(cfg) {
 		go runEdgeKeyRenewer(ctx, cfg)
 	}
+	deployRecovery := startDaemonDeployRecovery(database)
+	defer deployRecovery.Stop()
 	if cfg.DiagnosisShadow.Enabled {
 		go runDiagnosisShadow(ctx, database, cfg)
 	}
-	wakeSnapshot, snapshotErr := readAutopilotWakeSnapshot(database)
+	wakeSnapshot, snapshotErr := readAutopilotWakeSnapshot(ctx, database)
 	if snapshotErr != nil {
 		fmt.Fprintf(os.Stderr, "warning: read autopilot wake state: %s\n", secrets.RedactText(snapshotErr.Error()))
 	}
 
 	fmt.Printf("[%s] daemon started pid=%d\n", util.FormatCLITime(time.Now(), "15:04:05"), pid)
-	reconciler := campaign.NewReconciler()
-	pass := 0
-	runAutopilot := true
-	incompleteSyncStreak := 0
-	for {
-		if ctx.Err() != nil {
-			return nil
+	go runDaemonReconcileLoop(ctx, database, cfg, campaign.NewReconciler())
+	// Renewals have a lifecycle separate from provider reconciliation. Shutdown
+	// joins only this service, which honors cancellation; the reconcile loop is
+	// never joined because provider calls cannot be interrupted and can outlast
+	// the stop deadline.
+	stopRenewals := startDaemonJobSpendRenewals(ctx, database, cfg)
+	defer stopRenewals()
+	stopHostSync := startDaemonHostSync(ctx, database, cfg)
+	defer stopHostSync()
+	loop := newDaemonAutopilotLoop(database, cfg, changeSource, needsObserver)
+	loop.health = health
+	loop.run(ctx, wakeSnapshot)
+	return nil
+}
+
+// daemonAutopilotLoop is the daemon's pass/wait cycle. Each iteration either
+// plans or only refreshes (orchestration.PassMode), and the planning deadline
+// is carried across iterations by orchestration.PlanningLiveness, so the
+// daemon's own refresh cadence can never postpone planning. The function
+// fields are the cycle's effects, kept apart so the schedule can be driven
+// deterministically.
+type daemonAutopilotLoop struct {
+	backstop     time.Duration
+	now          func() time.Time
+	runPass      func(ctx context.Context, pass int, mode orchestration.PassMode) daemonPassResult
+	readSnapshot func(ctx context.Context) (autopilotWakeSnapshot, error)
+	wait         func(ctx context.Context, p autopilotWaitParams) (autopilotWakeSnapshot, autopilotWakeReason)
+	emit         func(p daemonPassResult, wait time.Duration)
+	health       *daemonHealthRecorder
+}
+
+func newDaemonAutopilotLoop(database *sql.DB, cfg *config.Config, changeSource *dbwatch.Source, needsObserver *campaign.NeedsObserver) daemonAutopilotLoop {
+	needs := campaign.ObserveNeeds(needsObserver)
+	return daemonAutopilotLoop{
+		backstop: orchestration.AutopilotQuietBackstop,
+		now:      time.Now,
+		runPass: func(ctx context.Context, pass int, mode orchestration.PassMode) daemonPassResult {
+			return runDaemonPass(ctx, database, cfg, pass, mode, needs)
+		},
+		readSnapshot: func(ctx context.Context) (autopilotWakeSnapshot, error) {
+			return readAutopilotWakeSnapshot(ctx, database)
+		},
+		wait: func(ctx context.Context, p autopilotWaitParams) (autopilotWakeSnapshot, autopilotWakeReason) {
+			p.changeSource = changeSource
+			p.database = database
+			p.label = "daemon"
+			p.needsWake = needsObserver.Wake()
+			return waitForAutopilotInvalidation(ctx, p)
+		},
+		emit: emitDaemonPass,
+	}
+}
+
+func (l daemonAutopilotLoop) run(ctx context.Context, wakeSnapshot autopilotWakeSnapshot) {
+	liveness := orchestration.NewPlanningLiveness(l.backstop, l.now())
+	mode := orchestration.PassPlanning
+	for pass := 1; ctx.Err() == nil; pass++ {
+		if l.health != nil {
+			l.health.startIteration(pass, l.now())
 		}
-		pass++
 		before := wakeSnapshot
-		passResult := runDaemonPass(ctx, database, cfg, reconciler, pass, runAutopilot)
-		incompleteSyncStreak = nextIncompleteSyncStreak(incompleteSyncStreak, passResult.syncIncomplete)
-		if nextSnapshot, err := readAutopilotWakeSnapshot(database); err == nil {
+		passResult := l.runPass(ctx, pass, mode)
+		liveness.Record(passResult.mode, passResult.outcome, l.now())
+
+		// Optional wake-state observation shares the next cadence and
+		// planning deadline. A failed read preserves the known baseline.
+		readCtx, cancel := liveness.Observe(ctx, l.now(), passResult.wait)
+		nextSnapshot, err := l.readSnapshot(readCtx)
+		cancel()
+		if err == nil {
 			wakeSnapshot = nextSnapshot
+		} else if strings.Contains(err.Error(), "wake job projection") && strings.Contains(err.Error(), "context deadline exceeded") {
+			logutil.WarnDaemonCoalesced(slog.Default(), logutil.SiteWakeProjectionDeadline, "job-status-projection", "read autopilot wake state", "source", "job-status-projection", "error", err)
 		} else {
 			fmt.Fprintf(os.Stderr, "warning: read autopilot wake state: %s\n", secrets.RedactText(err.Error()))
 		}
 
-		// State the autopilot reads moved while this iteration ran — usually
-		// because the pre-pass sync landed new host or cloud state. Those
-		// writes fire a change notification, but this iteration's own
-		// snapshot has already absorbed them, so the follow-up pass has to be
-		// scheduled here rather than waited for.
+		// Other writers can change placement inputs during a pass. The next
+		// snapshot absorbs those writes, so schedule the resulting pass here.
 		selfMoved := wakeSnapshot != before
 		timerRunsPass := selfMoved || autopilotTimerRunsPass(passResult.outcome, passResult.blockedReasons)
 		wait := passResult.wait
@@ -226,54 +305,43 @@ func runDaemonRun(cmd *cobra.Command, args []string) error {
 			wait = orchestration.AutopilotCooldownProgress
 		}
 
-		// The daemon owns host and cloud freshness, so it wakes on a sync
-		// cadence even when replanning would be pointless. Whether each wake
-		// also runs an autopilot pass is the shared policy's call.
-		quietWait := daemonSyncCadence(wakeSnapshot, wait, passResult.syncIncomplete, incompleteSyncStreak)
-		if passResult.syncIncomplete && incompleteSyncStreak >= 2 && wakeSnapshot.Quiet() && quietWait != wait {
-			fmt.Fprintf(os.Stderr, "warning: sync incomplete x%d, backing off to %s\n",
-				incompleteSyncStreak, quietWait.Truncate(time.Second))
+		// Host and cloud refresh have independent workers. Placement retains
+		// its quiet cadence and wakes sooner when its database inputs change.
+		quietWait := daemonAutopilotCadence(wakeSnapshot, wait)
+		planningDeadline := liveness.Deadline()
+		l.emit(passResult, daemonEffectiveWait(wait, quietWait, timerRunsPass, planningDeadline, l.now()))
+		if l.health != nil {
+			l.health.finishIteration(l.now())
 		}
-		emitDaemonPass(passResult, daemonEffectiveWait(wait, quietWait, timerRunsPass))
 
 		var reason autopilotWakeReason
-		wakeSnapshot, reason = waitForAutopilotInvalidation(ctx, autopilotWaitParams{
-			changeSource:  changeSource,
-			database:      database,
-			baseline:      wakeSnapshot,
-			wait:          wait,
-			timerRunsPass: timerRunsPass,
-			quietWait:     quietWait,
-			label:         "daemon",
+		wakeSnapshot, reason = l.wait(ctx, autopilotWaitParams{
+			baseline:         wakeSnapshot,
+			wait:             wait,
+			timerRunsPass:    timerRunsPass,
+			quietWait:        quietWait,
+			planningDeadline: planningDeadline,
 		})
 		if reason == autopilotWakeDone {
-			return nil
+			return
 		}
-		runAutopilot = reason != autopilotWakeTimer || timerRunsPass
+		mode = orchestration.NextPassMode(reason, timerRunsPass)
 	}
 }
 
-// daemonQuietSyncInterval is how often the daemon refreshes host and cloud
-// state when nothing is queued, running, or live. The short adaptive cadence
-// exists to track work in flight; with no work in flight it only produces SSH
-// traffic to idle hosts and provider polls nobody is waiting on.
+// daemonQuietSyncInterval bounds idle host refresh and autopilot wakeups.
+// Relevant database changes wake both loops sooner.
 const daemonQuietSyncInterval = 5 * time.Minute
 
-// daemonSyncCadence returns how long the daemon may wait before refreshing
-// external state. The quiet interval applies only when there is no work in
-// flight and the last sync actually completed: a host that could not be
-// reached leaves its state unknown, which is a reason to look again soon, not
-// a reason to stand down.
-//
-// When the sync is incomplete the wait escalates with the consecutive streak
-// (incompleteStreak): the first incomplete sync keeps the short wait so a
-// transient flap recovers fast, and each consecutive one doubles the wait up
-// to the quiet interval. A persistently unreachable host thus cannot pin the
-// daemon to the short cadence (and its heavy pre-pass sync) forever, while a
-// completed sync resets the streak back to the short wait.
-// nextIncompleteSyncStreak advances the consecutive incomplete-sync counter
-// that daemonSyncCadence escalates on: an incomplete sync extends the streak,
-// a completed one resets it so the next flap starts back at the short wait.
+func daemonAutopilotCadence(snapshot autopilotWakeSnapshot, wait time.Duration) time.Duration {
+	if snapshot.Quiet() && wait < daemonQuietSyncInterval {
+		return daemonQuietSyncInterval
+	}
+	return wait
+}
+
+// nextIncompleteSyncStreak counts failed refreshes, resetting after a complete
+// observation so the next transient failure starts at the short cadence.
 func nextIncompleteSyncStreak(streak int, syncIncomplete bool) int {
 	if !syncIncomplete {
 		return 0
@@ -281,6 +349,8 @@ func nextIncompleteSyncStreak(streak int, syncIncomplete bool) int {
 	return streak + 1
 }
 
+// daemonSyncCadence backs off incomplete idle-host refreshes to the quiet
+// interval. Active work keeps the short cadence; unknown state remains retryable.
 func daemonSyncCadence(snapshot autopilotWakeSnapshot, wait time.Duration, syncIncomplete bool, incompleteStreak int) time.Duration {
 	if !snapshot.Quiet() {
 		return wait
@@ -321,75 +391,98 @@ func daemonInfo(pid int, version string) daemonapi.DaemonInfo {
 	return info
 }
 
-func daemonPrePassHostTimeout() time.Duration {
-	return FastSyncHostTimeout
+// startDaemonDeployRecovery owns persisted failed-deployment recovery
+// independently from queue sync, so idle hosts are also retried.
+func startDaemonDeployRecovery(database *sql.DB) *hostsyncapp.Worker {
+	worker := hostsyncapp.New(database, nil, nil, nil)
+	worker.StartDeploymentRecovery()
+	return worker
 }
+
+// daemonPrePassHostTimeout is the per-host budget for the daemon's host sync.
+// FastSyncHostTimeout is an idle-machine budget, so it is scaled by the
+// machine's current load (idle × clamp(load₁ ÷ CPUs, 1, 6)): at high load a
+// fixed 30s fired on the observer's own slowness and left every host
+// "unknown", which holds queued jobs. A timeout still means unknown.
+func daemonPrePassHostTimeout() time.Duration {
+	return daemonPrePassHostTimeoutFor(sysload.LoadPerCPU())
+}
+
+func daemonPrePassHostTimeoutFor(perCPU float64) time.Duration {
+	return sysload.ScaleBudgetFor(FastSyncHostTimeout, perCPU)
+}
+
+// daemonPrePassSSHTimeout scales the per-SSH-call timeout the same way.
+func daemonPrePassSSHTimeout() time.Duration {
+	return daemonPrePassSSHTimeoutFor(sysload.LoadPerCPU())
+}
+
+func daemonPrePassSSHTimeoutFor(perCPU float64) time.Duration {
+	return sysload.ScaleBudgetFor(FastSyncTimeout, perCPU)
+}
+
+// daemonHookDispatchBudget bounds one pass's structured-hook drain. Deliveries
+// left over stay pending for the next pass; without a bound, a backlog of
+// timing-out hooks delayed autopilot and sync by many minutes per pass.
+const daemonHookDispatchBudget = 30 * time.Second
 
 // dispatchDaemonLifecycleHooks retries the durable structured-hook backlog.
 // CLI command completion never calls this: read-only commands must return after
 // producing their result, while mutation paths retain their explicit delivery
 // semantics in notify.
-func dispatchDaemonLifecycleHooks(database *sql.DB, cfg *config.Config) {
-	if database == nil || cfg == nil || len(cfg.Events.Hooks) == 0 {
-		return
+func dispatchDaemonLifecycleHooks(database *sql.DB, cfg *config.Config) (notify.DispatchSummary, bool) {
+	if database == nil {
+		return notify.DispatchSummary{}, false
 	}
 	// The legacy notification command remains tied to the terminal transition
-	// that invoked it. Daemon retry drains only run structured hooks.
+	// that invoked it, so the daemon never runs it; it only closes legacy
+	// deliveries whose transition has passed. Retry drains run structured hooks.
+	if settled, err := notify.SettleLegacyNotifications(database, time.Now()); err != nil {
+		slog.Warn("daemon: settle legacy notifications", "error", err)
+	} else if settled > 0 {
+		slog.Info("daemon: settled legacy notifications", "count", settled)
+	}
+	if cfg == nil || len(cfg.Events.Hooks) == 0 {
+		return notify.DispatchSummary{}, false
+	}
 	eventConfig := &config.Config{Events: cfg.Events}
-	notify.DispatchLifecycleEvents(database, eventConfig)
+	return notify.DispatchLifecycleEvents(database, eventConfig, daemonHookDispatchBudget), true
 }
 
-func runDaemonPass(ctx context.Context, database *sql.DB, cfg *config.Config, reconciler *campaign.Reconciler, pass int, runAutopilot bool) daemonPassResult {
-	dispatchDaemonLifecycleHooks(database, cfg)
+// runDaemonPass runs one daemon iteration. Hook delivery runs in both modes;
+// only a planning iteration consults the pause flag and the planner, and a
+// paused autopilot never reaches the planner.
+func runDaemonPass(ctx context.Context, database *sql.DB, cfg *config.Config, pass int, mode orchestration.PassMode, needs campaign.NeedsSource) daemonPassResult {
 	started := time.Now()
+	hookSummary, hooksRan := dispatchDaemonLifecycleHooks(database, cfg)
+	hookDuration := time.Since(started)
 	var (
 		result *orchestration.GroupedAutoPilotResult
 		runErr error
 	)
-	if runAutopilot {
+	if mode == orchestration.PassPlanning {
 		paused, perr := orchestration.IsAutopilotPaused(database)
 		if perr == nil && paused {
 			runErr = orchestration.ErrAutopilotPaused
 		} else {
-			result, runErr = orchestration.RunGroupedAutoPilotPassGated(ctx, database, nil, fmt.Sprintf("daemon/%d", os.Getpid()))
+			result, runErr = orchestration.RunGroupedAutoPilotPassGated(ctx, database, nil, fmt.Sprintf("daemon/%d", os.Getpid()), needs)
 		}
 	}
 
-	// Keep sync out of the critical path for claiming autopilot. Cloud/R2 sync can
-	// time out or contend on the DB; new jobs should not sit in "waiting:
-	// autopilot" while the daemon is refreshing auxiliary state.
-	syncResult := runDaemonPrePassSync(ctx, database, cfg, syncorch.SyncOptions{
-		SSHTimeout:        FastSyncTimeout,
-		HostTimeout:       daemonPrePassHostTimeout(),
-		CloudMode:         syncorch.CloudBounded,
-		CloudTimeout:      NormalCloudSyncTimeout,
-		Reconciler:        reconciler,
-		StartQueueRunner:  true,
-		EnsureQueueRunner: ensureQueueRunnerStarted,
-		Verbose:           verbose,
-	})
-	for _, warning := range syncResult.Warnings {
-		slog.Warn("daemon pre-pass sync", "detail", secrets.RedactText(warning))
-	}
-
-	// The outcome describes what the autopilot pass did, not what sync found.
-	// Sync results steer the wake cadence instead: an incomplete sync keeps
-	// the short cadence (see daemonSyncCadence), and sync landing state the
-	// autopilot reads is caught by the wake-snapshot delta in the loop above.
-	// Folding either into the outcome overstated the autopilot's activity —
-	// one unreachable host was enough to report every idle pass as blocked.
 	outcome, wait := classifyAutopilotPass(result, runErr, autopilotRunPausedWait)
 	wait = capDaemonWaitForInterruptibles(database, wait)
 
 	out := daemonPassResult{
-		pass:           pass,
-		started:        started,
-		wait:           wait,
-		outcome:        outcome,
-		result:         result,
-		runErr:         runErr,
-		syncResult:     syncResult,
-		syncIncomplete: !syncResult.AllCompleted,
+		pass:         pass,
+		mode:         mode,
+		started:      started,
+		wait:         wait,
+		outcome:      outcome,
+		result:       result,
+		runErr:       runErr,
+		hooksRan:     hooksRan,
+		hookSummary:  hookSummary,
+		hookDuration: hookDuration,
 	}
 	if result != nil {
 		out.blockedReasons = result.BlockedReasons
@@ -402,35 +495,38 @@ func runDaemonPass(ctx context.Context, database *sql.DB, cfg *config.Config, re
 // what settles the actual wait — printing "next in" before that produced a
 // number the daemon then ignored.
 type daemonPassResult struct {
-	pass           int
+	pass int
+	// mode records whether this iteration asked the planner for a pass;
+	// only those iterations can satisfy the planning deadline.
+	mode           orchestration.PassMode
 	started        time.Time
 	wait           time.Duration
 	outcome        autopilotOutcome
 	blockedReasons map[int64]string
 	result         *orchestration.GroupedAutoPilotResult
 	runErr         error
-	syncResult     syncorch.SyncResult
-	// syncIncomplete records that at least one host or provider could not be
-	// reached. That is unknown state, not quiet state, so it holds the short
-	// wake cadence rather than escalating the autopilot outcome.
-	syncIncomplete bool
+	// Hook dispatch runs first in the pass and is included in its duration.
+	hooksRan     bool
+	hookSummary  notify.DispatchSummary
+	hookDuration time.Duration
 }
 
-func runDaemonPrePassSync(ctx context.Context, database *sql.DB, cfg *config.Config, opts syncorch.SyncOptions) syncorch.SyncResult {
+func runDaemonHostSync(ctx context.Context, database *sql.DB, cfg *config.Config, opts syncorch.SyncOptions) syncorch.SyncResult {
 	budget := daemonPrePassSyncBudget(opts)
 	syncCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	opts.Context = syncCtx
+	opts.Lifetime = ctx
 
 	result := daemonSyncAll(database, cfg, opts)
 	if ctx.Err() != nil {
 		return syncorch.SyncResult{
-			Warnings:     []string{"daemon pre-pass sync canceled; continuing shutdown"},
+			Warnings:     []string{"daemon host sync canceled; continuing shutdown"},
 			AllCompleted: false,
 		}
 	}
 	if syncCtx.Err() != nil && !result.AllCompleted {
-		result.Warnings = append(result.Warnings, fmt.Sprintf("daemon pre-pass sync exceeded %s; continuing to autopilot", budget.Truncate(time.Second)))
+		result.Warnings = append(result.Warnings, fmt.Sprintf("daemon host sync exceeded %s; state remains unknown", budget.Truncate(time.Second)))
 		result.AllCompleted = false
 	}
 	return result
@@ -474,22 +570,25 @@ func capDaemonWaitForInterruptibles(database *sql.DB, wait time.Duration) time.D
 	return daemonInterruptiblePollInterval
 }
 
-// daemonEffectiveWait reports how long the daemon will actually sleep, so the
+// daemonEffectiveWait reports how long the daemon will at most sleep, so the
 // per-pass log line matches what happens next. Whichever timer is armed first
-// ends the wait; the backstop bounds both.
-func daemonEffectiveWait(wait, quietWait time.Duration, timerRunsPass bool) time.Duration {
+// ends the wait; the planning deadline, measured from now, bounds both. A
+// paused daemon has no planning deadline and reports its timers alone.
+func daemonEffectiveWait(wait, quietWait time.Duration, timerRunsPass bool, planningDeadline, now time.Time) time.Duration {
 	effective := quietWait
 	if timerRunsPass && wait > 0 && (effective <= 0 || wait < effective) {
 		effective = wait
 	}
-	if effective <= 0 || effective > orchestration.AutopilotQuietBackstop {
-		effective = orchestration.AutopilotQuietBackstop
+	if !planningDeadline.IsZero() {
+		untilPlanning := max(planningDeadline.Sub(now), 0)
+		if effective <= 0 || effective > untilPlanning {
+			effective = untilPlanning
+		}
 	}
 	return effective
 }
 
 func emitDaemonPass(p daemonPassResult, wait time.Duration) {
-	syncResult := p.syncResult
 	placed, launched, rebalanced, blocked := 0, 0, 0, 0
 	if p.result != nil {
 		placed = p.result.Placed
@@ -500,19 +599,19 @@ func emitDaemonPass(p daemonPassResult, wait time.Duration) {
 	parts := []string{
 		fmt.Sprintf("pass %d", p.pass),
 		string(p.outcome),
-		fmt.Sprintf("sync=%d", syncResult.HostsUpdated+syncResult.CloudUpdated),
-		fmt.Sprintf("hosts=%d", syncResult.HostsReached),
 		fmt.Sprintf("placed=%d", placed),
 		fmt.Sprintf("launched=%d", launched),
 		fmt.Sprintf("rebalanced=%d", rebalanced),
 		fmt.Sprintf("blocked=%d", blocked),
 		fmt.Sprintf("dur=%s", time.Since(p.started).Truncate(time.Millisecond)),
 	}
-	if len(syncResult.HostsUnreachable) > 0 {
-		parts = append(parts, fmt.Sprintf("offline=%s", strings.Join(syncResult.HostsUnreachable, ",")))
-	}
-	if len(syncResult.HostsSlow) > 0 {
-		parts = append(parts, fmt.Sprintf("slow=%s", strings.Join(syncResult.HostsSlow, ",")))
+	if p.hooksRan {
+		parts = append(parts,
+			fmt.Sprintf("hooks=%d", p.hookSummary.Delivered),
+			fmt.Sprintf("hookdur=%s", p.hookDuration.Truncate(time.Millisecond)))
+		if p.hookSummary.Deferred {
+			parts = append(parts, "hooks-deferred")
+		}
 	}
 	if p.runErr != nil && !errors.Is(p.runErr, orchestration.ErrAutopilotPaused) && !errors.Is(p.runErr, orchestration.ErrAutopilotBusy) {
 		parts = append(parts, fmt.Sprintf("err=%q", secrets.RedactText(p.runErr.Error())))
@@ -688,7 +787,7 @@ func releaseDaemonAutopilotClaim(pid int, summary string) error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer database.Close()
-	if err := db.ReleaseAutopilotPass(database, pid, 0, summary, context.Canceled); err != nil {
+	if err := db.ReleaseAutopilotPass(database, pid, 0, summary, context.Canceled, db.AutopilotPassErrorCanceled); err != nil {
 		return fmt.Errorf("release daemon autopilot claim: %w", err)
 	}
 	return nil

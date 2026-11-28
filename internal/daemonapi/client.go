@@ -120,6 +120,17 @@ func DialSubscribeActivity(ctx context.Context, socketPath string, sub Subscript
 	return DialSubscribe(ctx, socketPath, sub, 0)
 }
 
+// DialSubscribeScopedJobs subscribes to change signals for one agent
+// session's jobs in one project root.
+func DialSubscribeScopedJobs(ctx context.Context, socketPath, submitterSession, projectRoot string, connectTimeout time.Duration) (*Subscription, error) {
+	return DialSubscribe(ctx, socketPath, SubscriptionRequest{
+		Resource:         ResourceScopedJobs,
+		Follow:           true,
+		SubmitterSession: submitterSession,
+		ProjectRoot:      projectRoot,
+	}, connectTimeout)
+}
+
 func DialDaemonInfo(ctx context.Context, socketPath string) (DaemonInfo, error) {
 	event, err := roundTrip(ctx, socketPath, Request{Type: RequestDaemonInfo, ClientPID: os.Getpid()})
 	if err != nil {

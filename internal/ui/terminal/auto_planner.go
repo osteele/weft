@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"database/sql"
 
 	"github.com/osteele/weft/internal/campaign"
@@ -9,6 +10,7 @@ import (
 )
 
 func buildAutoPlacementPlan(
+	ctx context.Context,
 	database *sql.DB,
 	cfg *config.Config,
 	jobs []*db.Job,
@@ -30,6 +32,7 @@ func buildAutoPlacementPlan(
 	overheadModel := buildOverheadModel(database)
 	survivalModel := buildSurvivalModel(database)
 	return campaign.BuildAutoPlacementPlan(
+		ctx,
 		database,
 		cfg,
 		clients,

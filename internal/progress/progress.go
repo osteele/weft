@@ -1,6 +1,7 @@
 package progress
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -106,10 +107,16 @@ func ParseProgress(line string) *Progress {
 		line = strings.TrimSpace(line[idx+1:])
 	}
 
+	// Exclude serialized JSON prefixes and markers behind literal escaped
+	// line breaks (\n or \r), which belong to quoted transcript history.
+	// Real terminal structure is untouched: raw carriage-return overwrite
+	// segments were trimmed above, and bracketed log prefixes stay live.
+	live := liveProgressRegion(line)
+
 	// Quick pre-filter: skip lines that can't match any pattern.
-	lower := strings.ToLower(line)
+	lower := strings.ToLower(live)
 	hasProgress := strings.Contains(lower, "progress:")
-	hasTqdm := strings.Contains(line, "%|")
+	hasTqdm := strings.Contains(live, "%|")
 	hasEpoch := strings.Contains(lower, "epoch")
 	if !hasProgress && !hasTqdm && !hasEpoch {
 		return nil
@@ -118,43 +125,105 @@ func ParseProgress(line string) *Progress {
 	// "Progress:" patterns take priority — extract the Progress: portion.
 	if hasProgress {
 		if idx := strings.LastIndex(lower, "progress:"); idx >= 0 {
-			line = strings.TrimSpace(line[idx:])
+			live = strings.TrimSpace(live[idx:])
 		}
 
-		if m := percentPattern.FindStringSubmatch(line); m != nil {
+		if m := percentPattern.FindStringSubmatch(live); m != nil {
 			percent, _ := strconv.Atoi(m[1])
-			return &Progress{Percent: percent, RawLine: line, Source: SourceExplicit}
+			return &Progress{Percent: percent, RawLine: live, Source: SourceExplicit}
 		}
-		if m := slashPattern.FindStringSubmatch(line); m != nil {
+		if m := slashPattern.FindStringSubmatch(live); m != nil {
 			current, _ := strconv.Atoi(m[1])
 			total, _ := strconv.Atoi(m[2])
-			return &Progress{Percent: -1, Current: current, Total: total, RawLine: line, Source: SourceExplicit}
+			return &Progress{Percent: -1, Current: current, Total: total, RawLine: live, Source: SourceExplicit}
 		}
-		if m := ofPattern.FindStringSubmatch(line); m != nil {
+		if m := ofPattern.FindStringSubmatch(live); m != nil {
 			current, _ := strconv.Atoi(m[1])
 			total, _ := strconv.Atoi(m[2])
-			return &Progress{Percent: -1, Current: current, Total: total, RawLine: line, Source: SourceExplicit}
+			return &Progress{Percent: -1, Current: current, Total: total, RawLine: live, Source: SourceExplicit}
 		}
 	}
 
 	// tqdm: prefer over epoch since it gives a direct percentage.
 	if hasTqdm {
-		if m := tqdmPattern.FindStringSubmatch(line); m != nil {
+		if m := tqdmPattern.FindStringSubmatch(live); m != nil {
 			percent, _ := strconv.Atoi(m[1])
-			return &Progress{Percent: percent, RawLine: line, Source: SourceTqdm}
+			return &Progress{Percent: percent, RawLine: live, Source: SourceTqdm}
 		}
 	}
 
 	// Epoch N/M fallback.
 	if hasEpoch {
-		if m := epochPattern.FindStringSubmatch(line); m != nil {
+		if m := epochPattern.FindStringSubmatch(live); m != nil {
 			current, _ := strconv.Atoi(m[1])
 			total, _ := strconv.Atoi(m[2])
-			return &Progress{Percent: -1, Current: current, Total: total, RawLine: line, Source: SourceEpoch}
+			return &Progress{Percent: -1, Current: current, Total: total, RawLine: live, Source: SourceEpoch}
 		}
 	}
 
 	return nil
+}
+
+// liveProgressRegion excludes leading JSON documents, then keeps only text
+// before the first backslash-escaped line break. Markers inside documents or
+// behind escaped breaks are transcript history, not current progress. Text
+// outside a complete JSON prefix can still carry a current event.
+func liveProgressRegion(line string) string {
+	line = strings.TrimSpace(line)
+	for len(line) > 0 && (line[0] == '{' || line[0] == '[') {
+		end := jsonProgressPrefixEnd(line)
+		if end == 0 {
+			// Retain the existing rejection of incomplete object receipts,
+			// but do not mistake ordinary [timestamp]/[level]/[rank] logs
+			// for JSON arrays.
+			if line[0] == '{' {
+				return ""
+			}
+			break
+		}
+		line = strings.TrimSpace(line[end:])
+	}
+	for i := 0; i+1 < len(line); i++ {
+		if line[i] == '\\' && (line[i+1] == 'n' || line[i+1] == 'r') {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+// jsonProgressPrefixEnd locates a possible object/array boundary without
+// decoding or allocating a document tree. The standard JSON validator, not
+// bracket balancing or a list of log labels, decides whether it is JSON.
+// The caller guarantees that line starts with '{' or '['.
+func jsonProgressPrefixEnd(line string) int {
+	depth := 0
+	quoted := false
+	for i := 0; i < len(line); i++ {
+		if quoted {
+			switch line[i] {
+			case '\\':
+				i++ // Skip the escaped byte, including escaped quotes/backslashes.
+			case '"':
+				quoted = false
+			}
+			continue
+		}
+		switch line[i] {
+		case '"':
+			quoted = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				if json.Valid([]byte(line[:i+1])) {
+					return i + 1
+				}
+				return 0
+			}
+		}
+	}
+	return 0
 }
 
 // GrepCommand returns a shell command that greps for progress lines in logFile.
@@ -169,6 +238,9 @@ func GrepCommand(logFile string) string {
 // Progress: line exists in the content, tqdm and epoch lines are ignored.
 // This prevents spurious phase resets from tqdm bars (e.g. dataset loading)
 // when the job also emits explicit Progress: lines for its main work.
+// Only the current job's own display lines can match: markers embedded after
+// a literal backslash-escaped line break are quoted transcript history (see
+// ParseProgress) and never terminate the scan.
 func FindLastProgressPreferExplicit(content string) *Progress {
 	lines := strings.Split(content, "\n")
 

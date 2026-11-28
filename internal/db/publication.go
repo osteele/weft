@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,10 @@ const (
 	PublicationStateReady   = "ready"
 	PublicationStateFailed  = "failed"
 	PublicationStateUnknown = "unknown"
+	// PublicationStateAbsent is a per-artifact state only: an optional
+	// declaration whose source was confirmed missing. It is terminal, never
+	// ready for a consumer, and does not fail the attempt's facets.
+	PublicationStateAbsent = "absent"
 
 	PublicationExecutionPending  = "pending"
 	PublicationExecutionComplete = "complete"
@@ -64,6 +69,12 @@ func validReadinessState(state string) bool {
 	}
 }
 
+// validArtifactState accepts the facet states plus absent, which only a
+// per-artifact entry may carry.
+func validArtifactState(state string) bool {
+	return state == PublicationStateAbsent || validReadinessState(state)
+}
+
 func validExecutionState(state string) bool {
 	switch state {
 	case PublicationExecutionPending, PublicationExecutionComplete, PublicationExecutionUnknown:
@@ -74,7 +85,7 @@ func validExecutionState(state string) bool {
 }
 
 func terminalPublicationState(state string) bool {
-	return state == PublicationStateReady || state == PublicationStateFailed
+	return state == PublicationStateReady || state == PublicationStateFailed || state == PublicationStateAbsent
 }
 
 func preserveTerminalState(oldState string, oldAt *int64, newState string, newAt *int64) (string, *int64) {
@@ -102,7 +113,7 @@ func UpsertAttemptPublicationState(database *sql.DB, state *AttemptPublicationSt
 		return false, errors.New("invalid publication readiness state")
 	}
 	for _, artifact := range state.Artifacts {
-		if artifact.Name == "" || !validReadinessState(artifact.State) {
+		if artifact.Name == "" || !validArtifactState(artifact.State) {
 			return false, fmt.Errorf("invalid publication artifact %q state %q", artifact.Name, artifact.State)
 		}
 	}
@@ -454,4 +465,64 @@ func IngestAttemptPublicationReport(database *sql.DB, data []byte, jobID, attemp
 		return false, err
 	}
 	return UpsertAttemptPublicationState(database, state)
+}
+
+// unsettledPublicationPredicate selects finished inventory jobs whose latest
+// attempt's publication may still settle: a stored report whose execution
+// facet is complete but whose required-artifact or drain facet is not
+// terminal, observed no earlier than unsettledSince; or no stored report at
+// all for an attempt that ended no earlier than missingSince, as
+// when the first report upload failed or landed after completion was synced.
+// Its agent keeps uploading after the job leaves the active set and rewrites
+// the attempt report when it settles, so these rows are stale until re-read.
+const unsettledPublicationPredicate = `effective_target_kind = ? AND tombstoned = 0
+		AND status NOT IN (?, ?, ?, ?, ?, ?)
+		AND (
+			latest_run_id IN (
+				SELECT attempt_id FROM attempt_publication_state
+				WHERE execution_state = ? AND observed_at >= ?
+				AND (required_artifacts_state NOT IN (?, ?) OR drain_state NOT IN (?, ?)))
+			OR (end_time >= ?
+				AND latest_run_id NOT IN (SELECT attempt_id FROM attempt_publication_state)))`
+
+func unsettledPublicationArgs(unsettledSince, missingSince int64) []any {
+	return []any{string(JobTargetInventoryHost),
+		StatusRunning, StatusStarting, StatusPaused, StatusQueued, StatusUnresolved, StatusDraft,
+		PublicationExecutionComplete, unsettledSince,
+		PublicationStateReady, PublicationStateFailed, PublicationStateReady, PublicationStateFailed,
+		missingSince}
+}
+
+// ListJobsWithUnsettledPublication returns host's finished inventory jobs
+// whose publication may still settle (see unsettledPublicationPredicate).
+// The canonical job_status scan runs under ctx, so a host sync whose budget
+// ends interrupts it instead of holding a pool connection to completion.
+func ListJobsWithUnsettledPublication(ctx context.Context, database *sql.DB, host string, unsettledSince, missingSince int64) ([]*Job, error) {
+	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE host = ? AND %s ORDER BY id ASC`,
+		jobSelectColumns, unsettledPublicationPredicate)
+	args := append([]any{host}, unsettledPublicationArgs(unsettledSince, missingSince)...)
+	return queryJobs(ctx, database, query, args...)
+}
+
+// ListHostsWithUnsettledPublication returns the hosts that have finished
+// inventory jobs whose publication may still settle, so a sync pass can visit
+// a host after its last active job has finished. The scan runs under ctx, so
+// a sync pass whose budget or lifetime ends interrupts it instead of holding
+// a pool connection to completion.
+func ListHostsWithUnsettledPublication(ctx context.Context, database *sql.DB, unsettledSince, missingSince int64) ([]string, error) {
+	rows, err := database.QueryContext(ctx, `SELECT DISTINCT host FROM job_status WHERE host != '' AND `+
+		unsettledPublicationPredicate+` ORDER BY host`, unsettledPublicationArgs(unsettledSince, missingSince)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var hosts []string
+	for rows.Next() {
+		var host string
+		if err := rows.Scan(&host); err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, host)
+	}
+	return hosts, rows.Err()
 }

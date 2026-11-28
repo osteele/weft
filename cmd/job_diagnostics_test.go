@@ -131,6 +131,7 @@ func TestResolveJobDiagnosis(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
 			tempHome := t.TempDir()
 			t.Setenv("HOME", tempHome)
 			switch {
@@ -148,7 +149,7 @@ func TestResolveJobDiagnosis(t *testing.T) {
 				}
 			}
 
-			got := ResolveJobDiagnosis(tc.job)
+			got := ResolveJobDiagnosis(database, tc.job)
 			switch {
 			case tc.wantPattern == "" && got != nil:
 				t.Errorf("got %+v, want nil", got)
@@ -269,11 +270,6 @@ func TestDriverFloorLine_NoTorchPin(t *testing.T) {
 	}
 }
 
-// printJobStatus is wired straight into terminal.Dependencies.PrintJobStatus;
-// this pins the signature that carries the database through to plain watch
-// (wb73), so a future change cannot silently drop the handle again.
-var _ func(*sql.DB, *db.Job, bool) = printJobStatus
-
 // TestJobDiagnosticsToleratesNilDatabase guards wb73: these helpers must
 // degrade to "no diagnostics" on a nil database rather than panic in
 // db.GetLaunch and take the watch process down.
@@ -305,7 +301,10 @@ func TestJobDiagnosticsWithDatabaseHandlesMissingLaunch(t *testing.T) {
 // info` must render that cause next to the classified Reason line instead of
 // leaving it only in the job log.
 func TestRenderJobInfoShowsPreflightFailureCause(t *testing.T) {
-	recordRejected := func(t *testing.T, database *sql.DB, reason, detail string, eventAt int64) *db.Job {
+	// Events are timed relative to the job's dispatch-run floor (its QueuedAt)
+	// rather than to a clock read before the job exists, so a second boundary
+	// between the two cannot make a current event look stale.
+	recordRejected := func(t *testing.T, database *sql.DB, reason, detail string, offsetFromQueued time.Duration) *db.Job {
 		t.Helper()
 		jobID, err := db.RecordQueued(database, "test-host", "/tmp", "echo test", "preflight rejected")
 		if err != nil {
@@ -315,6 +314,11 @@ func TestRenderJobInfoShowsPreflightFailureCause(t *testing.T) {
 			t.Fatalf("SetJobRemoteState: %v", err)
 		}
 		if detail != "" {
+			queued, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatalf("GetJobByID: %v", err)
+			}
+			eventAt := db.DispatchRunFloor(queued) + int64(offsetFromQueued/time.Second)
 			if err := db.InsertLifecycleEvent(database, &db.LifecycleEvent{
 				EventKind: db.EventQueueDispatchFailed, JobID: jobID,
 				Detail: detail, OccurredAt: eventAt,
@@ -334,7 +338,7 @@ func TestRenderJobInfoShowsPreflightFailureCause(t *testing.T) {
 	render := func(t *testing.T, database *sql.DB, job *db.Job) string {
 		t.Helper()
 		var out, errOut bytes.Buffer
-		if err := renderJobInfoFromLedger(&out, &errOut, database, job); err != nil {
+		if err := renderJobInfoFromLedger(t.Context(), &out, &errOut, database, job); err != nil {
 			t.Fatalf("renderJobInfoFromLedger: %v", err)
 		}
 		return out.String()
@@ -343,7 +347,7 @@ func TestRenderJobInfoShowsPreflightFailureCause(t *testing.T) {
 	t.Run("renders the underlying cause", func(t *testing.T) {
 		database := db.SetupTestDB(t)
 		job := recordRejected(t, database, db.FailureReasonPinnedSourceFetchFailed,
-			"pinned_source_fetch_failed: mkdir /srv/rules: permission denied", time.Now().Unix())
+			"pinned_source_fetch_failed: mkdir /srv/rules: permission denied", 0)
 		output := render(t, database, job)
 		if !strings.Contains(output, "Reason:      pinned source fetch failed\n") {
 			t.Fatalf("missing classified Reason line:\n%s", output)
@@ -365,7 +369,7 @@ func TestRenderJobInfoShowsPreflightFailureCause(t *testing.T) {
 	t.Run("event that only repeats the classification renders nothing", func(t *testing.T) {
 		database := db.SetupTestDB(t)
 		job := recordRejected(t, database, db.FailureReasonPinnedSourceFetchFailed,
-			db.FailureReasonPinnedSourceFetchFailed, time.Now().Unix())
+			db.FailureReasonPinnedSourceFetchFailed, 0)
 		output := render(t, database, job)
 		if strings.Contains(output, "Cause:") {
 			t.Fatalf("cause rendered for classification-only detail:\n%s", output)
@@ -377,7 +381,7 @@ func TestRenderJobInfoShowsPreflightFailureCause(t *testing.T) {
 		// The event predates the job's QueuedAt, so the dispatch-run floor
 		// excludes it: it belongs to an earlier queueing of the job.
 		job := recordRejected(t, database, db.FailureReasonPinnedSourceFetchFailed,
-			"pinned_source_fetch_failed: mkdir /srv/old: permission denied", time.Now().Add(-time.Hour).Unix())
+			"pinned_source_fetch_failed: mkdir /srv/old: permission denied", -time.Hour)
 		output := render(t, database, job)
 		if strings.Contains(output, "Cause:") {
 			t.Fatalf("stale pre-attempt cause rendered:\n%s", output)

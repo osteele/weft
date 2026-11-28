@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -22,7 +23,7 @@ const (
 var ErrNotFound = errors.New("secret not found")
 
 func Set(name, value string) error {
-	if err := validateName(name); err != nil {
+	if err := ValidateName(name); err != nil {
 		return err
 	}
 	switch selectedBackend() {
@@ -42,7 +43,7 @@ func Set(name, value string) error {
 }
 
 func Get(name string) (string, error) {
-	if err := validateName(name); err != nil {
+	if err := ValidateName(name); err != nil {
 		return "", err
 	}
 	switch selectedBackend() {
@@ -67,7 +68,7 @@ func Exists(name string) bool {
 }
 
 func Remove(name string) error {
-	if err := validateName(name); err != nil {
+	if err := ValidateName(name); err != nil {
 		return err
 	}
 	switch selectedBackend() {
@@ -105,15 +106,15 @@ func List() ([]string, error) {
 }
 
 func ResolveEnvVars(envVars []string) ([]string, error) {
-	resolved := append([]string(nil), envVars...)
+	resolved := append([]string{}, envVars...)
 	for i, ev := range resolved {
 		key, value, ok := strings.Cut(ev, "=")
-		if !ok || !strings.HasPrefix(value, "secret:") {
+		if !ok || !IsRef(value) {
 			continue
 		}
-		name := strings.TrimPrefix(value, "secret:")
-		secret, err := Get(name)
+		secret, err := ResolveRef(value)
 		if err != nil {
+			name, _ := RefName(value)
 			return nil, fmt.Errorf("%s references %q: %w", key, name, err)
 		}
 		resolved[i] = key + "=" + secret
@@ -128,7 +129,7 @@ func RedactEnvVars(envVars []string) []string {
 		if !ok {
 			continue
 		}
-		if strings.HasPrefix(value, "secret:") || LooksSecretKey(key) {
+		if IsRef(value) || LooksSecretKey(key) {
 			redacted[i] = key + "=<redacted>"
 		}
 	}
@@ -164,7 +165,8 @@ func selectedBackend() string {
 	return backendFile
 }
 
-func validateName(name string) error {
+// ValidateName checks whether name is a valid secret-store alias.
+func ValidateName(name string) error {
 	if strings.TrimSpace(name) == "" {
 		return fmt.Errorf("secret name is required")
 	}
@@ -190,6 +192,24 @@ func storePath() string {
 
 func indexPath() string {
 	return strings.TrimSuffix(storePath(), ".json") + ".index.json"
+}
+
+// StoreLockPath names the lock that every Weft writer of the selected store
+// holds, so processes writing the same store serialize regardless of their
+// state directories. This package's Set and Remove do not take it: callers
+// hold it across a whole read-modify-write, such as an import with rollback.
+// The file backend locks beside its store file. Keychain items are shared by
+// the whole account, so that lock lives under the account's home from the
+// user database, not $HOME.
+func StoreLockPath() (string, error) {
+	if selectedBackend() == backendKeychain {
+		account, err := user.Current()
+		if err != nil {
+			return "", fmt.Errorf("resolve account home for the keychain secret store lock: %w", err)
+		}
+		return filepath.Join(account.HomeDir, "Library", "Application Support", "weft", "keychain-secret-store.lock"), nil
+	}
+	return storePath() + ".lock", nil
 }
 
 func loadFileStore() (map[string]string, error) {

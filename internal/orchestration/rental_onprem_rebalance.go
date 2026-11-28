@@ -42,18 +42,23 @@ func RebalanceQueuedRentalJobsToOnPrem(ctx context.Context, database *sql.DB, cf
 	if err != nil || len(hostNames) == 0 {
 		return QueueRebalanceResult{}, err
 	}
+	hostNames = placement.FilterUncordonedHostNames(ctx, database, hostNames)
+	if len(hostNames) == 0 {
+		return QueueRebalanceResult{}, nil
+	}
 	metrics := autoPilotCollectRentalOnPremMetrics(database, hostNames, 5*time.Second)
 	if len(metrics) == 0 {
 		return QueueRebalanceResult{}, nil
 	}
 
-	instanceState, err := buildRebalanceInstanceState(database)
+	instanceState, err := buildRebalanceInstanceState(ctx, database)
 	if err != nil {
 		return QueueRebalanceResult{}, err
 	}
 	if len(instanceState) == 0 {
 		return QueueRebalanceResult{}, nil
 	}
+	r2Client, _ := autoPilotBuildR2Client(cfg)
 	rentalPlan := &rebalancePlan{instances: instanceState}
 	runtimes := loadRuntimePredictions(database, rentalPlan.allJobs(), nil)
 
@@ -85,10 +90,10 @@ func RebalanceQueuedRentalJobsToOnPrem(ctx context.Context, database *sql.DB, cf
 		}
 		constraints := placement.ConstraintsFromJob(job)
 		predict := placement.BuildJobPredictorFromConfig(cfg, constraints)
-		plan, err := placement.Evaluate(placement.EvaluateRequest{
+		plan, err := placement.Evaluate(ctx, placement.EvaluateRequest{
 			Constraints: constraints,
 			Predictor:   predict,
-			Sources:     []placement.CandidateSource{&placement.OnPremSource{Metrics: metrics}},
+			Sources:     []placement.CandidateSource{&placement.OnPremSource{Metrics: metrics, R2Client: r2Client}},
 			Database:    database,
 		})
 		if err != nil || plan == nil || plan.Unplaced {
@@ -154,7 +159,7 @@ func rentalToOnPremCandidate(job *db.Job, scoped map[int64]struct{}, movingJobs 
 	if _, moving := movingJobs[job.ID]; moving {
 		return false
 	}
-	if job.CLIResourceOverrides != nil && strings.TrimSpace(job.CLIResourceOverrides.Host) != "" {
+	if job.CLIResourceOverrides.PinsPlacement() {
 		return false
 	}
 	constraints := placement.ConstraintsFromJob(job)

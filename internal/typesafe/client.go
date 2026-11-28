@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -53,26 +54,30 @@ func NewClient(apiKey string) *Client {
 // LookupAPIKey returns the TypeSafe API key from TYPESAFE_API_KEY, else from a
 // TYPESAFE_API_KEY= line in ~/.config/weft/config. The launchd daemon does not
 // inherit the interactive shell's environment, so the file is the durable
-// place to keep it. Returns "" when neither supplies a key.
-func LookupAPIKey() string {
+// place to keep it. A value stored there as a secret:NAME reference resolves
+// through the secret store. Returns "" when neither supplies a key.
+func LookupAPIKey() (string, error) {
 	if v := strings.TrimSpace(os.Getenv(APIKeyEnv)); v != "" {
-		return v
+		return v, nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("locate config home: %w", err)
 	}
 	content, err := secrets.ReadCredentialFile(filepath.Join(home, ".config", "weft", "config"))
 	if err != nil {
-		return ""
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read legacy credential config: %w", err)
 	}
 	prefix := APIKeyEnv + "="
 	for _, line := range strings.Split(string(content), "\n") {
 		if strings.HasPrefix(line, prefix) {
-			return strings.TrimSpace(strings.TrimPrefix(line, prefix))
+			return secrets.ResolveRef(strings.TrimSpace(strings.TrimPrefix(line, prefix)))
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // ChoiceQuestion picks one option from Criteria (option -> description).

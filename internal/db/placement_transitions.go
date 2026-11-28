@@ -11,7 +11,7 @@ import (
 // launchID. It rejects jobs already owned by another active launch.
 func ClaimJobForLaunch(database *sql.DB, jobID, launchID int64) error {
 	return RetryOnDatabaseLocked(context.Background(), "claim job for launch", func() error {
-		return setJobLaunchIDOnce(database, jobID, launchID, false)
+		return setJobLaunchIDOnce(database, jobID, launchID, false, 0)
 	})
 }
 
@@ -19,7 +19,7 @@ func ClaimJobForLaunch(database *sql.DB, jobID, launchID int64) error {
 // launchID while deliberately superseding any prior active launch owner.
 func TransferJobToLaunch(database *sql.DB, jobID, launchID int64) error {
 	return RetryOnDatabaseLocked(context.Background(), "transfer job to launch", func() error {
-		return setJobLaunchIDOnce(database, jobID, launchID, true)
+		return setJobLaunchIDOnce(database, jobID, launchID, true, 0)
 	})
 }
 
@@ -27,28 +27,43 @@ func TransferJobToLaunch(database *sql.DB, jobID, launchID int64) error {
 // from cloud state. This is narrower than ClaimJobForLaunch: it preserves the
 // existing attempt and only fills the launch target fields.
 func AttachOpenAttemptToLaunch(database *sql.DB, jobID int64, launchID int64) error {
-	if err := EnsureRentalExecutionTarget(database, launchID); err != nil {
-		return err
-	}
-	_, err := database.Exec(`
-		UPDATE job_attempts
-		SET launch_id = ?, host = ?, target_id = (
-		        SELECT id FROM execution_targets
-		         WHERE kind = 'rental_instance' AND launch_id = ?
-		    ),
-		    pending_status = CASE
-		        WHEN pending_status = ? THEN ?
-		        ELSE pending_status
-		    END
-		WHERE id = `+latestOpenAttemptSubquery,
-		launchID, LaunchHost(launchID), launchID, StatusPendingPlacement, StatusQueued, jobID,
-	)
-	return err
+	return RetryOnDatabaseLocked(context.Background(), "attach open attempt to launch", func() error {
+		if err := EnsureRentalExecutionTarget(database, launchID); err != nil {
+			return err
+		}
+		tx, err := database.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := assertDistinctGroupSatisfied(tx, jobID, launchID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+			UPDATE job_attempts
+			SET launch_id = ?, host = ?, target_id = (
+			        SELECT id FROM execution_targets
+			         WHERE kind = 'rental_instance' AND launch_id = ?
+			    ),
+			    pending_status = CASE
+			        WHEN pending_status = ? THEN ?
+			        ELSE pending_status
+			    END
+			WHERE id = `+latestOpenAttemptSubquery,
+			launchID, LaunchHost(launchID), launchID, StatusPendingPlacement, StatusQueued, jobID,
+		); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 // AssignQueuedJobToInventoryHost moves the open non-rental attempt for jobID
 // to an inventory host. It rejects jobs already claimed by a rental launch.
 func AssignQueuedJobToInventoryHost(database *sql.DB, jobID int64, host string) error {
+	if err := assertNoDistinctGroupForHost(database, jobID, host); err != nil {
+		return err
+	}
 	targetID, err := ensureExecutionTargetForAttempt(database, host, nil)
 	if err != nil {
 		return err
@@ -181,10 +196,10 @@ func FailedMoveTargetMachineIDs(database *sql.DB, intent *MoveIntent) (map[strin
 	return out, rows.Err()
 }
 
-// FailedTorchPreflightMachineIDs returns provider machine IDs where this job
-// already failed the weft-owned torch CUDA preflight. Replacement placement
-// should avoid those machines when the provider exposes machine identity.
-func FailedTorchPreflightMachineIDs(database *sql.DB, jobID int64) (map[string]struct{}, error) {
+// FailedGPUAdmissionMachineIDs returns provider machine IDs where this job
+// failed torch CUDA preflight or observed pre-command GPU occupancy. Ordinary
+// OOM and unknown telemetry do not establish a machine fault.
+func FailedGPUAdmissionMachineIDs(database *sql.DB, jobID int64) (map[string]struct{}, error) {
 	out := map[string]struct{}{}
 	if database == nil || jobID <= 0 {
 		return out, nil
@@ -196,9 +211,11 @@ func FailedTorchPreflightMachineIDs(database *sql.DB, jobID int64) (map[string]s
 		 WHERE ja.job_id = ?
 		   AND ja.launch_id IS NOT NULL
 		   AND COALESCE(l.machine_id, '') != ''
-		   AND COALESCE(ja.failure_reason, '') = ?`,
+		   AND COALESCE(ja.failure_reason, '') IN (?, ?, ?)`,
 		jobID,
 		FailureReasonInfraTorchPreflightFailed,
+		FailureReasonTorchPreflightPlacementDefect,
+		FailureReasonInfraGPUOccupied,
 	)
 	if err != nil {
 		return nil, err
@@ -215,6 +232,69 @@ func FailedTorchPreflightMachineIDs(database *sql.DB, jobID int64) (map[string]s
 		}
 	}
 	return out, rows.Err()
+}
+
+// FailedStagingTimeoutHosts returns inventory hosts where this job's attempt
+// timed out during preflight without ever starting. This is job-scoped and
+// intentionally does not cordon the host.
+func FailedStagingTimeoutHosts(database *sql.DB, jobID int64) (map[string]struct{}, error) {
+	out := map[string]struct{}{}
+	if database == nil || jobID <= 0 {
+		return out, nil
+	}
+	rows, err := database.Query(`SELECT DISTINCT host FROM job_attempts
+		WHERE job_id = ? AND failure_reason = ? AND start_time IS NULL
+		  AND end_time IS NOT NULL AND host != ''`, jobID, FailureReasonStagingTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var host string
+		if err := rows.Scan(&host); err != nil {
+			return nil, err
+		}
+		out[host] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+// LaunchHasReuseBlockingFailure retires this rental while terminal state propagates.
+// Environment deadlines do not establish a fault in its physical machine.
+func LaunchHasReuseBlockingFailure(database *sql.DB, launchID int64) (bool, error) {
+	var retiring bool
+	err := database.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM job_attempts WHERE launch_id = ? AND failure_reason IN (?, ?)
+	)`, launchID, FailureReasonInfraGPUOccupied, FailureReasonInfraTorchEnvironmentTimeout).Scan(&retiring)
+	return retiring, err
+}
+
+// GPUAdmissionBlockedJobs supplies the same job-scoped exclusion to warm reuse
+// that fresh offer selection applies. Missing machine identity cannot match.
+func GPUAdmissionBlockedJobs(database *sql.DB, provider, machineID string) (map[int64]bool, error) {
+	if machineID == "" {
+		return nil, nil
+	}
+	// Separate launch membership so the launch index can bound attempt reads
+	// instead of scanning attempt history in DISTINCT job order.
+	rows, err := database.Query(`SELECT DISTINCT ja.job_id
+		FROM job_attempts ja
+		WHERE ja.launch_id IN (SELECT id FROM launches WHERE provider = ? AND machine_id = ?)
+		  AND ja.failure_reason IN (?, ?, ?)`,
+		provider, machineID, FailureReasonInfraTorchPreflightFailed, FailureReasonTorchPreflightPlacementDefect, FailureReasonInfraGPUOccupied)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	blocked := make(map[int64]bool)
+	for rows.Next() {
+		var jobID int64
+		if err := rows.Scan(&jobID); err != nil {
+			return nil, err
+		}
+		blocked[jobID] = true
+	}
+	return blocked, rows.Err()
 }
 
 func handleMoveTargetFailedBeforeStartTx(tx *sql.Tx, jobID, targetLaunchID, now int64, outcome string) (MoveTargetFailureResult, error) {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osteele/weft/internal/dataloc"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/r2keys"
@@ -74,16 +75,24 @@ func ProcessDiskFailureReport(r2Client *r2.Client, instanceID int64, database *s
 		}
 	}
 
-	// For each job, find undeclared models (observed - declared)
+	// A directory already explained by declared files is not evidence that
+	// the job downloaded their whole repository. This is attribution, not
+	// whole-repository readiness; measured disk peaks remain independent.
 	for _, job := range jobs {
-		declaredSet := make(map[string]bool)
+		explainedCacheRefs := make(map[string]bool, len(job.Inputs))
 		for _, input := range job.Inputs {
-			declaredSet[input] = true
+			if strings.HasPrefix(input, string(dataloc.AssetHFFile)+":") {
+				if ref, err := dataloc.ParseCanonicalHFFileRef(input); err == nil {
+					explainedCacheRefs["hf:"+ref.RepoID] = true
+					continue
+				}
+			}
+			explainedCacheRefs[input] = true
 		}
 
 		var undeclared []string
 		for assetID := range observedSet {
-			if !declaredSet[assetID] {
+			if !explainedCacheRefs[assetID] {
 				undeclared = append(undeclared, assetID)
 			}
 		}

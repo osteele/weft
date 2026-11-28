@@ -102,6 +102,9 @@ func TestDashboardCancelQueuedJobRecordsCanceledStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.CreateAttempt(database, jobID, "host-alpha", nil, db.StatusQueued); err != nil {
+		t.Fatal(err)
+	}
 	job, err := db.GetJobByID(database, jobID)
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +113,7 @@ func TestDashboardCancelQueuedJobRecordsCanceledStatus(t *testing.T) {
 
 	msg := model.cancelQueuedJob(job)()
 	result, ok := msg.(jobKilledMsg)
-	if !ok || result.err != nil || !result.cancelled {
+	if !ok || result.err != nil || !result.cancelled || result.deferred {
 		t.Fatalf("cancel result = %#v", msg)
 	}
 	refreshed, err := db.GetJobByID(database, jobID)
@@ -120,6 +123,14 @@ func TestDashboardCancelQueuedJobRecordsCanceledStatus(t *testing.T) {
 	if refreshed.Status != db.StatusCanceled {
 		t.Fatalf("queued cancel status = %q, want canceled", refreshed.Status)
 	}
+	at, requested, err := db.CancelRequestedAt(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !requested || at.IsZero() {
+		t.Fatalf("cancel timestamp = %v, recorded=%t", at, requested)
+	}
+
 }
 
 func TestDashboardCancelPendingPlacementJob(t *testing.T) {
@@ -142,7 +153,7 @@ func TestDashboardCancelPendingPlacementJob(t *testing.T) {
 
 	msg := model.cancelQueuedJob(job)()
 	result, ok := msg.(jobKilledMsg)
-	if !ok || result.err != nil || !result.cancelled {
+	if !ok || result.err != nil || !result.cancelled || result.deferred {
 		t.Fatalf("cancel result = %#v", msg)
 	}
 	refreshed, err := db.GetJobByID(database, jobID)
@@ -152,6 +163,14 @@ func TestDashboardCancelPendingPlacementJob(t *testing.T) {
 	if refreshed.EffectiveStatus() != db.StatusCanceled {
 		t.Fatalf("pending-placement cancel status = %q, want canceled", refreshed.EffectiveStatus())
 	}
+	at, requested, err := db.CancelRequestedAt(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !requested || at.IsZero() {
+		t.Fatalf("cancel timestamp = %v, recorded=%t", at, requested)
+	}
+
 }
 
 func TestDashboardRefreshAndLogsUseSkyPilotInsteadOfHostSSH(t *testing.T) {
@@ -213,6 +232,8 @@ func TestDashboardMonitorTickRefreshesExternalJobs(t *testing.T) {
 		ctx:                context.Background(),
 		monitor:            &monitor.Monitor{},
 		syncActiveInterval: time.Nanosecond,
+		width:              120,
+		height:             40,
 	}
 	_, cmd := model.Update(tickMsg(time.Now()))
 	if cmd == nil {

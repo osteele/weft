@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"testing"
 )
@@ -18,7 +19,7 @@ func TestUpsertAndGetNamedAsset(t *testing.T) {
 		t.Fatalf("UpsertNamedAsset: %v", err)
 	}
 
-	got, err := GetNamedAssetByName(database, a.Name)
+	got, err := GetNamedAssetByName(context.Background(), database, a.Name)
 	if err != nil {
 		t.Fatalf("GetNamedAssetByName: %v", err)
 	}
@@ -39,7 +40,7 @@ func TestUpsertAndGetNamedAsset(t *testing.T) {
 	if err := UpsertNamedAsset(database, a); err != nil {
 		t.Fatalf("UpsertNamedAsset (overwrite): %v", err)
 	}
-	got, err = GetNamedAssetByName(database, a.Name)
+	got, err = GetNamedAssetByName(context.Background(), database, a.Name)
 	if err != nil {
 		t.Fatalf("GetNamedAssetByName after overwrite: %v", err)
 	}
@@ -50,7 +51,7 @@ func TestUpsertAndGetNamedAsset(t *testing.T) {
 
 func TestGetNamedAsset_NotFound(t *testing.T) {
 	database := setupTestDB(t)
-	_, err := GetNamedAssetByName(database, "no-such-asset")
+	_, err := GetNamedAssetByName(context.Background(), database, "no-such-asset")
 	if !errors.Is(err, ErrNamedAssetNotFound) {
 		t.Fatalf("expected ErrNamedAssetNotFound, got %v", err)
 	}

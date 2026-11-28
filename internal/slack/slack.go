@@ -2,6 +2,7 @@
 package slack
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -29,35 +30,47 @@ var (
 )
 
 // GetWebhook returns the Slack webhook URL from environment or config file.
-func GetWebhook() string {
+// Empty with a nil error means no webhook is configured (posting is then a
+// no-op by contract). A configured webhook that cannot be read back — an
+// unreadable config file, or a secret:NAME reference the store cannot
+// serve — is an error naming the source, never an empty webhook: dropping
+// it silently would skip notifications as though none were wanted.
+func GetWebhook() (string, error) {
 	return getConfigValue("WEFT_SLACK_WEBHOOK", "SLACK_WEBHOOK")
 }
 
 // getConfigValue reads a value from an environment variable first, then from
 // the weft config file (~/.config/weft/config) using the fileKey.
-func getConfigValue(envVar, fileKey string) string {
+func getConfigValue(envVar, fileKey string) (string, error) {
 	if v := os.Getenv(envVar); v != "" {
-		return v
+		return v, nil
 	}
 
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("locate legacy credential config: %w", err)
 	}
 
 	content, err := secrets.ReadCredentialFile(filepath.Join(home, ".config", "weft", "config"))
 	if err != nil {
-		return ""
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read legacy config %s: %w", fileKey, err)
 	}
 
 	prefix := fileKey + "="
 	for _, line := range strings.Split(string(content), "\n") {
 		if strings.HasPrefix(line, prefix) {
-			return strings.TrimPrefix(line, prefix)
+			resolved, err := secrets.ResolveRef(strings.TrimPrefix(line, prefix))
+			if err != nil {
+				return "", fmt.Errorf("legacy config %s: %w", fileKey, err)
+			}
+			return resolved, nil
 		}
 	}
 
-	return ""
+	return "", nil
 }
 
 // BuildRunnerEnvPrefix builds the non-secret notification environment for the

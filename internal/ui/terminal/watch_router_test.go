@@ -38,7 +38,7 @@ func TestProjectWatchRouterPrepareLaunchFiltersToProject(t *testing.T) {
 			},
 		},
 	}
-	router := newProjectWatchRouterModel(database, cfg, 24*time.Hour, false, "ALPHA")
+	router := newProjectWatchRouterModel(t.Context(), database, cfg, 24*time.Hour, false, "ALPHA")
 
 	msg, ok := router.prepareLaunch()().(launchPlanReadyMsg)
 	if !ok {
@@ -79,6 +79,7 @@ func TestLaunchModelRunReconciliationFiltersToProject(t *testing.T) {
 	_ = queueProjectLaunchJob(t, database, "BETA")
 
 	msg, ok := (launchModel{
+		ctx:           t.Context(),
 		database:      database,
 		appConfig:     &config.Config{},
 		reconciler:    campaign.NewReconciler(),
@@ -215,6 +216,7 @@ func TestWatchRouterSwitchToSystemWatchFromList(t *testing.T) {
 	database := db.SetupTestDB(t)
 	list := listTUIModel{
 		database: database,
+		ctx:      t.Context(),
 		cancel:   func() {},
 	}
 	router := watchRouterModel{

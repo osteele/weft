@@ -22,6 +22,7 @@ func init() {
 	rootCmd.AddCommand(r2Cmd)
 	r2Cmd.AddCommand(r2StatusCmd)
 	r2Cmd.AddCommand(r2LsCmd)
+	r2LsCmd.Flags().Bool("json", false, "Print a versioned JSON object listing")
 	r2Cmd.AddCommand(r2CatCmd)
 	r2Cmd.AddCommand(r2ContentInfoCmd)
 	r2Cmd.AddCommand(r2PutContentCmd)
@@ -62,7 +63,11 @@ func newR2Client() (*r2.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return r2.New(r2Config(cfg))
+	cfgR2, err := r2Config(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return r2.New(cfgR2)
 }
 
 func newR2ClientFromEnvOrConfig() (*r2.Client, error) {
@@ -181,7 +186,7 @@ var r2StatusCmd = &cobra.Command{
 		elapsed := time.Since(start)
 		if err != nil {
 			fmt.Printf("unreachable (%s): %v\n", elapsed.Round(time.Millisecond), err)
-			os.Exit(1)
+			exitCLI(1)
 		}
 		fmt.Printf("ok (%s)\n", elapsed.Round(time.Millisecond))
 		return nil
@@ -203,11 +208,49 @@ var r2LsCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		asJSON, err := cmd.Flags().GetBool("json")
+		if err != nil {
+			return err
+		}
+		return writeR2Listing(cmd.OutOrStdout(), args[0], objects, asJSON)
+	},
+}
+
+type r2ListingObject struct {
+	Key          string     `json:"key"`
+	SizeBytes    int64      `json:"size_bytes"`
+	LastModified *time.Time `json:"last_modified,omitempty"`
+	ETag         string     `json:"etag,omitempty"`
+}
+
+type r2ListingDocument struct {
+	SchemaVersion string            `json:"schema_version"`
+	Prefix        string            `json:"prefix"`
+	Objects       []r2ListingObject `json:"objects"`
+}
+
+func writeR2Listing(w io.Writer, prefix string, objects []r2.ObjectInfo, asJSON bool) error {
+	if !asJSON {
 		for _, obj := range objects {
-			fmt.Printf("%10d  %s\n", obj.SizeBytes, obj.Key)
+			if _, err := fmt.Fprintf(w, "%10d  %s\n", obj.SizeBytes, obj.Key); err != nil {
+				return err
+			}
 		}
 		return nil
-	},
+	}
+	rows := make([]r2ListingObject, len(objects))
+	for i := range objects {
+		obj := &objects[i]
+		rows[i] = r2ListingObject{Key: obj.Key, SizeBytes: obj.SizeBytes, ETag: obj.ETag}
+		if !obj.LastModified.IsZero() {
+			rows[i].LastModified = &obj.LastModified
+		}
+	}
+	return json.NewEncoder(w).Encode(r2ListingDocument{
+		SchemaVersion: "weft.r2-ls/v1",
+		Prefix:        prefix,
+		Objects:       rows,
+	})
 }
 
 var r2CatCmd = &cobra.Command{
@@ -219,13 +262,11 @@ var r2CatCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), r2CmdTimeout)
-		defer cancel()
-		data, err := client.GetObject(ctx, args[0])
-		if err != nil {
-			return err
+		ctx := cmd.Context()
+		if ctx == nil {
+			ctx = context.Background()
 		}
-		_, err = os.Stdout.Write(data)
+		_, err = client.DownloadObjectToWriterWithIdleTimeout(ctx, args[0], cmd.OutOrStdout(), r2CmdTimeout)
 		return err
 	},
 }

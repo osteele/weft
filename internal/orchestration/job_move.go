@@ -215,11 +215,15 @@ func instanceSelectorError(instanceID int64, membershipTotal int, assigned []*db
 func MoveJobsToHost(database *sql.DB, jobs []*db.Job, host string, callbacks JobMoveCallbacks) (int, error) {
 	moved := 0
 	for _, job := range jobs {
+		if err := requireDestinationInOriginalPool(job, host); err != nil {
+			callbacks.warningf("Warning: %v", err)
+			continue
+		}
 		if err := supersedeOpenPlacementForMove(database, job.ID); err != nil {
 			callbacks.warningf("Warning: replace prior move for job %s failed: %v", ids.FormatJobID(job.ID), err)
 			continue
 		}
-		if err := unplaceIfNeededForMove(database, job); err != nil {
+		if err := unplaceIfNeededForMove(database, job, "inventory host move", true); err != nil {
 			callbacks.warningf("Warning: unplace job %s failed: %v", ids.FormatJobID(job.ID), err)
 			continue
 		}
@@ -251,11 +255,15 @@ func MoveJobsToInstance(database *sql.DB, jobs []*db.Job, instanceID int64, call
 
 	var ready []*db.Job
 	for _, job := range jobs {
+		if job.CLIResourceOverrides.BindsPoolIntent() {
+			callbacks.warningf("Warning: job %s is bound to its original placement pool and cannot move to a rental instance", ids.FormatJobID(job.ID))
+			continue
+		}
 		if err := supersedeOpenPlacementForMove(database, job.ID); err != nil {
 			callbacks.warningf("Warning: replace prior move for job %s failed: %v", ids.FormatJobID(job.ID), err)
 			continue
 		}
-		if err := unplaceIfNeededForMove(database, job); err != nil {
+		if err := unplaceIfNeededForMove(database, job, "", false); err != nil {
 			callbacks.warningf("Warning: unplace job %s failed: %v", ids.FormatJobID(job.ID), err)
 			continue
 		}
@@ -265,21 +273,44 @@ func MoveJobsToInstance(database *sql.DB, jobs []*db.Job, instanceID int64, call
 		return 0, fmt.Errorf("all jobs failed to unplace")
 	}
 
-	if err := campaign.SubmitJobsToInstance(context.Background(), database, r2Client, instanceID, ready); err != nil {
+	result, err := campaign.SubmitJobsToInstance(context.Background(), database, r2Client, instanceID, ready)
+	if err != nil {
 		return 0, fmt.Errorf("submit to instance %s: %w", ids.FormatInstanceID(instanceID), err)
+	}
+	submitted := make(map[int64]struct{}, len(result.SubmittedJobIDs))
+	for _, jobID := range result.SubmittedJobIDs {
+		submitted[jobID] = struct{}{}
 	}
 	target := "instance " + ids.FormatInstanceID(instanceID)
 	for _, job := range ready {
-		callbacks.moved(job.ID, target)
+		if _, ok := submitted[job.ID]; ok {
+			callbacks.moved(job.ID, target)
+		}
 	}
-	return len(ready), nil
+	return len(result.SubmittedJobIDs), nil
 }
 
-func unplaceIfNeededForMove(database *sql.DB, job *db.Job) error {
+// requireDestinationInOriginalPool refuses to move a job that carries immutable
+// pool authority to a host outside the pool its original request named.
+func requireDestinationInOriginalPool(job *db.Job, host string) error {
+	overrides := job.CLIResourceOverrides
+	if !overrides.BindsPoolIntent() || overrides.HostPlacementIntent.Allows(host) {
+		return nil
+	}
+	return fmt.Errorf("job %s is bound to its original placement pool and cannot move to %s", ids.FormatJobID(job.ID), host)
+}
+
+// unplaceIfNeededForMove returns a placed job to the unplaced pool before a move.
+// withinPoolIntent is set only when the destination was already checked against
+// the job's original pool.
+func unplaceIfNeededForMove(database *sql.DB, job *db.Job, reason string, withinPoolIntent bool) error {
 	if job.TargetKind() == db.JobTargetUnplaced {
 		return nil
 	}
-	_, err := ops.UnplaceQueuedJob(database, job, ops.OptionsForMode(ops.TimeoutFast))
+	opts := ops.OptionsForMode(ops.TimeoutFast)
+	opts.UnplaceReason = reason
+	opts.UnplaceWithinPoolIntent = withinPoolIntent
+	_, err := ops.UnplaceQueuedJob(database, job, opts)
 	return err
 }
 

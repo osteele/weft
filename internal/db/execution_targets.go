@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -266,6 +267,13 @@ func SyncExecutionTargets(database *sql.DB) error {
 	return refreshExecutionTargetOccupancy(database)
 }
 
+// Physical attempt state only narrows candidates: an ended preflight failure
+// can still be canonically queued. The view decides the actual count and route.
+const occupancyCandidateAttemptPredicate = `(
+	ja.end_time IS NULL OR ja.end_time = 0
+	OR (ja.start_time IS NULL AND ja.exit_code IS NULL AND COALESCE(ja.failure_reason, '') != '')
+)`
+
 func refreshExecutionTargetOccupancy(database dbExecer) error {
 	if ok, err := relationExists(database, "job_status"); err != nil || !ok {
 		return err
@@ -279,13 +287,38 @@ func refreshExecutionTargetOccupancy(database dbExecer) error {
 		return err
 	}
 	_, err := database.Exec(`
-		WITH agg AS MATERIALIZED (
+		WITH live_targets AS MATERIALIZED (
+			SELECT id, kind, host, launch_id
+			  FROM execution_targets
+			 WHERE status != 'terminated'
+		), candidate_jobs AS MATERIALIZED (
+			SELECT ja.job_id AS id
+			  FROM job_attempts ja
+			 WHERE ja.target_id IN (SELECT id FROM live_targets)
+			   AND ` + occupancyCandidateAttemptPredicate + `
+			UNION
+			SELECT ja.job_id
+			  FROM job_attempts ja
+			 WHERE ja.target_id IS NULL
+			   AND ` + occupancyCandidateAttemptPredicate + `
+			   AND (ja.host IN (SELECT host FROM live_targets WHERE kind = 'inventory_host')
+			        OR ja.launch_id IN (SELECT launch_id FROM live_targets WHERE kind = 'rental_instance'))
+			UNION
+			SELECT ja.job_id
+			  FROM job_attempts ja
+			 WHERE ja.target_id IN (
+			           SELECT target_id FROM job_attempts
+			           EXCEPT
+			           SELECT id FROM execution_targets WHERE kind IN ('inventory_host', 'rental_instance')
+			       )
+			   AND ` + occupancyCandidateAttemptPredicate + `
+		), agg AS MATERIALIZED (
 			SELECT js.effective_target_kind AS kind,
 			       js.host AS host,
 			       js.launch_id AS launch_id,
 			       MIN(CASE WHEN js.status = 'running' THEN js.id END) AS running_job_id,
 			       SUM(CASE WHEN js.status IN ('queued', 'pending_placement') THEN 1 ELSE 0 END) AS queue_depth
-			  FROM job_status js
+			  FROM candidate_jobs c CROSS JOIN job_status js ON js.id = c.id
 			 WHERE js.status IN ('running', 'queued', 'pending_placement')
 			 GROUP BY js.effective_target_kind, js.host, js.launch_id
 		)
@@ -399,10 +432,24 @@ func SetExecutionTargetCordoned(database *sql.DB, targetID int64, cordoned bool,
 	if kind == string(ExecutionTargetRentalInstance) && launchID.Valid {
 		return SetLaunchCordoned(database, launchID.Int64, cordoned, reason)
 	}
-	return setInventoryExecutionTargetCordoned(database, targetID, cordoned, reason)
+	return setInventoryExecutionTargetCordoned(database, targetID, cordoned, reason, false)
 }
 
+// SetInventoryExecutionTargetCordoned is the native inventory cordon write:
+// placement eligibility, cordon reason, and the versioned admission policy the
+// host's queue runner must acknowledge all change in one transaction.
 func SetInventoryExecutionTargetCordoned(database *sql.DB, host string, cordoned bool, reason string) error {
+	return setInventoryHostCordon(database, host, cordoned, reason, false)
+}
+
+// SetInventoryExecutionTargetCordonedManually records an operator's explicit
+// uncordon as a tombstone for the active schedule occurrence, in the same
+// transaction as the cordon flag and admission policy.
+func SetInventoryExecutionTargetCordonedManually(database *sql.DB, host string, cordoned bool, reason string) error {
+	return setInventoryHostCordon(database, host, cordoned, reason, true)
+}
+
+func setInventoryHostCordon(database *sql.DB, host string, cordoned bool, reason string, operator bool) error {
 	if err := UpsertInventoryExecutionTarget(database, host); err != nil {
 		return err
 	}
@@ -410,48 +457,118 @@ func SetInventoryExecutionTargetCordoned(database *sql.DB, host string, cordoned
 	if err := database.QueryRow(`SELECT id FROM execution_targets WHERE kind = 'inventory_host' AND host = ?`, host).Scan(&id); err != nil {
 		return err
 	}
-	return setInventoryExecutionTargetCordoned(database, id, cordoned, reason)
+	return setInventoryExecutionTargetCordoned(database, id, cordoned, reason, operator)
 }
 
-func setInventoryExecutionTargetCordoned(database *sql.DB, targetID int64, cordoned bool, reason string) error {
+// setInventoryExecutionTargetCordoned is the shared persistence path for every
+// inventory cordon writer (operator, schedule, source-sync health). The
+// admission generation advances only when the policy actually flips, so a
+// retry or routine refresh republishes the identical generation.
+func setInventoryExecutionTargetCordoned(database *sql.DB, targetID int64, cordoned bool, reason string, operator bool) error {
 	flag := 0
 	status := ExecutionTargetReady
 	var reasonArg, cordonedAtArg any
+	now := time.Now().Unix()
 	if cordoned {
 		flag = 1
 		status = ExecutionTargetDraining
 		if reason != "" {
 			reasonArg = reason
 		}
-		cordonedAtArg = time.Now().Unix()
+		cordonedAtArg = now
 	}
-	res, err := database.Exec(
+	tx, err := database.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var host string
+	var prior int
+	if err := tx.QueryRow(
+		`SELECT host, cordoned FROM execution_targets WHERE id = ? AND kind = 'inventory_host'`,
+		targetID).Scan(&host, &prior); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
 		`UPDATE execution_targets SET cordoned = ?, cordon_reason = ?, cordoned_at = ?, status = ?, updated_at = ? WHERE id = ? AND kind = 'inventory_host'`,
-		flag, reasonArg, cordonedAtArg, string(status), time.Now().Unix(), targetID)
-	if err != nil {
+		flag, reasonArg, cordonedAtArg, string(status), now, targetID); err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
+	if err := recordInventoryHostAdmissionPolicy(tx, host, cordoned, prior != 0, now); err != nil {
+		return fmt.Errorf("record admission policy for host %s: %w", host, err)
 	}
-	if n == 0 {
-		return sql.ErrNoRows
+	if operator && !cordoned {
+		if _, err := tx.Exec(`UPDATE inventory_cordon_schedule_state SET restore_on_exit = 2 WHERE host = ?`, host); err != nil {
+			return err
+		}
 	}
-	return nil
+	return tx.Commit()
 }
 
-func IsInventoryExecutionTargetCordoned(database *sql.DB, host string) (bool, string, error) {
+// InventoryCordonScheduleState records the occurrence currently applied to a host.
+type InventoryCordonScheduleState struct {
+	Start     int64
+	End       int64
+	Restore   bool
+	Tombstone bool
+	Reason    string
+}
+
+func GetInventoryCordonScheduleState(ctx context.Context, database *sql.DB, host string) (*InventoryCordonScheduleState, error) {
+	var state InventoryCordonScheduleState
+	var restore int
+	err := database.QueryRowContext(ctx, `SELECT occurrence_start, occurrence_end, restore_on_exit, reason FROM inventory_cordon_schedule_state WHERE host = ?`, host).Scan(&state.Start, &state.End, &restore, &state.Reason)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	state.Restore = restore == 1
+	state.Tombstone = restore == 2
+	return &state, nil
+}
+
+// ListInventoryCordonScheduleStates returns every persisted occurrence keyed by host.
+func ListInventoryCordonScheduleStates(ctx context.Context, database *sql.DB) (map[string]InventoryCordonScheduleState, error) {
+	rows, err := database.QueryContext(ctx, `SELECT host, occurrence_start, occurrence_end, restore_on_exit, reason FROM inventory_cordon_schedule_state`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	states := make(map[string]InventoryCordonScheduleState)
+	for rows.Next() {
+		var host string
+		var state InventoryCordonScheduleState
+		var restore int
+		if err := rows.Scan(&host, &state.Start, &state.End, &restore, &state.Reason); err != nil {
+			return nil, err
+		}
+		state.Restore = restore == 1
+		state.Tombstone = restore == 2
+		states[host] = state
+	}
+	return states, rows.Err()
+}
+
+func SetInventoryCordonScheduleState(ctx context.Context, database *sql.DB, host string, state InventoryCordonScheduleState) error {
+	_, err := database.ExecContext(ctx, `INSERT INTO inventory_cordon_schedule_state(host, occurrence_start, occurrence_end, restore_on_exit, reason) VALUES(?,?,?,?,?) ON CONFLICT(host) DO UPDATE SET occurrence_start=excluded.occurrence_start, occurrence_end=excluded.occurrence_end, restore_on_exit=excluded.restore_on_exit, reason=excluded.reason`, host, state.Start, state.End, state.Restore, state.Reason)
+	return err
+}
+
+func ClearInventoryCordonScheduleState(ctx context.Context, database *sql.DB, host string) error {
+	_, err := database.ExecContext(ctx, `DELETE FROM inventory_cordon_schedule_state WHERE host = ?`, host)
+	return err
+}
+
+func IsInventoryExecutionTargetCordoned(ctx context.Context, database *sql.DB, host string) (bool, string, error) {
 	host = strings.TrimSpace(host)
 	if database == nil || host == "" || IsLaunchHost(host) {
 		return false, "", nil
 	}
-	if err := UpsertInventoryExecutionTarget(database, host); err != nil {
-		return false, "", err
-	}
 	var cordoned int
 	var reason sql.NullString
-	err := database.QueryRow(
+	err := database.QueryRowContext(ctx,
 		`SELECT cordoned, cordon_reason FROM execution_targets WHERE kind = 'inventory_host' AND host = ?`,
 		host).Scan(&cordoned, &reason)
 	if err == sql.ErrNoRows {

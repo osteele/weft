@@ -62,30 +62,30 @@ func newGitHubBugTracker(repo string) githubBugTracker {
 	return githubBugTracker{repo: strings.TrimSpace(repo)}
 }
 
-func (g githubBugTracker) Report(report db.BugReport) error {
+func (g githubBugTracker) Report(report db.BugReport) (string, error) {
 	report.Title = strings.TrimSpace(report.Title)
 	if report.Title == "" {
-		return fmt.Errorf("bug title is required")
+		return "", fmt.Errorf("bug title is required")
 	}
 
 	if report.Fingerprint != "" {
 		openIssue, err := g.findIssueByFingerprint(report.Fingerprint, "open")
 		if err != nil {
-			return err
+			return "", err
 		}
 		if openIssue != nil {
 			if err := g.issueComment(openIssue.Number, renderGitHubBugUpdate(report)); err != nil {
-				return err
+				return "", err
 			}
 			fmt.Printf("Updated #%d: %s\n", openIssue.Number, openIssue.Title)
-			return nil
+			return fmt.Sprintf("#%d", openIssue.Number), nil
 		}
 		closedIssue, err := g.findIssueByFingerprint(report.Fingerprint, "closed")
 		if err != nil {
-			return err
+			return "", err
 		}
 		if closedIssue != nil {
-			return fmt.Errorf("bug fingerprint %q belongs to closed GitHub issue #%d; run `weft bug reopen #%d` or choose a different --fingerprint", report.Fingerprint, closedIssue.Number, closedIssue.Number)
+			return "", fmt.Errorf("bug fingerprint %q belongs to closed GitHub issue #%d; run `weft bug reopen #%d` or choose a different --fingerprint", report.Fingerprint, closedIssue.Number, closedIssue.Number)
 		}
 	}
 
@@ -96,7 +96,7 @@ func (g githubBugTracker) Report(report db.BugReport) error {
 	}
 	out, err := g.gh(args...)
 	if err != nil {
-		return err
+		return "", err
 	}
 	issueNumber := parseGitHubIssueNumber(string(out))
 	if issueNumber == 0 {
@@ -104,10 +104,10 @@ func (g githubBugTracker) Report(report db.BugReport) error {
 		if len(out) > 0 {
 			fmt.Println()
 		}
-		return nil
+		return "", nil
 	}
 	fmt.Printf("Reported #%d: %s\n", issueNumber, report.Title)
-	return nil
+	return fmt.Sprintf("#%d", issueNumber), nil
 }
 
 func (g githubBugTracker) Note(id, note string) error {

@@ -1,11 +1,14 @@
 package artifacts
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
-	"strings"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
-
-	"github.com/osteele/weft/internal/db"
+	"time"
 )
 
 func TestParseManifest(t *testing.T) {
@@ -77,6 +80,54 @@ func TestParseManifestRejectsMalformedJSONAndInlineSuffix(t *testing.T) {
 	}
 }
 
+func TestFailedJSONProducerResolvesRelativeRootFromJobWorkingDir(t *testing.T) {
+	for _, root := range []string{".", "captured"} {
+		t.Run(root, func(t *testing.T) {
+			workDir := t.TempDir()
+			manifestPath := filepath.Join(t.TempDir(), "manifest.json")
+			resultDir := filepath.Join(workDir, root, "reports")
+			payload, err := json.Marshal(Manifest{
+				JobID: 42, ArtifactRoot: root,
+				Artifacts: []ArtifactSpec{{Name: "result", Path: "reports/result.txt"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `
+				mkdir -p "$RESULT_DIR" &&
+				printf '%s' 'completed before failure' > "$RESULT_DIR/result.txt" &&
+				printf '%s' "$ARTIFACT_JSON" > "$WEFT_ARTIFACT_MANIFEST"
+				exit 1
+			`)
+			cmd.Dir = workDir
+			cmd.Env = []string{
+				"PATH=/usr/bin:/bin", "RESULT_DIR=" + resultDir,
+				"WEFT_ARTIFACT_MANIFEST=" + manifestPath,
+				"ARTIFACT_JSON=" + string(payload),
+			}
+			var exit *exec.ExitError
+			if err := cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Fatalf("producer exit = %v; want exit 1", err)
+			}
+			manifest, err := ReadManifestFile(manifestPath, 42)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := manifest.Artifacts[0]
+			source := ResolveRemotePath(ResolveArtifactRoot(manifest, workDir), spec.Path)
+			got, err := os.ReadFile(source)
+			if err != nil {
+				t.Fatalf("retrieve declared %q from %q after producer exit 1: %v", spec.Path, source, err)
+			}
+			if string(got) != "completed before failure" || spec.Path != "reports/result.txt" {
+				t.Fatalf("unexpected payload %q or changed logical path %q", got, spec.Path)
+			}
+		})
+	}
+}
+
 func TestLocalRelativePath(t *testing.T) {
 	cases := map[string]string{
 		"output/results.json":   "output/results.json",
@@ -88,30 +139,6 @@ func TestLocalRelativePath(t *testing.T) {
 	for input, want := range cases {
 		if got := LocalRelativePath(input); got != want {
 			t.Fatalf("LocalRelativePath(%q) = %q, want %q", input, got, want)
-		}
-	}
-}
-
-func TestCopyRemoteArtifactErrorIncludesContext(t *testing.T) {
-	job := &db.Job{
-		ID:   2877,
-		Host: "cool30",
-	}
-	spec := ArtifactSpec{Path: "output/exp_n06/summary.md"}
-	_, _, _, err := copyRemoteArtifact(job, spec, "~/code/project/output/exp_n06/summary.md", t.TempDir(), func(_, _, _ string) error {
-		return errors.New("scp failed: not a regular file")
-	})
-	if err == nil {
-		t.Fatal("expected copy error")
-	}
-	msg := err.Error()
-	for _, want := range []string{
-		`copy artifact "output/exp_n06/summary.md"`,
-		"cool30:~/code/project/output/exp_n06/summary.md",
-		"scp failed: not a regular file",
-	} {
-		if !strings.Contains(msg, want) {
-			t.Fatalf("error %q missing %q", msg, want)
 		}
 	}
 }

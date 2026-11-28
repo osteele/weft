@@ -91,6 +91,21 @@ runs [verification](#verification-order) and then admission. A failure for one
 pointer does not stop the pass; the hub continues through the listed keys and
 reports their errors together.
 
+The inbox poller owns credential/configuration deferral. A typed object-store
+`SignatureDoesNotMatch` from listing the inbox, or failure to construct its
+runtime, records a reason and a five-minute retry deadline. Ordinary ticks
+skip store polling while that condition and its configuration fingerprint
+remain unchanged. Configuration or resolved credential changes wake the
+owner on its next tick; expiry reconstructs the runtime, including keyring
+contents. The persisted fingerprint contains a hash, not plaintext credentials.
+
+Unreadable configuration never authorizes polling with a cached runtime.
+Unknown/transient polling errors remain eligible on later ticks. A signed
+envelope refusal or one pointer's API error does not defer the whole inbox.
+Failed observations preserve the previous successful time and pending count,
+marked stale. Deferral never changes pointers, acknowledgements, or seen-set
+custody.
+
 The seen-set is the durable admission boundary. If a job submission is recorded
 there but has no job row, recovery removes that nonce so the next pass can
 re-admit it through the idempotent record path. The other registered kinds do
@@ -220,6 +235,11 @@ The weft hub registers these kinds:
 | `weft.job-control/v1` | 15 minutes | Yes | A control request concerns work in flight, so an old instruction is unsafe to apply after the job's context may have changed. `request_id` identifies one instruction: an exact retry collapses, while two deliberate requests remain distinct even when they name the same job and action. |
 | `weft.bug-report/v1` | Never expires | Yes | A report or note states a fact that does not become false in transit. Its `report_id` identifies that fact, so equal report fields from separate observations do not collapse. |
 | `weft.plan-ended/v1` | 24 hours | Yes | Ending an already-ended plan is harmless. The generous bound lets delayed termination close authority without making every termination record permanent. |
+
+The hub applies admitted bug reports and notes through its configured bug
+tracker, just as it does for local `weft bug` commands. A tracker that returns
+an identifier may include it in the acceptance detail; when the tracker does
+not expose one, the detail reports success without inventing an identifier.
 
 Job control is plan-scoped by default. The hub reads the signing key id from
 the target job's durable provenance and requires it to equal the key that

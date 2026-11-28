@@ -31,10 +31,10 @@ components:
 ├─────────────────────────────────────────────────────────────────────┤
 │                      Remote Host(s)                                  │
 ├─────────────────────────────────────────────────────────────────────┤
-│  ┌──────────────┐    ┌──────────────┐    ┌──────────────────────┐  │
-│  │  Go Agent    │───▶│   Job Logs   │    │   Slack Notify       │  │
-│  │  (weft-agent)│    │   (.log)     │    │   (on completion)    │  │
-│  └──────────────┘    └──────────────┘    └──────────────────────┘  │
+│  ┌──────────────┐    ┌──────────────┐                              │
+│  │  Go Agent    │───▶│   Job Logs   │                              │
+│  │  (weft-agent)│    │   (.log)     │                              │
+│  └──────────────┘    └──────────────┘                              │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -43,14 +43,12 @@ running already queued jobs when the laptop disconnects.
 
 ### Facades vs Core
 
-User-facing layers (CLI + TUI) now call into a shared core service that owns
-validation, database mutations, and reconciliation with remote hosts. This
-guarantees that every operation—whether triggered by a key binding or a Cobra
-command—runs through the same code path. The facades handle only input parsing,
-presentation, and read-heavy listing queries. The core service records intent,
-kicks off sync, and returns structured results. See
-[CLI, TUI, and Core Responsibilities](facade-core.md) for details on the
-responsibilities split.
+The CLI and TUI share operations in `internal/ops` for job control and remote
+reconciliation. Some workflows, including restart overrides and fresh-attempt
+creation, own their database transactions in the CLI. Shared operations reduce
+duplication but do not cover every mutation. See
+[CLI, TUI, and Core Responsibilities](facade-core.md) for the responsibilities
+split.
 
 Live monitoring is moving behind a daemon subscription boundary. The local
 daemon exposes a versioned Unix-socket subscription API for repeated reads and
@@ -81,17 +79,22 @@ set of states. The CLI records each transition so commands such as `status`,
 
 | State       | Description                                                                 |
 |-------------|-----------------------------------------------------------------------------|
-| `starting`  | Job entry created; CLI is preparing the tmux session and remote files.      |
-| `running`   | tmux session launched successfully and the wrapper script is executing.     |
-| `completed` | Job wrote an exit code to the `.status` file (success or failure recorded). |
-| `dead`      | Job failed to start (setup error before tmux/session execution).            |
-| `failed`    | Job terminated unexpectedly after starting (no status file found).          |
+| `starting`  | The runner is preparing the admitted attempt and its runtime. |
+| `running`   | The runner-owned command process is executing. |
+| `completed` | Job exited successfully and no supported declared semantic result failed. |
+| `dead`      | Failed to start, or orphan/stuck-job recovery marked the attempt dead without a usable completion outcome. |
+| `failed`    | Process or declared worker result failed, or completion evidence was missing. |
 | `killed`    | Job was terminated in response to an explicit user action.                  |
-| `canceled`  | Queued job was explicitly removed before it started.                        |
+| `canceled`  | User explicitly canceled queued or active work. |
 | `queued`    | Job was added to a remote queue and awaits the queue runner.                |
-| `pending`   | Local intent recorded (kill/start/change) awaiting reconciliation.          |
+| `paused`    | Execution is suspended and can be resumed. |
+| `skipped`   | A prerequisite or execution policy prevented the command from running. |
+| `unresolved` | Execution evidence requires reconciliation before an outcome can be confirmed. |
 | `draft`     | Job saved locally but not yet submitted to a remote host.                   |
 | `pending_placement` | Job recorded for placement but not yet assigned to a host.        |
+
+Pending intent is separate metadata (`pending_status` and `pending_at`), not a
+job status.
 
 ```mermaid
 stateDiagram-v2
@@ -99,11 +102,15 @@ stateDiagram-v2
     [*] --> starting : run
     queued --> starting : queue runner / job start
     queued --> canceled : user cancel
-    starting --> running : tmux session ready
+    starting --> running : command process started
     starting --> dead : setup error
-    running --> completed : status file written
-    running --> failed : tmux gone, no status file
+    running --> completed : successful completion evidence
+    running --> failed : nonzero exit or failed semantic result
+    running --> dead : orphan or stuck recovery
+    running --> unresolved : execution evidence needs reconciliation
 ```
+
+Running and paused jobs can also transition to `canceled` after user cancellation.
 
 Note: Jobs that need cloud GPUs are `queued` with no host assigned (unplaced).
 The TUI displays these as `$ needs rental`.
@@ -115,7 +122,7 @@ weft/
 ├── main.go                 # Entry point
 ├── cmd/                    # CLI commands (Cobra)
 │   ├── root.go            # Root command, default command handling
-│   ├── run.go             # Start jobs (supports --from, --timeout, --input, --output)
+│   ├── run.go             # Queue jobs (--from, --wall-time, --input, --output)
 │   ├── host.go            # Host inventory and data locality commands
 │   ├── sync.go            # Sync job statuses + deploy agent binary
 │   ├── queue.go           # Queue commands (add, start, stop, list)
@@ -143,8 +150,8 @@ weft/
 │   ├── oplog/             # Structured operation logging (JSON lines)
 │   └── ...                # progress, llm, queuejob, plan, etc.
 └── docs/
-    ├── architecture.md    # This document
-    └── workflow-guide.md  # Common workflows with examples
+    ├── design/architecture.md    # Architecture overview
+    └── guides/workflow-guide.md # Common workflows with examples
 ```
 
 ## Core Components
@@ -156,26 +163,26 @@ Built with [Cobra](https://github.com/spf13/cobra), the CLI provides subcommands
 **Command Flow:**
 
 ```
-weft run [--from ID] [--timeout DURATION] <host> <command>
+weft run [--from ID] [--wall-time DURATION] [--host HOST] <command>
     │
-    ├── 0. (If --from) Copy settings from existing job (can override)
-    ├── 1. Create job record in SQLite (status: "starting" or "queued")
-    ├── 2. Generate unique tmux session name (rj-{job_id})
-    ├── 3. Create log directory on remote (~/.cache/weft/logs/)
-    ├── 4. Save metadata file on remote
-    ├── 5. Build wrapper command (cd, logging, exit code, timeout monitor)
-    ├── 6. SSH: tmux new-session -d -s 'rj-N' bash -c '...'
-    ├── 7. Update job status to "running"
-    └── 8. Print monitoring instructions
+    ├── 0. (If --from) Copy the selected job settings
+    ├── 1. Record submission recovery identity and pin the source closure
+    ├── 2. Admit the durable job record and placement intent
+    ├── 3. Dispatch the queued attempt through its host transport
+    ├── 4. Runner materializes source, dependencies, and payloads
+    ├── 5. Runner prepares the environment and exit-capture wrapper
+    ├── 6. Launch the command in a supervised process group
+    ├── 7. Persist PID/PGID evidence and reconcile execution state
+    └── 8. Publish completion and outputs; the CLI observes them
 ```
 
 **Key Flags:**
 - `--from <id>`: Copy settings from existing job (command, directory, description)
-- `--timeout <duration>`: Automatically kill job after duration (e.g., "2h", "30m")
+- `--wall-time <duration>`: Bound job wall-clock time, including setup (e.g., "2h", "30m")
 
 **Key Design Decisions:**
-- Job ID is allocated BEFORE starting the tmux session, ensuring the database always knows about the job
-- If SSH fails during setup, the job is marked as "dead" with the error message
+- Job admission precedes remote execution; source-store network operations can precede admission.
+- Dispatch failures remain recorded for reconciliation; runner setup and execution outcomes are tracked separately.
 - Connection failures automatically record the job locally and defer the queue
   append so it starts once the host is back online—no special retry flag needed.
 - `weft run --from <id>` lets you copy settings into a brand-new job when
@@ -183,7 +190,8 @@ weft run [--from ID] [--timeout DURATION] <host> <command>
 
 ### 2. Operations Layer (`internal/ops/`)
 
-Provides unified job operations used by both CLI and TUI. All operations follow the same queue-and-execute pattern for network resilience.
+Shared job-control operations use queued intent and remote reconciliation for
+network resilience. Individual workflows can also own transactional updates.
 
 **Pattern:**
 1. Update the local database to reflect the intended state (e.g., `pending_status` = "killed").
@@ -195,10 +203,9 @@ Provides unified job operations used by both CLI and TUI. All operations follow 
 
 | Function | Purpose |
 |----------|---------|
-| `KillJob` | Kill a running job's tmux session |
+| `KillJob` | Signal a queue job's process group, cancel a Slurm job, or kill a session-backed job's tmux session |
 | `RunJob` | Start a new job on a host |
 | `RequeueJob` | Archive current run and requeue job with same ID |
-| `QueueAndExecute` | Core pattern: queue operation, then drain |
 | `SyncAndReconcile`           | Probe remote, then reconcile local and remote states  |
 
 **Conflict Resolution:**
@@ -236,13 +243,20 @@ Manages remote file paths for job logs, status, metadata, and PID files
 under `~/.cache/weft/logs/`. See `internal/session/` for path conventions.
 
 Jobs run inside a wrapper that changes to the working directory, runs the
-command, captures the exit code to a status file, and optionally triggers
-Slack notification. The wrapper is generated by the runner — see
-`internal/runner/` for details.
+command, and captures the exit code to a status file. The wrapper is generated
+by the runner; see `internal/runner/` for details.
 
-### 6. TUI (`internal/ui/terminal/`)
+Cloud completion ingestion preserves the captured process exit code. Supported
+worker result envelopes are ingested separately as semantic outcome evidence,
+so a worker harness failure can surface as `failed` even when the worker
+process itself exited 0.
+
+### 6. TUI (`internal/ui/dashboard/`)
 
 Built with [Bubble Tea](https://github.com/charmbracelet/bubbletea) (Elm architecture) and [Lipgloss](https://github.com/charmbracelet/lipgloss) (styling).
+
+`weft tui` constructs the dashboard model. The separate `internal/ui/terminal/`
+package supplies stdio capture and list/watch functionality.
 
 **Architecture:**
 
@@ -292,7 +306,7 @@ Built with [Bubble Tea](https://github.com/charmbracelet/bubbletea) (Elm archite
 │  │ CPU: 45% (1h23m user, 5m sys)                       ││
 │  │ GPU 0: 85% util, 12.5GiB                            ││
 │  ╰─────────────────────────────────────────────────────╯│
-│  ↑/↓:nav l:logs s:sync n:new r:restart k:kill q:quit   │
+│  ↑/↓:nav l:logs r:refresh n:new R:restart k:kill q:quit │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -307,14 +321,29 @@ Built with [Bubble Tea](https://github.com/charmbracelet/bubbletea) (Elm archite
 
 Configuration at `~/.config/weft/config.toml`:
 
-```yaml
-default_command: tui    # "help", "watch", "list", "tui", or "web"
-sync_interval: 15       # Seconds between status syncs
-log_refresh_interval: 3 # Seconds between log refreshes
-host_refresh_interval: 30
-web_enabled: true
-web_port: 8127
+```toml
+default_command = "tui" # "help", "watch", "list", "tui", or "web"
+sync_interval = 15       # Seconds between status syncs
+log_refresh_interval = 3 # Seconds between log refreshes
+host_refresh_interval = 30
+web_enabled = true
+web_port = 8127
+
+[runner]
+# Optional path override; otherwise searches PATH then ~/.cargo/bin.
+# with_limits = "/opt/homebrew/bin/with-limits"
+# Disable wrapping with with_limits_enabled = false.
+with_limits_enabled = true
 ```
+
+When available, queue jobs run through `with-limits --foreground --quiet -- bash -c ...`.
+The foreground mode keeps the monitored command in the runner-created process
+group; `with-limits` remains the runner's direct child and process-group leader
+(PID equals PGID), preserving restart adoption and group-wide signals. Weft does
+not pass a background-priority override, so the host's with-limits policy is
+respected. If the executable is absent, jobs start unwrapped and the runner
+writes one warning. Studio's `background = "never"` policy therefore preserves
+its normal foreground priority.
 
 ### 8. Log Cache (`internal/logcache/`)
 
@@ -322,9 +351,9 @@ Remote log files are mirrored into `~/.cache/weft/logs/` whenever a job
 finishes (or the queue runner writes a status file) so that `weft log`
 and the TUI can fall back to an offline copy. The cache honors the configurable
 age/size caps, prunes stale entries during `weft sync`, and quietly skips
-files that are too large. When you run `weft log JOB_ID`, the CLI serves
-cached bytes immediately and only re-fetches from SSH if the cache misses or
-the job is still running.
+files that are too large. Terminal jobs default to full logs and prefer a
+complete cache. A partial cache cannot satisfy that default; full-log,
+explicit-range, and explicit-line-count requests can require a remote fetch.
 
 ### 9. Progress Tracking (`internal/progress/`)
 
@@ -352,12 +381,13 @@ prefix (e.g., `≈52%`) to indicate the value is estimated. See
 
 ### 10. AI Descriptions (`internal/llm/`)
 
-If AI is enabled in config, a background generator polls the database for jobs
-missing descriptions and asks an [ollama](https://ollama.com/) model to produce
-one. Each description stores a hash of the model/prompt/settings combination so
-future runs can skip already processed commands. The TUI registers a callback
-so rows update live the moment an AI description is written, and any manual
-`weft describe` edits override the generated text permanently.
+If AI is enabled in config, a background generator polls for jobs missing
+descriptions and uses the configured LLM backend. OpenRouter is selected when
+configured or when an OpenRouter environment key is available; otherwise the
+default backend is [Ollama](https://ollama.com/). Each description stores a
+model/prompt/settings hash so future runs can skip processed commands. The TUI
+callback updates rows when a description is written. Manual
+`weft job describe -m` edits take precedence over generated text.
 
 ### 11. Queue Helpers (`internal/queuejob/`, `internal/plan/`)
 
@@ -418,28 +448,32 @@ covered in [Artifact Store](artifacts.md).
 | `~/.local/state/weft/jobs.db` | SQLite database (`$XDG_STATE_HOME/weft/jobs.db`) |
 | `~/.config/weft/config.toml` | Configuration |
 | `~/.config/weft/config` | Legacy config (Slack webhook) |
-| `~/.local/share/weft/artifacts/` | Durable local artifacts (`$XDG_DATA_HOME/weft/artifacts/`) |
-| `~/.local/share/weft/artifacts/system/{timeseries,telemetry}/sha256/` | Verified terminal raw telemetry objects |
+| `~/.local/share/weft/artifacts/` | Payload staging and legacy local artifact bodies |
+| `~/.local/share/weft/artifacts/system/{timeseries,telemetry}/sha256/` | Legacy raw telemetry awaiting R2 banking or verified local-copy release |
 
 ### Remote (Server)
 
 | Path | Purpose |
 |------|---------|
-| `~/.cache/weft/logs/{id}-{ts}.log` | Job output |
-| `~/.cache/weft/logs/{id}-{ts}.status` | Exit code |
-| `~/.cache/weft/logs/{id}-{ts}.meta` | Metadata |
-| `~/.cache/weft/logs/{id}-{ts}.pid` | Process ID |
+| `~/.cache/weft/logs/{id}.log` | Primary job output |
+| `~/.cache/weft/logs/{id}.status` | Primary exit status |
+| `~/.cache/weft/logs/{id}.meta` | Primary metadata |
+| `~/.cache/weft/logs/{id}.pid` | Primary process ID |
 | `~/.cache/weft/bin/notify-slack.sh` | Notification script (deployed at runtime) |
 | `~/.config/weft/notify-slack.env` | Notification credential, mode `0600` (deployed at runtime) |
 
+Timestamped `{id}-{ts}.*` files are archived or legacy paths. Dependency checks
+look for the primary `{dep}.status` first, then archived status files, and bind
+modern completion evidence to the matching capture token.
+
 ## Design Decisions
 
-### Why tmux instead of nohup/screen?
+### Execution supervision
 
-- **Session naming**: tmux allows named sessions that can be queried
-- **Session persistence**: Sessions survive SSH disconnects
-- **Widely available**: Pre-installed on most Linux servers
-- **Status checking**: Can detect if session is still running
+The Go queue runner starts commands in process groups and retains PID/PGID
+evidence for recovery and signaling. Its supervisor can run under a LaunchAgent
+or tmux. Session-backed jobs use individual tmux sessions; Slurm jobs use the
+batch scheduler's execution and cancellation interfaces.
 
 ### Why SQLite?
 
@@ -449,11 +483,12 @@ covered in [Artifact Store](artifacts.md).
 - **Local queries**: Fast filtering, searching, cleanup
 
 SQLite retains operational state and compact per-attempt telemetry summaries,
-not terminal raw sample history. Raw JSONL is immutable job data: terminal sync
-places it in the durable artifact data root (and R2 for rentals), records its
-digest and location in SQLite, and prunes the relational sample rows only after
-positive verification. Active attempts may retain rows temporarily for live
-status.
+not archived terminal raw sample history. Complete terminal raw streams are
+banked as immutable, verified R2 objects for inventory and rental jobs alike.
+SQLite records their digests and locators; receipt-covered archives need no
+local body. Unverified publication remains pending and preserves relational
+samples and summaries. Legacy local raw objects remain until their R2 custody
+is verified. Active attempts may retain rows temporarily for live status.
 
 ### Why Bubble Tea for TUI?
 
@@ -461,11 +496,11 @@ status.
 - **Async-friendly**: Natural handling of SSH operations
 - **Good ecosystem**: lipgloss for styling, bubbles for components
 
-### Why embed the notify script?
+### Slack script provisioning
 
-- **Zero remote setup**: Script deployed with each job
-- **Version consistency**: Script matches client version
-- **Simpler workflow**: No separate installation step
+Host setup and queue-runner provisioning deploy the embedded notification
+script and configure its restricted webhook file. The Go runner's completion
+path writes status, metadata, and completion records without invoking the script.
 
 ### Agents as first-class users
 
@@ -478,10 +513,11 @@ status.
 
 ### Occasionally connected hosts
 
-- **Local-first state**: Jobs and queue operations persist in SQLite before any
-  SSH call, guaranteeing intent is saved even if the network drops.
-- **Deferred operations**: Everything that touches a host (start, kill, move,
-  queue edits) is recorded and replayed when the host comes back.
+- **Durable admitted intent**: Admitted jobs and queued operations persist in
+  SQLite before dispatch. Source publication, placement, and `--if-online`
+  host probes can run before job admission.
+- **Deferred operations**: Recorded host operations remain available for
+  reconciliation when the host reconnects.
 - **Most-recent view**: The CLI/TUI always show the latest known state and make
   it obvious which operations are pending for the next successful sync.
 
@@ -490,14 +526,17 @@ status.
 ### Connection Errors
 
 - Detected via regex pattern matching on SSH output
-- Retry logic with configurable attempts and delays
+- Connection retries use a fixed five-attempt policy with 30-second delays
 - Failed operations are recorded locally and replayed once the host reconnects
 
 ### Job Failures
 
-- Exit code captured in status file
-- Jobs without status files marked as "failed"
-- Error messages stored in database for debugging
+- Completion captures include an exit code and supported semantic results.
+- Nonzero exits or failed semantic results produce `failed`; successful
+  completion evidence produces `completed`.
+- A missing status file alone does not establish failure. Incomplete probes
+  preserve the known state; unresolved execution enters reconciliation.
+- Error messages are stored in the database for debugging.
 
 ### TUI Resilience
 
@@ -507,7 +546,12 @@ status.
 
 ## Queue System
 
-The queue system allows jobs to run on a remote host without requiring the local machine to stay connected. The queue runner can run multiple jobs concurrently while keeping CPU allotments and RAM commitments under host targets. Per-job CPU allotments come from the database (default when unset) and adapt to observed process-tree use after warm-up; RAM reservations use the larger of declared host memory and predicted peak RSS.
+The queue runner executes remote jobs without requiring the client to stay
+connected. It keeps concurrent CPU allotments and RAM commitments under host
+targets. Per-job CPU allotments come from the database and adapt to observed
+process-tree use after warm-up. RAM reservation is the larger of the effective
+`--cpu-mem` workload requirement, including safety headroom, and predicted peak
+RSS. `--host-mem` is a separate placement-capacity floor, not a job reservation.
 
 ### Queue Architecture
 
@@ -527,15 +571,8 @@ The queue system allows jobs to run on a remote host without requiring the local
 ├─────────────────────────────────────────────────────────────────────┤
 │  ┌──────────────┐    ┌──────────────┐    ┌──────────────────────┐  │
 │  │ Queue Runner │◀───│  Queue Log   │    │   Job Logs           │  │
-│  │ (tmux)       │    │  (.commands) │    │   (.log, .status)    │  │
-│  └──────┬───────┘    └──────────────┘    └──────────────────────┘  │
-│         │                                                           │
-│         │ For each job: run, capture output, notify                 │
-│         ▼                                                           │
-│  ┌──────────────┐                                                   │
-│  │ Slack Notify │                                                   │
-│  │ (on complete)│                                                   │
-│  └──────────────┘                                                   │
+│  │ (Go agent)   │    │  (.commands) │    │   (.log, .status)    │  │
+│  └──────────────┘    └──────────────┘    └──────────────────────┘  │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -546,8 +583,11 @@ Jobs enqueued via `weft queue add`, `weft run`, or plan
 
 - The agent binary is cross-compiled and deployed via `internal/agentdeploy/`
   to `~/.cache/weft/bin/weft-agent` on remote hosts.
-- A tmux session named `weft-queue-default` runs `weft-agent run-queue` so it
-  keeps running even when you disconnect.
+- On macOS, a per-user LaunchAgent supervises `weft-agent run-queue` when
+  the runner account has a GUI login. Boot-time startup requires that account
+  to auto-login. Linux hosts and macOS hosts without that domain use the
+  `weft-queue-default` tmux fallback. Both continue after SSH disconnects.
+  See [Agent Deployment](../development/agent-deployment.md).
 - Queue data is purely file-based to avoid keeping a network service running:
   - `~/.cache/weft/queue/default.commands`: append-only JSONL command log.
   - `~/.cache/weft/queue/default.state.json`: runner state (pending list,
@@ -555,8 +595,20 @@ Jobs enqueued via `weft queue add`, `weft run`, or plan
   - `~/.cache/weft/queue/default.current`: ID of the most recently
     started job (used by `status`/`sync` to detect runner progress).
   - `~/.cache/weft/queue/default.runner.pid`: PID of the runner itself.
-  - `~/.cache/weft/queue/default.stop`: Presence signals the runner to
-    exit after the current jobs complete.
+  - Runner control uses JSON `stop` and `handover_stop` operations. A regular
+    `stop` prevents new starts. Its normal exit gate also requires the pending
+    queue to be empty, no running jobs, and completion of finalization; it does
+    not execute pending entries to drain them. `handover_stop` leaves pending
+    work for a successor while active process groups survive. Use
+    `weft queue stop` for the supported CLI process-control path; a
+    `default.stop` file does not control the Go runner.
+  - A canceled attempt keeps its running slot and deferred-successor fence
+    until its process group is confirmed absent. After re-exec or handover,
+    recovery without a registered supervisor uses matching completion or fresh
+    status; missing exit evidence records cancellation failure. Live or unknown
+    groups retain occupancy without signals from persisted PIDs. Handover waits
+    for these canceled drains and their publication handoffs; other active work
+    remains for the successor.
 - Each queue entry includes environment variables, dependency metadata, and
   optional CPU allotment so the runner can schedule concurrent jobs while
   keeping total CPU usage under a target cap.
@@ -564,7 +616,7 @@ Jobs enqueued via `weft queue add`, `weft run`, or plan
 ```mermaid
 flowchart TD
     A[CLI queues job] --> B["Append JSON command to ~/.cache/weft/queue/default.commands"]
-    B --> C["weft-queue-default tmux session"]
+    B --> C["Remote Go agent: LaunchAgent or tmux"]
     C --> D{Queue runner loop}
     D -->|Read pending list| E[Update .state.json / .current]
     E --> F[Check dependency status files]
@@ -572,43 +624,40 @@ flowchart TD
     F -->|ready| H[Create log/status/meta paths]
     H --> I[Run job command]
     I --> J[Write exit code to .status]
-    J --> K["Slack notify (optional)"]
-    K --> L[Update .state.json, loop]
+    J --> L[Update .state.json, loop]
 ```
 
 **Activity Notes**
 
-- Dependencies: The runner inspects `~/.cache/weft/logs/{dep}-*.status`
-  files. If they are missing it re-queues the job at the end. If a dependency
-  failed and the spec required success, the job is marked skipped by writing a
-  log/status pair.
+- Dependencies: The runner reads `~/.cache/weft/logs/{dep}.status` first and
+  falls back to archived `{dep}-*.status` files. Modern attempts also require
+  matching token-bound completion evidence. Missing evidence keeps the job
+  pending. A failed success-required dependency causes the job to be skipped.
 - Environment: The queue entry includes `env` as a JSON array of `VAR=value`
   strings. The runner exports them before launching the command.
 - Metadata: A `.meta` file is written before execution so later `sync` calls can
   recover `start_time`, display-friendly command, etc.
-- Queue persistence: Because the queue command log/state are just files, jobs survive
-  remote reboots. Re-starting the runner tmux session picks up where it left
-  off.
+- Queue persistence: Command log and state files survive host reboots.
+  The macOS LaunchAgent starts at the runner account's GUI login; hosts using
+  tmux need a runner start after reboot. A machine reboot interrupts running
+  processes even though their queue records persist.
 
-The combination of queue log/state files plus the runner loop means no long-lived process
-is required on the local machine once the job is queued—the remote host and its
-tmux sessions orchestrate everything.
+The remote agent owns queued and running work independently of the local CLI.
+Its supervisor and persistent queue files allow it to continue after the
+control machine disconnects.
 
 ### Cloud Instances
 
-Ephemeral Vast.ai instances run the same Go agent binary as persistent hosts,
-with `weft-agent run-instance` coordinating instance-local setup, telemetry, and
-job execution. The cloud launcher deploys the agent binary and rsyncs project
-sources via SSH, then starts a thin shell wrapper (~30 lines) that:
+Rental instances run the Go agent with `weft-agent run-instance` coordinating
+instance-local setup, telemetry, and execution. The launcher publishes the
+manifest, agent binary, immutable source objects, and bootstrap through R2.
+The bootstrap downloads the agent and source archives with rclone before
+starting the agent loop; asset delivery is not an SSH/rsync source copy.
+Provider-specific startup triggers launch the bootstrap.
 
-1. Invokes the agent job loop for each assigned job
-2. Uploads per-job results (logs, completion record, timeseries, phases) to R2
-3. Writes a batch completion marker to R2
-4. Self-destructs the instance
-
-This replaces the previous ~150-line bash wrapper that reimplemented telemetry
-collection. See `internal/cloud/wrapper.go` (`GenerateAgentWrapper`) and
-`internal/campaign/lifecycle.go` for the deployment flow.
+The agent supervises jobs, publishes their results and completion records,
+and participates in instance teardown. See `internal/campaign/bootstrap.go`
+and `internal/campaign/lifecycle.go` for the generated bootstrap and launch flow.
 
 ## Shell Escaping and Quoting
 
@@ -617,11 +666,11 @@ execution. This is a frequent source of bugs and requires careful attention.
 
 ### Data Flow Through Shell Contexts
 
-1. **Go CLI** → builds SSH command string
-2. **Local shell** → interprets SSH command
-3. **SSH transport** → passes to remote shell
-4. **Remote shell** → executes command or appends to queue log
-5. **Go agent** → reads queue log/state, parses jobs, executes job
+1. **Go CLI** builds an SSH argument vector and a remote command string.
+2. **SSH process** starts directly through `exec.Command`, without local-shell expansion.
+3. **SSH transport** delivers the command and any stdin to the remote host.
+4. **Remote shell** executes the command or appends JSON to the queue log.
+5. **Go agent** parses queue entries and starts each command through `bash -c`.
 
 ### Current Escaping Strategy
 
@@ -658,6 +707,8 @@ parsing rules.
 
 ### Testing Escaping
 
-`TestQueueEntryShellParsing` in `internal/ops/queue_test.go` verifies that
-queue entries with multi-line commands survive the full escaping round-trip
-by actually running bash to parse them the same way the queue runner does.
+`TestQueueCommandSerialization`, including its `add multi-line command`
+subtest, in `internal/opsqueue/commandqueue_test.go` checks that serialized JSON
+contains no literal newlines. It also checks round trips for the operation and
+selected manifest, payload, dependency, and deadline fields. It does not compare
+the round-tripped command string or execute it in a shell.

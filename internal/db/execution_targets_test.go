@@ -1,9 +1,43 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"testing"
 )
+
+func TestInventoryCordonLookupPreservesStateWithReadOnlyConnection(t *testing.T) {
+	database := SetupTestDB(t)
+	database.SetMaxOpenConns(1)
+	if err := SetInventoryExecutionTargetCordoned(database, "host-alpha", true, "operator maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(t.Context(), "PRAGMA query_only = ON"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = database.ExecContext(context.Background(), "PRAGMA query_only = OFF") })
+	cordoned, reason, err := IsInventoryExecutionTargetCordoned(t.Context(), database, "host-alpha")
+	if err != nil || !cordoned || reason != "operator maintenance" {
+		t.Fatalf("read-only lookup lost the operator cordon: cordoned=%v reason=%q error=%v", cordoned, reason, err)
+	}
+}
+
+func TestInventoryCordonLookupCancellationIsNotConfirmedAbsence(t *testing.T) {
+	database := SetupTestDB(t)
+	if err := SetInventoryExecutionTargetCordoned(database, "host-alpha", true, "operator maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := IsInventoryExecutionTargetCordoned(ctx, database, "host-alpha"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled cordon observation must remain unknown, got %v", err)
+	}
+	cordoned, reason, err := IsInventoryExecutionTargetCordoned(t.Context(), database, "host-alpha")
+	if err != nil || !cordoned || reason != "operator maintenance" {
+		t.Fatalf("cancellation changed the operator cordon: cordoned=%v reason=%q error=%v", cordoned, reason, err)
+	}
+}
 
 func TestExecutionTargetsBackfillInventoryAndRental(t *testing.T) {
 	database := SetupTestDB(t)
@@ -103,6 +137,53 @@ func TestRefreshExecutionTargetOccupancyAggregatesOncePerTarget(t *testing.T) {
 	}
 	if queueDepth != 1 {
 		t.Fatalf("queue_depth = %d, want 1", queueDepth)
+	}
+}
+
+func TestRefreshExecutionTargetOccupancyCountsClosedPreflightAsCanonicallyQueued(t *testing.T) {
+	database := SetupTestDB(t)
+	launchID, err := CreateLaunch(database, &Launch{Status: LaunchStatusRunning, Provider: "vastai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := RecordQueued(database, "", "/tmp/project", "echo retry", "retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetJobLaunchID(database, jobID, launchID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`
+		UPDATE job_attempts
+		   SET status = 'failed', end_time = 123, start_time = NULL,
+		       exit_code = NULL, failure_reason = 'input staging failed',
+		       launch_id = NULL
+		 WHERE job_id = ?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET requested_status = 'queued' WHERE id = ?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	job, err := GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != StatusQueued || job.LaunchID == nil || *job.LaunchID != launchID {
+		t.Fatalf("preflight retry projection = status %q launch %v", job.Status, job.LaunchID)
+	}
+	if err := SyncExecutionTargets(database); err != nil {
+		t.Fatal(err)
+	}
+	var currentJobID sql.NullInt64
+	var queueDepth int
+	if err := database.QueryRow(`
+		SELECT current_job_id, queue_depth
+		  FROM execution_targets
+		 WHERE kind = 'rental_instance' AND launch_id = ?`, launchID).Scan(&currentJobID, &queueDepth); err != nil {
+		t.Fatal(err)
+	}
+	if currentJobID.Valid || queueDepth != 1 {
+		t.Fatalf("preflight retry occupancy = current %v queued %d, want no running job and one queued job", currentJobID, queueDepth)
 	}
 }
 

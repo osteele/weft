@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -26,13 +28,33 @@ import (
 	"github.com/osteele/weft/internal/oplog"
 	"github.com/osteele/weft/internal/ops"
 	"github.com/osteele/weft/internal/opsqueue"
+	"github.com/osteele/weft/internal/orchestration"
 	"github.com/osteele/weft/internal/placement"
+	"github.com/osteele/weft/internal/placementintent"
 	"github.com/osteele/weft/internal/queuerunner"
 	"github.com/osteele/weft/internal/ssh"
 	srcsync "github.com/osteele/weft/internal/sync"
 	"github.com/osteele/weft/internal/workdir"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
+
+var (
+	checkQueueRunnerSupervisorForStop = func(host string, spec *inventory.HostSpec) (queuerunner.SupervisorCheck, error) {
+		return hostsyncapp.CheckQueueRunnerSupervisor(host, spec)
+	}
+	ensureQueueRunnerSupervisorForUpdateFunc = hostsyncapp.EnsureQueueRunnerSupervisor
+)
+
+type queueSupervisorUpdateResult struct {
+	updated       queuerunner.SupervisorCheck
+	fallbackStart bool
+}
+
+func updateQueueRunnerSupervisor(host string, spec *inventory.HostSpec, supervisor queuerunner.SupervisorCheck, tmuxPresent bool) (queueSupervisorUpdateResult, error) {
+	updated, fallbackStart, err := ensureQueueRunnerSupervisorForUpdateFunc(host, spec, supervisor, tmuxPresent)
+	return queueSupervisorUpdateResult{updated: updated, fallbackStart: fallbackStart}, err
+}
 
 var queueCmd = &cobra.Command{
 	Use:     "queue",
@@ -220,11 +242,13 @@ var (
 	queueDiskMaxGB      int
 	queueRuntimeDiskGB  int
 	queueTags           []string
+	queueAttrs          []string
 	queueAfter          int64
 	queueAfterRaw       string
 	queueAfterAny       int64
 	queueAfterAnyRaw    string
 	queueNoStart        bool
+	queueNoVerify       bool
 	queueDraft          bool
 	queueWait           bool
 	queueNoWait         bool
@@ -245,6 +269,8 @@ var (
 	editGPUClass        string
 	editPlatform        string
 	editGPUMem          int
+	editGPUMemMax       int
+	editHostMem         int
 	editMinSurvival     float64
 	editMaxHourlyRate   string
 	editMaxSpend        string
@@ -255,6 +281,8 @@ var (
 	editRunpodCloudType string
 	editInputs          []string
 	editClearInputs     bool
+	editProduces        []string
+	editClearProduces   bool
 	editNeeds           []string
 	editClearNeeds      bool
 	queueHost           string // Shared --host flag for queue subcommands
@@ -270,6 +298,18 @@ var requeueableStatuses = map[string]bool{
 	db.StatusSkipped:    true,
 	db.StatusCompleted:  true,
 	db.StatusUnresolved: true,
+}
+
+// canRetryJob admits held physical outcomes without promoting ordinary drafts.
+func canRetryJob(database *sql.DB, job *db.Job) (bool, error) {
+	status := job.EffectiveStatus()
+	if requeueableStatuses[status] {
+		return true, nil
+	}
+	if status == db.StatusDraft {
+		return db.HeldDraftRequiresFreshAttempt(database, job.ID)
+	}
+	return false, nil
 }
 
 // addQueueHostFlag adds the --host flag to a queue subcommand
@@ -332,6 +372,7 @@ func init() {
 	queueAddCmd.Flags().IntVar(&queueRuntimeDiskGB, "runtime-disk", 0, "Extra rental scratch/cache disk headroom in GB")
 	queueAddCmd.Flags().IntVar(&queueDiskMaxGB, "disk-max", 0, "Cap the estimated rental disk at this many GB (may lower the request below the estimate)")
 	queueAddCmd.Flags().StringSliceVar(&queueTags, "tag", nil, "Tag to attach to the job (can be repeated). Reserved tags: 'exclusive' runs alone; 'benchmark-isolation' waits for system-wide idle; 'rental' skips local placement; 'inventory' blocks rental placement; 'interruptible' allows interruptible cloud placement ('preemptible' is accepted as a synonym)")
+	queueAddCmd.Flags().StringArrayVar(&queueAttrs, "attr", nil, "Opaque client attribute KEY=VALUE recorded on the job and never read by weft (repeatable, at most 32; keys match ^[a-z][a-z0-9_.-]{0,63}$, values are 1-256 bytes of UTF-8 without control characters)")
 	queueAddCmd.Flags().StringVar(&queueAfterRaw, "after", "", "Start job after another job succeeds (job ID)")
 	queueAddCmd.Flags().StringVar(&queueAfterRaw, "depends-on", "", "Alias for --after; start job after another job succeeds (job ID)")
 	queueAddCmd.Flags().StringVar(&queueAfterAnyRaw, "after-any", "", "Start job after another job completes, success or failure (job ID)")
@@ -339,6 +380,7 @@ func init() {
 	queueAddCmd.Flags().BoolVar(&queueDraft, "draft", false, "Create the job in draft status without syncing to the remote queue")
 	queueAddCmd.Flags().BoolVar(&queueWait, "wait", false, "Wait for job to complete before returning")
 	queueAddCmd.Flags().BoolVar(&queueNoWait, "no-wait", false, "Don't wait for job (default behavior, for explicit acknowledgment)")
+	queueAddCmd.Flags().BoolVar(&queueNoVerify, "no-verify", false, "Skip pre-submit hooks and source-snapshot checks")
 	addJobAddFlagAliases(queueAddCmd)
 
 }
@@ -358,7 +400,10 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 	}
 
 	// Validate command against blocked patterns
-	cfg, _ := config.Load()
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
 	setUsageHintsFromConfig(cfg)
 	if err := cfg.ValidateCommand(command); err != nil {
 		return err
@@ -399,11 +444,49 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 	if len(autoDetectedInputs) > 0 {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Auto-detected inputs: %s\n", strings.Join(autoDetectedInputs, ", "))
 	}
-	queueEnvVars, err = applySecretEnv(queueEnvVars, queueInputs, queueHFToken, queueHFTokenFrom, queueSecretVars)
+	if err := dataloc.ValidateExplicitHFInputs(queueInputs, autoDetectedInputs); err != nil {
+		return fmt.Errorf("--input: %w", err)
+	}
+	var queueSecretImports []pendingSecretImport
+	queueEnvVars, queueSecretImports, err = applySecretEnv(queueEnvVars, queueInputs, queueHFToken, queueHFTokenFrom, queueSecretVars)
 	if err != nil {
 		return err
 	}
-	sourceMeta, err := buildJobSourceMetadata(localDir, queueInputs, []string{command})
+	scriptCPU, err := scriptMetaCPUSelection(scriptMeta)
+	if err != nil {
+		return err
+	}
+	if scriptCPU {
+		if err := validateCPUOnlyRequest(0, 0, 0, extractGPUFromEnvVars(queueEnvVars)); err != nil {
+			return err
+		}
+	}
+	queueAttributes, err := db.ParseJobAttributeMap(queueAttrs)
+	if err != nil {
+		return usageError{err: err}
+	}
+	projectConfig, err := config.LoadProjectConfig(localDir)
+	if err != nil {
+		return fmt.Errorf("load project config: %w", err)
+	}
+	hooks := cfg.Submit.Hooks
+	if projectConfig != nil {
+		hooks = mergeSubmitHooks(hooks, projectConfig.Submit.Hooks)
+	}
+	queueAttributes, err = runPreSubmitChecksOrSkip(cmd.ErrOrStderr(), hooks, localDir, command, projectName, queueInputs, nil, queueNoVerify, queueAttributes)
+	if err != nil {
+		return err
+	}
+	// The submit-time source pin reads live source, so it must run under
+	// publication-use ownership granted against the caller-opened store.
+	database, err := db.Open()
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer database.Close()
+
+	sourceMeta, queuePublication, err := buildJobSourceMetadata(context.Background(), database, localDir, queueInputs, []string{command})
+
 	if err != nil {
 		return err
 	}
@@ -413,12 +496,6 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 	if queueAfterAny, err = parseOptionalJobIDFlag("after-any", queueAfterAnyRaw); err != nil {
 		return err
 	}
-
-	database, err := db.Open()
-	if err != nil {
-		return fmt.Errorf("open database: %w", err)
-	}
-	defer database.Close()
 
 	if queueAfter > 0 && queueAfterAny > 0 {
 		return fmt.Errorf("cannot use both --after/--depends-on and --after-any")
@@ -459,6 +536,7 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 	}
 	queueCPUCores := 0
 	queueCPUMemGB := 0
+	queueHostMemGB := 0
 	queueInterconnect := ""
 	if scriptMeta != nil {
 		if scriptMeta.CPUCores > 0 {
@@ -474,6 +552,11 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 			if strict {
 				cliOverrides.CPUMemStrict = &strict
 			}
+		}
+		if scriptMeta.HostMemGB > 0 {
+			queueHostMemGB = scriptMeta.HostMemGB
+			mem := queueHostMemGB
+			cliOverrides.HostMemGB = &mem
 		}
 		if scriptMeta.Interconnect != "" {
 			var normalizeErr error
@@ -513,8 +596,45 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 	}
 
 	if queueDraft {
+		importLock, lockErr := acquireSecretStoreLockForImports(queueSecretImports)
+		if lockErr != nil {
+			return fmt.Errorf("import env-sourced secrets: %w", lockErr)
+		}
+		defer importLock.Close()
 		gpu := extractGPUFromEnvVars(queueEnvVars)
-		gpuMemGB, gpuMemMaxGB, _ := resolveEffectiveGPUMemAndCeiling(cfg, nil, gpu, "", false, host, projectName, command, 0)
+		gpuClass := ""
+		var explicitMem *int
+		strict, hardwareFloor := false, false
+		if scriptMeta != nil {
+			if gpu == "" && !scriptCPU {
+				gpu = scriptMeta.GPU
+				gpuClass = scriptMeta.GPUClass
+			}
+			if scriptMeta.GPUMemGB > 0 {
+				mem := scriptMeta.GPUMemGB
+				explicitMem = &mem
+			}
+			strict = scriptMeta.GPUMemStrict != nil && *scriptMeta.GPUMemStrict
+		}
+		if gpu != "" && !isNumericGPU(gpu) {
+			class, capacity, parseErr := parseGPUFlag(gpu)
+			if parseErr != nil {
+				return parseErr
+			}
+			if gpuClass == "" {
+				gpuClass = class
+			}
+			gpu = ""
+			if capacity > 0 {
+				if explicitMem != nil {
+					cliOverrides.GPUCapacityGB = &capacity
+				} else {
+					explicitMem = &capacity
+					hardwareFloor = true
+				}
+			}
+		}
+		gpuMemGB, gpuMemMaxGB, _ := resolveEffectiveGPUMemAndCeiling(cfg, explicitMem, nil, gpu, gpuClass, strict, hardwareFloor, host, projectName, command, 0)
 		depSpec := encodeQueueDependencies(deps)
 		jobID, err := db.RecordDraftJob(database, host, workingDir, command, queueDescription, gpu, depSpec)
 		if err != nil {
@@ -535,6 +655,11 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 			if err := db.SetJobTags(database, jobID, queueTags); err != nil {
 				db.DeleteJob(database, jobID)
 				return fmt.Errorf("record draft tags: %w", err)
+			}
+		}
+		if gpuClass != "" {
+			if err := db.SetJobGPUClass(database, jobID, gpuClass); err != nil {
+				return fmt.Errorf("record draft GPU class: %w", err)
 			}
 		}
 		if gpuMemGB != nil {
@@ -567,8 +692,8 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 				return fmt.Errorf("record draft output dirs: %w", err)
 			}
 		}
-		if len(cloudAfter) > 0 || diskMeta != nil || sourceMeta != nil {
-			meta := &db.JobMetadata{Disk: diskMeta, Source: sourceMeta}
+		if len(cloudAfter) > 0 || diskMeta != nil || sourceMeta != nil || queuePublication != nil || len(queueAttributes) > 0 {
+			meta := &db.JobMetadata{Disk: diskMeta, Source: sourceMeta, Publication: queuePublication, Attributes: queueAttributes}
 			if len(cloudAfter) > 0 {
 				meta.Dependencies = &db.JobDependencyMetadata{
 					CloudAfter: append([]db.JobDependencyRef(nil), cloudAfter...),
@@ -584,6 +709,12 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 				db.DeleteJob(database, jobID)
 				return fmt.Errorf("record draft cli overrides: %w", err)
 			}
+		}
+		if _, err := importSecretBatch(queueSecretImports); err != nil {
+			if deleteErr := db.DeleteJob(database, jobID); deleteErr != nil {
+				return fmt.Errorf("import env-sourced secrets: %w (delete draft job: %v)", err, deleteErr)
+			}
+			return fmt.Errorf("import env-sourced secrets: %w", err)
 		}
 		fmt.Printf("Draft job #%d saved for %s\n\n", jobID, host)
 		fmt.Printf("  Working dir: %s\n", workingDir)
@@ -609,28 +740,36 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 	}
 
 	result, err := queueJob(database, queueJobOptions{
-		Host:         host,
-		WorkingDir:   workingDir,
-		Command:      command,
-		Description:  queueDescription,
-		Project:      projectName,
-		EnvVars:      queueEnvVars,
-		Tags:         queueTags,
-		CPUCores:     queueCPUCores,
-		CPUMemGB:     queueCPUMemGB,
-		Interconnect: queueInterconnect,
-		Platform:     queuePlatform,
-		Dependencies: deps,
-		AutoStart:    !queueNoStart,
-		Inputs:       queueInputs,
-		OutputDirs:   outputDirs,
-		CloudAfter:   cloudAfter,
-		Disk:         diskMeta,
-		Source:       sourceMeta,
-		CLIOverrides: cliOverrides,
+		Host:          host,
+		WorkingDir:    workingDir,
+		Command:       command,
+		Description:   queueDescription,
+		Project:       projectName,
+		EnvVars:       queueEnvVars,
+		SecretImports: queueSecretImports,
+		Tags:          queueTags,
+		CPUCores:      queueCPUCores,
+		CPUMemGB:      queueCPUMemGB,
+		HostMemGB:     queueHostMemGB,
+		Interconnect:  queueInterconnect,
+		Platform:      queuePlatform,
+		Dependencies:  deps,
+		AutoStart:     !queueNoStart,
+		Inputs:        queueInputs,
+		OutputDirs:    outputDirs,
+		CloudAfter:    cloudAfter,
+		Disk:          diskMeta,
+		Source:        sourceMeta,
+		Publication:   queuePublication,
+		Attributes:    queueAttributes,
+		CLIOverrides:  cliOverrides,
+		WarningWriter: cmd.ErrOrStderr(),
 	})
 	if err != nil {
 		return err
+	}
+	if err := result.secretImports.Commit(); err != nil {
+		return fmt.Errorf("release secret import lock: %w", err)
 	}
 	jobID := result.JobID
 	if !cliOverrides.IsEmpty() {
@@ -662,7 +801,7 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 
 	// Handle --wait: block until job completes
 	if queueWait {
-		return waitForQueuedJobCompletion(database, result.JobID, result.Deferred)
+		return waitForQueuedJobCompletion(cmd.Context(), database, result.JobID, result.Deferred)
 	}
 
 	// Auto-start queue runner unless --no-start is specified
@@ -676,7 +815,7 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 		if err == nil && backend == db.BackendSlurm {
 			return nil
 		}
-		_, err = ensureQueueRunnerStarted(host)
+		_, err = ensureQueueRunnerStartedWithDatabase(database, host)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "\nWarning: failed to start queue runner: %v\n", err)
 		}
@@ -685,12 +824,22 @@ func runQueueAdd(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// ensureQueueRunnerStarted checks if the queue runner is running and starts it if not.
-// It also ensures the agent binary is up-to-date before starting.
-// Returns (true, nil) if the runner was started, (false, nil) if already running,
-// or (false, error) if starting failed.
+// ensureQueueRunnerStarted handles an explicit user request immediately while
+// still serializing it with every automatic deployment path.
 func ensureQueueRunnerStarted(host string) (bool, error) {
-	return hostsyncapp.EnsureQueueRunnerStarted(host)
+	database, err := db.Open()
+	if err != nil {
+		return false, fmt.Errorf("open database to record agent deployment state: %w", err)
+	}
+	defer database.Close()
+	return hostsyncapp.EnsureQueueRunnerStartedManualWithDatabase(database, host)
+}
+
+func ensureQueueRunnerStartedWithDatabase(database *sql.DB, host string) (bool, error) {
+	if database == nil {
+		return false, fmt.Errorf("database is required for automatic queue runner startup")
+	}
+	return hostsyncapp.EnsureQueueRunnerStartedWithDatabase(database, host)
 }
 
 func runQueueStart(cmd *cobra.Command, args []string) error {
@@ -698,9 +847,19 @@ func runQueueStart(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-
 	_, err = ensureQueueRunnerStarted(host)
 	return err
+}
+
+// bootSupervisorMayApply reports whether a host could have a macOS boot
+// supervisor. Only inventory that positively names a non-Darwin OS rules it
+// out; an unknown OS keeps the verified-ownership stop path.
+func bootSupervisorMayApply(spec *inventory.HostSpec) bool {
+	if spec == nil {
+		return true
+	}
+	osName := strings.ToLower(strings.TrimSpace(spec.OS))
+	return osName == "" || osName == "darwin" || osName == "macos"
 }
 
 func runQueueStop(cmd *cobra.Command, args []string) error {
@@ -709,8 +868,24 @@ func runQueueStop(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	runner := queuerunner.NewRunner(host)
-	return runner.SendStopSignal()
+	supervisor, probeErr := checkQueueRunnerSupervisorForStop(host, inventory.FindHost(host))
+	if probeErr != nil {
+		// A failed probe on a host where supervision applies must still take
+		// the verified-ownership path; Supported stays as probed otherwise.
+		supervisor = queuerunner.SupervisorCheck{State: "unknown", Supported: bootSupervisorMayApply(inventory.FindHost(host))}
+	}
+	result, err := queuerunner.NewRunner(host).StopQueueProcessesWithResult(supervisor)
+	if err != nil {
+		return err
+	}
+	if result.SupervisorUnknown && result.Stopped {
+		if probeErr != nil {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "queue runner stopped on %s; boot supervisor state unknown (supervisor probe failed: %v)\n", host, probeErr)
+		} else {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "queue runner stopped on %s; boot supervisor state unknown\n", host)
+		}
+	}
+	return nil
 }
 
 func runQueueList(cmd *cobra.Command, args []string) error {
@@ -1066,14 +1241,28 @@ func updateQueueHost(cmd *cobra.Command, host string) error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer database.Close()
-	// Step 1: deploy the latest agent binary if the remote version differs.
+	lock, err := agentdeploy.AcquireDeploymentLock(host)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	expected, err := db.GetHostAgentState(cmd.Context(), database, host)
+	if err != nil {
+		return fmt.Errorf("read agent deployment state for %s: %w", host, err)
+	}
 	progress := func(phase string) {
 		fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s\n", host, phase)
 	}
-	var indeterminate string
+	var (
+		targetVersion string
+		indeterminate string
+	)
 	deployed, err := agentdeploy.EnsureAgentUpToDateWithOptions(host, *spec, agentdeploy.EnsureAgentOptions{
 		Output:     cmd.ErrOrStderr(),
 		OnProgress: progress,
+		OnDesiredVersion: func(version string) {
+			targetVersion = version
+		},
 		OnVerified: func(version string) {
 			if err := db.RecordHostAgentDeployment(database, host, version, time.Now()); err != nil {
 				fmt.Fprintf(cmd.ErrOrStderr(), "warning: failed to cache verified agent: %v\n", err)
@@ -1087,6 +1276,7 @@ func updateQueueHost(cmd *cobra.Command, host string) error {
 		},
 	})
 	if err != nil {
+		recordAgentDeployFailure(database, host, targetVersion, err)
 		return fmt.Errorf("deploy agent on %s: %w", host, err)
 	}
 	switch {
@@ -1098,25 +1288,119 @@ func updateQueueHost(cmd *cobra.Command, host string) error {
 		fmt.Printf("%s: agent binary already up-to-date\n", host)
 	}
 
-	// Step 2: if the queue runner isn't running, start it. Otherwise send a
-	// restart op so the running process re-execs into the new binary. The
-	// restart op preserves the tmux session and queue state — pending jobs
-	// stay queued, current jobs keep running across the syscall.Exec.
 	runner := queuerunner.NewRunner(host)
 	restartEnv := spec.Benchmark.EnvVars()
+	supervisor, probeErr := hostsyncapp.CheckQueueRunnerSupervisor(host, spec)
+	if probeErr != nil {
+		supervisor = queuerunner.SupervisorCheck{State: string(db.HostQueueSupervisorUnknown)}
+	}
+	if err := db.RecordHostQueueSupervisor(database, host, supervisor.State, "", time.Now()); err != nil {
+		return fmt.Errorf("record queue runner supervisor observation on %s: %w", host, err)
+	}
 	running, err := runner.IsRunning()
 	if err != nil {
+		recordAgentDeployFailure(database, host, targetVersion, err)
 		return fmt.Errorf("check queue runner on %s: %w", host, err)
 	}
-	if !running {
-		if _, err := ensureQueueRunnerStarted(host); err != nil {
-			return fmt.Errorf("start queue runner on %s: %w", host, err)
+	if probeErr != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "%s: supervisor probe failed; a tmux runner starts only if the LaunchAgent is known not to own the queue: %v\n", host, probeErr)
+	} else if probeErr == nil && !supervisor.Supported {
+		fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s\n", host, queuerunner.SupervisorStatus(supervisor))
+	} else if probeErr == nil && queuerunner.LaunchAgentOwnershipUnknown(supervisor) {
+		fmt.Fprintf(cmd.ErrOrStderr(), "%s: boot supervisor status unknown; a tmux runner will not be started in its place\n", host)
+	}
+
+	// Explicit queue update is the only path that installs/refreshes the
+	// LaunchAgent. Automatic periodic sync remains quiet and does not bootstrap.
+	if probeErr == nil && supervisor.Supported && (supervisor.State == string(db.HostQueueSupervisorNotInstalled) || supervisor.State == string(db.HostQueueSupervisorLoadedOutdated) || supervisor.DomainUnavailable) {
+		update, err := updateQueueRunnerSupervisor(host, spec, supervisor, running)
+		if err != nil {
+			return fmt.Errorf("bootstrap queue runner LaunchAgent on %s: %w", host, err)
 		}
-		fmt.Printf("%s: queue runner started (was not running)\n", host)
+		updated, fallbackStarted := update.updated, update.fallbackStart
+		if updated.State == "needs-gui-session" {
+			if err := db.RecordHostQueueSupervisor(database, host, db.HostQueueSupervisorNeedsGUI, updated.User, time.Now()); err != nil {
+				return fmt.Errorf("record queue runner supervisor observation on %s: %w", host, err)
+			}
+			fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s; keeping tmux queue runner\n", host, queuerunner.SupervisorStatus(updated))
+			if err := finishAgentDeployRecovery(database, host, targetVersion, expected, true, fallbackStarted, func() error { return runner.SendRestartSignalWithEnv(restartEnv) }); err != nil {
+				return fmt.Errorf("recover tmux queue runner on %s: %w", host, err)
+			}
+			if fallbackStarted {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s: tmux queue runner started; LaunchAgent requires an auto-login GUI session\n", host)
+			}
+			return nil
+		}
+		if err := db.RecordHostQueueSupervisor(database, host, updated.State, "", time.Now()); err != nil {
+			return fmt.Errorf("record queue runner supervisor observation on %s: %w", host, err)
+		}
+		started := false
+		if updated.Loaded {
+			var err error
+			if started, err = queuerunner.EnsureLoadedQueueRunnerStarted(host, updated); err != nil {
+				return fmt.Errorf("start refreshed queue runner LaunchAgent on %s: %w", host, err)
+			}
+		}
+		// A live runner after bootstrap may predate it: bootstrap hands over
+		// only a tmux runner or an outdated service, not an unrelated process.
+		// Unless kickstart just started the runner, a base-protocol restart
+		// re-execs whichever process owns the queue onto the deployed binary
+		// before the recorded failure is cleared.
+		if err := finishAgentDeployRecovery(database, host, targetVersion, expected, true, started, func() error { return runner.SendRestartSignalWithEnv(restartEnv) }); err != nil {
+			return fmt.Errorf("recover queue runner after LaunchAgent bootstrap on %s: %w", host, err)
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "%s: per-user LaunchAgent bootstrapped\n", host)
 		return nil
 	}
 
-	if err := runner.SendRestartSignalWithEnv(restartEnv); err != nil {
+	if probeErr == nil && supervisor.Supported && supervisor.Loaded && supervisor.State == string(db.HostQueueSupervisorLoadedCurrent) {
+		if running {
+			if _, err := runner.SendStopSignalForLegacyWithSupervisor(supervisor); err != nil {
+				return fmt.Errorf("stop legacy queue runner on %s: %w", host, err)
+			}
+		}
+		started, err := queuerunner.EnsureLoadedQueueRunnerStarted(host, supervisor)
+		if err != nil {
+			return fmt.Errorf("ensure supervised queue runner on %s: %w", host, err)
+		}
+		if started {
+			if err := finishAgentDeployRecovery(database, host, targetVersion, expected, true, true, func() error { return runner.SendRestartSignalWithEnv(restartEnv) }); err != nil {
+				return fmt.Errorf("recover supervised queue runner on %s: %w", host, err)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s: per-user LaunchAgent runner started\n", host)
+			return nil
+		}
+		if err := finishAgentDeployRecovery(database, host, targetVersion, expected, true, false, func() error { return runner.SendRestartSignalWithEnv(restartEnv) }); err != nil {
+			return fmt.Errorf("restart supervised queue runner on %s: %w", host, err)
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "%s: per-user LaunchAgent runner restart signaled\n", host)
+		return nil
+	}
+	if probeErr == nil && supervisor.Supported && supervisor.State == string(db.HostQueueSupervisorLoadedOutdated) {
+		return nil
+	}
+
+	if !running {
+		started, err := hostsyncapp.EnsureQueueRunnerStarted(host)
+		if err != nil {
+			recordAgentDeployFailure(database, host, targetVersion, err)
+			return fmt.Errorf("start queue runner on %s: %w", host, err)
+		}
+		if err := finishAgentDeployRecovery(database, host, targetVersion, expected, true, started, func() error {
+			return runner.SendRestartSignalWithEnv(restartEnv)
+		}); err != nil {
+			return fmt.Errorf("recover queue runner on %s: %w", host, err)
+		}
+		if started {
+			fmt.Printf("%s: queue runner started (was not running)\n", host)
+		} else {
+			fmt.Printf("%s: queue runner restart signaled\n", host)
+		}
+		return nil
+	}
+	if err := finishAgentDeployRecovery(database, host, targetVersion, expected, true, false, func() error {
+		return runner.SendRestartSignalWithEnv(restartEnv)
+	}); err != nil {
 		return fmt.Errorf("send restart signal to %s: %w", host, err)
 	}
 	if deployed {
@@ -1126,7 +1410,6 @@ func updateQueueHost(cmd *cobra.Command, host string) error {
 	}
 	return nil
 }
-
 func runQueueRemove(cmd *cobra.Command, args []string) error {
 	// Open database
 	database, err := db.Open()
@@ -1160,17 +1443,28 @@ func runQueueRemove(cmd *cobra.Command, args []string) error {
 			continue
 		}
 
+		// Rental-bound jobs take the same canonical stop route as `weft
+		// cancel`: the cancel is intent, the instance is signalled, and the
+		// attempt it may already be running keeps no invented end (wb303).
+		if message, err := orchestration.KillOrCancelCloudJob(database, jobID, db.StatusCanceled, ops.StopAttribution{}); err != nil {
+			errors = append(errors, fmt.Sprintf("job %s: %v", ids.FormatJobID(jobID), err))
+			continue
+		} else if message != "" {
+			fmt.Println(message)
+			continue
+		}
+
 		result, err := ops.CancelQueuedJob(database, job, ops.OptionsForMode(ops.TimeoutNormal))
 		if err != nil {
 			errors = append(errors, fmt.Sprintf("job %s: %v", ids.FormatJobID(jobID), err))
 			continue
 		}
+		// Off inventory hosts there is no queue file to remove the job from.
+		// The ops outcome distinguishes a local-only cancel of a job no
+		// instance holds from a cancel recorded against a rental that may
+		// already be running it; report that outcome rather than a removal.
 		if !job.HasInventoryHost() {
-			if job.IsRentalJob() {
-				fmt.Printf("Job %s cancelled (was assigned to %s)\n", ids.FormatJobID(jobID), job.TargetDisplay())
-			} else {
-				fmt.Printf("Job %s cancelled (was awaiting rental instance)\n", ids.FormatJobID(jobID))
-			}
+			fmt.Println(result.Message)
 			continue
 		}
 		if result.Deferred {
@@ -1234,8 +1528,15 @@ func runQueueFront(cmd *cobra.Command, args []string) error {
 }
 
 // editSyncSourcesFunc is the edit path's mutable source push, indirected so
-// tests can observe whether an edit attempted one.
-var editSyncSourcesFunc = srcsync.SyncSourcesToHostForCommands
+// The edit path's mutable source push reads live source and acquires the
+// edited job's read publication-use hold internally; the database is the
+// caller-owned store opened for the edit command. Tests can observe whether
+// an edit attempted one.
+var editSyncSourcesFunc = func(database *sql.DB, host, localDir, remoteDir string, inputs []string, commands []string, jobID int64) error {
+	return srcsync.SyncSourcesToHostForCommands(context.Background(), database, host, localDir, remoteDir, inputs, commands, jobID)
+}
+var editSyncHostAfterQueueChangeFunc = syncHostAfterQueueChange
+var checkQueuedEditAttempt = ops.CheckQueueEditAttempt
 
 // jobSourcePin returns the job's immutable source pin, or nil when the job's
 // sources are a mutable working copy.
@@ -1259,7 +1560,74 @@ func runEdit(cmd *cobra.Command, args []string) error {
 	return runEditWithSpendCeiling(cmd, args, nil)
 }
 
+// Routing attachment is local-only and never edits execution or historical events.
+func runEditSubmitterSessionRouting(cmd *cobra.Command, args []string) error {
+	if err := editSubmitterSessionFlagConflict(cmd); err != nil {
+		return err
+	}
+	// Hub-side edge controls cannot attach an owner-local identity.
+	if cmd.Context() != nil {
+		if actor, _ := cmd.Context().Value(killActorContextKey{}).(string); strings.TrimSpace(actor) != "" {
+			return usageErrorf("--submitter-session is owner-local and is not accepted through edge job controls; run weft edit --submitter-session on the machine that owns this database")
+		}
+	}
+	session := strings.TrimSpace(editSubmitterSession)
+	if session == "" {
+		return usageErrorf("--submitter-session requires a non-blank opaque session id")
+	}
+	jobID, err := resolveJobID(args[0])
+	if err != nil {
+		return fmt.Errorf("invalid job ID: %s", args[0])
+	}
+	database, err := db.Open()
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer database.Close()
+
+	attached, err := db.AttachJobSubmitterSessionContext(cmd.Context(), database, jobID, session)
+	if err != nil {
+		if errors.Is(err, db.ErrJobNotFound) {
+			return fmt.Errorf("job %s: %w", ids.FormatJobID(jobID), db.ErrJobNotFound)
+		}
+		if errors.Is(err, db.ErrSubmitterSessionConflict) {
+			return fmt.Errorf("job %s: %w; routing attachment never reassigns an existing identity", ids.FormatJobID(jobID), db.ErrSubmitterSessionConflict)
+		}
+		return fmt.Errorf("attach submitter session: %w", err)
+	}
+	if attached {
+		fmt.Printf("Attached submitter session for job %s (routing-only; execution state unchanged)\n", ids.FormatJobID(jobID))
+	} else {
+		fmt.Printf("Job %s already carries this submitter session (no change)\n", ids.FormatJobID(jobID))
+	}
+	return nil
+}
+
+// Inherited global flags remain allowed; other edit flags are mutually exclusive.
+func editSubmitterSessionFlagConflict(cmd *cobra.Command) error {
+	conflict := ""
+	cmd.NonInheritedFlags().VisitAll(func(flag *pflag.Flag) {
+		if flag.Name == "submitter-session" || !flag.Changed {
+			return
+		}
+		if conflict == "" {
+			conflict = flag.Name
+		}
+	})
+	if conflict != "" {
+		return fmt.Errorf("%w: --submitter-session is a routing-only attachment; run it alone (got --%s too)", errFlagConflict, conflict)
+	}
+	return nil
+}
+
 func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCents *int) error {
+	// Refuse edge routing before dispatch or any execution edit.
+	if cmd.Flags().Changed("submitter-session") {
+		if activeEdgeSubmit != nil {
+			return usageErrorf("--submitter-session is owner-local and is not carried by edge job controls; run weft edit --submitter-session on the machine that owns this database")
+		}
+		return runEditSubmitterSessionRouting(cmd, args)
+	}
 	if activeEdgeSubmit != nil {
 		return submitEdgeJobControls(cmd, args, edge.ControlEdit, ParseJobIDsForJobCommand)
 	}
@@ -1289,12 +1657,29 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 		rentalPolicyFlags.maxSpendCents = &ceiling
 	}
 
+	refreshSource, err := cmd.Flags().GetBool("refresh-source")
+	if err != nil {
+		return err
+	}
+	retryRequested := cmd.Flags().Changed("status") || editRetry
+	if refreshSource && !retryRequested {
+		return usageErrorf("--refresh-source requires --retry or --status=queued")
+	}
+	if retryRequested && !refreshSource && (cmd.Flags().Changed("command") || cmd.Flags().Changed("directory") || cmd.Flags().Changed("input") || editClearInputs) {
+		return fmt.Errorf("%w: command, directory and input changes on a retry require --refresh-source", errFlagConflict)
+	}
 	statusChanged := cmd.Flags().Changed("status") || editRetry
 	dependsChanged := cmd.Flags().Changed("depends-on") || cmd.Flags().Changed("depends-on-any")
 	envChanged := cmd.Flags().Changed("env") || editClearEnv
 	tagsChanged := cmd.Flags().Changed("tag") || cmd.Flags().Changed("remove-tag") || editClearTags
 	gpuClassChanged := cmd.Flags().Changed("gpu-class")
 	gpuMemChanged := cmd.Flags().Changed("gpu-mem")
+	gpuMemMaxChanged := cmd.Flags().Changed("gpu-mem-max")
+	hostMemChanged := cmd.Flags().Changed("host-mem")
+	hostPlacementIntentChanged := cmd.Flags().Changed("host-placement-intent")
+	if hostMemChanged && editHostMem < 0 {
+		return fmt.Errorf("--host-mem must be >= 0")
+	}
 	platformChanged := cmd.Flags().Changed("platform")
 	if platformChanged {
 		editPlatform, err = compat.NormalizePlatform(editPlatform)
@@ -1307,9 +1692,10 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 	runpodCloudTypeChanged := cmd.Flags().Changed("runpod-cloud-type")
 	inputsChanged := cmd.Flags().Changed("input") || editClearInputs
 	needsChanged := cmd.Flags().Changed("needs") || editClearNeeds
+	producesChanged := cmd.Flags().Changed("produces") || editClearProduces
 	fieldChanged := cmd.Flags().Changed("message") || cmd.Flags().Changed("project") || cmd.Flags().Changed("command") ||
-		cmd.Flags().Changed("directory") || envChanged || dependsChanged || queueEditClearDeps || statusChanged || gpuClassChanged || gpuMemChanged || rentalPolicyChanged || wallTimeChanged || providerChanged || runpodCloudTypeChanged || inputsChanged || needsChanged ||
-		tagsChanged || platformChanged
+		cmd.Flags().Changed("directory") || envChanged || dependsChanged || queueEditClearDeps || statusChanged || gpuClassChanged || gpuMemChanged || gpuMemMaxChanged || hostMemChanged || rentalPolicyChanged || wallTimeChanged || providerChanged || runpodCloudTypeChanged || inputsChanged || needsChanged || producesChanged ||
+		tagsChanged || platformChanged || hostPlacementIntentChanged
 	if !fieldChanged {
 		return usageErrorf("no changes specified; use metadata, dependency, resource, rental-policy, or status flags")
 	}
@@ -1319,6 +1705,21 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 	}
 	if editClearNeeds && cmd.Flags().Changed("needs") {
 		return fmt.Errorf("%w: cannot combine --needs and --clear-needs", errFlagConflict)
+	}
+	if editClearProduces && cmd.Flags().Changed("produces") {
+		return fmt.Errorf("%w: cannot combine --produces and --clear-produces", errFlagConflict)
+	}
+	if inputsChanged && !editClearInputs {
+		if err := dataloc.ValidateExplicitHFInputs(editInputs, nil); err != nil {
+			return fmt.Errorf("--input: %w", err)
+		}
+	}
+	if producesChanged && !editClearProduces {
+		for _, spec := range editProduces {
+			if parsed := artifactspec.ParseProducesSpec(spec); strings.TrimSpace(parsed.Path) == "" {
+				return fmt.Errorf("--produces: invalid artifact spec %q", spec)
+			}
+		}
 	}
 	if queueEditClearDeps && dependsChanged {
 		return fmt.Errorf("%w: cannot combine --clear-depends with --depends-on flags", errFlagConflict)
@@ -1339,6 +1740,9 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 		return fmt.Errorf("%w: cannot combine --retry with --status", errFlagConflict)
 	}
 	if gpuClassChanged {
+		if err := rejectCPUSelectorEdit("--gpu-class", editGPUClass); err != nil {
+			return err
+		}
 		if err := validateGPUSKUMemory(editGPUClass); err != nil {
 			return err
 		}
@@ -1369,6 +1773,18 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 	if job.Backend == db.BackendSkyPilot {
 		return fmt.Errorf("SkyPilot job %s cannot be edited through Weft; change executor-owned fields in SkyPilot", ids.FormatJobID(jobID))
 	}
+	var hostPlacementIntent *placementintent.Intent
+	if hostPlacementIntentChanged {
+		hostPlacementIntent, err = readHostPlacementIntentFile(editHostPlacementIntentFile)
+		if err != nil {
+			return err
+		}
+	}
+	if retryRequested && !refreshSource {
+		if err := validateRetainedRetrySource(job); err != nil {
+			return err
+		}
+	}
 
 	// Handle status change (requeue)
 	effectiveStatus := job.EffectiveStatus()
@@ -1377,61 +1793,105 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 			// Already queued — treat --retry as a no-op for status, but still
 			// allow the edit to proceed (e.g. to re-sync sources).
 			statusChanged = false
-		} else if !requeueableStatuses[effectiveStatus] {
-			return fmt.Errorf("cannot change job %s from '%s' to 'queued'; only killed/dead/failed/canceled jobs can be requeued", ids.FormatJobID(jobID), effectiveStatus)
+		} else {
+			canRetry, err := canRetryJob(database, job)
+			if err != nil {
+				return fmt.Errorf("check retry eligibility: %w", err)
+			}
+			if !canRetry {
+				return fmt.Errorf("cannot change job %s from '%s' to 'queued'; only unresolved, terminal, or held-outcome draft jobs can be requeued", ids.FormatJobID(jobID), effectiveStatus)
+			}
 		}
 	}
 
-	// Classify tag changes into placement-affecting vs. display-only so that
-	// display/user-management tags (e.g. 'processed') can be edited on a running
-	// job without disturbing execution.
+	// Classify tags for placement cache invalidation and execution updates;
+	// display-only tags can be edited on a running job without disturbing it.
 	placementTagChanges := false
+	executionTagChanges := false
 	if tagsChanged {
+		var changedTags []string
 		switch {
 		case editClearTags:
-			for _, tag := range job.Tags {
-				if db.IsPlacementTag(tag) {
-					placementTagChanges = true
-					break
-				}
-			}
+			changedTags = job.Tags
 		case cmd.Flags().Changed("remove-tag"):
-			for _, tag := range editRemoveTags {
-				if db.IsPlacementTag(tag) {
-					placementTagChanges = true
-					break
-				}
-			}
+			changedTags = editRemoveTags
 		default:
-			for _, tag := range editTags {
-				if db.IsPlacementTag(tag) {
-					placementTagChanges = true
-					break
-				}
+			changedTags = editTags
+		}
+		for _, tag := range changedTags {
+			if db.IsPlacementTag(tag) {
+				placementTagChanges = true
+			}
+			if db.IsExecutionAffectingTag(tag) {
+				executionTagChanges = true
 			}
 		}
 	}
 
+	executionMetadataChanged := cmd.Flags().Changed("directory") || cmd.Flags().Changed("command") || cmd.Flags().Changed("project") ||
+		envChanged || dependsChanged || queueEditClearDeps || gpuClassChanged || gpuMemChanged || gpuMemMaxChanged || hostMemChanged ||
+		rentalPolicyChanged || wallTimeChanged || providerChanged || runpodCloudTypeChanged || needsChanged || executionTagChanges || platformChanged || refreshSource
+	executionFieldChanged := executionMetadataChanged || inputsChanged
+	if effectiveStatus == db.StatusQueued && job.HasInventoryHost() && job.UsesQueueRunner() && job.LatestRunID != nil && (executionFieldChanged || hostPlacementIntentChanged) {
+		if err := checkQueuedEditAttempt(job, ops.DefaultOptions().Timeout); err != nil {
+			message := fmt.Sprintf("job %s execution fields cannot be edited: runner state could not be confirmed on %s (%v)", ids.FormatJobID(job.ID), job.Host, err)
+			if !strings.Contains(err.Error(), "runner state could not be confirmed") {
+				message = fmt.Sprintf("job %s attempt on %s is no longer pending (%v)", ids.FormatJobID(job.ID), job.Host, err)
+			}
+			message += fmt.Sprintf("\nSolution: run `weft replan %s` (or cancel the job), then edit.", ids.FormatJobID(job.ID))
+			return &jobStateDecisionError{message: message}
+		}
+	}
 	if effectiveStatus != db.StatusQueued && effectiveStatus != db.StatusDraft && !statusChanged {
 		// Allow display-only edits on running/starting jobs: tags that do not
 		// affect placement (e.g. 'processed') and the description/message.
 		nonDisplayFieldChanged := cmd.Flags().Changed("directory") || cmd.Flags().Changed("command") || cmd.Flags().Changed("project") ||
-			envChanged || dependsChanged || queueEditClearDeps || gpuClassChanged || gpuMemChanged ||
-			rentalPolicyChanged || wallTimeChanged || providerChanged || runpodCloudTypeChanged || inputsChanged || needsChanged || placementTagChanges || platformChanged
-		displayOnlyChange := cmd.Flags().Changed("message") || (tagsChanged && !placementTagChanges)
+			envChanged || dependsChanged || queueEditClearDeps || gpuClassChanged || gpuMemChanged || gpuMemMaxChanged || hostMemChanged ||
+			rentalPolicyChanged || wallTimeChanged || providerChanged || runpodCloudTypeChanged || inputsChanged || needsChanged || producesChanged || executionTagChanges || platformChanged || hostPlacementIntentChanged
+		displayOnlyChange := cmd.Flags().Changed("message") || (tagsChanged && !executionTagChanges)
 		if statusChanged || nonDisplayFieldChanged || !displayOnlyChange {
 			return editNonQueuedJobError(jobID, effectiveStatus)
 		}
 	}
-	editWasDraft := effectiveStatus == db.StatusDraft
+	// A queued rental job claimed by a launch has a prepared physical payload:
+	// the campaign manifest captured the claimed snapshot's required inputs,
+	// best-effort inputs, and needs, and no remote propagation can revise what
+	// the instance's agent will stage and run. Accepting such an edit would
+	// report success while the executable selection stays the superseded one,
+	// so refuse before any mutation. This also covers --retry --refresh-source
+	// on an already-queued claimed job: its status change is neutralized and
+	// no fresh attempt is opened, so the edited selection still cannot reach
+	// the claimed payload. A retry from a terminal state opens a fresh attempt
+	// built from the edited selection and is unaffected.
+	if inputsChanged || needsChanged || producesChanged {
+		if job.IsRentalJob() && job.LaunchID != nil && effectiveStatus == db.StatusQueued {
+			return claimedRentalInputEditError(job)
+		}
+	}
+	editWasDraft := effectiveStatus == db.StatusDraft && !statusChanged
 
 	// Editing anything that affects placement can invalidate a cached blocker.
-	placementBlockedChanged := statusChanged || placementTagChanges || spendCeilingCents != nil ||
+	// A source refresh re-binds the immutable closure and re-reads project and
+	// script defaults (including GPU and disk requirements), so it is
+	// placement-affecting too; a failed refresh returns before this point and
+	// leaves the cached decision untouched.
+	placementBlockedChanged := statusChanged || placementTagChanges || hostPlacementIntentChanged || spendCeilingCents != nil ||
 		cmd.Flags().Changed("directory") || cmd.Flags().Changed("command") || cmd.Flags().Changed("project") ||
-		envChanged || dependsChanged || queueEditClearDeps || gpuClassChanged || gpuMemChanged ||
-		rentalPolicyChanged || providerChanged || runpodCloudTypeChanged || inputsChanged || needsChanged || platformChanged
+		envChanged || dependsChanged || queueEditClearDeps || gpuClassChanged || gpuMemChanged || gpuMemMaxChanged ||
+		rentalPolicyChanged || providerChanged || runpodCloudTypeChanged || inputsChanged || needsChanged || platformChanged ||
+		refreshSource
 
 	var updates []string
+	editAuditLogged := false
+	defer func() {
+		if !editAuditLogged {
+			detail := "edit failed after local processing"
+			if len(updates) > 0 {
+				detail += ": " + strings.Join(updates, "; ")
+			}
+			oplog.Log(oplog.OpCLICommand, oplog.WithDetail(detail), oplog.WithJobID(jobID))
+		}
+	}()
 	if platformChanged && job.Backend == db.BackendSkyPilot {
 		return fmt.Errorf("SkyPilot owns this job's resource selection; --platform edits are not supported")
 	}
@@ -1453,7 +1913,7 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 	}
 	// Validate the prospective requirement before making a retry dispatchable.
 	// A stored host pin can differ from the latest attempt's target.
-	if platformChanged || (statusChanged && editStatus == db.StatusQueued && job.RequestedPlatform() != "") {
+	if platformChanged || hostMemChanged || (statusChanged && editStatus == db.StatusQueued && (job.RequestedPlatform() != "" || job.RequestedHostMemGB() > 0)) {
 		targetHost := job.Host
 		if statusChanged && editStatus == db.StatusQueued {
 			targetHost, _, err = resolveRetryTarget(database, job)
@@ -1461,10 +1921,16 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 				return err
 			}
 		}
-		constraints := placement.ConstraintsFromJob(job)
+		prospective := *job
+		prospective.CLIResourceOverrides = ensureQueueCLIOverrides(cloneCLIResourceOverrides(job.CLIResourceOverrides))
 		if platformChanged {
-			constraints.Platform = editPlatform
+			prospective.CLIResourceOverrides.Platform = editPlatform
 		}
+		if hostMemChanged {
+			mem := editHostMem
+			prospective.CLIResourceOverrides.HostMemGB = &mem
+		}
+		constraints := placement.ConstraintsFromJob(&prospective)
 		if err := validatePinnedHostQueueGate(targetHost, constraints); err != nil {
 			return err
 		}
@@ -1476,6 +1942,16 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 			return fmt.Errorf("update platform: %w", err)
 		}
 		updates = append(updates, "platform: "+editPlatform)
+	}
+	if hostMemChanged {
+		if err := setJobCLIHostMemOverride(database, job, intPtrOrNil(editHostMem)); err != nil {
+			return fmt.Errorf("update host-mem: %w", err)
+		}
+		if editHostMem > 0 {
+			updates = append(updates, fmt.Sprintf("host-mem: %d GiB", editHostMem))
+		} else {
+			updates = append(updates, "host-mem: cleared")
+		}
 	}
 	if spendCeilingCents != nil {
 		if err := updateJobCLIResourceOverrides(database, job, func(overrides *db.CLIResourceOverrides) {
@@ -1493,62 +1969,132 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 	var wasRequeued bool
 	var oldStatus string
 	previousInputs := append([]string(nil), job.Inputs...)
-	if statusChanged && editStatus == db.StatusQueued {
+
+	// Compute the prospective input selection and needs, and validate them,
+	// before anything is persisted — including the retry refresh below. An
+	// edit rejected before accepting the new selection must leave recorded
+	// inputs, best-effort provenance, replacement intent, needs, and (for a
+	// retry) the existing attempts untouched.
+	newInputs := job.Inputs
+	if inputsChanged {
+		newInputs = nil
+		if !editClearInputs {
+			newInputs = editInputs
+		}
+	}
+
+	newProduces := job.Produces
+	if producesChanged {
+		newProduces = nil
+		if !editClearProduces {
+			newProduces = editProduces
+		}
+	}
+
+	newNeeds := job.Needs
+	if needsChanged {
+		newNeeds = nil
+		if !editClearNeeds {
+			newNeeds = editNeeds
+		}
+	}
+	if needsChanged {
+		// Explicit needs replace file dependencies, not the staging edges
+		// required by the final retained or replacement input selection.
+		newNeeds = appendNamedAssetInputNeeds(newInputs, newNeeds)
+	} else if inputsChanged {
+		newNeeds = reconcileEditedNamedAssetNeeds(previousInputs, newInputs, newNeeds)
+	}
+	if producesChanged {
+		job.Produces = newProduces
+	}
+	if needsChanged || inputsChanged {
+		if err := artifactspec.ValidateNeedsSpecs(newNeeds); err != nil {
+			return fmt.Errorf("--needs: %w", err)
+		}
+	}
+
+	if (statusChanged && editStatus == db.StatusQueued) || refreshSource {
 		oldStatus = job.Status
-		if cmd.Flags().Changed("directory") {
-			job.WorkingDir = editDirectory
-		}
-		if cmd.Flags().Changed("command") {
-			job.Command = editCommand
-		}
-		retryInputs := previousInputs
-		if inputsChanged {
-			retryInputs = nil
-			if !editClearInputs {
-				retryInputs = editInputs
+		if refreshSource {
+			if inputsChanged {
+				stageJobInputsReplacedByCLI(job, true)
 			}
-		}
-		job.Inputs = retryInputs
-		if err := ops.RefreshProjectDerivedMetadata(database, job); err != nil {
-			return err
-		}
-		// Explicit --input edits retain their existing replacement semantics;
-		// otherwise use the current project/script-derived inputs.
-		if inputsChanged {
+			if cmd.Flags().Changed("directory") {
+				job.WorkingDir = editDirectory
+			}
+			if cmd.Flags().Changed("command") {
+				job.Command = editCommand
+			}
+			job.Command = retrySourceCommand(job)
+			retryInputs := previousInputs
+			if inputsChanged {
+				retryInputs = newInputs
+			}
 			job.Inputs = retryInputs
-		}
-		sourceRefreshed, err := refreshPinnedRetrySource(job, job.WorkingDir, job.Inputs, job.Command)
-		if err != nil {
-			return err
-		}
-		if sourceRefreshed {
-			if err := db.SetJobMetadata(database, jobID, job.Metadata); err != nil {
-				return fmt.Errorf("store refreshed source closure: %w", err)
+			derived, err := ops.ComputeProjectDerivedMetadata(job)
+			if err != nil {
+				return err
 			}
+			ops.ApplyProjectDerivedMetadata(job, derived)
+			if inputsChanged {
+				job.Inputs = retryInputs
+			}
+			// Capture outside the transaction; publish only after admitting
+			// the successor, so an ended attempt keeps its source history.
+			// refreshRetrySource attaches the fresh capture's sealed
+			// publication references to the job metadata, so the metadata
+			// writer below records this capture's custody, never the old
+			// origins relabeled.
+			if _, err := refreshRetrySource(database, job, job.WorkingDir, job.Inputs, job.Command); err != nil {
+				return err
+			}
+		} else if err := validateRetainedRetrySource(job); err != nil {
+			return err
 		}
 		retryHost, retryLaunchID, err := resolveRetryTarget(database, job)
 		if err != nil {
 			return err
 		}
-		if err := withRestartTx(database, func(tx *sql.Tx) error {
-			if err := db.RequeueFreshAttemptByTargetTx(tx, jobID, retryHost, retryLaunchID); err != nil {
-				return err
+		if err := db.RunWriteTxContext(cmd.Context(), database, "update status to queued", func(tx *sql.Tx) error {
+			if statusChanged {
+				if err := db.RequeueFreshAttemptByTargetTx(tx, jobID, retryHost, retryLaunchID); err != nil {
+					return err
+				}
+			}
+			if refreshSource {
+				if _, err := applyRestartOverrides(tx, job, restartOverrides{RefreshSource: true}); err != nil {
+					return err
+				}
+				if err := ops.PersistProjectDerivedMetadata(tx, job); err != nil {
+					return err
+				}
+			}
+			if inputsChanged || needsChanged {
+				if err := db.SetJobNeeds(tx, jobID, newNeeds); err != nil {
+					return err
+				}
+			}
+			if statusChanged {
+				if job.HasTag(db.ProcessedTag) {
+					if err := removeJobTagFromLoaded(tx, job, db.ProcessedTag); err != nil {
+						return fmt.Errorf("remove processed tag: %w", err)
+					}
+				}
 			}
 			return db.SetJobMetadata(tx, jobID, persistentAttemptMetadata(job.Metadata))
 		}); err != nil {
 			return fmt.Errorf("update status to queued: %w", err)
 		}
-		// Remove processed tag so the retried job appears in unprocessed listings
-		if job.HasTag(db.ProcessedTag) {
-			if err := db.RemoveJobTag(database, jobID, db.ProcessedTag); err != nil {
-				return fmt.Errorf("remove processed tag: %w", err)
-			}
+		if statusChanged {
+			_ = logcache.Delete(jobID)
+			job.Status = db.StatusQueued
+			wasRequeued = true
+			updates = append(updates, fmt.Sprintf("status: %s → queued", oldStatus))
 		}
-		// Invalidate local log cache so stale logs aren't served
-		_ = logcache.Delete(jobID)
-		job.Status = db.StatusQueued
-		wasRequeued = true
-		updates = append(updates, fmt.Sprintf("status: %s → queued", oldStatus))
+		if refreshSource {
+			updates = append(updates, "source and project/script metadata refreshed")
+		}
 	}
 
 	if cmd.Flags().Changed("message") {
@@ -1572,11 +2118,15 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 	}
 
 	if cmd.Flags().Changed("command") {
-		if err := db.UpdateJobCommand(database, jobID, editCommand); err != nil {
+		command := editCommand
+		if retryRequested && refreshSource {
+			command = job.Command
+		}
+		if err := db.UpdateJobCommand(database, jobID, command); err != nil {
 			return fmt.Errorf("update command: %w", err)
 		}
-		job.Command = editCommand
-		updates = append(updates, fmt.Sprintf("command: %s", editCommand))
+		job.Command = command
+		updates = append(updates, fmt.Sprintf("command: %s", command))
 	}
 
 	if cmd.Flags().Changed("project") || cmd.Flags().Changed("directory") || cmd.Flags().Changed("command") {
@@ -1600,28 +2150,34 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 	}
 
 	if envChanged {
+		oldPin := extractGPUFromEnvVars(job.EnvVars)
 		var newEnv []string
 		if !editClearEnv {
 			newEnv = append([]string(nil), editEnvVars...)
 		}
+		newPin := extractGPUFromEnvVars(newEnv)
 		if err := db.SetJobEnvVars(database, jobID, newEnv); err != nil {
 			return fmt.Errorf("update env vars: %w", err)
 		}
 		job.EnvVars = newEnv
-		// Update GPU field to match CUDA_VISIBLE_DEVICES in env vars
-		gpu := extractGPUFromEnvVars(newEnv)
-		if err := db.SetJobGPU(database, jobID, gpu); err != nil {
-			return fmt.Errorf("update gpu from env: %w", err)
-		}
-		job.GPU = gpu
-		if gpu != "" {
-			if err := db.SetJobGPUClass(database, jobID, ""); err != nil {
-				return fmt.Errorf("clear GPU class from env: %w", err)
+		if newPin != oldPin {
+			if err := db.SetJobGPU(database, jobID, newPin); err != nil {
+				return fmt.Errorf("update gpu from env: %w", err)
 			}
-			job.GPUClass = ""
-		}
-		if err := setJobCLIGPUOverride(database, job, gpu); err != nil {
-			return fmt.Errorf("update GPU override from env: %w", err)
+			job.GPU = newPin
+			if newPin != "" {
+				if err := db.SetJobGPUClass(database, jobID, ""); err != nil {
+					return fmt.Errorf("clear GPU class from env: %w", err)
+				}
+				job.GPUClass = ""
+				if err := setJobCLIGPUOverride(database, job, newPin); err != nil {
+					return fmt.Errorf("update GPU override from env: %w", err)
+				}
+			} else if err := updateJobCLIResourceOverrides(database, job, func(snap *db.CLIResourceOverrides) {
+				snap.GPU = ""
+			}); err != nil {
+				return fmt.Errorf("clear GPU override from env: %w", err)
+			}
 		}
 		if len(newEnv) == 0 {
 			updates = append(updates, "env vars cleared")
@@ -1651,7 +2207,7 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 		default:
 			newTags = append([]string(nil), editTags...)
 		}
-		if err := db.SetJobTags(database, jobID, newTags); err != nil {
+		if err := db.SetJobTagsContext(cmd.Context(), database, jobID, newTags); err != nil {
 			return fmt.Errorf("update tags: %w", err)
 		}
 		// Re-read to pick up normalized tags (deduped, trimmed, canonicalized)
@@ -1713,10 +2269,7 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 		}
 	}
 	if gpuMemChanged {
-		var gpuMem *int
-		if editGPUMem > 0 {
-			gpuMem = &editGPUMem
-		}
+		gpuMem := &editGPUMem // explicit zero suppresses metadata and is not missing
 		if err := db.SetJobGPUMemGB(database, jobID, gpuMem); err != nil {
 			return fmt.Errorf("update GPU memory: %w", err)
 		}
@@ -1724,10 +2277,28 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 		if err := setJobCLIGPUMemOverride(database, job, gpuMem); err != nil {
 			return fmt.Errorf("update GPU memory override: %w", err)
 		}
-		if gpuMem == nil {
+		if *gpuMem == 0 {
 			updates = append(updates, "GPU memory cleared")
 		} else {
 			updates = append(updates, fmt.Sprintf("GPU memory: %d GB", *gpuMem))
+		}
+	}
+	if gpuMemMaxChanged {
+		var gpuMemMax *int
+		if editGPUMemMax > 0 {
+			gpuMemMax = &editGPUMemMax
+		}
+		if err := db.SetJobGPUMemMaxGB(database, jobID, gpuMemMax); err != nil {
+			return fmt.Errorf("update GPU memory ceiling: %w", err)
+		}
+		job.GPUMemMaxGB = gpuMemMax
+		if err := setJobCLIGPUMemMaxOverride(database, job, gpuMemMax); err != nil {
+			return fmt.Errorf("update GPU memory ceiling override: %w", err)
+		}
+		if gpuMemMax == nil {
+			updates = append(updates, "GPU memory ceiling cleared")
+		} else {
+			updates = append(updates, fmt.Sprintf("GPU memory ceiling: %d GB", *gpuMemMax))
 		}
 	}
 	if rentalPolicyChanged {
@@ -1744,7 +2315,7 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 			meta = &db.JobMetadata{}
 		}
 		meta.WallTimeSeconds = wallTimeSeconds
-		meta = persistentOrNonEmptyJobMetadata(meta)
+		// An empty object keeps a cleared limit authoritative over submission metadata.
 		if err := db.SetJobMetadata(database, jobID, meta); err != nil {
 			return fmt.Errorf("update wall time: %w", err)
 		}
@@ -1767,7 +2338,7 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 		if providerErr != nil {
 			return fmt.Errorf("--provider: %w", providerErr)
 		}
-		if err := db.SetJobTags(database, jobID, newTags); err != nil {
+		if err := db.SetJobTagsContext(cmd.Context(), database, jobID, newTags); err != nil {
 			return fmt.Errorf("update provider tag: %w", err)
 		}
 		job.Tags = newTags
@@ -1787,7 +2358,7 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 			if providerErr != nil {
 				return providerErr
 			}
-			if err := db.SetJobTags(database, jobID, newTags); err != nil {
+			if err := db.SetJobTagsContext(cmd.Context(), database, jobID, newTags); err != nil {
 				return fmt.Errorf("update provider tag: %w", err)
 			}
 			job.Tags = newTags
@@ -1802,36 +2373,23 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 		}
 	}
 
-	newInputs := job.Inputs
 	if inputsChanged {
-		if !editClearInputs {
-			newInputs = editInputs
-		}
-	}
-
-	newNeeds := job.Needs
-	if needsChanged {
-		if !editClearNeeds {
-			newNeeds = editNeeds
-		}
-	}
-	if inputsChanged {
-		if needsChanged {
-			// Explicit --needs values remain authoritative; add only the staging
-			// needs required by the replacement input set.
-			newNeeds = appendNamedAssetInputNeeds(newInputs, newNeeds)
-		} else {
-			newNeeds = reconcileEditedNamedAssetNeeds(previousInputs, newInputs, newNeeds)
-		}
-	}
-	if needsChanged || inputsChanged {
-		if err := artifactspec.ValidateNeedsSpecs(newNeeds); err != nil {
-			return fmt.Errorf("--needs: %w", err)
-		}
-	}
-	if inputsChanged {
-		if err := db.SetJobInputs(database, jobID, newInputs); err != nil {
-			return fmt.Errorf("update inputs: %w", err)
+		if !wasRequeued {
+			intentChanged := stageJobInputsReplacedByCLI(job, true)
+			if err := withRestartTx(database, func(tx *sql.Tx) error {
+				if err := db.SetJobInputs(tx, jobID, newInputs); err != nil {
+					return err
+				}
+				if err := db.SetJobNeeds(tx, jobID, newNeeds); err != nil {
+					return err
+				}
+				if intentChanged {
+					return db.SetJobMetadata(tx, jobID, job.Metadata)
+				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("update input selection: %w", err)
+			}
 		}
 		job.Inputs = newInputs
 		if len(newInputs) == 0 {
@@ -1840,9 +2398,22 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 			updates = append(updates, fmt.Sprintf("inputs: %s", strings.Join(newInputs, ", ")))
 		}
 	}
+	if producesChanged {
+		if err := db.SetJobProduces(database, jobID, newProduces); err != nil {
+			return fmt.Errorf("update produces: %w", err)
+		}
+		job.Produces = newProduces
+		if len(newProduces) == 0 {
+			updates = append(updates, "produces cleared")
+		} else {
+			updates = append(updates, fmt.Sprintf("produces: %s", strings.Join(newProduces, ", ")))
+		}
+	}
 	if needsChanged || inputsChanged {
-		if err := db.SetJobNeeds(database, jobID, newNeeds); err != nil {
-			return fmt.Errorf("update needs: %w", err)
+		if !inputsChanged && !wasRequeued {
+			if err := db.SetJobNeeds(database, jobID, newNeeds); err != nil {
+				return fmt.Errorf("update needs: %w", err)
+			}
 		}
 		job.Needs = newNeeds
 		if len(newNeeds) == 0 {
@@ -1909,13 +2480,40 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 		if meta.Dependencies != nil && len(meta.Dependencies.CloudAfter) == 0 && len(meta.Dependencies.CloudNeeds) == 0 {
 			meta.Dependencies = nil
 		}
-		meta = persistentOrNonEmptyJobMetadata(meta)
+		// Keep empty metadata authoritative over the submission fallback.
 		if err := db.SetJobMetadata(database, jobID, meta); err != nil {
 			return fmt.Errorf("update cloud dependency metadata: %w", err)
 		}
 		job.Metadata = meta
 	}
+	if hostPlacementIntentChanged {
+		if err := db.AttachHostPlacementIntent(cmd.Context(), database, jobID, hostPlacementIntent); err != nil {
+			return fmt.Errorf("attach original host pool authority: %w", err)
+		}
+		job, err = db.GetJobByID(database, jobID)
+		if err != nil {
+			return fmt.Errorf("reload host placement authority: %w", err)
+		}
+		if job == nil {
+			return fmt.Errorf("job %s disappeared after host placement attachment", ids.FormatJobID(jobID))
+		}
+		updates = append(updates, "original host pool authority attached")
+	}
 
+	// Invalidate cached placement diagnostics when edits could change the
+	// placement decision. Input edits and successful source refreshes also
+	// change disk estimation, so discard their old reasons before the next
+	// placement pass evaluates the new inputs.
+	if placementBlockedChanged {
+		if err := db.SetJobPlacementBlocked(database, jobID, ""); err != nil {
+			return fmt.Errorf("clear cached placement blocker: %w", err)
+		}
+		if inputsChanged || refreshSource {
+			if err := db.SetJobPlacementReasons(database, jobID, nil); err != nil {
+				return fmt.Errorf("clear cached placement reasons: %w", err)
+			}
+		}
+	}
 	deferredUpdate := false
 
 	if editWasDraft {
@@ -1935,7 +2533,11 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 				slog.Warn("failed to remove remote completion files", "component", "edit", "job_id", job.ID, "error", err)
 			}
 			if err := ops.AppendJobToQueue(database, job, timeout); err != nil {
-				fmt.Fprintf(os.Stderr, "Job saved locally. %s is offline — changes will be applied automatically when the host is reachable.\n", job.TargetDisplay())
+				if errors.Is(err, ops.ErrPinnedHostDispatchHeld) {
+					fmt.Fprintf(os.Stderr, "Job saved locally; dispatch to %s is held until it is uncordoned.\n", job.TargetDisplay())
+				} else {
+					fmt.Fprintf(os.Stderr, "Job saved locally. %s is offline — changes will be applied automatically when the host is reachable.\n", job.TargetDisplay())
+				}
 				deferredUpdate = true
 			} else {
 				if err := db.ClearPendingAndUpdateStatus(database, job.ID, db.StatusQueued); err != nil {
@@ -1960,44 +2562,39 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 		// working copy, so pushing local bytes at it would put the recorded pin
 		// at risk (and for scoped task snapshots the destination is not even
 		// writable by the editing user).
-		if job.WorkingDir != "" && job.Host != "" {
+		if executionFieldChanged && job.WorkingDir != "" && job.Host != "" {
 			if pin := jobSourcePin(job); pin != nil {
 				fmt.Printf("Source not re-synced: job %s has a pinned source snapshot%s\n", ids.FormatJobID(job.ID), formatSourcePinSuffix(pin))
 			} else {
 				localDir := workdir.ResolveLocal(job.WorkingDir)
 				remoteDir := workdir.ToTildeRelative(job.WorkingDir)
-				if err := editSyncSourcesFunc(job.Host, localDir, remoteDir, job.Inputs, []string{job.Command}); err != nil {
+				if err := editSyncSourcesFunc(database, job.Host, localDir, remoteDir, job.Inputs, []string{job.Command}, job.ID); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: source sync failed: %v\n", err)
 				}
 			}
 		}
 
 		// Update the remote queue entry (only if the job is placed on a host)
-		if job.Host != "" && job.UsesQueueRunner() {
+		if executionFieldChanged && job.Host != "" && job.UsesQueueRunner() {
 			result, err := ops.RequestQueueUpdate(database, job, ops.DefaultOptions())
 			if err != nil {
-				return err
+				return fmt.Errorf("job %s changes saved locally; remote queue update is not confirmed: %w", ids.FormatJobID(jobID), err)
 			}
 			if result.Deferred {
-				fmt.Printf("Job %s saved locally. %s is offline — changes will be applied automatically when the host is reachable.\n", ids.FormatJobID(job.ID), job.TargetDisplay())
+				if result.Message != "" {
+					fmt.Println(result.Message)
+				} else {
+					fmt.Printf("Job %s update is pending; application is not confirmed on %s.\n", ids.FormatJobID(job.ID), job.TargetDisplay())
+				}
 				deferredUpdate = true
 			}
-		}
-	}
-
-	// Invalidate cached placement blockers when edits could change the placement
-	// decision (e.g. new --needs, different rental policy, or placement tags).
-	// Display-only changes like description or the 'processed' tag do not.
-	if placementBlockedChanged {
-		if err := db.SetJobPlacementBlocked(database, jobID, ""); err != nil {
-			return fmt.Errorf("clear cached placement blocker: %w", err)
 		}
 	}
 
 	if editWasDraft {
 		fmt.Printf("Updated draft job %s\n", ids.FormatJobID(jobID))
 	} else if deferredUpdate {
-		fmt.Printf("Updated job %s locally (will apply to %s when reachable)\n", ids.FormatJobID(jobID), job.TargetDisplay())
+		fmt.Printf("Updated job %s locally (update pending; application not confirmed)\n", ids.FormatJobID(jobID))
 	} else if job.IsUnplacedQueued() {
 		fmt.Printf("Updated job %s (unplaced — sources will be synced at launch)\n", ids.FormatJobID(jobID))
 	} else {
@@ -2009,8 +2606,11 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 	if len(updates) == 0 && job.Host != "" {
 		fmt.Println("  (no metadata fields changed)")
 	}
-	if !editWasDraft {
-		if syncErr := syncHostAfterQueueChange(database, job.Host); syncErr != nil && !deferredUpdate {
+	// Input-selection edits stage HF inputs as part of the queued update, but
+	// do not change queue metadata. Avoid a full host sync for an input-only
+	// edit: that pass also resolves producer artifacts for every queued job.
+	if !editWasDraft && (executionMetadataChanged || wasRequeued) {
+		if syncErr := editSyncHostAfterQueueChangeFunc(database, job.Host); syncErr != nil && !deferredUpdate {
 			reportQueueChangeSyncFailure(job.Host, syncErr)
 		}
 	}
@@ -2019,12 +2619,13 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 		detail = "edit retry"
 	}
 	if deferredUpdate {
-		detail += " deferred"
+		detail += " published/pending acknowledgement"
 	}
 	if len(updates) > 0 {
 		detail += ": " + strings.Join(updates, "; ")
 	}
 	oplog.Log(oplog.OpCLICommand, oplog.WithDetail(detail), oplog.WithJobID(jobID))
+	editAuditLogged = true
 	if wasRequeued {
 		ensureDaemonForWork(os.Stderr)
 	}
@@ -2033,11 +2634,48 @@ func runEditWithSpendCeiling(cmd *cobra.Command, args []string, spendCeilingCent
 
 func editNonQueuedJobError(jobID int64, status string) error {
 	jobRef := ids.FormatJobID(jobID)
-	message := fmt.Sprintf("job %s has status '%s'; only display-only fields (description and non-placement tags such as 'processed') can be edited on a running job", jobRef, status)
+	message := fmt.Sprintf("job %s has status '%s'; only display-only fields (description and display-only tags such as 'processed', excluding execution-affecting tags) can be edited on a running job", jobRef, status)
 	if requeueableStatuses[status] {
 		message += fmt.Sprintf("\nSolution: use `weft edit %s --retry ...` to requeue and apply edits, or `weft restart %s ...` to retry with overrides.", jobRef, jobRef)
 	}
 	return &jobStateDecisionError{message: message}
+}
+
+// claimedRentalInputEditError explains a pre-mutation refusal of a queued job
+// selection edit on a job claimed by a rental launch. The claimed
+// attempt's manifest — and with it the agent's required/best-effort prewarm
+// plan — was captured from the claimed snapshot, so persisting the edit to
+// the database alone would lose the physical intent it describes.
+func claimedRentalInputEditError(job *db.Job) error {
+	jobRef := ids.FormatJobID(job.ID)
+	message := fmt.Sprintf(
+		"job %s is claimed by rental instance %d; its manifest inputs and prewarm plan are already prepared, so --input/--needs/--produces edits cannot reach the claimed attempt",
+		jobRef, *job.LaunchID)
+	message += fmt.Sprintf("\nSolution: run `weft replan %s` to cancel the claimed placement, then edit the unplaced job; planning rebuilds the payload from the edited selection.", jobRef)
+	return &jobStateDecisionError{message: message}
+}
+
+// stageJobInputsReplacedByCLI stages explicit input selection intent for edits,
+// including an empty selection from --clear-inputs, on the in-memory job, and
+// reports whether anything changed. Callers persist the staged metadata only
+// once the edit is accepted — next to the new inputs, or inside the
+// fresh-attempt transaction — so an edit rejected before that point preserves
+// the recorded inputs, provenance, and intent. Staged inputs lose inferred
+// attribution, and metadata refresh and retries preserve the selection.
+func stageJobInputsReplacedByCLI(job *db.Job, replaced bool) bool {
+	if job.ScriptInputsReplacedByCLI() == replaced && len(job.BestEffortInputs) == 0 {
+		return false
+	}
+	meta := &db.JobMetadata{}
+	if job.Metadata != nil {
+		clone := *job.Metadata
+		meta = &clone
+	}
+	meta.InputsReplacedByCLI = replaced
+	meta.BestEffortInputs = nil
+	job.Metadata = meta
+	job.BestEffortInputs = nil
+	return true
 }
 
 type jobStateDecisionError struct {
@@ -2169,11 +2807,16 @@ func decodeQueueDependencies(spec string) []queueDependency {
 	return deps
 }
 
+// editSubmitterSession holds the --submitter-session value for the
+// routing-only edit attachment (see runEditSubmitterSessionRouting).
+var editSubmitterSession string
+
 func addEditFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&editMessage, "message", "m", "", "Set job description")
 	cmd.Flags().StringVar(&editProject, "project", "", "Set project name")
 	cmd.Flags().StringVarP(&editDirectory, "directory", "C", "", "Set working directory")
 	cmd.Flags().StringVar(&editCommand, "command", "", "Set command")
+	cmd.Flags().StringVar(&editHostPlacementIntentFile, "host-placement-intent", "", "Attach immutable original host-pool intent JSON to a queued job")
 	cmd.Flags().StringSliceVarP(&editEnvVars, "env", "e", nil, "Replace environment variables (VAR=value)")
 	cmd.Flags().BoolVar(&editClearEnv, "clear-env", false, "Remove all environment variables")
 	cmd.Flags().StringSliceVar(&editTags, "tag", nil, "Replace job tags (repeat or comma-separate values)")
@@ -2184,12 +2827,15 @@ func addEditFlags(cmd *cobra.Command) {
 	cmd.Flags().BoolVar(&queueEditClearDeps, "clear-depends", false, "Remove all dependencies from the job")
 	cmd.Flags().StringVar(&editStatus, "status", "", "Change job status (only 'queued' is allowed, from killed/dead/failed/canceled)")
 	cmd.Flags().BoolVar(&editRetry, "retry", false, "Requeue the job (shorthand for --status=queued)")
+	cmd.Flags().Bool("refresh-source", false, "With --retry, capture current source and refresh project/script metadata")
 	cmd.Flags().StringVar(&editGPUClass, "gpu-class", "", "GPU class or generation (e.g., a100, ampere, ampere+); '+' means that generation or newer")
 	cmd.Flags().StringVar(&editPlatform, "platform", "", "Required workload OS/architecture (empty clears)")
 	cmd.Flags().IntVar(&editGPUMem, "gpu-mem", 0, "GPU memory reservation in GB per device (0 clears)")
+	cmd.Flags().IntVar(&editGPUMemMax, "gpu-mem-max", 0, "Maximum GPU memory in GB per device (0 clears)")
+	cmd.Flags().IntVar(&editHostMem, "host-mem", 0, "Reported host RAM capacity floor in GiB (0 clears)")
 	cmd.Flags().Float64Var(&editMinSurvival, "min-survival", 0.4, "Minimum Weft learned end-to-end survival probability (0-1; 0 disables; distinct from provider reliability)")
 	cmd.Flags().StringVar(&editMaxHourlyRate, "max-hourly-rate", "", "Maximum rental offer rate in USD per hour; 0 clears")
-	cmd.Flags().StringVar(&editMaxSpend, "max-spend", "", "Maximum total rental spend in USD; 0 clears")
+	cmd.Flags().StringVar(&editMaxSpend, "max-spend", "", "Maximum attributed rental spend for this logical job across attempts in USD; 0 clears")
 	cmd.Flags().StringVar(&editMaxTime, "max-time", "", "Maximum rental lifetime; 0 clears")
 	cmd.Flags().StringVar(&editWallTime, "wall-time", "", "Maximum job wall-clock time including setup; 0 clears")
 	cmd.Flags().StringVar(&editGracePeriod, "grace-period", "", "Keep a failed rental alive for this duration; 0 disables, default clears")
@@ -2198,5 +2844,8 @@ func addEditFlags(cmd *cobra.Command) {
 	cmd.Flags().StringSliceVar(&editInputs, "input", nil, "Input data asset (e.g., hf:EleutherAI/pythia-160m), can be repeated")
 	cmd.Flags().BoolVar(&editClearInputs, "clear-inputs", false, "Remove all input declarations")
 	cmd.Flags().StringSliceVar(&editNeeds, "needs", nil, "Producer artifact dependency (e.g., output/foo.pt:1234), can be repeated; replaces existing --needs")
+	cmd.Flags().StringSliceVar(&editProduces, "produces", nil, "Artifact path this job produces (repeatable); replaces existing --produces")
+	cmd.Flags().BoolVar(&editClearProduces, "clear-produces", false, "Remove all --produces declarations")
 	cmd.Flags().BoolVar(&editClearNeeds, "clear-needs", false, "Remove all --needs declarations")
+	cmd.Flags().StringVar(&editSubmitterSession, "submitter-session", "", "Attach an explicit opaque submitter session for lifecycle routing on a job recorded without one (routing-only; run alone; never changes execution)")
 }

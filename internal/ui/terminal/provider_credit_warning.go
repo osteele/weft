@@ -36,12 +36,10 @@ var (
 		}
 		return user.Credit, nil
 	}
+	// v2 does not expose account credit. A successful key check is not a
+	// balance; callers must never compare its sentinel to a credit floor.
 	runpodCreditWarningUser = func() (float64, error) {
-		user, err := runpod.NewCloudClient().ShowUser()
-		if err != nil || user == nil {
-			return 0, err
-		}
-		return user.ClientBalance, nil
+		return 0, runpod.NewCloudClient().CheckAPIKey()
 	}
 	daemonStatusPaths = daemoncontrol.DefaultPaths
 	// daemonStatusProbe is the seam through which View() reads real daemon
@@ -88,7 +86,7 @@ func renderProviderCreditWarningLine(width int) string {
 // renderSharedTUIStatusLine returns a dim status line shared by TUIs,
 // prefixed with "System: " so it sits next to the per-job "Job:" and
 // per-host "Host:" footer lines as a sibling. When targetCents > 0 the
-// auto-pilot run-rate target is appended next to the current burn rate.
+// autopilot run-rate target is appended next to the current burn rate.
 func renderSharedTUIStatusLine(database *sql.DB, width int, targetCents int) string {
 	return renderSystemLine(database, width, -1, targetCents)
 }
@@ -478,13 +476,8 @@ func fetchProviderCreditWarning() string {
 		}
 	}
 	if cfg.ProviderEnabledForDiscovery(cloud.ProviderRunpod) {
-		credit, err := runpodCreditWarningUser()
-		if err == nil {
-			threshold := max(defaultLowProviderCreditThreshold, cfg.Runpod.SpendingLimit)
-			warnings = appendProviderCreditWarnings(warnings, cloud.ProviderRunpod, credit, threshold)
-		} else {
-			warnings = appendProviderCreditCheckWarning(warnings, cloud.ProviderRunpod, err)
-		}
+		_, err := runpodCreditWarningUser()
+		warnings = appendProviderCreditCheckWarning(warnings, cloud.ProviderRunpod, err)
 	}
 
 	return strings.Join(warnings, " | ")

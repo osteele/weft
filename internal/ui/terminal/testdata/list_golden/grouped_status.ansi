@@ -1,22 +1,22 @@
-Running (1):
-[2;38;5;243m-   wj501 — alpha  — ETA ~1h51 (49m–4h) — started 33m ago — move source wi6201 → wi6202 (non-au…[0m
+Running (1)
+[2;38;5;243m    wj501  alpha    ETA ~1h51 (49m–4h) · started 33m ago · move source wi6201 → wi6202 (non-aut…[0m
 
-Placing (1):
--   wj501 — alpha open move source and target   — placing 25m ago — move pending wi6201 → wi6202
+Placing (1)
+    wj501  [2malpha[0m  open move source and target     placing 25m ago · move pending wi6201 → wi6202
 
-Launching (1):
--   wj503 — beta  launching setup                                     — deps installing · 4m ago
+Launching (1)
+    wj503  [2mbeta [0m  launching setup                                       deps installing · 4m ago
 
-Unplaced (1):
+Unplaced (1)
   waiting: planner: provider offer fetch unavailable: cached offer snapshot missing; market
-    unknown; Weft will retry
-  -   wj502 — alpha blocked rental offer                                       — created 30m ago
+    unknown; Weft will retry — 1 job
+      wj502  [2malpha[0m  blocked rental offer                                         created 30m ago
 
-Completed (1):
-- ⌂ wj504 — beta  finished cleanly                             — completed 8m ago — completed ok
+Completed (1)
+  ⌂ wj504  [2mbeta [0m  finished cleanly                                                        8m ago
 
-Failed (1):
-- ⌂ wj505 — gamma finished with nonzero exit               — failed 15m ago — completed (exit 2)
+Failed (1)
+  ⌂ wj505  [2mgamma[0m  finished with nonzero exit                        15m ago · [1mcompleted (exit 2)[0m
 
-Killed/Canceled (1):
--   wj506 — gamma operator canceled                                  — placed 20m ago — canceled
+Canceled (1)
+    wj506  [2mgamma[0m  operator canceled                                               placed 20m ago

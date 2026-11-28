@@ -2,10 +2,12 @@ package llm
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 
 	"github.com/osteele/weft/internal/config"
+	"github.com/osteele/weft/internal/secrets"
 )
 
 // Generator defines the interface for LLM backends.
@@ -43,21 +45,30 @@ func NewDefaultClient() Generator {
 
 // NewConfiguredClient selects an LLM backend from shared config, falling back
 // to the legacy environment-driven default when no shared provider is set.
-func NewConfiguredClient(cfg *config.Config) Generator {
+// A configured [llm] api_key reference is resolved only if no higher-priority
+// environment key is selected. A broken selected reference is never treated
+// as an absent key or handed to the provider literally.
+func NewConfiguredClient(cfg *config.Config) (Generator, error) {
 	if cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.LLMProvider()), "openrouter") {
 		key := firstNonEmpty(
 			os.Getenv("OPENROUTER_API_KEY"),
 			os.Getenv("CLAUDE_OPENROUTER_API_KEY"),
 			os.Getenv("CLAUDEM_OPENROUTER_API_KEY"),
 			os.Getenv("OPENROUTER_KEY"),
-			cfg.LLM.APIKey,
 		)
+		if key == "" {
+			var err error
+			key, err = secrets.ResolveRef(cfg.LLM.APIKey)
+			if err != nil {
+				return nil, fmt.Errorf("llm.api_key: %w", err)
+			}
+		}
 		return NewOpenRouterClient(OpenRouterConfig{
 			APIKey: key,
 			Model:  cfg.LLMModelForProvider("openrouter"),
-		})
+		}), nil
 	}
-	return NewDefaultClient()
+	return NewDefaultClient(), nil
 }
 
 func firstNonEmpty(values ...string) string {

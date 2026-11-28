@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/instanceintent"
+	"github.com/osteele/weft/internal/status"
 )
 
 // launchSelectColumns is the column list for SELECT queries on launches.
@@ -35,7 +37,7 @@ const launchSelectColumns = `id, campaign_id, status, provider, gpu_spec, gpu_cl
 		provider_running_at,
 		instance_type, runpod_cloud_type, max_bid_price_cents, on_demand_ref_cents,
 		cordoned, cordon_reason, cordoned_at,
-		hedge_cohort_id, first_onstart_probe_seen_unix, driver_version`
+		hedge_cohort_id, first_onstart_probe_seen_unix, driver_version, gpu_probe_json, rental_budget_id`
 
 // Launch status constants (same values used for both Launch and Campaign).
 const (
@@ -78,6 +80,14 @@ const (
 	// signal (see IsTransientInstanceTermination) while remaining visible
 	// in the recent-failed-instances table for cost/postmortem accounting.
 	TerminationReasonProviderTimeout = "provider_timeout"
+	// TerminationReasonOfferUnavailable labels a launch whose provider create
+	// failed because every offer tried was gone (sold out between search and
+	// create), so no rental ever existed. That is a market race, not an
+	// infrastructure fault: it is retryable but deliberately not in
+	// InfrastructureTerminationReasons, and its job attempts are recorded
+	// cancelled rather than orphaned, so the runaway breaker and the
+	// orphan-streak warning do not count it.
+	TerminationReasonOfferUnavailable = "offer_unavailable"
 	// TerminationReasonUploadStall labels self-destructs triggered by the
 	// agent's upload-drain layer when R2 uploads stall repeatedly with no
 	// progress, indicating that this instance has lost effective R2
@@ -108,57 +118,44 @@ const (
 )
 
 // IsRetryableTermination reports whether a failed cloud instance should be
-// automatically relaunched. Returns true for infrastructure-level failures
-// (provider failure, infra failure, failed to launch) where retrying on a different
-// instance is likely to succeed. Returns false for job-level failures, disk
-// full, user cancellations, and completed instances.
+// automatically relaunched. Derived from db.ClassifyTermination: the launch
+// must have failed, and its disposition must be retry (try again on a fresh
+// rental with backoff) or wait (requeue the jobs; the autopilot places them
+// on the next market observation). Job-level failures, policy stops (user
+// cancellation, spend cap), account credit exhaustion, weft_bug and
+// completed instances are not retryable.
 func IsRetryableTermination(ci *Launch) bool {
 	if ci == nil || ci.Status != LaunchStatusFailed {
 		return false
 	}
-	switch ci.TerminationReason {
-	case TerminationReasonProviderFailure, TerminationReasonInfraFailure, TerminationReasonBootstrapTimeout, TerminationReasonPhaseStall, TerminationReasonPreempted, TerminationReasonProviderTimeout, TerminationReasonUploadStall, TerminationReasonAccountCreditExhausted, TerminationReasonUnknown, "":
-		return true
-	default:
-		return false
-	}
+	_, disposition := ClassifyTermination(ci.TerminationReason)
+	return disposition == FailureDispositionRetry || disposition == FailureDispositionWait
 }
 
 // IsInfrastructureTermination reports whether a failed cloud instance ended
 // for an infrastructure-side reason that should NOT count against the
-// runaway breaker's orphan-churn or no-progress-chain tallies. Tighter than
-// IsRetryableTermination: Unknown and empty reasons are excluded so the
-// breaker still trips on unexplained failures.
+// runaway breaker's orphan-churn or no-progress-chain tallies. Derived from
+// db.ClassifyTermination: the reason's attribution must be rental (the
+// machine or the provider's delivery of it). Unknown and empty reasons are
+// excluded so the breaker still trips on unexplained failures.
 func IsInfrastructureTermination(reason string) bool {
-	switch reason {
-	case TerminationReasonProviderFailure,
-		TerminationReasonInfraFailure,
-		TerminationReasonBootstrapTimeout,
-		TerminationReasonPhaseStall,
-		TerminationReasonPreempted,
-		TerminationReasonProviderTimeout,
-		TerminationReasonUploadStall,
-		TerminationReasonAccountCreditExhausted:
-		return true
-	default:
-		return false
-	}
+	attribution, _ := ClassifyTermination(reason)
+	return attribution == FailureAttributionRental
 }
 
 // InfrastructureTerminationReasons returns the termination_reason values that
 // IsInfrastructureTermination treats as infrastructure-side, suitable for
-// constructing SQL `NOT IN (...)` filters with sqlPlaceholders.
+// constructing SQL `NOT IN (...)` filters with sqlPlaceholders. Computed from
+// the ClassifyTermination table in the declaration order of the
+// TerminationReason* constants, so the order is stable.
 func InfrastructureTerminationReasons() []string {
-	return []string{
-		TerminationReasonProviderFailure,
-		TerminationReasonInfraFailure,
-		TerminationReasonBootstrapTimeout,
-		TerminationReasonPhaseStall,
-		TerminationReasonPreempted,
-		TerminationReasonProviderTimeout,
-		TerminationReasonUploadStall,
-		TerminationReasonAccountCreditExhausted,
+	var reasons []string
+	for _, tc := range terminationClassifications {
+		if tc.attribution == FailureAttributionRental {
+			reasons = append(reasons, tc.reason)
+		}
 	}
+	return reasons
 }
 
 // IsTransientInstanceTermination reports whether a termination reason reflects
@@ -193,6 +190,7 @@ type Launch struct {
 	VastaiInstanceID   string // legacy; use ProviderInstanceID for new code
 	ProviderInstanceID string // provider-neutral instance ID
 	MaxSpendCents      int
+	RentalBudgetID     int64 // Shared budget scope; 0 means this launch is unbudgeted.
 	MaxTimeSeconds     int
 	ActualSpendCents   int
 	CreatedAt          int64
@@ -274,9 +272,11 @@ type Launch struct {
 	// driver at search, and rows predate the column — reuse then cannot
 	// re-check a driver-major floor and falls back to launch-time enforcement.
 	DriverVersion string
-	CPUCores      int
-	CPUName       string
-	RAMGB         int
+	// GPUProbe is nil for older instances, not a zero-valued observation.
+	GPUProbe *compat.GPUProbe
+	CPUCores int
+	CPUName  string
+	RAMGB    int
 
 	// Provider machine identifier (for reliability tracking)
 	MachineID string
@@ -454,6 +454,9 @@ var ErrLaunchTerminal = errors.New("launch already in terminal status")
 // ErrLaunchNotAcceptingJobs reports that placement raced a launch whose
 // provider destruction has already been requested.
 var ErrLaunchNotAcceptingJobs = errors.New("launch is not accepting jobs")
+
+// ErrTerminationIntentIdentityConflict means known provider-qualified resource identities disagree.
+var ErrTerminationIntentIdentityConflict = errors.New("termination intent names a different provider instance")
 
 // errIfTerminalSkipped classifies a guarded non-terminal status UPDATE that
 // matched zero rows. If the row exists and is terminal, the write was
@@ -662,8 +665,8 @@ func CreateLaunch(db *sql.DB, c *Launch) (int64, error) {
 			 cpu_cores_effective, cpu_name, ram_gb,
 			 disk_gb, provisioned_inputs, machine_id, docker_image,
 			 instance_type, runpod_cloud_type, max_bid_price_cents, on_demand_ref_cents,
-			 grace_started_at, grace_deadline, driver_version)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 grace_started_at, grace_deadline, driver_version, rental_budget_id)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			c.CampaignID, c.Status, c.Provider, c.GPUSpec, c.GPUClass, c.GPUMemGB,
 			c.MaxSpendCents, c.MaxTimeSeconds, now,
 			c.ResolvedGPUName, c.CostPerHourCents, c.NumGPUs, c.DLPerf, c.Reliability,
@@ -671,7 +674,7 @@ func CreateLaunch(db *sql.DB, c *Launch) (int64, error) {
 			c.CPUCores, c.CPUName, c.RAMGB,
 			c.DiskGB, provisionedInputsJSON, c.MachineID, c.DockerImage,
 			instanceType, runpodCloudType, maxBidPriceCents, onDemandRefCents,
-			c.GraceStartedAt, c.GraceDeadline, c.DriverVersion,
+			c.GraceStartedAt, c.GraceDeadline, c.DriverVersion, nullZero(c.RentalBudgetID),
 		)
 		if err != nil {
 			return 0, err
@@ -697,6 +700,29 @@ func GetLaunch(db *sql.DB, id int64) (*Launch, error) {
 		return nil, nil
 	}
 	return c, err
+}
+
+// SetLaunchMaxSpendCents durably tightens or sets a launch's per-instance
+// spend ceiling. Only positive caps are accepted; callers must not clear an
+// existing authorization through this update path.
+func SetLaunchMaxSpendCents(database *sql.DB, launchID int64, cents int) error {
+	if launchID <= 0 || cents <= 0 {
+		return fmt.Errorf("launch id and max spend cap must be positive")
+	}
+	return RetryOnDatabaseLocked(context.Background(), "set launch max spend cap", func() error {
+		result, err := database.Exec(`UPDATE launches SET max_spend_cents=CASE WHEN max_spend_cents>0 THEN MIN(max_spend_cents,?) ELSE ? END WHERE id=?`, cents, cents, launchID)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return sql.ErrNoRows
+		}
+		return nil
+	})
 }
 
 // GetLaunchesByIDs returns the launches matching the given IDs as a map
@@ -1168,8 +1194,13 @@ func ListStalePlannedLaunches(database *sql.DB, cutoff int64) ([]*Launch, error)
 
 func ListNonTerminalLaunches(database *sql.DB) ([]*Launch, error) {
 	clause, terminalArgs := notTerminalLaunchClause()
+	// Select IDs through the covering status index before hydrating wide rows.
+	// A direct NOT IN over this projection scans historical launch bodies,
+	// including large input manifests, and monopolizes the shared pool under paging.
 	rows, err := database.Query(
-		`SELECT `+launchSelectColumns+` FROM launches WHERE `+clause+` ORDER BY created_at DESC`,
+		`SELECT `+launchSelectColumns+` FROM launches
+		 WHERE id IN (SELECT id FROM launches WHERE `+clause+`)
+		 ORDER BY created_at DESC`,
 		terminalArgs...,
 	)
 	if err != nil {
@@ -1410,6 +1441,28 @@ func SetLaunchTerminationRequested(db *sql.DB, id int64) error {
 	return err
 }
 
+// CompareAndSwapLaunchTerminationIntent updates an observed receipt only while
+// its exact persisted generation and launch provider identity are unchanged.
+func CompareAndSwapLaunchTerminationIntent(database *sql.DB, id int64, expected, marker *instanceintent.Marker, provider, providerID string) (bool, error) {
+	if expected == nil || marker == nil {
+		return false, errors.New("expected and replacement termination intents are required")
+	}
+	expectedJSON, err := json.Marshal(expected)
+	if err != nil {
+		return false, err
+	}
+	newJSON, err := json.Marshal(marker)
+	if err != nil {
+		return false, err
+	}
+	res, err := database.Exec(`UPDATE launches SET termination_intent_json = ? WHERE id = ? AND termination_intent_json = ? AND provider = ? AND COALESCE(NULLIF(provider_instance_id, ''), json_extract(termination_intent_json, '$.provider_instance_id')) = ?`, string(newJSON), id, string(expectedJSON), provider, providerID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 func UpdateLaunchTerminationIntent(db *sql.DB, id int64, marker *instanceintent.Marker) error {
 	if marker == nil {
 		_, err := db.Exec(`UPDATE launches SET termination_requested_at = NULL, termination_intent_json = NULL WHERE id = ?`, id)
@@ -1427,6 +1480,193 @@ func UpdateLaunchTerminationIntent(db *sql.DB, id int64, marker *instanceintent.
 	_, err = db.Exec(`UPDATE launches SET termination_requested_at = ?, termination_intent_json = ? WHERE id = ?`,
 		requestedAt, string(data), id)
 	return err
+}
+
+// terminationIntentPhaseRank orders marker lifecycle phases so a merge can
+// tell advancement from regression. Succeeded outranks failed: both are
+// terminal, but succeeded carries the destroy receipt the local row must
+// keep. Only provider-confirmed observations are allowed to move a receipt
+// down this ladder in production (CompareAndSwapLaunchTerminationIntent);
+// a remote R2 marker may never move it backwards.
+func terminationIntentPhaseRank(m *instanceintent.Marker) int {
+	if m == nil {
+		return -1
+	}
+	switch m.EffectiveState() {
+	case instanceintent.StateSucceeded:
+		return 3
+	case instanceintent.StateFailed:
+		return 2
+	case instanceintent.StateDestroying:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// MergeObservedLaunchTerminationIntent atomically combines an R2 marker with
+// the fresh launch row. Missing observation identity preserves the receipt's
+// provider binding; positively conflicting identity is refused.
+//
+// A first agent intent is adopted using the launch's known resource context.
+// Subsequent self-destruct progress may advance the same decision, whose
+// request time and intent facts stay fixed while the agent retries. Another
+// decision may replace an open, unattempted intent, but cannot replace an
+// in-flight destroy generation. Persisted destroy timestamps are retained.
+//
+// The returned receipt reflects the persisted row, including when an
+// observation is deferred or refused.
+func MergeObservedLaunchTerminationIntent(database *sql.DB, instanceID int64, observed *instanceintent.Marker) (*instanceintent.Marker, bool, error) {
+	if observed == nil {
+		return nil, false, errors.New("observed termination intent marker is required")
+	}
+	var (
+		receipt *instanceintent.Marker
+		applied bool
+	)
+	err := RetryOnDatabaseLocked(context.Background(), "merge observed launch termination intent", func() error {
+		receipt, applied = nil, false
+		tx, err := database.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		launch, err := scanLaunchFrom(tx.QueryRow(`SELECT `+launchSelectColumns+` FROM launches WHERE id = ?`, instanceID))
+		if err != nil {
+			return err
+		}
+		merged, apply, err := mergeObservedTerminationIntent(launch, observed)
+		if err != nil {
+			// The row was read, so the persisted receipt is known even
+			// when the observation is refused.
+			receipt = launch.TerminationIntent
+			return err
+		}
+		if !apply {
+			receipt = launch.TerminationIntent
+			return tx.Commit()
+		}
+		data, err := json.Marshal(merged)
+		if err != nil {
+			return err
+		}
+		requestedAt := merged.RequestedAtUnix
+		if requestedAt == 0 {
+			requestedAt = time.Now().Unix()
+		}
+		if _, err := tx.Exec(
+			`UPDATE launches SET termination_requested_at = COALESCE(termination_requested_at, ?), termination_intent_json = ? WHERE id = ?`,
+			requestedAt, string(data), instanceID,
+		); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		receipt, applied = merged, true
+		return nil
+	})
+	if err != nil {
+		return receipt, false, err
+	}
+	return receipt, applied, nil
+}
+
+// mergeObservedTerminationIntent decides how a marker observed in R2
+// combines with the launch's persisted receipt; see
+// MergeObservedLaunchTerminationIntent for the authority policy. apply
+// reports whether the launch row should be rewritten.
+func mergeObservedTerminationIntent(launch *Launch, observed *instanceintent.Marker) (*instanceintent.Marker, bool, error) {
+	existing := launch.TerminationIntent
+	rowProvider, rowID := launch.Provider, launch.ProviderInstanceID
+	// Only positively claimed identity can conflict; an observation
+	// omitting a field asserts nothing about it.
+	conflictsWith := func(bound, claimed string) bool {
+		return bound != "" && claimed != "" && bound != claimed
+	}
+	if existing == nil {
+		if conflictsWith(rowProvider, observed.Provider) || conflictsWith(rowID, observed.ProviderInstanceID) {
+			return nil, false, fmt.Errorf("launch %d %w: observed provider=%q id=%q; launch provider=%q id=%q",
+				launch.ID, ErrTerminationIntentIdentityConflict,
+				observed.Provider, observed.ProviderInstanceID, rowProvider, rowID)
+		}
+		if IsTerminalLaunchStatus(launch.Status) {
+			return nil, false, nil
+		}
+		merged := *observed
+		if merged.Provider == "" {
+			merged.Provider = rowProvider
+		}
+		if merged.ProviderInstanceID == "" {
+			merged.ProviderInstanceID = rowID
+		}
+		return &merged, true, nil
+	}
+	if conflictsWith(existing.Provider, observed.Provider) ||
+		conflictsWith(existing.ProviderInstanceID, observed.ProviderInstanceID) ||
+		(existing.Provider == "" && conflictsWith(rowProvider, observed.Provider)) ||
+		(existing.ProviderInstanceID == "" && conflictsWith(rowID, observed.ProviderInstanceID)) {
+		return nil, false, fmt.Errorf("launch %d %w: observed provider=%q id=%q; receipt provider=%q id=%q; launch provider=%q id=%q",
+			launch.ID, ErrTerminationIntentIdentityConflict,
+			observed.Provider, observed.ProviderInstanceID,
+			existing.Provider, existing.ProviderInstanceID, rowProvider, rowID)
+	}
+	if terminationIntentPhaseRank(observed) < terminationIntentPhaseRank(existing) {
+		// Adopting an open observation over a destroying or succeeded
+		// receipt would regress its destroy generation and defeat the
+		// custody checks; the receipt stands.
+		return nil, false, nil
+	}
+	sameDecision := observed.RequestedAtUnix > 0 && observed.SameDecision(existing)
+	if !sameDecision && (observed.RequestedAtUnix <= existing.RequestedAtUnix ||
+		existing.EffectiveState() != instanceintent.StateOpen ||
+		existing.DestroyStartedAtUnix != 0 || existing.DestroySucceededAtUnix != 0 ||
+		existing.DestroyAttempts != 0 || existing.LastAttemptAtUnix != 0) {
+		return nil, false, nil
+	}
+	merged := *observed
+	if merged.Provider == "" {
+		merged.Provider = existing.Provider
+		if merged.Provider == "" {
+			merged.Provider = rowProvider
+		}
+	}
+	if merged.ProviderInstanceID == "" {
+		merged.ProviderInstanceID = existing.ProviderInstanceID
+		if merged.ProviderInstanceID == "" {
+			merged.ProviderInstanceID = rowID
+		}
+	}
+	// A decision's recorded destroy events retain their original timestamps.
+	// Retry counts and last-attempt time can advance within that generation.
+	if existing.DestroyStartedAtUnix != 0 {
+		merged.DestroyStartedAtUnix = existing.DestroyStartedAtUnix
+	}
+	if existing.DestroySucceededAtUnix != 0 {
+		merged.DestroySucceededAtUnix = existing.DestroySucceededAtUnix
+	}
+	if merged.DestroyAttempts < existing.DestroyAttempts {
+		merged.DestroyAttempts = existing.DestroyAttempts
+	}
+	if merged.LastAttemptAtUnix < existing.LastAttemptAtUnix {
+		merged.LastAttemptAtUnix = existing.LastAttemptAtUnix
+		if merged.DestroySucceededAtUnix == 0 && merged.State != instanceintent.StateSucceeded {
+			merged.LastError = existing.LastError
+		}
+	}
+	if merged.DestroySucceededAtUnix != 0 {
+		merged.State = instanceintent.StateSucceeded
+	}
+	if merged.State == "" {
+		merged.State = existing.State
+	}
+	if sameDecision && merged.Detail == "" {
+		merged.Detail = existing.Detail
+	}
+	if merged == *existing {
+		return nil, false, nil
+	}
+	return &merged, true, nil
 }
 
 // SetLaunchReadyAt records when the Vast.ai instance became ready.
@@ -1563,7 +1803,9 @@ func UpdateLaunchOfferMetadata(database *sql.DB, id int64, offer cloud.Offer) er
 }
 
 // UpdateLaunchInstanceMetadata refreshes provider readback fields that are not
-// always present in the offer row.
+// always present in the offer row. For RunPod, take a positive running rate
+// when available; v2 reports cost=0 after exit, which must not erase the
+// recorded hourly rate used for spend estimates.
 func UpdateLaunchInstanceMetadata(database *sql.DB, id int64, inst *cloud.Instance) error {
 	if inst == nil {
 		return nil
@@ -1575,7 +1817,9 @@ func UpdateLaunchInstanceMetadata(database *sql.DB, id int64, inst *cloud.Instan
 		     ram_gb = CASE WHEN ? > 0 THEN ? ELSE ram_gb END,
 		     disk_gb = CASE WHEN ? > 0 THEN CAST(? AS INTEGER) ELSE disk_gb END,
 		     machine_id = CASE WHEN ? != '' THEN ? ELSE machine_id END,
-		     data_center = CASE WHEN ? != '' THEN ? ELSE data_center END
+		     data_center = CASE WHEN ? != '' THEN ? ELSE data_center END,
+		     cost_per_hour_cents = CASE WHEN ? = 'runpod' AND ? = 'running' AND ? > 0
+		         THEN CAST(ROUND(? * 100) AS INTEGER) ELSE cost_per_hour_cents END
 		 WHERE id = ?`,
 		inst.CPUCores, inst.CPUCores,
 		inst.CPUName, inst.CPUName,
@@ -1583,6 +1827,7 @@ func UpdateLaunchInstanceMetadata(database *sql.DB, id int64, inst *cloud.Instan
 		inst.DiskGB, inst.DiskGB,
 		inst.MachineID, inst.MachineID,
 		inst.DataCenter, inst.DataCenter,
+		inst.Provider, strings.ToLower(inst.Status), inst.CostPerHour, inst.CostPerHour,
 		id,
 	)
 	return err
@@ -1899,13 +2144,28 @@ func TransferJobLaunchID(database *sql.DB, jobID, instanceID int64) error {
 	return TransferJobToLaunch(database, jobID, instanceID)
 }
 
-func setJobLaunchIDOnce(database *sql.DB, jobID, instanceID int64, allowSupersede bool) error {
+func setJobLaunchIDOnce(database *sql.DB, jobID, instanceID int64, allowSupersede bool, retryTimeAttemptID int64) error {
 	tx, err := database.Begin()
 	if err != nil {
 		return err
 	}
+	if retryTimeAttemptID > 0 {
+		var authorized bool
+		if err := tx.QueryRow(retryTimeAuthorizationQuery, jobID, retryTimeAttemptID).Scan(&authorized); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("check retry-time authorization: %w", err)
+		}
+		if !authorized {
+			tx.Rollback()
+			return fmt.Errorf("job %d retry-time authorization for attempt %d is stale", jobID, retryTimeAttemptID)
+		}
+	}
 
 	if err := assertMachineAffinitySatisfied(tx, jobID, instanceID); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err := assertDistinctGroupSatisfied(tx, jobID, instanceID); err != nil {
 		tx.Rollback()
 		return err
 	}
@@ -1947,6 +2207,30 @@ func setJobLaunchIDOnce(database *sql.DB, jobID, instanceID int64, allowSupersed
 		}
 	}
 
+	var (
+		jobRequestedStatus sql.NullString
+		cancelRequestedAt  sql.NullInt64
+		derivedStatus      sql.NullString
+	)
+	if err := tx.QueryRow(`
+		SELECT j.requested_status, j.cancel_requested_at, js.status
+		FROM jobs j
+		JOIN job_status js ON js.id = j.id
+		WHERE j.id = ?`, jobID,
+	).Scan(&jobRequestedStatus, &cancelRequestedAt, &derivedStatus); err != nil {
+		tx.Rollback()
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrJobNotFound
+		}
+		return err
+	}
+	if jobRequestedStatus.String == StatusCanceled || jobRequestedStatus.String == StatusKilled ||
+		derivedStatus.String == StatusCanceled || derivedStatus.String == StatusKilled ||
+		(cancelRequestedAt.Valid && cancelRequestedAt.Int64 > 0) {
+		tx.Rollback()
+		return fmt.Errorf("job %d: %w", jobID, ErrJobCanceled)
+	}
+
 	// Capture the latest pre-existing attempt id (if any) so the new
 	// attempt can record it as its predecessor — letting runtime-estimation
 	// queries follow the relaunch chain across instances.
@@ -1958,6 +2242,10 @@ func setJobLaunchIDOnce(database *sql.DB, jobID, instanceID int64, allowSupersed
 
 	// Close any existing open attempt and create the placement attempt.
 	now := time.Now().Unix()
+	if err := enqueueHedgeJobCancellations(tx, jobID, now); err != nil {
+		tx.Rollback()
+		return fmt.Errorf("cancel superseded hedge attempts for job %d: %w", jobID, err)
+	}
 	if err := closeOpenAttempts(tx, jobID, now); err != nil {
 		tx.Rollback()
 		return err
@@ -1976,8 +2264,12 @@ func setJobLaunchIDOnce(database *sql.DB, jobID, instanceID int64, allowSupersed
 			return fmt.Errorf("link predecessor attempt %d -> %d: %w", predecessorID.Int64, newAttemptID, err)
 		}
 	}
-	// Clear requested_status since the job is now placed.
-	if _, err := tx.Exec(`UPDATE jobs SET requested_status = NULL WHERE id = ?`, jobID); err != nil {
+	// Claiming a draft is an explicit submission: activate it while preserving
+	// terminal cancellation intents checked above.
+	if _, err := tx.Exec(
+		`UPDATE jobs SET requested_status = NULL WHERE id = ? AND COALESCE(requested_status, '') NOT IN (?, ?)`,
+		jobID, StatusCanceled, StatusKilled,
+	); err != nil {
 		tx.Rollback()
 		return err
 	}
@@ -2009,7 +2301,7 @@ func SetJobCampaignIndex(db *sql.DB, jobID int64, index int) error {
 // GetLaunchJobs returns all jobs associated with a cloud instance.
 func GetLaunchJobs(db *sql.DB, instanceID int64) ([]*Job, error) {
 	query := fmt.Sprintf(`SELECT %s FROM job_status WHERE launch_id = ? AND tombstoned = 0 ORDER BY id ASC`, jobSelectColumns)
-	return queryJobs(db, query, instanceID)
+	return queryJobs(context.Background(), db, query, instanceID)
 }
 
 // GetLaunchJobsIncludingAttempts returns jobs currently associated with a
@@ -2018,25 +2310,45 @@ func GetLaunchJobs(db *sql.DB, instanceID int64) ([]*Job, error) {
 // display purposes: after ResetLaunchJobs clears cloud_instance_id on
 // re-queued jobs, those jobs are still visible via the job_cloud_attempts
 // table.
+//
+// Indexed attempt/target associations bound candidates before canonical
+// membership and status checks. Migration 90 removes redundant DISTINCT from
+// current_memberships so SQLite can push these candidate IDs into that branch.
 func GetLaunchJobsIncludingAttempts(database *sql.DB, instanceID int64) ([]*Job, error) {
 	// Jobs with a campaign_job_index (the launched jobs) sort by that index;
 	// historical-only jobs (no index) follow. Within each group, sort by id.
 	// membership_rank is a final tiebreaker so the current row wins over the
 	// historical row for the same job when deduplicating below.
+	// Keep target IDs in an IN subquery: UNION ordering can otherwise turn
+	// their lookup into a scan of every attempt.
 	query := fmt.Sprintf(`SELECT %s FROM launch_job_membership
 		JOIN jobs edge_job ON edge_job.id = launch_job_membership.id
 		WHERE launch_job_membership.membership_launch_id = ?
 		  AND launch_job_membership.tombstoned = 0
+		  AND launch_job_membership.id IN (
+		      SELECT job_id FROM job_attempts WHERE launch_id = ?
+		      UNION
+		      SELECT job_id FROM job_attempts
+		       WHERE target_id IN (
+		           SELECT id FROM execution_targets
+		            WHERE kind = 'rental_instance' AND launch_id = ?
+		       )
+		  )
 		ORDER BY
 			CASE WHEN launch_job_membership.campaign_job_index IS NOT NULL THEN 0 ELSE 1 END ASC,
 			launch_job_membership.campaign_job_index ASC,
 			launch_job_membership.id ASC,
 			launch_job_membership.membership_rank ASC`, qualifiedJobSelectColumnsWithOverrides("launch_job_membership", map[string]string{
+		// launch_job_membership does not expose job_status.effective_target_kind;
+		// membership rows keep the derived host/launch classification (empty
+		// authoritative kind), which is display-only for instance history.
+		"effective_target_kind":   "''",
 		"edge_authorized_targets": "edge_job.edge_authorized_targets",
 		"cpu_reserve_cores":       "edge_job.cpu_reserve_cores",
 		"setup_policy":            "edge_job.setup_policy",
+		"rental_budget_id":        "edge_job.rental_budget_id",
 	}))
-	all, err := queryJobs(database, query, instanceID)
+	all, err := queryJobs(context.Background(), database, query, instanceID, instanceID, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -2116,10 +2428,13 @@ func GetLaunchJobsIncludingAttempts(database *sql.DB, instanceID int64) ([]*Job,
 	return result, nil
 }
 
-// ListUnplacedJobs returns jobs that are truly unplaced: no inventory host, no
-// current cloud-instance assignment, and no open cloud attempt on a non-terminal
-// instance.
-func ListUnplacedJobs(db *sql.DB) ([]*Job, error) {
+// ListUnplacedJobs returns jobs that are truly unplaced per the authoritative
+// view: effective_target_kind='unplaced' with queued (or pending_placement)
+// intent. The view classifies a job whose latest attempt closed with an
+// orphaned/canceled cloud outcome as unplaced even while that attempt retains
+// its historical host, so the historical host must not be filtered on here —
+// doing so stranded such rows between this listing and inventory dispatch.
+func ListUnplacedJobs(ctx context.Context, db *sql.DB) ([]*Job, error) {
 	// Include both queued and pending_placement statuses: the latter is a
 	// transient state the orchestration layer uses to mark jobs being
 	// processed by a relaunch pass. Excluding it hides the very jobs the
@@ -2128,9 +2443,8 @@ func ListUnplacedJobs(db *sql.DB) ([]*Job, error) {
 		WHERE tombstoned = 0
 		  AND effective_target_kind = ?
 		  AND status IN (?, ?)
-		  AND host = ''
 		ORDER BY id ASC`, jobSelectColumns)
-	return queryJobs(db, query, string(JobTargetUnplaced), StatusQueued, StatusPendingPlacement)
+	return queryJobs(ctx, db, query, string(JobTargetUnplaced), StatusQueued, StatusPendingPlacement)
 }
 
 // CountJobsWaitingOnInstances returns the number of queued jobs that are
@@ -2152,8 +2466,24 @@ func CountJobsWaitingOnInstances(database *sql.DB) (int, error) {
 // Returns true if the job was updated (false if it was already claimed or changed status).
 // Uses COALESCE(pending_status, status) so that a failed job with
 // pending_status='queued' (retry intent) is eligible for placement.
+//
+// Eligibility follows the authoritative view: the job must be effectively
+// queued AND effective_target_kind must be 'unplaced'. The view keeps a closed
+// orphaned/canceled attempt's historical host visible while classifying the
+// job as unplaced, so the historical host must not exclude a job here.
+//
+// When the latest authoritative attempt is closed (queued retry intent over an
+// orphaned attempt), mutating it in place would leave the job on a closed,
+// still-unplaced attempt forever. Instead the closed attempt is preserved as
+// history and the assignment opens exactly one fresh queued attempt on the
+// selected host via the same closeAttemptsAndRequeue + createAttemptTx recipe
+// ResetJobToUnplacedTx uses; persistent submission metadata (source pin,
+// attributes, limits, budgets) is carried forward by createAttemptTx. The
+// check/create/update sequence runs in one immediate transaction, so
+// concurrent or stale callers serialize on SQLite's writer lock: at most one
+// fresh attempt is created and an already-claimed job is never stolen.
 func AssignJobHost(database *sql.DB, jobID int64, host string) (bool, error) {
-	cordoned, _, err := IsInventoryExecutionTargetCordoned(database, host)
+	cordoned, _, err := IsInventoryExecutionTargetCordoned(context.Background(), database, host)
 	if err != nil {
 		return false, err
 	}
@@ -2161,53 +2491,101 @@ func AssignJobHost(database *sql.DB, jobID int64, host string) (bool, error) {
 		return false, nil
 	}
 
-	// Check effective status and current host from job_status view
-	var effectiveStatus, currentHost string
-	if err := database.QueryRow(
-		`SELECT COALESCE(pending_status, status), host FROM job_status WHERE id = ? AND tombstoned = 0`, jobID,
-	).Scan(&effectiveStatus, &currentHost); err != nil {
+	tx, err := database.Begin()
+	if err != nil {
 		return false, err
 	}
-	if effectiveStatus != StatusQueued || currentHost != "" {
+	defer tx.Rollback()
+
+	// Eligibility from job_status: effective queued status plus the
+	// authoritative unplaced kind. The view's host column intentionally
+	// retains a closed attempt's historical host and is deliberately not part
+	// of this gate. Requested terminal statuses (cancel/kill/draft) surface
+	// through the view's status column and are refused here.
+	var effectiveStatus, effectiveKind string
+	if err := tx.QueryRow(
+		`SELECT COALESCE(pending_status, status), effective_target_kind FROM job_status WHERE id = ? AND tombstoned = 0`, jobID,
+	).Scan(&effectiveStatus, &effectiveKind); err != nil {
+		return false, err
+	}
+	if effectiveStatus != StatusQueued || JobTargetKind(effectiveKind) != JobTargetUnplaced {
+		return false, nil
+	}
+	var stagingTimeoutExcluded bool
+	if err := tx.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM job_attempts
+		WHERE job_id = ? AND host = ? AND failure_reason = ?
+		  AND start_time IS NULL AND end_time IS NOT NULL
+	)`, jobID, host, FailureReasonStagingTimeout).Scan(&stagingTimeoutExcluded); err != nil {
+		return false, err
+	}
+	if stagingTimeoutExcluded {
 		return false, nil
 	}
 
-	if err := assertNoMachineAffinityForHost(database, jobID, host); err != nil {
+	if err := assertNoMachineAffinityForHost(tx, jobID, host); err != nil {
+		return false, err
+	}
+	if err := assertNoDistinctGroupForHost(tx, jobID, host); err != nil {
 		return false, err
 	}
 
-	// Check if an attempt exists. If not, create one (unplaced jobs have no
-	// attempt until placement).
-	attemptID, err := GetLatestAttemptID(database, jobID)
-	if err != nil {
-		return false, err
-	}
-	targetID, err := ensureExecutionTargetForAttempt(database, host, nil)
-	if err != nil {
-		return false, err
-	}
-	if attemptID == 0 {
-		if _, err := CreateAttempt(database, jobID, host, nil, StatusQueued); err != nil {
+	// Decide stamp-vs-create from the latest authoritative attempt (same
+	// selection as GetAuthoritativeAttemptID), read inside the transaction.
+	var attemptID int64
+	var attemptEndTime sql.NullInt64
+	var attemptStatus string
+	err = tx.QueryRow(
+		`SELECT id, end_time, status FROM authoritative_job_attempts WHERE job_id = ? ORDER BY attempt_number DESC LIMIT 1`,
+		jobID,
+	).Scan(&attemptID, &attemptEndTime, &attemptStatus)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// Unplaced job with no attempt yet: open its first attempt on the host.
+		if _, err := createAttemptTx(tx, jobID, host, nil, StatusQueued); err != nil {
 			return false, err
 		}
-	} else {
-		// Update host on the existing attempt (may be closed if pending retry)
-		result, err := database.Exec(
-			`UPDATE job_attempts
-			    SET host = ?,
-			        launch_id = NULL,
-			        target_id = ?
-			 WHERE id = `+latestAttemptSubquery+` AND host = ''`,
-			host, targetID, jobID)
+	case err != nil:
+		return false, err
+	case (attemptEndTime.Valid && attemptEndTime.Int64 != 0) || status.IsTerminal(attemptStatus):
+		// Queued retry intent over a closed attempt (orphaned/canceled cloud
+		// outcome, possibly with a historical host). Keep the closed attempt's
+		// outcome and host untouched as history and open one fresh queued
+		// attempt on the selected host; the requeue primitive also resolves any
+		// open move intent so the job returns to normal placement visibility.
+		if err := closeAttemptsAndRequeue(tx, jobID, time.Now().Unix()); err != nil {
+			return false, err
+		}
+		if _, err := createAttemptTx(tx, jobID, host, nil, StatusQueued); err != nil {
+			return false, err
+		}
+	default:
+		// Open queued attempt (possibly a hostless pending retry): stamp the
+		// selected host onto it. The open/hostless predicates are re-verified
+		// under the transaction's write lock.
+		targetID, err := ensureExecutionTargetForAttempt(tx, host, nil)
 		if err != nil {
 			return false, err
 		}
-		n, _ := result.RowsAffected()
-		if n == 0 {
+		result, err := tx.Exec(
+			`UPDATE job_attempts
+			    SET host = ?,
+			        launch_id = NULL,
+			        target_id = ?,
+			        queued_at = ?
+			 WHERE id = ? AND (end_time IS NULL OR end_time = 0) AND host = ''`,
+			host, targetID, time.Now().Unix(), attemptID)
+		if err != nil {
+			return false, err
+		}
+		if n, _ := result.RowsAffected(); n == 0 {
 			return false, nil
 		}
 	}
-	if _, err := database.Exec(`UPDATE jobs SET placement_reasons = NULL WHERE id = ?`, jobID); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET placement_reasons = NULL WHERE id = ?`, jobID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -2243,7 +2621,15 @@ type LaunchTerminalTransition struct {
 	AttemptOutcome       string
 	TerminationRequested bool
 	TerminationIntent    *instanceintent.Marker
+	// RequireNoCreateAttempt commits the transition only if the launch still
+	// has no create attempt, fencing a never-dispatched settlement against a
+	// concurrent reservation (which refuses terminal launches).
+	RequireNoCreateAttempt bool
 }
+
+// ErrCreateAttemptAppeared refuses a transition that required the launch to
+// have no create attempt.
+var ErrCreateAttemptAppeared = errors.New("a create attempt exists for the launch")
 
 // RecordLaunchDestroyIntent durably records the expected provider destroy
 // before the external API call. If the process exits after the provider acts
@@ -2324,13 +2710,29 @@ func recordLaunchDestroyIntent(database *sql.DB, instanceID int64, status, reaso
 		if launch.TerminationIntent != nil {
 			marker = *launch.TerminationIntent
 		}
+		storedProviderID := launch.ProviderInstanceID
+		persistedID := marker.ProviderInstanceID
+		if (marker.Provider != "" && marker.Provider != launch.Provider) ||
+			(persistedID != "" && providerID != "" && persistedID != providerID) ||
+			(persistedID != "" && storedProviderID != "" && persistedID != storedProviderID) ||
+			(providerID != "" && storedProviderID != "" && providerID != storedProviderID) {
+			return fmt.Errorf("launch %d %w: intent provider=%q id=%q; launch provider=%q id=%q; requested id=%q",
+				instanceID, ErrTerminationIntentIdentityConflict, marker.Provider, persistedID, launch.Provider, storedProviderID, providerID)
+		}
+		if marker.Provider == "" {
+			marker.Provider = launch.Provider
+		}
+		if marker.ProviderInstanceID == "" {
+			if providerID != "" {
+				marker.ProviderInstanceID = providerID
+			} else {
+				marker.ProviderInstanceID = storedProviderID
+			}
+		}
 		marker.TerminalStatus = status
 		marker.TerminationReason = reason
 		if detail != "" {
 			marker.Detail = detail
-		}
-		if providerID != "" {
-			marker.ProviderInstanceID = providerID
 		}
 		marker.State = instanceintent.StateDestroying
 		if marker.RequestedAtUnix == 0 {
@@ -2388,6 +2790,15 @@ func ApplyLaunchTerminalTransition(database *sql.DB, instanceID int64, transitio
 		if final {
 			return tx.Commit()
 		}
+		if transition.RequireNoCreateAttempt {
+			var attempted bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM rental_create_attempts WHERE launch_id = ?)`, instanceID).Scan(&attempted); err != nil {
+				return err
+			}
+			if attempted {
+				return ErrCreateAttemptAppeared
+			}
+		}
 
 		statusAt := time.Now().Unix()
 		if !transition.EndedAt.IsZero() {
@@ -2402,7 +2813,27 @@ func ApplyLaunchTerminalTransition(database *sql.DB, instanceID int64, transitio
 			}
 		}
 		if transition.TerminationIntent != nil {
-			intentJSON, err := json.Marshal(transition.TerminationIntent)
+			current, err := scanLaunchFrom(tx.QueryRow(`SELECT `+launchSelectColumns+` FROM launches WHERE id = ?`, instanceID))
+			if err != nil {
+				return err
+			}
+			requested := transition.TerminationIntent
+			currentIntent := current.TerminationIntent
+			if !currentIntent.SameDecision(requested) ||
+				currentIntent.Provider != requested.Provider ||
+				currentIntent.ProviderInstanceID != requested.ProviderInstanceID ||
+				currentIntent.DestroyAttempts != requested.DestroyAttempts ||
+				currentIntent.DestroyStartedAtUnix != requested.DestroyStartedAtUnix ||
+				current.Provider != requested.Provider ||
+				(current.ProviderInstanceID != requested.ProviderInstanceID && current.EffectiveProviderID() != requested.ProviderInstanceID) {
+				return ErrTerminationIntentIdentityConflict
+			}
+			if requested.Detail == "" && currentIntent.Detail != "" {
+				retained := *requested
+				retained.Detail = currentIntent.Detail
+				requested = &retained
+			}
+			intentJSON, err := json.Marshal(requested)
 			if err != nil {
 				return err
 			}
@@ -2425,6 +2856,24 @@ func ApplyLaunchTerminalTransition(database *sql.DB, instanceID int64, transitio
 				return err
 			}
 		} else if transition.AttemptOutcome != "" {
+			if transition.TerminationReason == TerminationReasonSpendCapReached {
+				if _, err := tx.Exec(`UPDATE job_attempts SET failure_reason=CASE WHEN start_time IS NULL OR start_time<=0 THEN ? ELSE ? END
+     WHERE launch_id=? AND (end_time IS NULL OR end_time=0) AND exit_code IS NULL`,
+					FailureReasonRentalBudgetStartUnobserved, FailureReasonRentalSpendCap, instanceID); err != nil {
+					return err
+				}
+				// A queued intent can otherwise hide an unstarted terminal attempt
+				// in job_status. Budget closure grants no replay authority. Preserve
+				// user holds and jobs whose authoritative attempt is elsewhere.
+				if _, err := tx.Exec(`UPDATE jobs SET requested_status=NULL
+					WHERE requested_status='queued' AND id IN (
+					 SELECT js.id FROM job_status js JOIN job_attempts a ON a.id=js.latest_run_id
+					 WHERE a.launch_id=? AND (a.end_time IS NULL OR a.end_time=0)
+					 AND a.failure_reason IN (?,?))`, instanceID,
+					FailureReasonRentalBudgetStartUnobserved, FailureReasonRentalSpendCap); err != nil {
+					return err
+				}
+			}
 			if err := closeLaunchAttemptsTx(tx, instanceID, transition.AttemptOutcome); err != nil {
 				return err
 			}
@@ -2456,7 +2905,7 @@ func resetLaunchJobsTx(tx *sql.Tx, instanceID int64, outcome string) (int64, err
 	infraReasons := InfraFailureReasons()
 	infraReasonPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(infraReasons)), ",")
 	queryArgs := []any{
-		instanceID,
+		instanceID, instanceID, instanceID,
 		StatusCompleted, StatusFailed, StatusDead, StatusKilled, StatusCanceled, StatusDraft,
 		boolInt(retryInfraFailed), StatusFailed,
 	}
@@ -2469,11 +2918,25 @@ func resetLaunchJobsTx(tx *sql.Tx, instanceID int64, outcome string) (int64, err
 	queryArgs = append(queryArgs,
 		AutoRequeueMaxInfraFailureAttempts,
 		StatusCanceled, StatusKilled, StatusDraft,
+		instanceID,
 	)
+	// Use indexed attempt and target associations to bound the authoritative
+	// view lookup. Historical associations are only candidates: js.launch_id
+	// still determines current ownership.
+	// Keep target IDs in an IN subquery: UNION ordering can otherwise turn
+	// their lookup into a scan of every attempt.
 	jobs, err := queryJobsTx(tx,
 		fmt.Sprintf(`SELECT %s
 			FROM job_status js
-			WHERE js.launch_id = ?
+			WHERE js.id IN (
+			    SELECT job_id FROM job_attempts WHERE launch_id = ?
+			    UNION
+			    SELECT job_id FROM job_attempts
+			     WHERE target_id IN (
+			       SELECT id FROM execution_targets WHERE launch_id = ?
+			     )
+			  )
+			  AND js.launch_id = ?
 			  AND (
 			    js.status NOT IN (?, ?, ?, ?, ?, ?)
 			    OR (
@@ -2491,13 +2954,46 @@ func resetLaunchJobsTx(tx *sql.Tx, instanceID int64, outcome string) (int64, err
 			  )
 			  AND js.tombstoned = 0
 			  AND COALESCE((SELECT requested_status FROM jobs WHERE jobs.id = js.id), '') NOT IN (?, ?, ?)
+			  AND COALESCE((SELECT cancel_requested_at FROM jobs WHERE jobs.id = js.id), 0) = 0
+			  AND NOT EXISTS (
+			      SELECT 1 FROM job_attempts ready_attempt
+			      JOIN attempt_publication_state ready_state ON ready_state.attempt_id = ready_attempt.id
+			      WHERE ready_attempt.id = js.latest_run_id
+			        AND ready_attempt.job_id = js.id
+			        AND ready_attempt.launch_id = ?
+			        AND ready_attempt.exit_code = 0
+			        AND ready_state.execution_state = 'complete'
+			        AND ready_state.required_artifacts_state = 'ready'
+			        AND ready_state.drain_state = 'ready'
+			  )
 			ORDER BY js.id ASC`, qualifiedJobSelectColumns("js")),
 		queryArgs...,
 	)
 	if err != nil {
 		return 0, err
 	}
+	now := time.Now().Unix()
 	if len(jobs) == 0 {
+		if outcome != "" {
+			attemptStatus := StatusCanceled
+			if outcome == AttemptOutcomeFailed {
+				attemptStatus = StatusFailed
+			}
+			if _, err := tx.Exec(
+				`UPDATE job_attempts
+				 SET status = ?, cloud_outcome = ?, end_time = COALESCE(NULLIF(end_time, 0), ?), pending_status = NULL
+				 WHERE launch_id = ? AND (end_time IS NULL OR end_time = 0)
+				   AND id NOT IN (
+				     SELECT ja.id FROM job_attempts ja
+				     JOIN attempt_publication_state aps ON aps.attempt_id = ja.id
+				     WHERE ja.launch_id = ? AND ja.exit_code = 0 AND aps.execution_state = 'complete'
+				       AND aps.required_artifacts_state = 'ready' AND aps.drain_state = 'ready'
+				   )`,
+				attemptStatus, outcome, now, instanceID, instanceID,
+			); err != nil {
+				return 0, fmt.Errorf("close remaining attempts for launch %d: %w", instanceID, err)
+			}
+		}
 		if err := markCappedTorchPreflightFailuresTx(tx, instanceID); err != nil {
 			return 0, err
 		}
@@ -2509,11 +3005,17 @@ func resetLaunchJobsTx(tx *sql.Tx, instanceID int64, outcome string) (int64, err
 		jobIDs = append(jobIDs, job.ID)
 	}
 
-	now := time.Now().Unix()
 	unplacedJobIDs := make([]int64, 0, len(jobIDs))
 	restoredJobIDs := make([]int64, 0)
 	for _, job := range jobs {
 		jobID := job.ID
+		preserved, err := preserveHedgeSiblingOnLaunchFailureTx(tx, jobID, instanceID, now, outcome)
+		if err != nil {
+			return 0, fmt.Errorf("preserve hedge sibling for job %d: %w", jobID, err)
+		}
+		if preserved {
+			continue
+		}
 		transition, err := handleMoveTargetFailedBeforeStartTx(tx, jobID, instanceID, now, outcome)
 		if err != nil {
 			return 0, fmt.Errorf("restore failed move target for job %d: %w", jobID, err)
@@ -2526,20 +3028,48 @@ func resetLaunchJobsTx(tx *sql.Tx, instanceID int64, outcome string) (int64, err
 			return 0, fmt.Errorf("requeue job %d: %w", jobID, err)
 		}
 		if retryInfraFailed && job.Status == StatusFailed && IsInfraFailureReason(job.FailureReason) {
-			if _, err := createAttemptTx(tx, jobID, "", nil, StatusQueued); err != nil {
-				return 0, fmt.Errorf("create retry attempt for infra-failed job %d: %w", jobID, err)
+			var reqStatus sql.NullString
+			var cancelAt sql.NullInt64
+			_ = tx.QueryRow(`SELECT requested_status, cancel_requested_at FROM jobs WHERE id = ?`, jobID).Scan(&reqStatus, &cancelAt)
+			if reqStatus.String != StatusCanceled && reqStatus.String != StatusKilled && reqStatus.String != StatusDraft && (!cancelAt.Valid || cancelAt.Int64 <= 0) {
+				if _, err := createAttemptTx(tx, jobID, "", nil, StatusQueued); err != nil {
+					return 0, fmt.Errorf("create retry attempt for infra-failed job %d: %w", jobID, err)
+				}
 			}
 		}
 		// Clear start_time on orphaned attempts so the retry budget doesn't
 		// charge infrastructure overhead (bootstrap/setup) against the job.
 		if outcome == AttemptOutcomeOrphaned {
 			if _, err := tx.Exec(
-				`UPDATE job_attempts SET start_time = NULL WHERE job_id = ? AND end_time = ? AND cloud_outcome = ?`,
-				jobID, now, AttemptOutcomeOrphaned); err != nil {
+				`UPDATE job_attempts SET start_time = NULL WHERE id = ? AND job_id = ? AND end_time = ? AND cloud_outcome = ?`,
+				job.LatestRunID, jobID, now, AttemptOutcomeOrphaned); err != nil {
 				return 0, fmt.Errorf("clear start_time for orphaned job %d: %w", jobID, err)
 			}
 		}
 		unplacedJobIDs = append(unplacedJobIDs, jobID)
+	}
+
+	// Close any remaining open attempts for this launch that were not requeued
+	// (e.g. jobs that were canceled, killed, or already terminal).
+	if outcome != "" {
+		attemptStatus := StatusCanceled
+		if outcome == AttemptOutcomeFailed {
+			attemptStatus = StatusFailed
+		}
+		if _, err := tx.Exec(
+			`UPDATE job_attempts
+			 SET status = ?, cloud_outcome = ?, end_time = COALESCE(NULLIF(end_time, 0), ?), pending_status = NULL
+			 WHERE launch_id = ? AND (end_time IS NULL OR end_time = 0)
+			   AND id NOT IN (
+			     SELECT ja.id FROM job_attempts ja
+			     JOIN attempt_publication_state aps ON aps.attempt_id = ja.id
+			     WHERE ja.launch_id = ? AND ja.exit_code = 0 AND aps.execution_state = 'complete'
+			       AND aps.required_artifacts_state = 'ready' AND aps.drain_state = 'ready'
+			   )`,
+			attemptStatus, outcome, now, instanceID, instanceID,
+		); err != nil {
+			return 0, fmt.Errorf("close remaining attempts for launch %d: %w", instanceID, err)
+		}
 	}
 
 	var n int64
@@ -2580,37 +3110,26 @@ func resetLaunchJobsTx(tx *sql.Tx, instanceID int64, outcome string) (int64, err
 	return n, nil
 }
 
+const rentalReconciliationQueryBudget = 15 * time.Second
+
 func markCappedTorchPreflightFailuresTx(tx *sql.Tx, instanceID int64) error {
-	rows, err := tx.Query(`
-		SELECT js.id,
-		       (
-		         SELECT COUNT(DISTINCT ja2.launch_id)
-		           FROM job_attempts ja2
-		          WHERE ja2.job_id = js.id
-		            AND ja2.launch_id IS NOT NULL
-		            AND COALESCE(ja2.failure_reason, '') = ?
-		       ) AS failed_instances
-		  FROM job_status js
-		  JOIN authoritative_job_attempts latest ON latest.id = js.latest_run_id
-		 WHERE latest.launch_id = ?
-		   AND js.status = ?
-		   AND COALESCE(js.failure_reason, '') = ?
-		   AND (
-		         SELECT COUNT(DISTINCT ja2.launch_id)
-		           FROM job_attempts ja2
-		          WHERE ja2.job_id = js.id
-		            AND ja2.launch_id IS NOT NULL
-		            AND COALESCE(ja2.failure_reason, '') = ?
-		       ) >= ?`,
-		FailureReasonInfraTorchPreflightFailed,
-		instanceID,
-		StatusFailed,
-		FailureReasonInfraTorchPreflightFailed,
-		FailureReasonInfraTorchPreflightFailed,
-		AutoRequeueMaxInfraFailureAttempts,
-	)
+	ctx, cancel := context.WithTimeout(context.Background(), rentalReconciliationQueryBudget)
+	defer cancel()
+	// Most terminal launches have no capped Torch failures. Resolve canonical
+	// state only for physical candidates, not for every historical job.
+	rows, err := tx.QueryContext(ctx, `
+		WITH candidates AS MATERIALIZED (
+			SELECT DISTINCT job_id FROM job_attempts WHERE launch_id = ?
+		)
+		SELECT c.job_id, COUNT(DISTINCT ja.launch_id)
+		FROM candidates c
+		CROSS JOIN job_attempts ja ON ja.job_id = c.job_id
+		WHERE ja.launch_id IS NOT NULL AND ja.failure_reason = ?
+		GROUP BY c.job_id
+		HAVING COUNT(DISTINCT ja.launch_id) >= ?`,
+		instanceID, FailureReasonInfraTorchPreflightFailed, AutoRequeueMaxInfraFailureAttempts)
 	if err != nil {
-		return fmt.Errorf("query capped torch preflight failures: %w", err)
+		return withContextCause(ctx, fmt.Errorf("query capped torch preflight failures: %w", err))
 	}
 	defer rows.Close()
 	capped := map[int64]int{}
@@ -2623,18 +3142,32 @@ func markCappedTorchPreflightFailuresTx(tx *sql.Tx, instanceID int64) error {
 		capped[jobID] = failedInstances
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("iterate capped torch preflight failures: %w", err)
+		return withContextCause(ctx, fmt.Errorf("iterate capped torch preflight failures: %w", err))
 	}
 	for jobID, failedInstances := range capped {
+		// job_status already selects the authoritative attempt. The physical
+		// ID remains stable inside this transaction, including hedge/move rules.
+		var attemptID int64
+		err := tx.QueryRowContext(ctx, `
+			SELECT js.latest_run_id FROM job_status js
+			WHERE js.id = ? AND js.status = ? AND js.failure_reason = ?
+			  AND EXISTS (
+			      SELECT 1 FROM job_attempts latest
+			      WHERE latest.id = js.latest_run_id AND latest.launch_id = ?
+			  )`,
+			jobID, StatusFailed, FailureReasonInfraTorchPreflightFailed, instanceID).Scan(&attemptID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return withContextCause(ctx, fmt.Errorf("resolve capped torch preflight failure for job %d: %w", jobID, err))
+		}
 		message := fmt.Sprintf("instance pool has broken CUDA (%d instances failed torch preflight)", failedInstances)
-		if _, err := tx.Exec(
-			`UPDATE job_attempts
-			    SET error_message = ?
-			  WHERE id = `+latestAuthoritativeAttemptSubquery,
-			message,
-			jobID,
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE job_attempts SET error_message = ? WHERE id = ? AND job_id = ?`,
+			message, attemptID, jobID,
 		); err != nil {
-			return fmt.Errorf("annotate capped torch preflight failure for job %d: %w", jobID, err)
+			return withContextCause(ctx, fmt.Errorf("annotate capped torch preflight failure for job %d: %w", jobID, err))
 		}
 	}
 	return nil
@@ -2764,20 +3297,52 @@ func GetLaunchJobCounts(db *sql.DB) (map[int64]int, error) {
 	return counts, rows.Err()
 }
 
-// GetActiveLaunchJobCounts returns a map from cloud instance ID to the
-// number of non-terminal jobs still assigned to that instance.
-func GetActiveLaunchJobCounts(db *sql.DB) (map[int64]int, error) {
-	rows, err := db.Query(`SELECT launch_id, COUNT(*) FROM job_status
-		WHERE launch_id IS NOT NULL
-		  AND tombstoned = 0
-		  AND effective_target_kind = ?
-		  AND status NOT IN (?, ?, ?, ?, ?, ?)
-		GROUP BY launch_id`,
-		string(JobTargetRentalInstance),
-		StatusCompleted, StatusDead, StatusFailed, StatusKilled, StatusCanceled, StatusDraft,
+// GetActiveLaunchJobCounts counts canonical non-terminal rental assignments
+// only for the supplied instances. Read failures never return usable counts.
+func GetActiveLaunchJobCounts(ctx context.Context, database *sql.DB, launchIDs []int64) (map[int64]int, error) {
+	if len(launchIDs) == 0 {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, rentalReconciliationQueryBudget)
+	defer cancel()
+	const prefix = `WITH scoped_launches AS MATERIALIZED (
+		SELECT id FROM launches WHERE id IN (`
+	const suffix = `)
+	), candidate_jobs AS MATERIALIZED (
+		SELECT ja.job_id
+		FROM scoped_launches l
+		CROSS JOIN job_attempts ja ON ja.launch_id = l.id
+		UNION
+		SELECT ja.job_id
+		FROM scoped_launches l
+		CROSS JOIN execution_targets et ON et.launch_id = l.id AND et.kind = ?
+		CROSS JOIN job_attempts ja ON ja.target_id = et.id
 	)
+	SELECT js.launch_id, COUNT(*)
+	FROM candidate_jobs c
+	CROSS JOIN job_status js ON js.id = c.job_id
+	WHERE js.launch_id IN (SELECT id FROM scoped_launches)
+	  AND js.tombstoned = 0
+	  AND js.effective_target_kind = ?
+	  AND js.status NOT IN (?, ?, ?, ?, ?, ?)
+	GROUP BY js.launch_id`
+	var query strings.Builder
+	query.Grow(len(prefix) + 2*len(launchIDs) + len(suffix))
+	query.WriteString(prefix)
+	args := make([]any, 0, len(launchIDs)+8)
+	for i, launchID := range launchIDs {
+		if i > 0 {
+			query.WriteByte(',')
+		}
+		query.WriteByte('?')
+		args = append(args, launchID)
+	}
+	query.WriteString(suffix)
+	args = append(args, string(ExecutionTargetRentalInstance), string(JobTargetRentalInstance),
+		StatusCompleted, StatusDead, StatusFailed, StatusKilled, StatusCanceled, StatusDraft)
+	rows, err := database.QueryContext(ctx, query.String(), args...)
 	if err != nil {
-		return nil, err
+		return nil, withContextCause(ctx, fmt.Errorf("active rental job counts: %w", err))
 	}
 	defer rows.Close()
 	counts := make(map[int64]int)
@@ -2789,7 +3354,10 @@ func GetActiveLaunchJobCounts(db *sql.DB) (map[int64]int, error) {
 		}
 		counts[id] = count
 	}
-	return counts, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, withContextCause(ctx, fmt.Errorf("active rental job counts: %w", err))
+	}
+	return counts, nil
 }
 
 // GetCampaignInstances returns all cloud instances for a campaign.
@@ -2856,7 +3424,8 @@ func scanLaunchFrom(s cloudInstanceScanner) (*Launch, error) {
 	var cordonedAt sql.NullInt64
 	var hedgeCohortID sql.NullInt64
 	var firstOnStartProbeSeen sql.NullInt64
-	var driverVersion sql.NullString
+	var driverVersion, gpuProbeJSON sql.NullString
+	var rentalBudgetID sql.NullInt64
 
 	err := s.Scan(
 		&c.ID, &campaignID, &c.Status, &c.Provider, &gpuSpec, &gpuClass, &gpuMemGB,
@@ -2877,7 +3446,7 @@ func scanLaunchFrom(s cloudInstanceScanner) (*Launch, error) {
 		&providerRunningAt,
 		&instanceType, &runpodCloudType, &maxBidPriceCents, &onDemandRefCents,
 		&cordoned, &cordonReason, &cordonedAt,
-		&hedgeCohortID, &firstOnStartProbeSeen, &driverVersion,
+		&hedgeCohortID, &firstOnStartProbeSeen, &driverVersion, &gpuProbeJSON, &rentalBudgetID,
 	)
 	if err != nil {
 		return nil, err
@@ -2903,6 +3472,9 @@ func scanLaunchFrom(s cloudInstanceScanner) (*Launch, error) {
 	}
 	if actualSpend.Valid {
 		c.ActualSpendCents = int(actualSpend.Int64)
+	}
+	if rentalBudgetID.Valid {
+		c.RentalBudgetID = rentalBudgetID.Int64
 	}
 	if readyAt.Valid {
 		c.ReadyAt = &readyAt.Int64
@@ -2948,6 +3520,16 @@ func scanLaunchFrom(s cloudInstanceScanner) (*Launch, error) {
 	}
 	if driverVersion.Valid {
 		c.DriverVersion = driverVersion.String
+	}
+	if gpuProbeJSON.Valid && gpuProbeJSON.String != "" {
+		var probe compat.GPUProbe
+		if err := json.Unmarshal([]byte(gpuProbeJSON.String), &probe); err != nil {
+			return nil, fmt.Errorf("decode launch GPU probe: %w", err)
+		}
+		if err := probe.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid launch GPU probe: %w", err)
+		}
+		c.GPUProbe = &probe
 	}
 	if cpuCores.Valid {
 		c.CPUCores = int(cpuCores.Int64)
@@ -3101,6 +3683,9 @@ type LaunchAttempt struct {
 	StartedAt int64
 	EndedAt   *int64
 	Outcome   string // "completed", "failed", "canceled", "orphaned"
+	// AbandonedReason is the attempt's abandonment reason, if any (see the
+	// AttemptAbandoned* constants).
+	AbandonedReason string
 }
 
 // LaunchAttemptFact captures the latest attempt facts for a job on a specific
@@ -3152,9 +3737,16 @@ func closeLaunchAttemptsTx(tx *sql.Tx, instanceID int64, outcome string) error {
 			    SET end_time = NULL
 			  WHERE launch_id = ?
 			    AND end_time = 0
-			    AND status NOT IN (?, ?, ?, ?, ?, ?)`,
+			    AND status NOT IN (?, ?, ?, ?, ?, ?)
+			    AND id NOT IN (
+			      SELECT ja.id FROM job_attempts ja
+			      JOIN attempt_publication_state aps ON aps.attempt_id = ja.id
+			      WHERE ja.launch_id = ? AND ja.exit_code = 0 AND aps.execution_state = 'complete'
+			        AND aps.required_artifacts_state = 'ready' AND aps.drain_state = 'ready'
+			    )`,
 			instanceID,
 			StatusCompleted, StatusFailed, StatusDead, StatusKilled, StatusCanceled, StatusDraft,
+			instanceID,
 		); err != nil {
 			return err
 		}
@@ -3177,8 +3769,14 @@ func closeLaunchAttemptsTx(tx *sql.Tx, instanceID int64, outcome string) error {
 	if _, err := tx.Exec(
 		`UPDATE job_attempts
 		 SET status = ?, cloud_outcome = ?, end_time = COALESCE(NULLIF(end_time, 0), ?), pending_status = NULL
-		 WHERE launch_id = ? AND (end_time IS NULL OR end_time = 0)`,
-		attemptStatus, outcome, now, instanceID,
+		 WHERE launch_id = ? AND (end_time IS NULL OR end_time = 0)
+		   AND id NOT IN (
+		     SELECT ja.id FROM job_attempts ja
+		     JOIN attempt_publication_state aps ON aps.attempt_id = ja.id
+		     WHERE ja.launch_id = ? AND ja.exit_code = 0 AND aps.execution_state = 'complete'
+		       AND aps.required_artifacts_state = 'ready' AND aps.drain_state = 'ready'
+		   )`,
+		attemptStatus, outcome, now, instanceID, instanceID,
 	); err != nil {
 		return err
 	}
@@ -3196,10 +3794,17 @@ func closeLaunchAttemptsTx(tx *sql.Tx, instanceID int64, outcome string) error {
 		 SET status = ?, cloud_outcome = ?, pending_status = NULL
 		 WHERE launch_id = ?
 		   AND `+attemptClosedWithoutDecisiveRecord+`
-		   AND id = `+latestAuthoritativeAttemptCorrelatedSubquery,
+		   AND id = `+latestAuthoritativeAttemptCorrelatedSubquery+`
+		   AND id NOT IN (
+		     SELECT ja.id FROM job_attempts ja
+		     JOIN attempt_publication_state aps ON aps.attempt_id = ja.id
+		     WHERE ja.launch_id = ? AND ja.exit_code = 0 AND aps.execution_state = 'complete'
+		       AND aps.required_artifacts_state = 'ready' AND aps.drain_state = 'ready'
+		   )`,
 		attemptStatus, outcome, instanceID,
 		StatusCompleted, StatusFailed,
 		AttemptOutcomeOrphaned, AttemptOutcomeCancelled,
+		instanceID,
 	)
 	return err
 }
@@ -3240,102 +3845,11 @@ func repairCompletedCloudAttemptsMissingExitCode(database *sql.DB) error {
 	return err
 }
 
-// repairCompletedCloudAttemptsWithoutEvidence repairs rows fabricated by older
-// completed-launch cleanup. Those rows have no start_time because no per-job R2
-// completion was ingested, but were nevertheless stamped as synced completed
-// attempts with exit_code=0. Return them to the queue instead.
-func repairCompletedCloudAttemptsWithoutEvidence(database *sql.DB) error {
-	tx, err := database.Begin()
-	if err != nil {
-		return err
-	}
-	rows, err := tx.Query(
-		`SELECT ja.id, ja.job_id, ja.launch_id
-		   FROM job_attempts ja
-		   JOIN jobs j ON j.id = ja.job_id
-		  WHERE ja.id = (
-				SELECT MAX(ja2.id) FROM job_attempts ja2 WHERE ja2.job_id = ja.job_id
-		  )
-		    AND ja.launch_id IS NOT NULL
-		    AND ja.status = ?
-		    AND ja.cloud_outcome = ?
-		    AND ja.exit_code = 0
-		    AND ja.start_time IS NULL
-		    AND ja.last_synced_status = ?
-		    AND COALESCE(j.requested_status, '') NOT IN (?, ?, ?)`,
-		StatusCompleted,
-		AttemptOutcomeCompleted,
-		StatusCompleted,
-		StatusCanceled,
-		StatusKilled,
-		StatusDraft,
-	)
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-	defer rows.Close()
-
-	type poisonedAttempt struct {
-		attemptID  int64
-		jobID      int64
-		instanceID int64
-	}
-	var attempts []poisonedAttempt
-	for rows.Next() {
-		var a poisonedAttempt
-		if err := rows.Scan(&a.attemptID, &a.jobID, &a.instanceID); err != nil {
-			tx.Rollback()
-			return err
-		}
-		attempts = append(attempts, a)
-	}
-	if err := rows.Err(); err != nil {
-		tx.Rollback()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		tx.Rollback()
-		return err
-	}
-
-	now := time.Now().Unix()
-	for _, a := range attempts {
-		// Repair path un-poisoning rows fabricated by older cleanup; the
-		// driving SELECT in this transaction pinned each row to
-		// status=completed AND start_time IS NULL, so completed -> canceled
-		// here is deliberate data repair outside the transition table.
-		if _, err := tx.Exec(
-			`UPDATE job_attempts
-			    SET status = ?, end_time = COALESCE(NULLIF(end_time, 0), ?),
-			        exit_code = NULL, last_synced_status = NULL,
-			        cloud_outcome = ?, pending_status = NULL
-			  WHERE id = ?`,
-			StatusCanceled, now, AttemptOutcomeOrphaned, a.attemptID,
-		); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if _, err := createAttemptTx(tx, a.jobID, "", nil, StatusQueued); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if _, err := tx.Exec(
-			`UPDATE jobs SET placement_reasons = ? WHERE id = ?`,
-			encodeStringSlice([]string{fmt.Sprintf("cloud instance %d completed without job result; job returned to unplaced queue", a.instanceID)}),
-			a.jobID,
-		); err != nil {
-			tx.Rollback()
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
 // CountLaunchAttempts returns the number of cloud-associated attempts for a job.
-// Attempts where the job was orphaned before it started (instance failed during
-// provisioning) are excluded — infrastructure failures should not count against
-// the job's retry budget.
+// Attempts that ended orphaned or canceled before the job started are excluded:
+// an instance that failed during provisioning, an offer that sold out before
+// create, or a price-authorization hold is not the job's failure and must not
+// spend its retry budget.
 func CountLaunchAttempts(database *sql.DB, jobID int64) (int, error) {
 	var count int
 	err := database.QueryRow(
@@ -3343,9 +3857,9 @@ func CountLaunchAttempts(database *sql.DB, jobID int64) (int, error) {
 		 WHERE job_id = ?
 		   AND launch_id IS NOT NULL
 		   AND COALESCE(cloud_outcome, '') != ?
-		   AND NOT (COALESCE(cloud_outcome, '') = ? AND start_time IS NULL)`,
+		   AND NOT (COALESCE(cloud_outcome, '') IN (?, ?) AND start_time IS NULL)`,
 		jobID, AttemptOutcomeSuperseded,
-		AttemptOutcomeOrphaned,
+		AttemptOutcomeOrphaned, AttemptOutcomeCancelled,
 	).Scan(&count)
 	return count, err
 }
@@ -3354,7 +3868,7 @@ func CountLaunchAttempts(database *sql.DB, jobID int64) (int, error) {
 // for a job within a specific campaign. This prevents attempts from earlier
 // campaigns (e.g. a previous `launch` command) from counting against the retry
 // budget of the current campaign.
-// Attempts where the job was orphaned before it started are excluded.
+// Attempts orphaned or canceled before the job started are excluded.
 func CountLaunchAttemptsInCampaign(database *sql.DB, jobID int64, campaignID int64) (int, error) {
 	var count int
 	err := database.QueryRow(
@@ -3364,9 +3878,9 @@ func CountLaunchAttemptsInCampaign(database *sql.DB, jobID int64, campaignID int
 		   AND ja.launch_id IS NOT NULL
 		   AND l.campaign_id = ?
 		   AND COALESCE(ja.cloud_outcome, '') != ?
-		   AND NOT (COALESCE(ja.cloud_outcome, '') = ? AND ja.start_time IS NULL)`,
+		   AND NOT (COALESCE(ja.cloud_outcome, '') IN (?, ?) AND ja.start_time IS NULL)`,
 		jobID, campaignID, AttemptOutcomeSuperseded,
-		AttemptOutcomeOrphaned,
+		AttemptOutcomeOrphaned, AttemptOutcomeCancelled,
 	).Scan(&count)
 	return count, err
 }
@@ -3418,7 +3932,8 @@ func ConsecutiveInterruptibleOrphans(database *sql.DB, jobID int64) (int, error)
 // GetLaunchAttempts returns the cloud attempt history for a job, ordered by start time.
 func GetLaunchAttempts(database *sql.DB, jobID int64) ([]LaunchAttempt, error) {
 	rows, err := database.Query(
-		`SELECT id, job_id, launch_id, COALESCE(queued_at, start_time, 0), end_time, cloud_outcome
+		`SELECT id, job_id, launch_id, COALESCE(queued_at, start_time, 0), end_time, cloud_outcome,
+		        COALESCE(abandoned_reason, '')
 		 FROM job_attempts
 		 WHERE job_id = ?
 		   AND launch_id IS NOT NULL
@@ -3436,7 +3951,7 @@ func GetLaunchAttempts(database *sql.DB, jobID int64) ([]LaunchAttempt, error) {
 		var a LaunchAttempt
 		var endedAt sql.NullInt64
 		var outcome sql.NullString
-		if err := rows.Scan(&a.ID, &a.JobID, &a.LaunchID, &a.StartedAt, &endedAt, &outcome); err != nil {
+		if err := rows.Scan(&a.ID, &a.JobID, &a.LaunchID, &a.StartedAt, &endedAt, &outcome, &a.AbandonedReason); err != nil {
 			return nil, err
 		}
 		if endedAt.Valid {
@@ -3893,6 +4408,24 @@ func SumActiveLaunchCostPerHourCents(database *sql.DB) (int, error) {
 		return 0, err
 	}
 	return total, nil
+}
+
+// LiveLaunchLoad reads the live-launch count and aggregate hourly rate under
+// ctx. Both fields share liveLaunchStatuses with the run-rate gate.
+func LiveLaunchLoad(ctx context.Context, database *sql.DB) (count int, centsPerHour int, err error) {
+	if database == nil {
+		return 0, 0, errors.New("live launch load: database unavailable")
+	}
+	err = database.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(COALESCE(cost_per_hour_cents, 0)), 0)
+		 FROM launches
+		 WHERE status IN (`+sqlPlaceholders(len(liveLaunchStatuses))+`)`,
+		anySliceArgs(liveLaunchStatuses)...,
+	).Scan(&count, &centsPerHour)
+	if err != nil {
+		return 0, 0, withContextCause(ctx, fmt.Errorf("live launch load: %w", err))
+	}
+	return count, centsPerHour, nil
 }
 
 // LaunchLiveState holds ephemeral R2-sourced state for a running instance,

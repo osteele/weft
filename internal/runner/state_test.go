@@ -93,10 +93,17 @@ func TestState_SaveLoad(t *testing.T) {
 		StartedAt:        1000,
 		WarmupUntil:      1120,
 		LocalAllotment:   30,
+		StagingBytes:     4096,
+		StagingDuration:  1234,
+		StagingOutcome:   "success",
 		GPUDevices:       []string{"0"},
 		GPUMemGB:         20,
 		RAMReservationKB: 32 * gibKB,
 	})
+	s.Rejected["20"] = opsqueue.RunnerRejectedState{
+		RunID: 42, RejectedAt: 2000, FailureReason: "staging_timeout",
+		StagingBytes: 2048, StagingDuration: 3600000, StagingOutcome: "timeout",
+	}
 	s.RecordFinished("5", 0, 999)
 
 	if err := s.Save(path); err != nil {
@@ -137,6 +144,24 @@ func TestState_SaveLoad(t *testing.T) {
 		t.Errorf("running: expected 1, got %d", len(loaded.Running))
 	}
 	rs := loaded.Running["10"]
+	if rs.StagingBytes != 4096 || rs.StagingDuration != 1234 || rs.StagingOutcome != "success" {
+		t.Fatalf("staging fields did not round-trip: %+v", rs)
+	}
+	rejected := loaded.Rejected["20"]
+	if rejected.StagingBytes != 2048 || rejected.StagingDuration != 3600000 || rejected.StagingOutcome != "timeout" {
+		t.Fatalf("rejected staging fields did not round-trip: %+v", rejected)
+	}
+	data, err := json.Marshal(loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var controllerView opsqueue.RunnerState
+	if err := json.Unmarshal(data, &controllerView); err != nil {
+		t.Fatalf("controller rejected new runner state: %v", err)
+	}
+	if got := controllerView.Running["10"]; got.StagingBytes != 4096 || got.StagingDuration != 1234 || got.StagingOutcome != "success" {
+		t.Fatalf("controller lost staging fields: %+v", got)
+	}
 	if rs.StartedAt != 1000 {
 		t.Errorf("running.started_at: got %d, want 1000", rs.StartedAt)
 	}
@@ -200,6 +225,13 @@ func TestState_JSONCompatibility(t *testing.T) {
 		t.Errorf("current: %v", s.Current)
 	}
 	rs := s.Running["10"]
+	var legacyControllerView opsqueue.RunnerState
+	if err := json.Unmarshal([]byte(bashState), &legacyControllerView); err != nil {
+		t.Fatalf("new controller rejected legacy runner state: %v", err)
+	}
+	if got := legacyControllerView.Running["10"]; got.StagingBytes != 0 || got.StagingDuration != 0 || got.StagingOutcome != "" {
+		t.Fatalf("legacy state should leave staging evidence unknown: %+v", got)
+	}
 	if rs.StartedAt != 1000 {
 		t.Errorf("started_at: %d", rs.StartedAt)
 	}

@@ -2,12 +2,14 @@ package agentdeploy
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,9 +72,15 @@ func StartBackgroundPrewarm(goos, goarch string) {
 	}()
 }
 
-func buildOnDemand(version, goos, goarch, outputPath string, output io.Writer, onProgress BuildProgressFunc) error {
+func buildOnDemand(ctx context.Context, version, goos, goarch, outputPath string, output io.Writer, onProgress BuildProgressFunc) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if onProgress == nil {
 		onProgress = func(string) {}
+	}
+	if goos == runtime.GOOS && goarch == runtime.GOARCH {
+		return buildNativeSource(ctx, version, goos, goarch, outputPath, output, onProgress)
 	}
 	builders, err := resolveBuilders(goos, goarch)
 	if err != nil {
@@ -85,7 +93,10 @@ func buildOnDemand(version, goos, goarch, outputPath string, output io.Writer, o
 
 	var attempts []string
 	for _, builder := range builders {
-		err := runBuilder(version, goos, goarch, outputPath, builder, output, onProgress)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := runBuilder(ctx, version, goos, goarch, outputPath, builder, output, onProgress)
 		if err == nil {
 			// Report what was tried and failed even though this one worked.
 			// Discarding it is how a builder that has been broken for months
@@ -110,13 +121,13 @@ func buildOnDemand(version, goos, goarch, outputPath string, output io.Writer, o
 		ErrAgentNotAvailable, goos, goarch, strings.Join(attempts, "; "))
 }
 
-func runBuilder(version, goos, goarch, outputPath string, builder config.AgentBuilder, output io.Writer, onProgress BuildProgressFunc) error {
+func runBuilder(ctx context.Context, version, goos, goarch, outputPath string, builder config.AgentBuilder, output io.Writer, onProgress BuildProgressFunc) error {
 	switch strings.ToLower(strings.TrimSpace(builder.Type)) {
 	case "ssh":
-		return buildViaSSHBuilder(version, goos, goarch, outputPath, builder, output, onProgress)
+		return buildViaSSHBuilder(ctx, version, goos, goarch, outputPath, builder, output, onProgress)
 	case "fly":
 		var captured bytes.Buffer
-		_, err := BuildViaFlyBuilderWithProgress(version, goos, goarch, outputPath, builder, io.MultiWriter(&captured, output), onProgress)
+		_, err := BuildViaFlyBuilderWithProgressContext(ctx, version, goos, goarch, outputPath, builder, io.MultiWriter(&captured, output), onProgress)
 		if err == nil {
 			return nil
 		}
@@ -145,6 +156,9 @@ func resolveBuilders(goos, goarch string) ([]config.AgentBuilder, error) {
 	}
 
 	cfg, err := config.Load()
+	if err != nil {
+		return nil, fmt.Errorf("load builder config: %w", err)
+	}
 	defaultIdentity := ""
 	if err == nil && cfg != nil {
 		defaultIdentity = cfg.Cloud.SSH.ExpandedIdentityFile()
@@ -157,13 +171,19 @@ func resolveBuilders(goos, goarch string) ([]config.AgentBuilder, error) {
 	root, _ := repoRootFunc()
 	repoEnv := map[string]string{}
 	if root != "" {
-		repoEnv = loadRepoEnvVars(root)
+		repoEnv, err = loadRepoEnvVars(root)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// The repo env file is only visible to processes started in (or compiled
 	// from) a checkout that carries it; installs from a jj workspace and the
 	// daemon are neither, so without a config-dir fallback they resolve zero
 	// builders. Precedence: process env > repo env file > config-dir env file.
-	configEnv := loadConfigEnvVars()
+	configEnv, err := loadConfigEnvVars()
+	if err != nil {
+		return nil, err
+	}
 	env := func(key string) string {
 		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 			return v
@@ -260,7 +280,7 @@ func envOrDefault(v, fallback string) string {
 	return v
 }
 
-func buildViaSSHBuilder(version, goos, goarch, outputPath string, builder config.AgentBuilder, output io.Writer, onProgress BuildProgressFunc) error {
+func buildViaSSHBuilder(ctx context.Context, version, goos, goarch, outputPath string, builder config.AgentBuilder, output io.Writer, onProgress BuildProgressFunc) error {
 	if onProgress == nil {
 		onProgress = func(string) {}
 	}
@@ -273,7 +293,7 @@ func buildViaSSHBuilder(version, goos, goarch, outputPath string, builder config
 		return fmt.Errorf("locate repo root: %w", err)
 	}
 	onProgress("connecting to ssh builder")
-	if err := quickCheckSSHBuilder(builder, moduleGoVersion()); err != nil {
+	if err := quickCheckSSHBuilder(ctx, builder, moduleGoVersion()); err != nil {
 		return err
 	}
 	remoteDir := envOrDefault(builder.RemoteDir, "~/.cache/weft/agent-build")
@@ -285,7 +305,7 @@ func buildViaSSHBuilder(version, goos, goarch, outputPath string, builder config
 	// never built — or whose cache was cleaned — fails here rather than
 	// bootstrapping. Create it first.
 	mkdirArgs := append(sshBaseArgs(builder), "mkdir -p "+shellQuote(remoteDir))
-	if out, err := runCommandCapture("", nil, "ssh", mkdirArgs...); err != nil {
+	if out, err := runCommandCapture(ctx, "", nil, "ssh", mkdirArgs...); err != nil {
 		return fmt.Errorf("create build directory on %s: %s", builder.Host, strings.TrimSpace(out))
 	}
 
@@ -303,16 +323,17 @@ func buildViaSSHBuilder(version, goos, goarch, outputPath string, builder config
 		root + "/",
 		builder.Host + ":" + remoteDir + "/",
 	}
-	if out, err := runCommandCapture("", nil, "rsync", args...); err != nil {
+	if out, err := runCommandCapture(ctx, "", nil, "rsync", args...); err != nil {
 		return fmt.Errorf("rsync source: %s", strings.TrimSpace(out))
 	}
 
 	onProgress("building")
-	buildCmd := fmt.Sprintf("cd %s && CGO_ENABLED=1 GOOS=%s GOARCH=%s %s build -buildvcs=false -ldflags %s -o %s ./cmd/agent",
+	// SSH builders may share a small machine with network services.
+	buildCmd := fmt.Sprintf("cd %s && CGO_ENABLED=1 GOOS=%s GOARCH=%s GOMAXPROCS=1 timeout --kill-after=30s 10m nice -n 10 %s build -p=1 -buildvcs=false -ldflags %s -o %s ./cmd/agent",
 		shellQuote(remoteDir), goos, goarch, shellQuote(remoteGo),
 		shellQuote("-X main.version="+version), shellQuote(remoteOut))
 	sshArgs := append(sshBaseArgs(builder), buildCmd)
-	if out, err := runCommandCapture("", nil, "ssh", sshArgs...); err != nil {
+	if out, err := runCommandCapture(ctx, "", nil, "ssh", sshArgs...); err != nil {
 		return fmt.Errorf("remote build: %s", strings.TrimSpace(out))
 	}
 
@@ -321,7 +342,7 @@ func buildViaSSHBuilder(version, goos, goarch, outputPath string, builder config
 		return fmt.Errorf("create output dir: %w", err)
 	}
 	onProgress("downloading")
-	if out, err := runCommandCapture("", nil, "rsync", "-az", "-e", rsyncSSH, builder.Host+":"+remoteOut, tmp); err != nil {
+	if out, err := runCommandCapture(ctx, "", nil, "rsync", "-az", "-e", rsyncSSH, builder.Host+":"+remoteOut, tmp); err != nil {
 		return fmt.Errorf("download build: %s", strings.TrimSpace(out))
 	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
@@ -343,7 +364,7 @@ func buildViaSSHBuilder(version, goos, goarch, outputPath string, builder config
 // module, or a toolchain that must download hundreds of megabytes first. Each
 // of those is one round trip to detect and, undetected, is paid as a full
 // source sync followed by a failure.
-func quickCheckSSHBuilder(builder config.AgentBuilder, goVersion string) error {
+func quickCheckSSHBuilder(ctx context.Context, builder config.AgentBuilder, goVersion string) error {
 	goBin := envOrDefault(builder.GoBin, "/usr/local/go/bin/go")
 	// Probe $HOME rather than the build directory: the build directory may not
 	// exist yet on a host that has never built, and df on a missing path prints
@@ -353,7 +374,7 @@ func quickCheckSSHBuilder(builder config.AgentBuilder, goVersion string) error {
 		"df -Pk \"$HOME\" 2>/dev/null | awk 'NR==2{print $4}'; %s version 2>&1 || echo NO_TOOLCHAIN",
 		shellQuote(goBin))
 	args := append(sshBaseArgs(builder), probe)
-	out, err := runCommandCapture("", nil, "ssh", args...)
+	out, err := runCommandCapture(ctx, "", nil, "ssh", args...)
 	if err != nil {
 		return fmt.Errorf("connect ssh builder: %s", strings.TrimSpace(out))
 	}
@@ -444,13 +465,19 @@ func rsyncSSHCommand(builder config.AgentBuilder) string {
 	return "ssh " + strings.Join(quoted, " ")
 }
 
-func runCommandCapture(dir string, env []string, name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
+func runCommandCapture(ctx context.Context, dir string, env []string, name string, args ...string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	if len(env) > 0 {
 		cmd.Env = env
 	}
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return string(out), ctx.Err()
+	}
 	return string(out), err
 }
 
@@ -515,7 +542,7 @@ func builderHostRefusal(host string, explicit bool) string {
 
 // resolveSSHHostName returns the HostName an ssh alias expands to.
 func resolveSSHHostName(host string) string {
-	out, err := runCommandCapture("", nil, "ssh", "-G", host)
+	out, err := runCommandCapture(context.Background(), "", nil, "ssh", "-G", host)
 	if err != nil {
 		return ""
 	}

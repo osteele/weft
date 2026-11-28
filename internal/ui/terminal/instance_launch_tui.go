@@ -290,6 +290,11 @@ type launchModel struct {
 	assetStageSignature     string
 	assetStageErr           error
 	assetStager             *campaign.R2AssetStager
+	// ctx is the owning CLI request context. Background planning work
+	// (reconciliation regroup, on-prem refresh) feeds it into the campaign
+	// disk estimator so a canceled request cannot keep estimating against
+	// the operational database.
+	ctx context.Context
 
 	// Cached tradeoff display data — recomputed only when tradeoffRowsDirty.
 	cachedTradeoffRows    []campaign.StrategySummaryRow
@@ -557,7 +562,7 @@ func (m *launchModel) adjustOffset() {
 	}
 }
 
-func newLaunchModel(database *sql.DB, clients []cloud.Client, providerErr error, cfg *config.Config, groups []campaign.InstanceGroup, opts campaign.LaunchOpts, predCfg *predictor.Config, gpuFilter string, projectFilter string, jobIDFilter map[int64]bool, reconciling bool, fromWatch bool, inlineWatchEnabled bool) launchModel {
+func newLaunchModel(ctx context.Context, database *sql.DB, clients []cloud.Client, providerErr error, cfg *config.Config, groups []campaign.InstanceGroup, opts campaign.LaunchOpts, predCfg *predictor.Config, gpuFilter string, projectFilter string, jobIDFilter map[int64]bool, reconciling bool, fromWatch bool, inlineWatchEnabled bool) launchModel {
 	items, selected, cursor := buildItemsFromGroups(groups)
 
 	s := spinner.New()
@@ -570,6 +575,7 @@ func newLaunchModel(database *sql.DB, clients []cloud.Client, providerErr error,
 		selected:                selected,
 		reconciling:             reconciling,
 		loading:                 true,
+		ctx:                     ctx,
 		database:                database,
 		clients:                 clients,
 		providerErr:             providerErr,
@@ -632,6 +638,7 @@ func (m launchModel) runReconciliation() tea.Cmd {
 	gpuFilter := m.gpuFilter
 	projectFilter := m.projectFilter
 	jobIDFilter := m.jobIDFilter
+	ctx := m.ctx
 	return func() tea.Msg {
 		var warn string
 		warnings := syncCloudStateTwoPhaseForTUI(database)
@@ -641,7 +648,7 @@ func (m launchModel) runReconciliation() tea.Cmd {
 		r2Client, _ := buildR2Client(cfg)
 
 		// Re-query unplaced jobs since reconciliation may have freed some
-		jobs, err := db.ListUnplacedJobs(database)
+		jobs, err := db.ListUnplacedJobs(context.Background(), database)
 		if err != nil {
 			return reconcileDoneMsg{err: fmt.Errorf("refresh unplaced jobs after reconciliation: %w", err)}
 		}
@@ -649,7 +656,10 @@ func (m launchModel) runReconciliation() tea.Cmd {
 		jobs = filterLaunchJobsForScope(jobs, projectFilter)
 		jobs = db.FilterJobsByIDSet(jobs, jobIDFilter)
 
-		groups := campaign.PrepareGroupsWithConfig(jobs, database, cfg, gpuFilter, r2Client)
+		groups, err := campaign.PrepareGroupsWithConfig(ctx, jobs, database, cfg, gpuFilter, r2Client)
+		if err != nil {
+			return reconcileDoneMsg{err: fmt.Errorf("re-estimate placement disk requirements: %w", err)}
+		}
 
 		return reconcileDoneMsg{groups: groups, warn: warn}
 	}
@@ -662,7 +672,7 @@ func (m launchModel) fetchRawOffers(background bool) tea.Cmd {
 	database := m.database
 	revision := m.groupRevision
 	return func() tea.Msg {
-		reusable, _ := campaign.FindReusableInstances(database)
+		reusable, _ := campaign.FindReusableInstances(m.ctx, database)
 		if len(clients) == 0 && len(reusable) == 0 {
 			err := providerErr
 			if err == nil {
@@ -688,8 +698,9 @@ func (m launchModel) runOnPremRefresh() tea.Cmd {
 	projectFilter := m.projectFilter
 	jobIDFilter := m.jobIDFilter
 	ch := m.onPremProgressCh
+	ctx := m.ctx
 	return func() tea.Msg {
-		groups, err := refreshLaunchGroupsWithOnPrem(database, cfg, gpuFilter, projectFilter, jobIDFilter, func(current, total int) {
+		groups, err := refreshLaunchGroupsWithOnPrem(ctx, database, cfg, gpuFilter, projectFilter, jobIDFilter, func(current, total int) {
 			select {
 			case ch <- onPremProgressMsg{current: current, total: total}:
 			default:
@@ -740,6 +751,7 @@ func (m launchModel) buildProfilePlans(background bool) tea.Cmd {
 		}
 		planOptions := campaign.AutoPlannerOptions(m.appConfig)
 		plans := campaign.BuildProfilePlansFromSplitRawWithPlanSpecsAndOptions(
+			m.ctx,
 			database,
 			clients,
 			groups,
@@ -1020,7 +1032,7 @@ func (m launchModel) fetchEstimatesForOffers(offers []campaign.GroupOffer, cache
 				}
 			}
 		}
-		estimates := campaign.EstimateCosts(m.database, offers, predConfig, overheadModel, nil, survivalModel, onProgress)
+		estimates := campaign.EstimateCosts(m.ctx, m.database, offers, predConfig, overheadModel, nil, survivalModel, onProgress)
 		return estimatesLoadedMsg{estimates: estimates, cacheKey: cacheKey}
 	}
 }
@@ -1163,7 +1175,7 @@ func hasLaunchR2Config(cfg *config.Config) bool {
 	if cfg == nil {
 		return false
 	}
-	r2Cfg := cfg.Vastai.R2
+	r2Cfg := cfg.R2Settings()
 	return strings.TrimSpace(r2Cfg.AccountID) != "" &&
 		strings.TrimSpace(r2Cfg.AccessKeyID) != "" &&
 		strings.TrimSpace(r2Cfg.SecretAccessKey) != "" &&
@@ -1178,10 +1190,14 @@ func (m launchModel) startAssetStagingForGroups(groups []campaign.InstanceGroup)
 	if signature == "" || signature == m.assetStageSignature {
 		return nil
 	}
+	database := m.database
 	phaseCh := m.assetStageCh
-	r2Cfg := m.appConfig.Vastai.R2.ToCloudR2Config()
 	return func() tea.Msg {
-		stager, err := campaign.StartR2AssetStagingWithReporter(r2Cfg, groups, func(_ campaign.AssetStageStatus) {
+		r2Cfg, err := m.appConfig.R2Settings().ToCloudR2Config()
+		if err != nil {
+			return assetStageStartedMsg{signature: signature, err: err}
+		}
+		stager, err := campaign.StartR2AssetStagingWithReporter(database, r2Cfg, groups, func(_ campaign.AssetStageStatus) {
 			select {
 			case phaseCh <- assetStageChangedMsg{signature: signature}:
 			default:
@@ -1686,7 +1702,7 @@ func (m launchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if len(m.partialErrors) > 0 {
 				m.inlineWatch.partialErrors = m.partialErrors
 				if m.database != nil {
-					unplaced, _ := db.ListUnplacedJobs(m.database)
+					unplaced, _ := db.ListUnplacedJobs(context.Background(), m.database)
 					m.inlineWatch.partialErrorJobs = unplaced
 				}
 			}
@@ -2299,12 +2315,13 @@ func (m launchModel) launchInstances() tea.Cmd {
 		var err error
 		if opts.DistinctMachines {
 			prep, err = campaign.PrepareNewInstanceLaunchPlanWithOptions(
-				database, clients, providerErr, m.groups, m.selected,
+				m.ctx, database, clients, providerErr, m.groups, m.selected,
 				profile, opts.MinSurvival, m.appConfig.CampaignReliability(),
 				predCfg, overheadModel, survivalModel, nil, planOptions,
 			)
 		} else {
 			prep, err = prepareLaunchExecutionPlan(
+				m.ctx,
 				database,
 				clients,
 				providerErr,
@@ -2357,10 +2374,13 @@ func (m launchModel) launchInstances() tea.Cmd {
 		// If async estimation has not finished yet, compute estimates now so
 		// launched campaigns still persist estimated_cost_cents.
 		if len(selectedEstimates) == 0 {
-			selectedEstimates = campaign.EstimateCosts(m.database, launchGroupOffers, predCfg, overheadModel, nil, survivalModel, nil)
+			selectedEstimates = campaign.EstimateCosts(m.ctx, m.database, launchGroupOffers, predCfg, overheadModel, nil, survivalModel, nil)
 		}
 
-		r2Cfg := cfg.Vastai.R2.ToCloudR2Config()
+		r2Cfg, err := cfg.R2Settings().ToCloudR2Config()
+		if err != nil {
+			return instancesLaunchedMsg{err: fmt.Errorf("resolve R2 credentials: %w", err)}
+		}
 		sendCampaignPhase("preparing instance launch")
 		opts.PlacementAlternatives = campaign.PlacementAlternativesByLaunchGroup(launchGroupOffers)
 

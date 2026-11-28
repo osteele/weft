@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/osteele/weft/internal/db"
-	"github.com/osteele/weft/internal/logcache"
 	"github.com/osteele/weft/internal/progress"
 )
 
@@ -24,7 +23,7 @@ func jobProgressSummary(database *sql.DB, job *db.Job) string {
 			}
 		}
 	}
-	content, err := logcache.Read(job.ID)
+	content, err := readLogicalJobLog(database, job)
 	if err != nil {
 		return ""
 	}

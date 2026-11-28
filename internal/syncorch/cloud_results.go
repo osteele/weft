@@ -6,9 +6,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/osteele/weft/internal/cloudsync"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
+	"github.com/osteele/weft/internal/hosttelemetry"
 	"github.com/osteele/weft/internal/ids"
 	"github.com/osteele/weft/internal/notify"
 	"github.com/osteele/weft/internal/oplog"
@@ -72,13 +75,24 @@ func SyncCloudJobResultsWithOptions(parent context.Context, cfg *config.Config, 
 		}
 	}
 
-	if cfg == nil || cfg.Vastai.R2.Bucket == "" || cfg.Vastai.R2.AccessKeyID == "" {
+	if cfg == nil || cfg.R2Settings().Bucket == "" || cfg.R2Settings().AccessKeyID == "" {
 		return updated
 	}
 
-	r2Cfg := R2Config(cfg)
+	r2Cfg, err := R2Config(cfg)
+	if err != nil {
+		// A broken reference or unreadable credential source must reach the
+		// nonverbose daemon log, not only a verbose terminal: callers reading
+		// the returned count otherwise see an ordinary zero.
+		slog.Warn("R2 credential resolution failed; results sync disabled this round", "component", "sync", "error", err)
+		if verbose {
+			fmt.Fprintf(os.Stderr, "Warning: R2 credentials: %v\n", err)
+		}
+		return updated
+	}
 	r2Client, err := r2.New(r2Cfg)
 	if err != nil {
+		slog.Warn("R2 client build failed; results sync disabled this round", "component", "sync", "error", err)
 		if verbose {
 			fmt.Fprintf(os.Stderr, "Warning: R2 client: %v\n", err)
 		}
@@ -114,16 +128,15 @@ func SyncCloudJobResultsWithOptions(parent context.Context, cfg *config.Config, 
 
 	// Safety net: finalize jobs stuck "running" on completed launches.
 	// Checks R2 for late-arriving .complete markers before marking dead.
-	// Also called (DB-only) from syncRentalJobsStatus for immediate repair
-	// when cloud sync times out; this call uses R2 for better accuracy.
-	if repaired, err := campaign.FinalizeStuckJobsWithR2Check(database, r2Client); err != nil {
-		slog.Warn("failed to finalize stuck jobs", "component", "sync", "error", err)
-	} else {
-		for _, jobID := range repaired {
-			slog.Info("finalized stuck job on completed launch", "component", "sync", "job_id", jobID)
-		}
-		updated += len(repaired)
+	// A missing observer or canceled read preserves unknown outcomes.
+	repaired, finalizeErr := campaign.FinalizeStuckJobsWithR2Check(ctx, database, r2Client)
+	if finalizeErr != nil {
+		slog.Warn("failed to finalize stuck jobs", "component", "sync", "error", finalizeErr)
 	}
+	for _, jobID := range repaired {
+		slog.Info("finalized stuck job on completed launch", "component", "sync", "job_id", jobID)
+	}
+	updated += len(repaired)
 
 	// Backfill HF download bandwidth observations from historical phase timings.
 	// Idempotent — skips datacenters that already have observations.
@@ -136,14 +149,15 @@ func SyncCloudJobResultsRepair(parent context.Context, cfg *config.Config, datab
 	if parent == nil {
 		parent = context.Background()
 	}
-	if cfg == nil || cfg.Vastai.R2.Bucket == "" || cfg.Vastai.R2.AccessKeyID == "" {
+	if cfg == nil || cfg.R2Settings().Bucket == "" || cfg.R2Settings().AccessKeyID == "" {
 		return 0
 	}
 
-	r2Client, err := r2.New(R2Config(cfg))
+	r2Client, err := r2NewResolved(cfg)
 	if err != nil {
+		slog.Warn("R2 credentials unavailable; historical completion repair disabled this round", "component", "sync", "error", err)
 		if verbose {
-			fmt.Fprintf(os.Stderr, "Warning: R2 client: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Warning: %v\n", err)
 		}
 		return 0
 	}
@@ -274,6 +288,9 @@ func syncBroadCloudJobResults(ctx context.Context, database *sql.DB, r2Client *r
 				if err := syncCloudLiveTelemetry(ctx, r2Client, database, jobID); err != nil && verbose {
 					fmt.Fprintf(os.Stderr, "Warning: cloud job %s live telemetry sync failed: %v\n", ids.FormatJobID(jobID), err)
 				}
+				if err := syncCloudLiveHostTelemetry(ctx, r2Client, database, jobID); err != nil && verbose {
+					fmt.Fprintf(os.Stderr, "Warning: cloud job %s live host telemetry sync failed: %v\n", ids.FormatJobID(jobID), err)
+				}
 			}(jobID)
 		}
 		wg.Wait()
@@ -356,6 +373,24 @@ type cloudAttemptSyncCandidate struct {
 	LaunchID     int64
 	Status       string
 	LaunchStatus string
+	// AttemptStatus is the selected attempt's own status. It differs from
+	// Status when the job reads terminal by intent (a cancel recorded against
+	// a live rental) while its attempt is still open.
+	AttemptStatus string
+}
+
+// awaitsStartedMarker reports whether the candidate's exact attempt has not
+// yet been observed to start. A canceled or killed job whose attempt is still
+// queued on its rental qualifies too: the instance may start it anyway, and
+// that start is the positive evidence the cancel sweep acts on.
+func (c cloudAttemptSyncCandidate) awaitsStartedMarker() bool {
+	switch c.Status {
+	case db.StatusQueued:
+		return true
+	case db.StatusCanceled, db.StatusKilled:
+		return c.AttemptStatus == db.StatusQueued
+	}
+	return false
 }
 
 func syncCurrentCloudJobResults(ctx context.Context, database *sql.DB, r2Client *r2.Client, verbose bool) (int, map[int64]struct{}) {
@@ -403,7 +438,7 @@ func syncCurrentCloudJobResults(ctx context.Context, database *sql.DB, r2Client 
 			}
 
 			started := false
-			if candidate.Status == db.StatusQueued {
+			if candidate.awaitsStartedMarker() {
 				started = syncExpectedStartedJobMarker(ctx, database, r2Client, candidate.JobID, candidate.RunID, verbose)
 				if started {
 					mu.Lock()
@@ -421,6 +456,9 @@ func syncCurrentCloudJobResults(ctx context.Context, database *sql.DB, r2Client 
 				if err := syncCloudLiveTelemetry(ctx, r2Client, database, candidate.JobID); err != nil && verbose {
 					fmt.Fprintf(os.Stderr, "Warning: cloud job %s live telemetry sync failed: %v\n", ids.FormatJobID(candidate.JobID), err)
 				}
+				if err := syncCloudLiveHostTelemetry(ctx, r2Client, database, candidate.JobID); err != nil && verbose {
+					fmt.Fprintf(os.Stderr, "Warning: cloud job %s live host telemetry sync failed: %v\n", ids.FormatJobID(candidate.JobID), err)
+				}
 			}
 		}(candidate)
 	}
@@ -436,13 +474,14 @@ func SyncTargetedCloudJobResults(parent context.Context, cfg *config.Config, dat
 	if parent == nil {
 		parent = context.Background()
 	}
-	if cfg == nil || cfg.Vastai.R2.Bucket == "" || cfg.Vastai.R2.AccessKeyID == "" {
+	if cfg == nil || cfg.R2Settings().Bucket == "" || cfg.R2Settings().AccessKeyID == "" {
 		return 0
 	}
-	r2Client, err := r2.New(R2Config(cfg))
+	r2Client, err := r2NewResolved(cfg)
 	if err != nil {
+		slog.Warn("R2 credentials unavailable; targeted completion check disabled this round", "component", "sync", "error", err)
 		if verbose {
-			fmt.Fprintf(os.Stderr, "Warning: R2 client: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Warning: %v\n", err)
 		}
 		return 0
 	}
@@ -485,6 +524,27 @@ func SyncTargetedCloudJobResultsWithClient(ctx context.Context, database *sql.DB
 			continue
 		}
 		if !markers.HasUnprocessedComplete(jobID) {
+			// Every observed completion is settled. The one exception is the
+			// job's own latest attempt when it still owes the facts a user
+			// stop could not supply and its exact .complete marker exists:
+			// that settlement drained it unread, so it is read again.
+			if runID, awaiting, err := db.LatestCloudAttemptAwaitingStopEvidence(database, jobID); err != nil {
+				if verbose {
+					fmt.Fprintf(os.Stderr, "Warning: cloud job %s stop evidence check failed: %v\n", ids.FormatJobID(jobID), err)
+				}
+			} else if awaiting && markers.HasCompletedMarker(jobID, r2keys.JobAttemptComplete(jobID, runID)) {
+				result := syncExpectedCompletedJobMarker(ctx, database, r2Client, jobID, runID, verbose)
+				if result.completed {
+					updated++
+					if result.updatedInstanceID > 0 {
+						updatedInstanceIDs[result.updatedInstanceID] = struct{}{}
+					}
+					continue
+				}
+			}
+			if syncTargetedAttemptSource(ctx, r2Client, database, jobID, verbose) {
+				updated++
+			}
 			continue
 		}
 		result := syncOneCompletedJobMarker(ctx, database, r2Client, markers, jobID, strconv.FormatInt(jobID, 10), verbose)
@@ -509,29 +569,165 @@ func syncTargetedAttemptPublication(ctx context.Context, r2Client *r2.Client, da
 	).Scan(&runID); err != nil || !runID.Valid || runID.Int64 <= 0 {
 		return
 	}
-	syncAttemptPublicationReport(ctx, r2Client, database, jobID, runID.Int64)
+	campaign.SyncAttemptPublicationReport(ctx, r2Client, database, jobID, runID.Int64)
 }
 
+func syncTargetedAttemptSource(ctx context.Context, r2Client *r2.Client, database *sql.DB, jobID int64, verbose bool) bool {
+	var runID sql.NullInt64
+	if err := database.QueryRow(
+		`SELECT latest_run_id FROM job_status WHERE id = ? AND tombstoned = 0`,
+		jobID,
+	).Scan(&runID); err != nil || !runID.Valid || runID.Int64 <= 0 {
+		return false
+	}
+	pending, err := campaign.CloudSourceReceiptPending(database, jobID, runID.Int64)
+	if err != nil || !pending {
+		if err != nil && verbose {
+			fmt.Fprintf(os.Stderr, "Warning: cloud job %s source receipt state failed: %v\n", ids.FormatJobID(jobID), err)
+		}
+		return false
+	}
+	changed, err := campaign.SyncCloudSourceExecution(ctx, r2Client, database, jobID, runID.Int64, "", time.Time{})
+	if err != nil {
+		if verbose {
+			fmt.Fprintf(os.Stderr, "Warning: cloud job %s source receipt remains pending: %v\n", ids.FormatJobID(jobID), err)
+		}
+		return false
+	}
+	return changed
+}
+
+// stopEvidencePendingExpr is true (correlated on job_status js) when the
+// job's latest attempt still owes the physical facts a user stop could not
+// supply — the same predicate as db.CloudAttemptAwaitsStopEvidence: stop
+// intent on the job, a rental binding on the attempt, no observed exit, and
+// the attempt either still open or closed only by stop/teardown bookkeeping.
+// It reads the attempt's own launch_id, because job_status hides the launch of
+// an attempt closed with a canceled teardown outcome. It is bounded exactly
+// like the rest of the routine set: a live launch at any age, otherwise the
+// attempt end, the launch's end/creation, or the stop request inside the
+// routine lookback. Older rows are left to the explicit repair and targeted
+// syncs. Bind args: 4 live launch statuses, then the cutoff three times.
+const stopEvidencePendingExpr = `EXISTS (
+	SELECT 1 FROM job_attempts sa
+	JOIN jobs sj ON sj.id = sa.job_id
+	LEFT JOIN launches sl ON sl.id = sa.launch_id
+	WHERE sa.id = js.latest_run_id AND sa.job_id = js.id
+	  AND sa.launch_id IS NOT NULL AND sa.abandoned_at IS NULL AND sa.exit_code IS NULL
+	  AND (sa.end_time IS NULL OR sa.status IN ('` + db.StatusCanceled + `', '` + db.StatusKilled + `'))
+	  AND sj.requested_status IN ('` + db.StatusCanceled + `', '` + db.StatusKilled + `')
+	  AND NOT EXISTS (SELECT 1 FROM hedge_attempts sha WHERE sha.attempt_id = sa.id)
+	  AND (sl.status IN (?, ?, ?, ?)
+	       OR COALESCE(NULLIF(sa.end_time, 0), sl.ended_at, sl.created_at, 0) >= ?
+	       OR COALESCE(sj.cancel_requested_at, 0) >= ?
+	       OR COALESCE(sj.killed_at, 0) >= ?)
+)`
+
+func stopEvidencePendingArgs(cutoff int64) []any {
+	return []any{
+		db.LaunchStatusLaunching, db.LaunchStatusRunning, db.LaunchStatusPaused, db.LaunchStatusGrace,
+		cutoff, cutoff, cutoff,
+	}
+}
+
+// listCloudAttemptSyncCandidates returns the current cloud job attempts the
+// routine results sync must check: live attempts at any age and terminal
+// attempts inside the routine completion-backfill lookback.
+//
+// Open/recent attempts and live/recent launch bindings bound a conservative
+// candidate set. The canonical status and COALESCE lookback below decide
+// eligibility; a nonauthoritative sibling cannot replace the selected run.
+//
+// A job the user canceled or killed reads terminal by intent, but its attempt
+// may still owe its own start, exit and end: still open on its rental, closed
+// by cancel bookkeeping at the request time, or closed by launch teardown.
+// Those attempts stay candidates (stopEvidencePendingExpr) until their exit is
+// recorded, within the same bounds.
 func listCloudAttemptSyncCandidates(database *sql.DB, now time.Time) ([]cloudAttemptSyncCandidate, error) {
 	terminalCutoff := now.Add(-routineCompletionBackfillLookback).Unix()
-	rows, err := database.Query(`
-		SELECT js.id, COALESCE(js.latest_run_id, 0), js.status, js.launch_id, l.status,
-		       js.start_time, js.end_time, js.exit_code, js.last_synced_status
-		FROM job_status js
-		JOIN launches l ON l.id = js.launch_id
-		WHERE js.tombstoned = 0
-		  AND js.launch_id IS NOT NULL
-		  AND (
-		    js.status IN (?, ?, ?, ?)
-		    OR (
-		      js.status IN (?, ?, ?, ?)
-		      AND COALESCE(l.ended_at, NULLIF(js.end_time, 0), l.created_at) >= ?
-		    )
-		  )
-		ORDER BY js.id`,
+	args := []any{}
+	args = append(args, stopEvidencePendingArgs(terminalCutoff)...)
+	args = append(args,
+		terminalCutoff,
+		db.LaunchStatusLaunching, db.LaunchStatusRunning, db.LaunchStatusPaused, db.LaunchStatusGrace, terminalCutoff,
+		db.LaunchStatusLaunching, db.LaunchStatusRunning, db.LaunchStatusPaused, db.LaunchStatusGrace, terminalCutoff,
 		db.StatusQueued, db.StatusStarting, db.StatusRunning, db.StatusPaused,
 		db.StatusCompleted, db.StatusFailed, db.StatusDead, db.StatusKilled,
 		terminalCutoff,
+		db.StatusCompleted, db.StatusFailed, db.StatusDead, db.StatusKilled, terminalCutoff,
+		db.StatusCanceled, db.StatusKilled,
+	)
+	args = append(args, stopEvidencePendingArgs(terminalCutoff)...)
+	rows, err := database.Query(`
+		SELECT js.id, COALESCE(js.latest_run_id, 0), js.status, js.launch_id, l.status,
+		       js.start_time, js.end_time, js.exit_code, js.last_synced_status,
+		       (p.attempt_id IS NULL OR p.required_artifacts_state IN ('pending', 'unknown')
+		        OR p.drain_state IN ('pending', 'unknown')),
+		       EXISTS (
+		         SELECT 1 FROM job_attempts sa
+		         WHERE sa.id = js.latest_run_id
+		           AND json_extract(sa.job_metadata, '$.source.execution.dispatch_mode') = 'pinned_cloud_manifest'
+		           AND COALESCE(json_extract(sa.job_metadata, '$.source.execution.verification'), '') IN ('', 'pending')
+		       ),
+		       COALESCE((SELECT ca.status FROM job_attempts ca WHERE ca.id = js.latest_run_id), ''),
+		       `+stopEvidencePendingExpr+`
+		FROM job_status js
+		LEFT JOIN launches l ON l.id = js.launch_id
+		LEFT JOIN attempt_publication_state p ON p.attempt_id = js.latest_run_id
+		WHERE js.id IN (
+			-- Live authority: open attempts stay candidates at any age.
+			SELECT job_id FROM job_attempts WHERE end_time IS NULL
+			UNION
+			-- Recent terminal authority: attempts closed inside the routine
+			-- backfill lookback.
+			SELECT job_id FROM job_attempts
+			WHERE end_time IS NOT NULL AND end_time != 0 AND end_time >= ?
+			UNION
+			-- Launch custody, legacy bindings: attempts still owned by a live
+			-- instance, or by an instance ended or created inside the lookback.
+			SELECT job_id FROM job_attempts
+			WHERE launch_id IN (
+				SELECT cl.id FROM launches cl
+				WHERE cl.status IN (?, ?, ?, ?)
+				   OR COALESCE(cl.ended_at, cl.created_at) >= ?
+			)
+			UNION
+			-- Launch custody, target-backed bindings.
+			SELECT job_id FROM job_attempts
+			WHERE target_id IN (
+				SELECT ct.id FROM execution_targets ct
+				WHERE ct.kind = 'rental_instance' AND ct.launch_id IN (
+					SELECT cl.id FROM launches cl
+					WHERE cl.status IN (?, ?, ?, ?)
+					   OR COALESCE(cl.ended_at, cl.created_at) >= ?
+				)
+			)
+		)
+		AND js.tombstoned = 0
+		  AND (
+		    (js.launch_id IS NOT NULL AND (
+		      js.status IN (?, ?, ?, ?)
+		      OR (
+		        js.status IN (?, ?, ?, ?)
+		        AND COALESCE(l.ended_at, NULLIF(js.end_time, 0), l.created_at) >= ?
+		      )
+		    ))
+		    OR (js.launch_id IS NULL
+		      AND js.status IN (?, ?, ?, ?)
+		      AND js.latest_run_id IS NOT NULL
+		      AND EXISTS (
+		        SELECT 1 FROM job_attempts ja
+		        WHERE ja.id = js.latest_run_id AND ja.job_id = js.id
+		          AND ja.launch_id IS NULL AND ja.end_time IS NOT NULL
+		          AND ja.end_time != 0 AND ja.end_time >= ?
+		      ))
+		    -- Canceled or killed by intent while the attempt still owes its
+		    -- own start/exit/end: open on its rental, or closed only by stop
+		    -- or teardown bookkeeping (whose launch the view hides).
+		    OR (js.status IN (?, ?) AND `+stopEvidencePendingExpr+`)
+		  )
+		ORDER BY js.id`,
+		args...,
 	)
 	if err != nil {
 		return nil, err
@@ -541,25 +737,45 @@ func listCloudAttemptSyncCandidates(database *sql.DB, now time.Time) ([]cloudAtt
 	var candidates []cloudAttemptSyncCandidate
 	for rows.Next() {
 		var (
-			c                cloudAttemptSyncCandidate
-			startTime        sql.NullInt64
-			endTime          sql.NullInt64
-			exitCode         sql.NullInt64
-			lastSyncedStatus sql.NullString
+			c                       cloudAttemptSyncCandidate
+			startTime               sql.NullInt64
+			endTime                 sql.NullInt64
+			exitCode                sql.NullInt64
+			lastSyncedStatus        sql.NullString
+			launchID                sql.NullInt64
+			launchStatus            sql.NullString
+			publicationNeedsRefresh bool
+			sourceNeedsRefresh      bool
+			stopEvidencePending     bool
 		)
 		if err := rows.Scan(
-			&c.JobID, &c.RunID, &c.Status, &c.LaunchID, &c.LaunchStatus,
-			&startTime, &endTime, &exitCode, &lastSyncedStatus,
+			&c.JobID, &c.RunID, &c.Status, &launchID, &launchStatus,
+			&startTime, &endTime, &exitCode, &lastSyncedStatus, &publicationNeedsRefresh, &sourceNeedsRefresh,
+			&c.AttemptStatus, &stopEvidencePending,
 		); err != nil {
 			return nil, err
+		}
+		if launchID.Valid {
+			c.LaunchID = launchID.Int64
+		}
+		if launchStatus.Valid {
+			c.LaunchStatus = launchStatus.String
 		}
 		switch c.Status {
 		case db.StatusQueued, db.StatusStarting, db.StatusRunning, db.StatusPaused:
 			if db.IsLiveLaunchStatus(c.LaunchStatus) {
 				candidates = append(candidates, c)
 			}
+		case db.StatusCanceled:
+			// A canceled job is read only while its attempt still owes the
+			// physical facts the cancel could not supply; a recorded exit
+			// settles it.
+			if stopEvidencePending {
+				candidates = append(candidates, c)
+			}
 		case db.StatusCompleted, db.StatusFailed, db.StatusDead, db.StatusKilled:
-			if cloudAttemptNeedsCompletionBackfill(c.Status, startTime, endTime, exitCode, lastSyncedStatus) {
+			launchlessRecovery := !launchID.Valid && c.RunID > 0
+			if stopEvidencePending || sourceNeedsRefresh || publicationNeedsRefresh || cloudAttemptNeedsCompletionBackfill(c.Status, startTime, endTime, exitCode, lastSyncedStatus) || launchlessRecovery {
 				candidates = append(candidates, c)
 			}
 		}
@@ -640,7 +856,13 @@ func syncOneCompletedJobMarker(
 		return completedMarkerResult{}
 	}
 	if latestRunID.Valid {
-		syncAttemptPublicationReport(ctx, r2Client, database, jobID, latestRunID.Int64)
+		campaign.SyncAttemptPublicationReport(ctx, r2Client, database, jobID, latestRunID.Int64)
+	}
+	if db.IsTerminalStatus(currentStatus) && latestRunID.Valid {
+		if err := syncCloudLiveHostTelemetry(ctx, r2Client, database, jobID); err != nil {
+			slog.Warn("failed to retrieve terminal live host telemetry",
+				"component", "sync", "job_id", jobID, "run_id", latestRunID.Int64, "error", err)
+		}
 	}
 
 	needsBackfill := false
@@ -652,10 +874,36 @@ func syncOneCompletedJobMarker(
 			return completedMarkerResult{}
 		}
 		if !needsBackfill && latestRunID.Valid {
-			needsBackfill, backfillErr = db.AttemptHasRawTelemetryRows(database, latestRunID.Int64)
+			needsBackfill, backfillErr = campaign.CloudSourceReceiptPending(database, jobID, latestRunID.Int64)
+			if backfillErr != nil {
+				slog.Warn("failed to evaluate cloud source receipt backfill need", "component", "sync", "job_id", jobID, "run_id", latestRunID.Int64, "error", backfillErr)
+				return completedMarkerResult{}
+			}
+		}
+		if !needsBackfill && latestRunID.Valid {
+			needsBackfill, backfillErr = attemptTelemetryBackfillPending(database, latestRunID.Int64)
 			if backfillErr != nil {
 				slog.Warn("failed to evaluate cloud telemetry archival need", "component", "sync", "job_id", jobID, "error", backfillErr)
 				return completedMarkerResult{}
+			}
+		}
+		// An accepted launch-less completion (the fenced attribution write
+		// raced away after the completion consumed its payload) looks
+		// terminal-complete to the checks above while its physical attempt
+		// still has no launch. The observed unprocessed marker is positive
+		// evidence this attempt produced the completion, so it stays
+		// recoverable: one more ingestion pass re-reads the payload for
+		// corrections and lets fenced sibling attribution retry. A missing
+		// launch is never evidence of another launch — settlement below
+		// proceeds without attribution once the payload is confirmed applied.
+		if !needsBackfill && latestRunID.Valid {
+			launchMissing, missingErr := db.CloudAttemptLaunchAttributionMissing(database, latestRunID.Int64)
+			if missingErr != nil {
+				slog.Warn("failed to evaluate launch attribution recovery", "component", "sync", "job_id", jobID, "run_id", latestRunID.Int64, "error", missingErr)
+				return completedMarkerResult{}
+			}
+			if launchMissing {
+				needsBackfill = true
 			}
 		}
 		if !needsBackfill {
@@ -721,10 +969,37 @@ func syncCompletedJobAtRun(
 	verbose bool,
 	observedCompleteKeys map[string]struct{},
 ) completedMarkerResult {
-	syncAttemptPublicationReport(ctx, r2Client, database, jobID, runID)
+	campaign.SyncAttemptPublicationReport(ctx, r2Client, database, jobID, runID)
 	processed, err := r2Client.ObjectExists(ctx, r2keys.JobAttemptProcessed(jobID, runID))
-	if err != nil || processed {
+	if err != nil {
 		return completedMarkerResult{}
+	}
+	if processed {
+		// A settlement is a claim the completion was consumed. For an exact
+		// attempt that still owes the facts a user stop could not supply (stop
+		// intent, rental binding, no recorded exit), that claim is false: it
+		// was made while the job read terminal by intent and drained the
+		// completion unread (wb303). The .complete marker lives in the
+		// control plane and survives settlement, so its own record is read
+		// again for this attempt only; nothing else reopens a settled marker.
+		awaiting, awaitErr := db.CloudAttemptAwaitsStopEvidence(database, jobID, runID)
+		if awaitErr != nil {
+			slog.Warn("failed to evaluate stop evidence for settled completion", "component", "sync", "job_id", jobID, "run_id", runID, "error", awaitErr)
+			return completedMarkerResult{}
+		}
+		processed = !awaiting
+	}
+	if processed {
+		pending, pendingErr := campaign.CloudSourceReceiptPending(database, jobID, runID)
+		if pendingErr != nil || !pending {
+			return completedMarkerResult{}
+		}
+		changed, sourceErr := campaign.SyncCloudSourceExecution(ctx, r2Client, database, jobID, runID, "", time.Time{})
+		if sourceErr != nil {
+			slog.Warn("processed completion source receipt remains pending", "component", "sync", "job_id", jobID, "run_id", runID, "error", sourceErr)
+			return completedMarkerResult{}
+		}
+		return completedMarkerResult{completed: changed}
 	}
 
 	resultPrefix := r2keys.JobAttemptResultsPrefix(jobID, runID)
@@ -736,6 +1011,7 @@ func syncCompletedJobAtRun(
 		endTimeUnix   int64
 		failureReason string
 		killReason    string
+		semantic      *db.CompletionSemanticOutcome
 		source        = campaign.SourceResults
 		tmpDir        string
 		haveDownload  bool
@@ -745,12 +1021,32 @@ func syncCompletedJobAtRun(
 	if markerErr != nil {
 		return completedMarkerResult{}
 	}
+	marker, markerParseErr := db.ParseJobCompletionMarker(markerData)
+	if markerParseErr != nil || (marker.RunID != 0 && marker.RunID != runID) {
+		return completedMarkerResult{}
+	}
+	if err := db.RecordJobRentalReceipt(database, jobID, runID, marker.RentalSpend); err != nil {
+		slog.Warn("job rental receipt rejected", "job_id", jobID, "run_id", runID, "error", err)
+		return completedMarkerResult{}
+	}
+	semantic = marker.WorkerResult
 
 	tmpDir, err = os.MkdirTemp("", fmt.Sprintf("weft-cloud-%d-*", jobID))
 	if err == nil {
 		if err := r2Client.DownloadResults(ctx, resultPrefix, tmpDir); err == nil {
 			haveDownload = true
-			exitCode, startTimeUnix, endTimeUnix, failureReason, killReason = db.ParseCloudJobResult(tmpDir, jobIDStr)
+			parsed := db.ParseCloudJobResult(tmpDir, jobIDStr)
+			exitCode, startTimeUnix, endTimeUnix = parsed.ExitCode, parsed.StartTimeUnix, parsed.EndTimeUnix
+			failureReason, killReason = parsed.FailureReason, parsed.KillReason
+			if parsed.RunID != 0 && parsed.RunID != runID ||
+				(marker.RunID != 0 && exitCode != nil && *exitCode != marker.ExitCode) ||
+				(marker.WorkerResult != nil && parsed.Semantic != nil && *marker.WorkerResult != *parsed.Semantic) {
+				os.RemoveAll(tmpDir)
+				return completedMarkerResult{}
+			}
+			if semantic == nil {
+				semantic = parsed.Semantic
+			}
 			if _, ingestErr := db.IngestCloudJobPublicationReport(database, tmpDir, jobIDStr, jobID, runID); ingestErr != nil {
 				slog.Warn("failed to ingest completion publication report",
 					"component", "sync", "job_id", jobID, "run_id", runID, "error", ingestErr)
@@ -759,15 +1055,11 @@ func syncCompletedJobAtRun(
 	}
 
 	if exitCode == nil {
-		if code, parseErr := strconv.Atoi(strings.TrimSpace(string(markerData))); parseErr == nil {
-			exitCode = &code
-			source = campaign.SourceMarkerFallback
-			slog.Debug("using exit code from .complete marker (results not yet available)",
-				"component", "sync", "job_id", jobID, "run_id", runID, "reason", "marker_only_backfill")
-		} else {
-			os.RemoveAll(tmpDir)
-			return completedMarkerResult{}
-		}
+		code := marker.ExitCode
+		exitCode = &code
+		startTimeUnix, endTimeUnix = marker.StartTime, marker.EndTime
+		source = campaign.SourceMarkerFallback
+		failureReason, killReason = marker.FailureReason, marker.KillReason
 	}
 
 	if startTimeUnix == 0 {
@@ -776,7 +1068,7 @@ func syncCompletedJobAtRun(
 		}
 	}
 
-	recordResult, err := db.RecordCloudJobCompletionWithTransition(database, jobID, *exitCode, startTimeUnix, endTimeUnix, failureReason, killReason, markerLastModified, runID)
+	recordResult, err := db.RecordCloudJobCompletionWithTransition(database, jobID, *exitCode, startTimeUnix, endTimeUnix, failureReason, killReason, markerLastModified, runID, semantic)
 	if err != nil {
 		if markRejectedCompletionProcessed(ctx, r2Client, jobID, runID, err) {
 			slog.Debug("marked permanently unrecordable cloud completion processed",
@@ -784,19 +1076,38 @@ func syncCompletedJobAtRun(
 			os.RemoveAll(tmpDir)
 			return completedMarkerResult{}
 		}
-		slog.Warn("failed to update cloud job status", "component", "sync", "job_id", jobID, "error", err)
+		if errors.Is(err, db.ErrCloudCompletionChronologyConflict) {
+			// The report's positive facts contradict the selected attempt, so
+			// nothing was stamped and the attempt-scoped marker is retained:
+			// the attempt's own completion may still arrive at this key.
+			slog.Debug("cloud completion contradicts selected attempt record; marker retained",
+				"component", "sync", "job_id", jobID, "run_id", runID, "error", err)
+		} else {
+			slog.Warn("failed to update cloud job status", "component", "sync", "job_id", jobID, "error", err)
+		}
 		os.RemoveAll(tmpDir)
 		return completedMarkerResult{}
 	}
 	updatedInstanceID := recordResult.LaunchID
+	if _, sourceErr := campaign.SyncCloudSourceExecution(ctx, r2Client, database, jobID, runID, failureReason, markerLastModified); sourceErr != nil {
+		slog.Warn("cloud source receipt remains pending", "component", "sync", "job_id", jobID, "run_id", runID, "error", sourceErr)
+	}
 	result := completedMarkerResult{updatedInstanceID: updatedInstanceID, completed: true}
 
 	host := ""
 	if updatedInstanceID > 0 {
 		host = db.LaunchHost(updatedInstanceID)
 	}
+	if recordResult.StopEvidenceApplied {
+		// Synthetic closure was already terminal; retain its physical
+		// correction in the audit without firing another terminal hook.
+		// Requested user holds remain authoritative.
+		oplog.LogJob(oplog.OpJobSync, jobID, host, oplog.WithDetailf(
+			"synthetic bookkeeping on run %d replaced by its own completion: start=%d end=%d exit=%d source=%s",
+			runID, startTimeUnix, endTimeUnix, *exitCode, source))
+	}
 	if recordResult.Transitioned {
-		if *exitCode == 0 {
+		if *exitCode == 0 && (semantic == nil || !semantic.Failed()) {
 			oplog.LogJob(oplog.OpJobComplete, jobID, host, oplog.WithDetailf("cloud exit=0 source=%s", source))
 			notify.JobTerminal(database, jobID, db.StatusCompleted, exitCode)
 		} else {
@@ -807,32 +1118,58 @@ func syncCompletedJobAtRun(
 
 	rawRetentionReady := true
 	if haveDownload {
+		// Each raw stream file is opened and decoded once; exactly the
+		// decoded bytes are relayed to the attempt's immutable R2 key, and
+		// rows are pruned only with that receipt. A failed relay still
+		// imports the decoded samples so they stay relational, and keeps the
+		// results bundle (the producer's copy) unsettled so a later pass can
+		// retry. A malformed file is neither imported nor relayed.
 		timeseriesPath := filepath.Join(tmpDir, fmt.Sprintf("%d.timeseries.jsonl", jobID))
 		if info, statErr := os.Stat(timeseriesPath); statErr == nil && info.Size() > 0 {
-			if err := preserveCloudTimeseriesObject(ctx, r2Client, database, jobID, runID, timeseriesPath); err != nil {
+			preserveErr, importErr := relayCloudTimeseriesFile(ctx, r2Client, database, jobID, runID, timeseriesPath, "single")
+			if preserveErr != nil {
 				rawRetentionReady = false
+				slog.Warn("failed to preserve cloud raw timeseries", "component", "sync", "job_id", jobID, "run_id", runID, "error", preserveErr)
 				if verbose {
-					fmt.Fprintf(os.Stderr, "Warning: cloud job %s raw timeseries retention failed: %v\n", ids.FormatJobID(jobID), err)
+					fmt.Fprintf(os.Stderr, "Warning: cloud job %s raw timeseries retention failed: %v\n", ids.FormatJobID(jobID), preserveErr)
 				}
-			} else if err := importCloudTimeseriesFile(database, jobID, runID, timeseriesPath, "single"); err != nil {
+			}
+			if importErr != nil {
 				rawRetentionReady = false
+				slog.Warn("failed to import cloud final timeseries", "component", "sync", "job_id", jobID, "run_id", runID, "error", importErr)
 				if verbose {
-					fmt.Fprintf(os.Stderr, "Warning: cloud job %s final timeseries import failed: %v\n", ids.FormatJobID(jobID), err)
+					fmt.Fprintf(os.Stderr, "Warning: cloud job %s final timeseries import failed: %v\n", ids.FormatJobID(jobID), importErr)
 				}
 			}
 		}
 		telemetryPath := filepath.Join(tmpDir, fmt.Sprintf("%d.telemetry.jsonl", jobID))
 		if info, statErr := os.Stat(telemetryPath); statErr == nil && info.Size() > 0 {
-			if err := preserveCloudTelemetryObject(ctx, r2Client, database, jobID, runID, telemetryPath); err != nil {
+			preserveErr, importErr := relayCloudTelemetryFile(ctx, r2Client, database, jobID, runID, telemetryPath)
+			if preserveErr != nil {
 				rawRetentionReady = false
+				slog.Warn("failed to preserve cloud raw telemetry", "component", "sync", "job_id", jobID, "run_id", runID, "error", preserveErr)
 				if verbose {
-					fmt.Fprintf(os.Stderr, "Warning: cloud job %s raw telemetry retention failed: %v\n", ids.FormatJobID(jobID), err)
+					fmt.Fprintf(os.Stderr, "Warning: cloud job %s raw telemetry retention failed: %v\n", ids.FormatJobID(jobID), preserveErr)
 				}
-			} else if err := importCloudTelemetryFile(database, jobID, runID, telemetryPath); err != nil {
+			}
+			if importErr != nil {
 				rawRetentionReady = false
+				slog.Warn("failed to import cloud final telemetry", "component", "sync", "job_id", jobID, "run_id", runID, "error", importErr)
 				if verbose {
-					fmt.Fprintf(os.Stderr, "Warning: cloud job %s final telemetry import failed: %v\n", ids.FormatJobID(jobID), err)
+					fmt.Fprintf(os.Stderr, "Warning: cloud job %s final telemetry import failed: %v\n", ids.FormatJobID(jobID), importErr)
 				}
+			}
+		}
+		hostTelemetryPath := filepath.Join(tmpDir, fmt.Sprintf("%d.host-telemetry.jsonl", jobID))
+		if info, statErr := os.Stat(hostTelemetryPath); statErr == nil && info.Size() > 0 {
+			preserveErr, importErr := relayCloudHostTelemetryFile(ctx, r2Client, database, jobID, runID, hostTelemetryPath)
+			if preserveErr != nil {
+				rawRetentionReady = false
+				slog.Warn("failed to preserve cloud host telemetry", "component", "sync", "job_id", jobID, "run_id", runID, "error", preserveErr)
+			}
+			if importErr != nil {
+				rawRetentionReady = false
+				slog.Warn("failed to import cloud host telemetry", "component", "sync", "job_id", jobID, "run_id", runID, "error", importErr)
 			}
 		}
 
@@ -849,7 +1186,7 @@ func syncCompletedJobAtRun(
 			}
 		}
 
-		cloudsync.WriteVastaiLogsToCache(jobID, tmpDir)
+		cloudsync.WriteVastaiLogsToCacheForRun(jobID, runID, tmpDir)
 	}
 
 	if verbose {
@@ -875,9 +1212,43 @@ func syncCompletedJobAtRun(
 	return result
 }
 
-var syncAttemptPublicationReport = campaign.SyncAttemptPublicationReport
+// attemptTelemetryBackfillPending keeps producer results available while known
+// samples lack complete-stream custody. An absent stream is normal for attempts
+// that did not collect it; a registered snapshot is positive evidence of work
+// still awaiting the producer's complete stream.
+func attemptTelemetryBackfillPending(database *sql.DB, runID int64) (bool, error) {
+	pending, err := db.AttemptHasRawTelemetryRows(database, runID)
+	if err != nil || pending {
+		return pending, err
+	}
+	for _, kind := range [...]string{db.TimeseriesRawKind, db.TelemetryRawKind, db.HostTelemetryRawKind} {
+		archive, err := db.GetRawTelemetryObject(database, runID, kind)
+		if err != nil {
+			return false, fmt.Errorf("read %s archive: %w", kind, err)
+		}
+		if archive == nil {
+			continue
+		}
+		if !archive.Complete() {
+			return true, nil
+		}
+		if kind == db.HostTelemetryRawKind {
+			rollup, err := db.GetHostTelemetryRollup(database, runID)
+			if err != nil {
+				return false, err
+			}
+			if rollup == nil {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
 
 func shouldDeferCompletionSettlement(database *sql.DB, runID int64, launchID sql.NullInt64) (bool, error) {
+	if pending, err := attemptTelemetryBackfillPending(database, runID); err != nil || pending {
+		return true, err
+	}
 	var drainState string
 	err := database.QueryRow(`SELECT drain_state FROM attempt_publication_state WHERE attempt_id = ?`, runID).Scan(&drainState)
 	if err == nil {
@@ -887,13 +1258,50 @@ func shouldDeferCompletionSettlement(database *sql.DB, runID int64, launchID sql
 		return true, err
 	}
 	if !launchID.Valid || launchID.Int64 <= 0 {
-		return true, nil
+		// No publication report and no launch to observe: the attempt row is
+		// the only settlement authority. A missing launch is unknown custody,
+		// never pending work and never another launch's evidence. Defer only
+		// while the attempt's authoritative completion metadata is still
+		// incomplete — a corrected payload may still land and must be read
+		// before the results prefix is drained. A terminal row with applied
+		// metadata is positive evidence the results were consumed, so the
+		// marker settles without launch attribution instead of parking
+		// forever.
+		return attemptCompletionMetadataIncomplete(database, runID)
 	}
 	launch, err := db.GetLaunch(database, launchID.Int64)
 	if err != nil {
 		return true, err
 	}
 	return !launch.IsTerminal(), nil
+}
+
+// attemptCompletionMetadataIncomplete reports whether the exact attempt still
+// lacks the authoritative completion fields a full ingestion writes. Absent
+// rows and unknown evidence stay deferred: settlement requires positive
+// evidence, never its absence.
+func attemptCompletionMetadataIncomplete(database *sql.DB, runID int64) (bool, error) {
+	var (
+		status           string
+		startTime        sql.NullInt64
+		endTime          sql.NullInt64
+		exitCode         sql.NullInt64
+		lastSyncedStatus sql.NullString
+	)
+	err := database.QueryRow(
+		`SELECT status, start_time, end_time, exit_code, last_synced_status
+		 FROM job_attempts WHERE id = ?`, runID,
+	).Scan(&status, &startTime, &endTime, &exitCode, &lastSyncedStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	if !db.IsTerminalStatus(status) {
+		return true, nil
+	}
+	return cloudAttemptNeedsCompletionBackfill(status, startTime, endTime, exitCode, lastSyncedStatus), nil
 }
 
 func settleCompletedAttempt(ctx context.Context, r2Client *r2.Client, jobID, runID int64, observedCompleteKeys map[string]struct{}) {
@@ -1037,13 +1445,32 @@ func updateInstanceTerminationReason(database *sql.DB, instanceID int64) {
 	}
 }
 
-func R2Config(cfg *config.Config) r2.Config {
-	return r2.Config{
-		AccountID:       cfg.Vastai.R2.AccountID,
-		AccessKeyID:     cfg.Vastai.R2.AccessKeyID,
-		SecretAccessKey: cfg.Vastai.R2.SecretAccessKey,
-		Bucket:          cfg.Vastai.R2.Bucket,
+func R2Config(cfg *config.Config) (r2.Config, error) {
+	resolved, err := cfg.R2Settings().Resolved()
+	if err != nil {
+		return r2.Config{}, err
 	}
+	return r2.Config{
+		AccountID:       resolved.AccountID,
+		AccessKeyID:     resolved.AccessKeyID,
+		SecretAccessKey: resolved.SecretAccessKey,
+		Bucket:          resolved.Bucket,
+	}, nil
+}
+
+// r2NewResolved builds the results-bucket client from the configured R2
+// settings with secret:NAME references resolved. A reference the store cannot
+// serve is an error, never a client built from a literal reference string.
+func r2NewResolved(cfg *config.Config) (*r2.Client, error) {
+	r2Cfg, err := R2Config(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("R2 credentials: %w", err)
+	}
+	client, err := r2.New(r2Cfg)
+	if err != nil {
+		return nil, fmt.Errorf("R2 client: %w", err)
+	}
+	return client, nil
 }
 
 // syncCloudLiveTimeseries imports live JSONL telemetry from R2 for running or
@@ -1078,7 +1505,10 @@ func syncCloudLiveTimeseries(ctx context.Context, r2Client *r2.Client, database 
 		tenant = "single"
 	}
 
-	samples := db.ParseTimeseriesJSONL(string(data), lastTS, tenant)
+	samples, err := db.ParseTimeseriesJSONL(bytes.NewReader(data), lastTS, tenant, db.JSONLCheckpoint)
+	if err != nil {
+		return fmt.Errorf("parse live timeseries for attempt %d: %w", runID, err)
+	}
 	if len(samples) == 0 {
 		return nil
 	}
@@ -1098,33 +1528,118 @@ func syncCloudLiveTelemetry(ctx context.Context, r2Client *r2.Client, database *
 	var status string
 	var latestRunID sql.NullInt64
 	if err := database.QueryRowContext(ctx, "SELECT status, latest_run_id FROM job_status WHERE id = ? AND tombstoned = 0", jobID).Scan(&status, &latestRunID); err != nil {
-		return nil
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("read job for live telemetry: %w", err)
 	}
 	if db.IsTerminalStatus(status) {
 		return nil
 	}
 
-	runID := int64(0)
-	if latestRunID.Valid {
-		runID = latestRunID.Int64
+	if !latestRunID.Valid || latestRunID.Int64 <= 0 {
+		return fmt.Errorf("job %d has no exact attempt for live telemetry", jobID)
 	}
+	runID := latestRunID.Int64
 	data, err := r2Client.GetObject(ctx, r2keys.JobAttemptLiveTelemetry(jobID, runID))
-	if err != nil || len(data) == 0 {
+	if err != nil {
+		if r2.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("read live telemetry for attempt %d: %w", runID, err)
+	}
+	if len(data) == 0 {
 		return nil
 	}
 
-	lastTS, err := db.GetTelemetryLastTS(database, jobID)
-	if err != nil {
-		return fmt.Errorf("get telemetry last ts: %w", err)
+	var lastTS sql.NullInt64
+	if err := database.QueryRowContext(ctx, `SELECT MAX(ts) FROM job_telemetry_samples WHERE attempt_id = ?`, runID).Scan(&lastTS); err != nil {
+		return fmt.Errorf("get attempt telemetry last ts: %w", err)
 	}
 
-	samples := db.ParseTelemetrySamplesJSONL(string(data), lastTS)
+	samples, err := db.ParseTelemetrySamplesJSONL(bytes.NewReader(data), lastTS.Int64, db.JSONLCheckpoint)
+	if err != nil {
+		return fmt.Errorf("parse live telemetry for attempt %d: %w", runID, err)
+	}
 	if len(samples) == 0 {
 		return nil
 	}
 
-	if err := db.InsertTelemetrySamples(database, jobID, samples); err != nil {
+	if err := db.InsertTelemetrySamplesForRun(database, jobID, runID, samples); err != nil {
 		return fmt.Errorf("insert telemetry: %w", err)
+	}
+	return nil
+}
+
+// syncCloudLiveHostTelemetry imports provisional attempt-scoped observations.
+// Only the completed log bundle establishes complete host-stream custody;
+// a live checkpoint can lag the file even after execution becomes terminal.
+func syncCloudLiveHostTelemetry(ctx context.Context, r2Client *r2.Client, database *sql.DB, jobID int64) error {
+	var latestRunID sql.NullInt64
+	if err := database.QueryRowContext(ctx, "SELECT latest_run_id FROM job_status WHERE id = ? AND tombstoned = 0", jobID).Scan(&latestRunID); err != nil {
+		return fmt.Errorf("read job for host telemetry: %w", err)
+	}
+	if !latestRunID.Valid || latestRunID.Int64 <= 0 {
+		return nil
+	}
+	runID := latestRunID.Int64
+	archive, err := db.GetRawTelemetryObject(database, runID, db.HostTelemetryRawKind)
+	if err != nil {
+		return fmt.Errorf("read host telemetry archive: %w", err)
+	}
+	if archive != nil && archive.Complete() {
+		return nil
+	}
+	data, err := r2Client.GetObject(ctx, r2keys.JobAttemptLiveHostTelemetry(jobID, runID))
+	if err != nil {
+		if r2.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get live host telemetry: %w", err)
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	samples, err := hosttelemetry.ParseJSONL(bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("parse live host telemetry: %w", err)
+	}
+	return importCloudHostSamples(database, jobID, runID, samples)
+}
+
+// importCloudHostTelemetry imports a decoded host stream's observations. A
+// non-nil receipt proves exactly the decoded bytes are durable in R2 and
+// finalizes them; a nil receipt leaves the rows provisional.
+func importCloudHostTelemetry(database *sql.DB, jobID, runID int64, stream *telemetryarchive.HostStream, receipt *telemetryarchive.Receipt) error {
+	if err := importCloudHostSamples(database, jobID, runID, stream.Samples); err != nil {
+		return err
+	}
+	if receipt != nil {
+		if err := telemetryarchive.FinalizeHost(context.Background(), database, jobID, runID, stream, *receipt); err != nil {
+			return fmt.Errorf("finalize host telemetry: %w", err)
+		}
+	}
+	return nil
+}
+
+// importCloudHostSamples imports observations by record count: the stream is
+// append-only and wall timestamps can move backwards.
+func importCloudHostSamples(database *sql.DB, jobID, runID int64, samples []hosttelemetry.Sample) error {
+	rollup, err := db.GetHostTelemetryRollup(database, runID)
+	if err != nil {
+		return err
+	}
+	imported := 0
+	if rollup != nil {
+		imported = rollup.SampleCount
+	}
+	if imported > len(samples) {
+		return fmt.Errorf("host telemetry snapshot regressed from %d to %d records", imported, len(samples))
+	}
+	if imported < len(samples) {
+		if err := db.InsertHostTelemetrySamples(database, jobID, runID, samples[imported:]); err != nil {
+			return fmt.Errorf("insert host telemetry: %w", err)
+		}
 	}
 	return nil
 }
@@ -1223,6 +1738,24 @@ const (
 	opslogError                        // transient error (timeout, network)
 )
 
+// relayCloudHostTelemetryFile opens the completed host stream from the
+// producer's results bundle, decodes it once, relays exactly the decoded
+// bytes, and imports the decoded observations. Without a receipt the rows
+// stay provisional.
+func relayCloudHostTelemetryFile(ctx context.Context, r2Client *r2.Client, database *sql.DB, jobID, runID int64, path string) (preserveErr, importErr error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	stream, err := telemetryarchive.DecodeHost(file)
+	if err != nil {
+		return nil, fmt.Errorf("final host telemetry %s retained in the results bundle: %w", path, err)
+	}
+	receipt, preserveErr := preserveCloudRawTelemetry(ctx, r2Client, jobID, runID, db.HostTelemetryRawKind, stream.Reader(), stream.Identity())
+	return preserveErr, importCloudHostTelemetry(database, jobID, runID, stream, receipt)
+}
+
 func syncCloudInstanceOpslog(ctx context.Context, r2Client *r2.Client, instanceID int64) (opslogResult, error) {
 	if r2Client == nil || instanceID <= 0 {
 		return opslogNotFound, nil
@@ -1277,91 +1810,136 @@ func syncCloudInstanceOpslog(ctx context.Context, r2Client *r2.Client, instanceI
 	return opslogSynced, nil
 }
 
-func preserveCloudTimeseriesObject(ctx context.Context, r2Client *r2.Client, database *sql.DB, jobID, runID int64, path string) error {
-	return preserveCloudRawTelemetryObject(ctx, r2Client, database, jobID, runID, db.TimeseriesRawKind, r2keys.JobAttemptRawTimeseries(jobID, runID), path)
-}
-
-func preserveCloudTelemetryObject(ctx context.Context, r2Client *r2.Client, database *sql.DB, jobID, runID int64, path string) error {
-	return preserveCloudRawTelemetryObject(ctx, r2Client, database, jobID, runID, db.TelemetryRawKind, r2keys.JobAttemptRawTelemetry(jobID, runID), path)
-}
-
-func preserveCloudRawTelemetryObject(ctx context.Context, r2Client *r2.Client, database *sql.DB, jobID, runID int64, kind, key, path string) error {
-	if r2Client == nil || runID <= 0 {
-		return nil
+// preserveCloudRawTelemetry relays a decoded raw stream from the producer's
+// results bundle to the attempt's immutable canonical key, streaming from the
+// open downloaded file, and returns the verified receipt. Publish re-verifies
+// the file against decoded before uploading, so the receipt describes the
+// bytes the samples came from. Without an attempt identity there is no
+// canonical key, so the rows are imported without one.
+func preserveCloudRawTelemetry(ctx context.Context, r2Client *r2.Client, jobID, runID int64, kind string, src io.ReadSeeker, decoded telemetryarchive.Expectation) (*telemetryarchive.Receipt, error) {
+	if runID <= 0 {
+		return nil, nil
 	}
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) == 0 {
-		return nil
+	if r2Client == nil {
+		return nil, telemetryarchive.PendingError(jobID, runID, kind, fmt.Errorf("%w: no R2 client", telemetryarchive.ErrPublicationUnverified))
 	}
-	if err := r2Client.PutObject(ctx, key, bytes.NewReader(data), "application/x-ndjson"); err != nil {
-		return err
-	}
-	info, err := r2Client.HeadObject(ctx, key)
+	receipt, err := telemetryarchive.Publish(ctx, r2Client, jobID, runID, kind, src, decoded)
 	if err != nil {
-		return err
+		return nil, telemetryarchive.PendingError(jobID, runID, kind, err)
 	}
-	return db.UpsertRawTelemetryObject(database, db.RawTelemetryObject{
-		JobID:     jobID,
-		AttemptID: runID,
-		Kind:      kind,
-		R2Key:     key,
-		SizeBytes: info.SizeBytes,
-		ETag:      info.ETag,
-	})
+	return &receipt, nil
 }
 
-func importCloudTimeseriesFile(database *sql.DB, jobID, runID int64, path, tenant string) error {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) == 0 {
+// samplesAfter returns the samples newer than minTS, sharing the input when
+// every sample qualifies.
+func samplesAfter[T any](samples []T, minTS int64, ts func(T) int64) []T {
+	first := slices.IndexFunc(samples, func(s T) bool { return ts(s) <= minTS })
+	if first < 0 {
+		return samples
+	}
+	kept := slices.Clone(samples[:first])
+	for _, s := range samples[first+1:] {
+		if ts(s) > minTS {
+			kept = append(kept, s)
+		}
+	}
+	return kept
+}
+
+func timeseriesSampleTS(s db.TimeseriesSample) int64 { return s.Ts }
+func richSampleTS(s db.TelemetrySample) int64        { return s.Ts }
+
+// relayCloudTimeseriesFile opens the producer's final timeseries file,
+// decodes it once, relays exactly the decoded bytes, and imports the decoded
+// samples, finalizing with the receipt when the relay was verified.
+func relayCloudTimeseriesFile(ctx context.Context, r2Client *r2.Client, database *sql.DB, jobID, runID int64, path, tenant string) (preserveErr, importErr error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	stream, err := telemetryarchive.DecodeTimeseries(file)
+	if err != nil {
+		return nil, fmt.Errorf("final timeseries %s retained in the results bundle: %w", path, err)
+	}
+	receipt, preserveErr := preserveCloudRawTelemetry(ctx, r2Client, jobID, runID, db.TimeseriesRawKind, stream.Reader(), stream.Identity())
+	return preserveErr, importCloudTimeseries(database, jobID, runID, stream, tenant, receipt)
+}
+
+// importCloudTimeseries imports a decoded final timeseries stream for exactly
+// runID. Its own attempt's watermark selects new rows, so a delayed stream
+// for a historical attempt neither lands on the current attempt nor loses
+// samples to it. A receipt for exactly the decoded bytes finalizes the
+// attempt; otherwise rows and the summary remain.
+func importCloudTimeseries(database *sql.DB, jobID, runID int64, stream *telemetryarchive.TimeseriesStream, tenant string, receipt *telemetryarchive.Receipt) error {
+	if len(stream.Samples) == 0 {
 		return nil
+	}
+	if tenant != "" {
+		for i := range stream.Samples {
+			stream.Samples[i].Tenant = tenant
+		}
 	}
 	lastTS, err := db.GetTimeseriesLastTSForRun(database, jobID, runID)
 	if err != nil {
 		return err
 	}
-	samples := db.ParseTimeseriesJSONL(string(data), lastTS, tenant)
-	if err := db.InsertTimeseriesForRun(database, jobID, runID, samples); err != nil {
+	if err := db.InsertTimeseriesForRun(database, jobID, runID, samplesAfter(stream.Samples, lastTS, timeseriesSampleTS)); err != nil {
 		return err
 	}
 	if runID > 0 {
-		allSamples := db.ParseTimeseriesJSONL(string(data), 0, tenant)
-		if obj, err := db.GetRawTelemetryObject(database, runID, db.TimeseriesRawKind); err != nil {
-			return err
-		} else if obj != nil && obj.SizeBytes > 0 {
-			return telemetryarchive.FinalizeTimeseries(database, jobID, runID, data, allSamples, telemetryarchive.RemoteCopy{R2Key: obj.R2Key, ETag: obj.ETag})
+		if receipt != nil {
+			return telemetryarchive.FinalizeTimeseries(context.Background(), database, jobID, runID, stream, tenant, *receipt)
 		}
-		return db.UpsertTimeseriesSummary(database, db.SummarizeTimeseries(jobID, runID, allSamples))
+		return db.UpsertTimeseriesSummary(database, db.SummarizeTimeseries(jobID, runID, samplesAfter(stream.Samples, 0, timeseriesSampleTS)))
 	}
 	return nil
 }
 
-func importCloudTelemetryFile(database *sql.DB, jobID, runID int64, path string) error {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) == 0 {
+// relayCloudTelemetryFile is relayCloudTimeseriesFile for rich telemetry.
+func relayCloudTelemetryFile(ctx context.Context, r2Client *r2.Client, database *sql.DB, jobID, runID int64, path string) (preserveErr, importErr error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	stream, err := telemetryarchive.DecodeRich(file)
+	if err != nil {
+		return nil, fmt.Errorf("final telemetry %s retained in the results bundle: %w", path, err)
+	}
+	receipt, preserveErr := preserveCloudRawTelemetry(ctx, r2Client, jobID, runID, db.TelemetryRawKind, stream.Reader(), stream.Identity())
+	return preserveErr, importCloudTelemetry(database, jobID, runID, stream, receipt)
+}
+
+// importCloudTelemetry imports a decoded final rich telemetry stream for
+// exactly runID. A receipt for exactly the decoded bytes finalizes the
+// attempt; otherwise rows remain, with a summary for the latest attempt or a
+// rollup for a historical one, so a delayed historical stream never changes
+// the current attempt's samples.
+func importCloudTelemetry(database *sql.DB, jobID, runID int64, stream *telemetryarchive.RichStream, receipt *telemetryarchive.Receipt) error {
+	if len(stream.Samples) == 0 {
 		return nil
 	}
-	lastTS, err := db.GetTelemetryLastTS(database, jobID)
+	if receipt != nil {
+		return telemetryarchive.FinalizeRich(context.Background(), database, jobID, runID, stream, *receipt)
+	}
+	if err := db.InsertTelemetrySamplesForRun(database, jobID, runID, samplesAfter(stream.Samples, 0, richSampleTS)); err != nil {
+		return err
+	}
+	job, err := db.GetJobByID(database, jobID)
 	if err != nil {
 		return err
 	}
-	samples := db.ParseTelemetrySamplesJSONL(string(data), lastTS)
-	if err := db.InsertTelemetrySamples(database, jobID, samples); err != nil {
-		return err
+	if job != nil && job.LatestRunID != nil && *job.LatestRunID == runID {
+		return db.RefreshJobTelemetrySummary(database, jobID)
 	}
-	if err := db.RefreshJobTelemetrySummary(database, jobID); err != nil {
-		return err
-	}
-	obj, err := db.GetRawTelemetryObject(database, runID, db.TelemetryRawKind)
+	stored, err := db.GetTelemetryByRun(database, runID)
 	if err != nil {
 		return err
 	}
-	if obj == nil || obj.SizeBytes <= 0 {
-		return nil
-	}
-	allSamples := db.ParseTelemetrySamplesJSONL(string(data), 0)
-	rollup, err := db.BuildRichTelemetryRollupForJob(database, jobID, runID, allSamples)
+	rollup, err := db.BuildRichTelemetryRollupForJob(database, jobID, runID, stored)
 	if err != nil {
 		return err
 	}
-	return telemetryarchive.FinalizeRich(database, jobID, runID, data, rollup, telemetryarchive.RemoteCopy{R2Key: obj.R2Key, ETag: obj.ETag})
+	return db.UpsertRichTelemetryRollup(database, rollup)
 }

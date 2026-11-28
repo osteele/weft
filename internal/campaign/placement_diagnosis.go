@@ -179,10 +179,15 @@ func placementCounterfactualSpecs(group InstanceGroup, opts PlacementDiagnosisOp
 		candidate.RunpodCloudType = ""
 		add("RunPod cloud type", "allow either RunPod cloud type", candidate, opts.MinReliability)
 	}
+	if group.GPUCapacityGB > 0 {
+		candidate := group
+		candidate.GPUCapacityGB = 0
+		add("GPU physical capacity floor", fmt.Sprintf("ignore the %dGB physical GPU capacity floor", group.GPUCapacityGB), candidate, opts.MinReliability)
+	}
 	if group.GPUMemGB > 0 {
 		candidate := group
 		candidate.GPUMemGB = 0
-		add("GPU memory floor", fmt.Sprintf("ignore the %dGB GPU memory floor", group.GPUMemGB), candidate, opts.MinReliability)
+		add("GPU workload reservation", fmt.Sprintf("ignore the %dGB effective GPU workload reservation", group.GPUMemGB), candidate, opts.MinReliability)
 	}
 	if group.DiskGB > 0 {
 		candidate := group

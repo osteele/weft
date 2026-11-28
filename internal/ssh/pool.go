@@ -23,6 +23,9 @@ var ErrPoolBusy = errors.New("all pool slots busy")
 // ErrCommandTimeout is returned when a command exceeds its timeout.
 var ErrCommandTimeout = errors.New("command timed out")
 
+// ErrCommandNotStarted proves that the command was not submitted to a remote session.
+var ErrCommandNotStarted = errors.New("remote command was not submitted")
+
 var (
 	defaultPoolSize     = 4
 	defaultMaxParallel  = 8
@@ -279,7 +282,7 @@ func (p *SessionPool) getHostPool(host string) *hostPool {
 // Execute runs a command on a remote host using a pooled session.
 func (p *SessionPool) Execute(host, command string, timeout time.Duration) (string, string, error) {
 	if p.closed {
-		return "", "", fmt.Errorf("SSH connection unavailable")
+		return "", "", fmt.Errorf("%w: SSH connection unavailable", ErrCommandNotStarted)
 	}
 	deadline := timeoutDeadline(timeout)
 
@@ -287,12 +290,12 @@ func (p *SessionPool) Execute(host, command string, timeout time.Duration) (stri
 	if timeout > 0 {
 		remaining, ok := timeoutRemaining(deadline)
 		if !ok {
-			return "", "", fmt.Errorf("SSH connections busy, try again")
+			return "", "", fmt.Errorf("%w: SSH connections busy, try again", ErrCommandNotStarted)
 		}
 		select {
 		case p.globalSem <- struct{}{}:
 		case <-time.After(remaining):
-			return "", "", fmt.Errorf("SSH connections busy, try again")
+			return "", "", fmt.Errorf("%w: SSH connections busy, try again", ErrCommandNotStarted)
 		}
 	} else {
 		p.globalSem <- struct{}{}
@@ -305,12 +308,12 @@ func (p *SessionPool) Execute(host, command string, timeout time.Duration) (stri
 	if timeout > 0 {
 		remaining, ok := timeoutRemaining(deadline)
 		if !ok {
-			return "", "", fmt.Errorf("SSH connection to %s busy, try again", host)
+			return "", "", fmt.Errorf("%w: SSH connection to %s busy, try again", ErrCommandNotStarted, host)
 		}
 		select {
 		case hp.sem <- struct{}{}:
 		case <-time.After(remaining):
-			return "", "", fmt.Errorf("SSH connection to %s busy, try again", host)
+			return "", "", fmt.Errorf("%w: SSH connection to %s busy, try again", ErrCommandNotStarted, host)
 		}
 	} else {
 		hp.sem <- struct{}{}
@@ -325,7 +328,7 @@ func (p *SessionPool) Execute(host, command string, timeout time.Duration) (stri
 // callers that should skip rather than queue up.
 func (p *SessionPool) TryExecute(host, command string, timeout time.Duration) (string, string, error) {
 	if p.closed {
-		return "", "", fmt.Errorf("SSH connection unavailable")
+		return "", "", fmt.Errorf("%w: SSH connection unavailable", ErrCommandNotStarted)
 	}
 	deadline := timeoutDeadline(timeout)
 
@@ -333,7 +336,7 @@ func (p *SessionPool) TryExecute(host, command string, timeout time.Duration) (s
 	select {
 	case p.globalSem <- struct{}{}:
 	default:
-		return "", "", ErrPoolBusy
+		return "", "", fmt.Errorf("%w: %w", ErrCommandNotStarted, ErrPoolBusy)
 	}
 	defer func() { <-p.globalSem }()
 
@@ -343,7 +346,7 @@ func (p *SessionPool) TryExecute(host, command string, timeout time.Duration) (s
 	select {
 	case hp.sem <- struct{}{}:
 	default:
-		return "", "", ErrPoolBusy
+		return "", "", fmt.Errorf("%w: %w", ErrCommandNotStarted, ErrPoolBusy)
 	}
 	defer func() { <-hp.sem }()
 
@@ -354,14 +357,14 @@ func (p *SessionPool) TryExecute(host, command string, timeout time.Duration) (s
 func (p *SessionPool) executeWithSemaphore(hp *hostPool, command string, deadline time.Time) (string, string, error) {
 	sess, err := hp.acquireWithDeadline(deadline)
 	if err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("%w: %w", ErrCommandNotStarted, err)
 	}
 
 	commandTimeout, ok := timeoutRemaining(deadline)
 	if !ok {
 		sess.close()
 		hp.discard(sess)
-		return "", "", fmt.Errorf("command on %s before start: %w", sess.host, ErrCommandTimeout)
+		return "", "", fmt.Errorf("%w: command on %s before start: %w", ErrCommandNotStarted, sess.host, ErrCommandTimeout)
 	}
 	stdout, stderr, err := sess.execute(command, commandTimeout)
 	if err != nil {
@@ -640,9 +643,9 @@ func (s *Session) execute(command string, timeout time.Duration) (string, string
 	endMarker := fmt.Sprintf("---END-%s---", id)
 	doneMarker := fmt.Sprintf("---DONE-%s---", id)
 
-	// Write the wrapped command
+	// Keep caller line boundaries: heredoc delimiters and comments must not consume the wrapper.
 	script := fmt.Sprintf(
-		"__RJ_ERR=$(mktemp)\necho '%s'\n( %s ) 2>\"${__RJ_ERR}\"\necho '%s'\"$?---\"\necho '%s'\ncat \"${__RJ_ERR}\" >&2\nrm -f \"${__RJ_ERR}\"\necho '%s' >&2\n",
+		"__RJ_ERR=$(mktemp)\necho '%s'\n(\n%s\n) 2>\"${__RJ_ERR}\"\necho '%s'\"$?---\"\necho '%s'\ncat \"${__RJ_ERR}\" >&2\nrm -f \"${__RJ_ERR}\"\necho '%s' >&2\n",
 		startMarker, command, ecodePrefix, endMarker, doneMarker,
 	)
 
@@ -687,9 +690,13 @@ func (s *Session) execute(command string, timeout time.Duration) (string, string
 				break
 			}
 
-			if strings.HasPrefix(trimmed, ecodePrefix) {
+			// Output without a trailing newline leaves the exit-code marker
+			// on the same line as its last bytes, so the marker is found
+			// anywhere in the line and only the text before it is output.
+			if idx := strings.Index(trimmed, ecodePrefix); idx >= 0 {
+				stdoutBuf.WriteString(trimmed[:idx])
 				// Extract exit code from ---ECODE-<id>-N---
-				codeStr := strings.TrimPrefix(trimmed, ecodePrefix)
+				codeStr := strings.TrimPrefix(trimmed[idx:], ecodePrefix)
 				codeStr = strings.TrimSuffix(codeStr, "---")
 				if n, parseErr := strconv.Atoi(codeStr); parseErr == nil {
 					exitCode = n
@@ -700,7 +707,8 @@ func (s *Session) execute(command string, timeout time.Duration) (string, string
 			stdoutBuf.WriteString(line)
 		}
 
-		// Read stderr until doneMarker
+		// Read stderr until doneMarker, which likewise follows the last
+		// stderr bytes on one line when they lack a trailing newline.
 		for {
 			line, readErr := s.stderr.ReadString('\n')
 			if readErr != nil {
@@ -709,7 +717,8 @@ func (s *Session) execute(command string, timeout time.Duration) (string, string
 				return
 			}
 			trimmed := strings.TrimRight(line, "\n")
-			if trimmed == doneMarker {
+			if idx := strings.Index(trimmed, doneMarker); idx >= 0 && idx+len(doneMarker) == len(trimmed) {
+				stderrBuf.WriteString(trimmed[:idx])
 				break
 			}
 			stderrBuf.WriteString(line)

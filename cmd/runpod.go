@@ -27,7 +27,7 @@ var runpodCmd = &cobra.Command{
 
 var runpodDoctorCmd = &cobra.Command{
 	Use:   "doctor",
-	Short: "Check RunPod CLI, auth, config, and template readiness",
+	Short: "Check RunPod API key, config, and template readiness",
 	Args:  cobra.NoArgs,
 	RunE:  runRunpodDoctor,
 }
@@ -191,18 +191,6 @@ func printRunpodDiagnosis(w io.Writer, diag *runpod.Diagnosis) {
 	fmt.Fprintln(w, "RunPod readiness")
 	fmt.Fprintf(w, "  Search ready: %s\n", yesNo(diag.SearchReady))
 	fmt.Fprintf(w, "  Launch ready: %s\n", yesNo(diag.LaunchReady))
-	if diag.CLIPath != "" {
-		fmt.Fprintf(w, "  CLI: %s (%s)\n", diag.Version, diag.CLIPath)
-	}
-	if diag.SearchCommand != "" {
-		fmt.Fprintf(w, "  Search command: %s\n", diag.SearchCommand)
-	}
-	if diag.PodCommandFamily != "" {
-		fmt.Fprintf(w, "  Pod commands: %s\n", diag.PodCommandFamily)
-	}
-	if diag.TemplateCommandFamily != "" {
-		fmt.Fprintf(w, "  Template commands: %s\n", diag.TemplateCommandFamily)
-	}
 	fmt.Fprintf(w, "  Template image: %s\n", diag.DefaultImage)
 	fmt.Fprintf(w, "  bootstrap_template_id (legacy): %s\n", valueOrUnset(diag.TemplateID))
 	if diag.Template != nil {

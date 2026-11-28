@@ -3,6 +3,7 @@ package campaign
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,7 @@ func TestBuildProfilePlansFromSplitRawWithProgressReportsStages(t *testing.T) {
 
 	seen := map[string]bool{}
 	plans := BuildProfilePlansFromSplitRawWithProgress(
+		t.Context(),
 		nil,
 		nil,
 		[]InstanceGroup{group},
@@ -162,9 +164,9 @@ func TestBuildProfilePlansFromSplitRawWithSession_SplitOnlySkipsExpandedCandidat
 		fetchGroupRawOffersForPlanning = originalFetchRaw
 	})
 
-	fetchCandidateGroupingsForPlanning = func(_ *offerSearchSession, _ []InstanceGroup, _ func(InstanceGroup) int) []GroupingCandidate {
+	fetchCandidateGroupingsForPlanning = func(_ *offerSearchSession, _ []InstanceGroup, _ GroupDiskEstimatorFunc) ([]GroupingCandidate, error) {
 		t.Fatal("split-only pass should not fetch merged/parallel candidates")
-		return nil
+		return nil, nil
 	}
 	fetchGroupRawOffersForPlanning = func(_ *offerSearchSession, _ []InstanceGroup) []GroupRawOffers {
 		t.Fatal("split-only pass should not fetch merged candidates")
@@ -183,6 +185,7 @@ func TestBuildProfilePlansFromSplitRawWithSession_SplitOnlySkipsExpandedCandidat
 	}}
 
 	plans := buildProfilePlansFromSplitRawWithSession(
+		t.Context(),
 		nil,
 		[]InstanceGroup{group},
 		splitRaw,
@@ -247,6 +250,7 @@ func TestBuildProfilePlans_ParallelCandidateUsesPerJobDisk(t *testing.T) {
 	}
 
 	plans, _ := BuildProfilePlansWithProgressAndOptions(
+		t.Context(),
 		nil,
 		[]cloud.Client{client},
 		[]InstanceGroup{group},
@@ -304,6 +308,7 @@ func TestBuildProfilePlansFromSplitRawCachedOnlySeedsSnapshotBeforeSubsetFetch(t
 	}
 
 	plans := BuildProfilePlansFromSplitRawWithPlanSpecsAndOptions(
+		t.Context(),
 		nil,
 		nil,
 		[]InstanceGroup{group},
@@ -331,6 +336,65 @@ func TestBuildProfilePlansFromSplitRawCachedOnlySeedsSnapshotBeforeSubsetFetch(t
 	}
 	if got := plan.DisplayOffers[0]; got.Err != nil || got.Offer == nil || got.Offer.ProviderID != "cached-split" {
 		t.Fatalf("display offer = %#v, want cached split offer", got)
+	}
+}
+
+func TestCachedPlanningBindsOffersToCurrentGroups(t *testing.T) {
+	consumer := InstanceGroup{
+		GPUClass: "NVIDIA", GPUMemGB: 24,
+		Jobs: []*db.Job{{ID: 1, Command: "python train.py --epochs 1"}},
+	}
+	a100 := InstanceGroup{
+		GPUClass: "A100-SXM4", GPUMemGB: 80,
+		Jobs: []*db.Job{{ID: 3, Command: "python train.py --epochs 1"}},
+	}
+	rawConsumer := GroupRawOffers{Group: consumer, Offers: []cloud.Offer{{
+		ProviderID: "cached-4090", GPUName: "RTX 4090", GPUMemGB: 24, CostPerHour: 0.40,
+	}}}
+	rawA100 := GroupRawOffers{Group: a100, Offers: []cloud.Offer{{
+		ProviderID: "cached-a100", GPUName: "A100 SXM4", GPUMemGB: 80, CostPerHour: 1.25,
+	}}}
+	for _, tc := range []struct {
+		name   string
+		groups []InstanceGroup
+		raw    []GroupRawOffers
+		offers []string
+	}{
+		{
+			name:   "same-length changed query stays unknown",
+			groups: []InstanceGroup{a100}, raw: []GroupRawOffers{rawConsumer},
+			offers: []string{""},
+		},
+		{
+			name:   "reordered snapshots preserve GPU association",
+			groups: []InstanceGroup{consumer, a100}, raw: []GroupRawOffers{rawA100, rawConsumer},
+			offers: []string{"cached-4090", "cached-a100"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plans := BuildProfilePlansFromSplitRawWithPlanSpecsAndOptions(
+				t.Context(), nil, nil, tc.groups, tc.raw, nil, nil, nil, nil,
+				[]ProfilePlanSpec{{Profile: bidding.StrategyFast.Profile(), CandidateMode: CandidatePlanModeSplitOnly}},
+				0.95, 0, nil, PlanOptions{CachedOffersOnly: true, RawOffers: tc.raw},
+			)
+			plan := plans[bidding.StrategyFast.Profile().ID]
+			if len(plan.DisplayOffers) != len(tc.groups) {
+				t.Fatalf("display groups=%d, want %d", len(plan.DisplayOffers), len(tc.groups))
+			}
+			for i, want := range tc.offers {
+				got := plan.DisplayOffers[i]
+				if want == "" {
+					if got.Offer != nil || !errors.Is(got.Err, ErrOfferSnapshotUnavailable) {
+						t.Fatalf("unprepared current query borrowed an offer: %+v", got)
+					}
+				} else if got.Err != nil || got.Offer == nil || got.Offer.ProviderID != want {
+					t.Fatalf("group %d selected %+v, want offer %s", i, got, want)
+				}
+				if len(got.Group.Jobs) != 1 || got.Group.Jobs[0].ID != tc.groups[i].Jobs[0].ID {
+					t.Fatalf("group %d attributed the cached result to the wrong job: %+v", i, got.Group.Jobs)
+				}
+			}
+		})
 	}
 }
 
@@ -397,6 +461,7 @@ func TestBuildProfilePlansFromSplitRawWithSession_ParallelPreferredChoosesParall
 	}
 
 	plans := buildProfilePlansFromSplitRawWithSession(
+		t.Context(),
 		nil,
 		groups,
 		splitRaw,
@@ -478,6 +543,7 @@ func TestBuildProfilePlansFromSplitRawWithSession_ParallelPreferredFallsBackWhen
 	}
 
 	plans := buildProfilePlansFromSplitRawWithSession(
+		t.Context(),
 		nil,
 		groups,
 		splitRaw,
@@ -553,6 +619,7 @@ func TestBuildProfilePlansFromSplitRawWithSession_MergedPreferredUsesMergedCandi
 	}
 
 	plans := buildProfilePlansFromSplitRawWithSession(
+		t.Context(),
 		nil,
 		groups,
 		splitRaw,
@@ -835,6 +902,7 @@ func TestBuildProfilePlansFromSplitRaw_CachesSelectedOfferEstimatesAcrossProfile
 	}}
 
 	plans := BuildProfilePlansFromSplitRaw(
+		t.Context(),
 		nil,
 		nil,
 		[]InstanceGroup{group},
@@ -1011,7 +1079,7 @@ func TestRankGroupOffersForPlanning_UsesPredictorDurationsToAvoidH200(t *testing
 		Group: InstanceGroup{
 			GPUClass:    "NVIDIA",
 			GPUMemGB:    8,
-			MaxGPUMemGB: 12,
+			MaxGPUMemGB: 24,
 			Jobs: []*db.Job{
 				{ID: 548, Project: "head-type-ontology", Command: "uv run python scripts/head_count_regularization_sweep.py --device cuda --head-counts 24"},
 				{ID: 549, Project: "head-type-ontology", Command: "uv run python scripts/head_count_regularization_sweep.py --device cuda --head-counts 48"},
@@ -1461,7 +1529,7 @@ func TestRankGroupOffersWithPredictor_RealWorkloadShapesAvoidOversizedH200Across
 			Group: InstanceGroup{
 				GPUClass:    "NVIDIA",
 				GPUMemGB:    8,
-				MaxGPUMemGB: 12,
+				MaxGPUMemGB: 24,
 				Jobs: []*db.Job{
 					{ID: 548, Project: "head-type-ontology", Command: "uv run python scripts/head_count_regularization_sweep.py --device cuda --head-counts 24"},
 					{ID: 549, Project: "head-type-ontology", Command: "uv run python scripts/head_count_regularization_sweep.py --device cuda --head-counts 48"},
@@ -1823,6 +1891,7 @@ func TestBuildStrategyPlans_FastestPrefersNewInstanceOverBackloggedRunningReuse(
 	}
 
 	plans, _ := BuildStrategyPlans(
+		t.Context(),
 		nil,
 		[]cloud.Client{client},
 		[]InstanceGroup{group},
@@ -1865,6 +1934,7 @@ func TestBuildStrategyPlans_CheapPrefersGraceReuse(t *testing.T) {
 	}}
 
 	plans, _ := BuildStrategyPlans(
+		t.Context(),
 		nil,
 		nil,
 		[]InstanceGroup{group},
@@ -1914,5 +1984,85 @@ func TestReuseHeuristicScore_PreferReuseDisablesBusyPenalty(t *testing.T) {
 	withoutPenalty := reuseHeuristicScore(group, nil, cap, true)
 	if withoutPenalty-withPenalty != 60 {
 		t.Fatalf("score delta = %v, want 60", withoutPenalty-withPenalty)
+	}
+}
+
+// wb189: an unplaceable job (no H200 offers) merges with a placeable ampere+
+// job. Every grouping that contains the H200 job lacks an offer for it; the
+// placeable job must still launch, and must not inherit the merged group's
+// blocker.
+func TestBuildProfilePlans_UnplaceableJobDoesNotVetoMergeableJob(t *testing.T) {
+	h200 := InstanceGroup{
+		GPUClass: "H200",
+		GPUMemGB: 20,
+		DiskGB:   72,
+		Jobs:     []*db.Job{{ID: 9784, Command: "python h200.py", GPUClass: "H200", GPUMemGB: intPtr(20)}},
+	}
+	ampere := InstanceGroup{
+		GPUClass: "ampere+",
+		GPUMemGB: 24,
+		DiskGB:   124,
+		Jobs:     []*db.Job{{ID: 9832, Command: "python bench.py", GPUClass: "ampere+", GPUMemGB: intPtr(24)}},
+	}
+	client := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		SearchOffersFunc: func(c cloud.OfferConstraints) ([]cloud.Offer, error) {
+			if strings.EqualFold(c.GPUClass, "H200") {
+				return nil, nil
+			}
+			return []cloud.Offer{{
+				Provider:    cloud.ProviderVastai,
+				ProviderID:  fmt.Sprintf("3090ti-%d", c.MinDiskGB),
+				GPUName:     "RTX 3090 Ti",
+				GPUMemGB:    24,
+				NumGPUs:     1,
+				CostPerHour: 0.3,
+				DLPerf:      30,
+				Reliability: 0.99,
+			}}, nil
+		},
+	}
+
+	for _, profile := range []bidding.ScoreProfile{bidding.StrategyCheap.Profile(), bidding.StrategyFast.Profile()} {
+		plans, _ := BuildProfilePlansWithProgressAndOptions(
+			t.Context(),
+			nil,
+			[]cloud.Client{client},
+			[]InstanceGroup{h200, ampere},
+			nil, nil, nil, nil,
+			[]bidding.ScoreProfile{profile},
+			0.95,
+			0,
+			nil,
+			defaultPlanOptions(),
+		)
+		plan := plans[profile.ID]
+		if plan.NewCandidate == nil {
+			t.Fatalf("%s: no candidate", profile.ID)
+		}
+		launched := buildLaunchGroups(plan.NewCandidate, nil)
+		var ids []int64
+		for _, lg := range launched {
+			ids = append(ids, lg.JobIDs...)
+		}
+		if len(ids) != 1 || ids[0] != 9832 {
+			t.Fatalf("%s: launched %v from candidate %q, want [9832]", profile.ID, ids, plan.NewCandidate.Label)
+		}
+		if len(plan.DisplayOffers) != 2 || plan.DisplayOffers[1].Offer == nil || plan.DisplayOffers[1].Err != nil {
+			t.Fatalf("%s: ampere+ job offer = %+v", profile.ID, plan.DisplayOffers)
+		}
+	}
+}
+
+// Among candidates that launch nothing, the first (split) one is kept so
+// each job reports its own group's blocker.
+func TestCandidateGroupingBeatsKeepsIncumbentWhenBothUnscorable(t *testing.T) {
+	a := groupingEvaluation{label: "split", groups: []InstanceGroup{{Jobs: []*db.Job{{ID: 1}}}, {Jobs: []*db.Job{{ID: 2}}}}}
+	b := groupingEvaluation{label: "merged", groups: []InstanceGroup{{Jobs: []*db.Job{{ID: 1}, {ID: 2}}}}}
+	if candidateGroupingBeats(b, math.Inf(1), a, math.Inf(1)) {
+		t.Fatal("an unscorable candidate displaced an unscorable incumbent")
+	}
+	if !candidateGroupingBeats(b, 3, a, math.Inf(1)) {
+		t.Fatal("a scorable candidate did not displace an unscorable incumbent")
 	}
 }

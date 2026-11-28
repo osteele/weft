@@ -11,9 +11,11 @@ import (
 
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/oplog"
+	"github.com/osteele/weft/internal/sysload"
 )
 
-// hookTimeout is the maximum time a hook script may run before being killed.
+// hookTimeout is the idle-machine budget for a hook script before it is
+// killed; it stretches with load so a busy host does not kill a healthy hook.
 const hookTimeout = 30 * time.Second
 
 // hookStatuses are the terminal statuses that trigger the on-job-complete hook.
@@ -63,7 +65,7 @@ func RunOnJobComplete(job *db.Job) {
 }
 
 func runHook(path string, job *db.Job) {
-	ctx, cancel := context.WithTimeout(context.Background(), hookTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), sysload.ScaleBudget(hookTimeout))
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, path)

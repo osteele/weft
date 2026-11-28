@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -37,6 +38,8 @@ Use --dry-run to just print the plan without launching.`
 
 var (
 	instanceLaunchMaxSpend          string
+	instanceLaunchBudget            string
+	instanceLaunchBillingSlop       string
 	instanceLaunchMaxTime           string
 	instanceLaunchGracePeriod       string
 	instanceLaunchDryRun            bool
@@ -61,6 +64,8 @@ var (
 
 func addInstanceLaunchFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&instanceLaunchMaxSpend, "max-spend", "", "Maximum spend per instance (e.g., '$5.00')")
+	cmd.Flags().StringVar(&instanceLaunchBudget, "budget", "", "Cumulative normal-admission budget in USD; one shared billing tolerance is additional")
+	cmd.Flags().StringVar(&instanceLaunchBillingSlop, "billing-slop", "", "Shared USD billing-correction tolerance for --budget (config default $0.25; 0 is strict)")
 	cmd.Flags().StringVar(&instanceLaunchMaxTime, "max-time", "", "Maximum time per instance (e.g., '2h')")
 	cmd.Flags().BoolVar(&instanceLaunchDryRun, "dry-run", false, "Print plan table and exit without launching")
 	cmd.Flags().BoolVar(&instanceLaunchNoWait, "no-wait", false, "Return immediately if another placement pass owns the slot")
@@ -88,13 +93,29 @@ func addInstanceLaunchFlags(cmd *cobra.Command) {
 
 var runInstanceLaunchFunc = runInstanceLaunch
 
-func runInstanceLaunch(cmd *cobra.Command, args []string) error {
+// launchWatch is the post-launch watch. It places nothing, so callers run it
+// after releasing the placement slot: holding the slot through a watch blocked
+// autopilot placement for as long as the watch lasted.
+type launchWatch func() error
+
+// runInstanceLaunch launches instances and returns the watch to run once the
+// caller's placement slot is released; the watch is nil when there is none.
+func runInstanceLaunch(cmd *cobra.Command, args []string) (launchWatch, error) {
+	var watch launchWatch
+	err := runInstanceLaunchBody(cmd, args, &watch)
+	return watch, err
+}
+
+func runInstanceLaunchBody(cmd *cobra.Command, args []string, watch *launchWatch) error {
 	useTUI, err := resolveTUI(instanceLaunchTUI, instanceLaunchPlain)
 	if err != nil {
 		return err
 	}
 	launchInteractive := useTUI && !instanceLaunchYes
 	reportStartupPhase := newLaunchStartupReporter(cmd.ErrOrStderr())
+	// The command's context owns the launch request: grouping, disk
+	// estimation, and the interactive planner observe its cancellation.
+	ctx := cmd.Context()
 
 	database, err := db.Open()
 	if err != nil {
@@ -141,7 +162,7 @@ func runInstanceLaunch(cmd *cobra.Command, args []string) error {
 	}
 
 	reportStartupPhase("Loading unplaced jobs...")
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		return fmt.Errorf("list unplaced jobs: %w", err)
 	}
@@ -160,6 +181,11 @@ func runInstanceLaunch(cmd *cobra.Command, args []string) error {
 	jobs = filterLaunchJobsByDependencies(database, jobs, printDeferredJob)
 	jobs = db.FilterJobsByIDSet(jobs, jobIDFilter)
 
+	if instanceLaunchProject != "" {
+		if err := installProjectShortNamesForFilter(database, jobs); err != nil {
+			return err
+		}
+	}
 	jobs = filterLaunchJobsByProject(jobs)
 	if instanceLaunchDistinctMachines && len(jobIDFilter) > 0 && !launchInteractive && !instanceLaunchDryRun {
 		var relocated int
@@ -177,9 +203,9 @@ func runInstanceLaunch(cmd *cobra.Command, args []string) error {
 	// can start immediately.
 	if !launchInteractive {
 		if len(jobs) > 0 {
-			reportStartupPhase(fmt.Sprintf("Probing on-prem hosts for %d job(s)...", len(jobs)))
+			reportStartupPhase(fmt.Sprintf("Checking on-prem placement eligibility for %d job(s)...", len(jobs)))
 		}
-		jobs = prefilterOnPremWithProgress(database, jobs, cfg, newLaunchProgressReporter(cmd.ErrOrStderr(), "Checking on-prem placement", len(jobs)), reportStartupPhase)
+		jobs = prefilterOnPremWithProgress(cmd.Context(), database, jobs, cfg, newLaunchProgressReporter(cmd.ErrOrStderr(), "Checking on-prem placement", len(jobs)), reportStartupPhase)
 	}
 
 	if len(jobs) == 0 {
@@ -193,7 +219,10 @@ func runInstanceLaunch(cmd *cobra.Command, args []string) error {
 	}
 
 	reportStartupPhase("Preparing rental GPU groups...")
-	groups := campaign.PrepareGroupsWithConfig(jobs, database, cfg, instanceLaunchGPU, r2Client)
+	groups, err := campaign.PrepareGroupsWithConfig(ctx, jobs, database, cfg, instanceLaunchGPU, r2Client)
+	if err != nil {
+		return err
+	}
 
 	if len(groups) == 0 {
 		if instanceLaunchGPU != "" {
@@ -209,23 +238,28 @@ func runInstanceLaunch(cmd *cobra.Command, args []string) error {
 	if err := applyDistinctMachineLaunchOptions(database, &opts); err != nil {
 		return err
 	}
+	if err := prepareRequestedRentalBudget(cmd, database, cfg, groups, &opts); err != nil {
+		return err
+	}
 
 	// Dry run: print plan table
 	if instanceLaunchDryRun {
-		return runDryRunPlan(database, cfg, groups, opts)
+		return runDryRunPlan(ctx, database, cfg, groups, opts)
 	}
 
 	// Check R2 config before entering interactive mode
-	if cfg.Vastai.R2.Bucket == "" || cfg.Vastai.R2.AccessKeyID == "" {
-		return fmt.Errorf("R2 not configured in ~/.config/weft/config.toml (vastai.r2)")
+	if cfg.R2Settings().Bucket == "" || cfg.R2Settings().AccessKeyID == "" {
+		return fmt.Errorf("R2 not configured in ~/.config/weft/config.toml (r2)")
 	}
 
 	// Non-interactive mode (explicit via --yes/--plain or automatic).
 	if !launchInteractive {
-		return runNonInteractiveLaunch(cmd, database, cfg, groups, opts, useTUI)
+		return runNonInteractiveLaunch(cmd, database, cfg, groups, opts, useTUI, watch)
 	}
 
-	finalModel, err := runLaunchProgram(database, cfg, groups, opts, instanceLaunchGPU, jobIDFilter, !needsSyncReconcile, false, shouldWatch())
+	// The interactive launch screen's inline watch still runs inside the
+	// placement slot; a watch after the screen exits does not.
+	finalModel, err := runLaunchProgram(ctx, database, cfg, groups, opts, instanceLaunchGPU, jobIDFilter, !needsSyncReconcile, false, shouldWatch())
 	if err != nil {
 		return err
 	}
@@ -234,22 +268,32 @@ func runInstanceLaunch(cmd *cobra.Command, args []string) error {
 		return finalModel.Err
 	}
 
-	// Segue into watch mode if instances were launched
 	if len(finalModel.InstanceIDs) > 0 && shouldWatch() && !finalModel.InlineWatchUsed {
-		fmt.Println()
-		mode, watchIDs, projectFilter, err := resolveLaunchWatchTarget(database, cmd, finalModel.InstanceIDs)
-		if err != nil {
-			return err
-		}
-		return watchAndReport(database, useTUI, mode, watchIDs, campaign.SummarizeEstimates(finalModel.CostEstimates), projectFilter)
+		*watch = launchWatchFollowUp(cmd, useTUI, finalModel.InstanceIDs, campaign.SummarizeEstimates(finalModel.CostEstimates))
 	}
-
 	// Inline watch already ran inside the TUI — print the exit report
 	if len(finalModel.InstanceIDs) > 0 && finalModel.InlineWatchUsed {
 		printWatchExitReport(database, finalModel.InstanceIDs)
 	}
-
 	return nil
+}
+
+// launchWatchFollowUp watches the launched instances with its own database
+// handle, since it runs after the launch has returned.
+func launchWatchFollowUp(cmd *cobra.Command, useTUI bool, instanceIDs []int64, estimates *campaign.CostEstimateSummary) launchWatch {
+	return func() error {
+		database, err := db.Open()
+		if err != nil {
+			return fmt.Errorf("open database: %w", err)
+		}
+		defer database.Close()
+		fmt.Println()
+		mode, watchIDs, projectFilter, err := resolveLaunchWatchTarget(database, cmd, instanceIDs)
+		if err != nil {
+			return err
+		}
+		return watchAndReport(cmd.Context(), database, useTUI, mode, watchIDs, estimates, projectFilter)
+	}
 }
 
 func filterRentalLaunchJobs(jobs []*db.Job) []*db.Job {
@@ -404,37 +448,48 @@ func parseLaunchJobIDFilter(spec string) (map[int64]bool, error) {
 
 func filterLaunchJobsForScope(jobs []*db.Job, projectFilter string) []*db.Job {
 	if projectFilter != "" {
-		return db.FilterJobsByProject(jobs, projectFilter)
+		return terminal.FilterJobsByProjectDisplay(jobs, projectFilter)
 	}
 	return filterLaunchJobsByProject(jobs)
 }
 
-func refreshLaunchGroupsWithOnPrem(database *sql.DB, cfg *config.Config, gpuFilter string, projectFilter string, jobIDFilter map[int64]bool, onProgress func(int, int), onPhase func(string)) ([]campaign.InstanceGroup, error) {
-	jobs, err := db.ListUnplacedJobs(database)
+// installProjectShortNamesForFilter readies the short-name resolver so a
+// --project filter matches a job by real or short name. Roots back
+// project-config short names.
+func installProjectShortNamesForFilter(database *sql.DB, jobs []*db.Job) error {
+	if err := db.PopulateProjectRoots(database, jobs); err != nil {
+		return err
+	}
+	cfg, _ := config.Load()
+	terminal.InstallProjectShortNames(cfg, jobs)
+	return nil
+}
+
+func refreshLaunchGroupsWithOnPrem(ctx context.Context, database *sql.DB, cfg *config.Config, gpuFilter string, projectFilter string, jobIDFilter map[int64]bool, onProgress func(int, int), onPhase func(string)) ([]campaign.InstanceGroup, error) {
+	jobs, err := db.ListUnplacedJobs(ctx, database)
 	if err != nil {
 		return nil, fmt.Errorf("list unplaced jobs: %w", err)
 	}
 	jobs = filterRentalLaunchJobs(jobs)
 	jobs = filterLaunchJobsByDependencies(database, jobs, nil)
+	if projectFilter != "" || instanceLaunchProject != "" {
+		if err := installProjectShortNamesForFilter(database, jobs); err != nil {
+			return nil, err
+		}
+	}
 	jobs = filterLaunchJobsForScope(jobs, projectFilter)
 	jobs = db.FilterJobsByIDSet(jobs, jobIDFilter)
-	jobs = prefilterOnPremWithProgress(database, jobs, cfg, onProgress, onPhase)
+	jobs = prefilterOnPremWithProgress(ctx, database, jobs, cfg, onProgress, onPhase)
 
 	r2Client, err := buildR2Client(cfg)
 	if err != nil {
 		slog.Warn("failed to build R2 client for disk estimation", "error", err)
 	}
-	return campaign.PrepareGroupsWithConfig(jobs, database, cfg, gpuFilter, r2Client), nil
+	return campaign.PrepareGroupsWithConfig(ctx, jobs, database, cfg, gpuFilter, r2Client)
 }
 
-// prefilterOnPrem tries to place unplaced jobs on on-prem hosts before launching
-// rental instances. Returns the subset of jobs that still need rental.
-func prefilterOnPrem(database *sql.DB, jobs []*db.Job, cfg *config.Config) []*db.Job {
-	return prefilterOnPremWithProgress(database, jobs, cfg, nil, nil)
-}
-
-func prefilterOnPremWithProgress(database *sql.DB, jobs []*db.Job, cfg *config.Config, onProgress func(int, int), onPhase func(string)) []*db.Job {
-	return placement.PrefilterOnPrem(database, jobs, cfg, placement.PrefilterCallbacks{
+func prefilterOnPremWithProgress(ctx context.Context, database *sql.DB, jobs []*db.Job, cfg *config.Config, onProgress func(int, int), onPhase func(string)) []*db.Job {
+	return placement.PrefilterOnPrem(ctx, database, jobs, cfg, placement.PrefilterCallbacks{
 		OnProgress: onProgress,
 		OnPhase:    onPhase,
 		OnPlaced: func(jobID int64, host string) {
@@ -444,7 +499,7 @@ func prefilterOnPremWithProgress(database *sql.DB, jobs []*db.Job, cfg *config.C
 }
 
 // runNonInteractiveLaunch launches all groups without TUI interaction.
-func runNonInteractiveLaunch(cmd *cobra.Command, database *sql.DB, cfg *config.Config, groups []campaign.InstanceGroup, opts campaign.LaunchOpts, watchTUI bool) error {
+func runNonInteractiveLaunch(cmd *cobra.Command, database *sql.DB, cfg *config.Config, groups []campaign.InstanceGroup, opts campaign.LaunchOpts, watchTUI bool, watch *launchWatch) error {
 	clients, providerErr := buildCloudClients(cfg)
 	if providerErr != nil {
 		clients = nil
@@ -468,12 +523,13 @@ func runNonInteractiveLaunch(cmd *cobra.Command, database *sql.DB, cfg *config.C
 	var err error
 	if opts.DistinctMachines {
 		prep, err = campaign.PrepareNewInstanceLaunchPlanWithOptions(
-			database, clients, providerErr, groups, nil,
+			cmd.Context(), database, clients, providerErr, groups, nil,
 			opts.ScoringProfile(), opts.MinSurvival, cfg.CampaignReliability(),
 			&predCfg, overheadModel, survivalModel, reportPlanProgress, planOptions,
 		)
 	} else {
 		prep, err = campaign.PrepareLaunchExecutionPlanWithProgressAndOptions(
+			cmd.Context(),
 			database,
 			clients,
 			providerErr,
@@ -544,6 +600,7 @@ func runNonInteractiveLaunch(cmd *cobra.Command, database *sql.DB, cfg *config.C
 	}
 
 	fmt.Printf("%d jobs in %d GPU groups\n", totalJobs, len(groupsToLaunch))
+	printHedgeLaunchBounds(cfg)
 	if len(estimates) > 0 {
 		fmt.Println(campaign.FormatCostTableWithEstimates(estimates))
 		if line := campaign.FormatNewsvendorRecommendation(campaign.RecommendInstanceCount(estimates, opts.ScoringProfile())); line != "" {
@@ -555,7 +612,10 @@ func runNonInteractiveLaunch(cmd *cobra.Command, database *sql.DB, cfg *config.C
 		printAutoBudget(opts)
 	}
 
-	r2Cfg := cfg.Vastai.R2.ToCloudR2Config()
+	r2Cfg, err := cfg.R2Settings().ToCloudR2Config()
+	if err != nil {
+		return fmt.Errorf("resolve R2 credentials: %w", err)
+	}
 	var launchTUI *terminal.LaunchProgressTUI
 	if watchTUI {
 		launchTUI = terminal.StartLaunchProgressTUI(0, len(groupsToLaunch))
@@ -591,7 +651,7 @@ func runNonInteractiveLaunch(cmd *cobra.Command, database *sql.DB, cfg *config.C
 				launchTUI.SetCampaign(id, len(groupsToLaunch))
 				return
 			}
-			fmt.Printf("Launching %d instance(s) in batch %d...\n", len(groupsToLaunch), id)
+			fmt.Printf("Launching %d rental group(s) in batch %d...\n", len(groupsToLaunch), id)
 		},
 		nil,
 	)
@@ -628,20 +688,13 @@ func runNonInteractiveLaunch(cmd *cobra.Command, database *sql.DB, cfg *config.C
 	fmt.Printf("\nNext steps:\n")
 	fmt.Printf("  weft campaign watch %d\n", result.CampaignID)
 
-	// Segue into watch mode.
 	if shouldWatch() {
-		fmt.Println()
-		mode, watchIDs, projectFilter, err := resolveLaunchWatchTarget(database, cmd, result.InstanceIDs)
-		if err != nil {
-			return err
-		}
-		return watchAndReport(database, watchTUI, mode, watchIDs, campaign.SummarizeEstimates(estimates), projectFilter)
+		*watch = launchWatchFollowUp(cmd, watchTUI, result.InstanceIDs, campaign.SummarizeEstimates(estimates))
 	}
-
 	return nil
 }
 
-func runDryRunPlan(database *sql.DB, cfg *config.Config, groups []campaign.InstanceGroup, opts campaign.LaunchOpts) error {
+func runDryRunPlan(ctx context.Context, database *sql.DB, cfg *config.Config, groups []campaign.InstanceGroup, opts campaign.LaunchOpts) error {
 	clients, providerErr := buildCloudClients(cfg)
 	if providerErr != nil {
 		clients = nil
@@ -656,13 +709,14 @@ func runDryRunPlan(database *sql.DB, cfg *config.Config, groups []campaign.Insta
 	predCfg := buildPredictorConfig(cfg)
 	var reusable []campaign.InstanceCapacity
 	if !opts.DistinctMachines {
-		reusable, _ = campaign.FindReusableInstances(database)
+		reusable, _ = campaign.FindReusableInstances(ctx, database)
 	}
 	if providerErr != nil && len(reusable) == 0 {
 		return providerErr
 	}
 	reportPlanProgress := newPlanProgressPrinter(os.Stderr)
 	plans, _ := campaign.BuildProfilePlansWithProgressAndOptions(
+		ctx,
 		database,
 		clients,
 		groups,
@@ -751,12 +805,22 @@ func runDryRunPlan(database *sql.DB, cfg *config.Config, groups []campaign.Insta
 	w.Flush()
 
 	total := campaign.TotalEstimatedCostFromEstimates(estimates)
+	printHedgeLaunchBounds(cfg)
 	fmt.Printf("\nEstimated total: ~$%.2f\n", total)
 	if line := campaign.FormatNewsvendorRecommendation(campaign.RecommendInstanceCount(estimates, opts.ScoringProfile())); line != "" {
 		fmt.Println(line)
 	}
 	fmt.Println("To launch interactively: weft launch instances")
 	return nil
+}
+
+func printHedgeLaunchBounds(cfg *config.Config) {
+	if !cfg.Campaign.Hedge.Enabled {
+		return
+	}
+	h := cfg.Campaign.Hedge.WithDefaults()
+	fmt.Printf("Hedging: eligible groups may launch up to %d distinct rentals; estimates and recommendations cover primary rentals only.\n", h.Count)
+	fmt.Printf("Hedge limits: $%.2f/hr per rental, $%.2f quoted speculative authorization per cohort, %d-minute startup deadline.\n", h.MaxCostPerHour, h.MaxSpeculativeCost, h.MaxStartupMinutes)
 }
 
 func newLaunchStartupReporter(w io.Writer) func(string) {
@@ -1171,8 +1235,16 @@ func executeReuseAssignments(database *sql.DB, r2Client *r2.Client, assignments 
 		}
 		fmt.Printf("Submitting %s to instance %s...\n", strings.Join(jobIDs, ", "), ids.FormatInstanceID(instanceID))
 
-		if err := campaign.SubmitJobsToInstance(ctx, database, r2Client, instanceID, jobs); err != nil {
+		result, err := campaign.SubmitJobsToInstance(ctx, database, r2Client, instanceID, jobs)
+		if errors.Is(err, db.ErrJobCanceled) {
+			fmt.Printf("  All candidate jobs were canceled before submission to instance %s.\n", ids.FormatInstanceID(instanceID))
+			continue
+		}
+		if err != nil {
 			return fmt.Errorf("submit to instance %s: %w", ids.FormatInstanceID(instanceID), err)
+		}
+		if len(result.SubmittedJobIDs) == 0 {
+			continue
 		}
 
 		// Auto-extend grace if deadline is close
@@ -1188,7 +1260,7 @@ func executeReuseAssignments(database *sql.DB, r2Client *r2.Client, assignments 
 			}
 		}
 
-		fmt.Printf("  Submitted %d job(s) to instance %s\n", len(jobs), ids.FormatInstanceID(instanceID))
+		fmt.Printf("  Submitted %d job(s) to instance %s\n", len(result.SubmittedJobIDs), ids.FormatInstanceID(instanceID))
 	}
 	return nil
 }

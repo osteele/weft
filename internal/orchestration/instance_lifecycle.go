@@ -1,9 +1,11 @@
 package orchestration
 
 import (
+	"context"
 	"database/sql"
 	stderrors "errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -73,8 +75,12 @@ func cancelLaunchIfNoActiveJobs(database *sql.DB, instanceID int64, clientForPro
 		_ = db.UpdateLaunchTerminationIntent(database, instanceID, intent)
 		return result, fmt.Errorf("destroy empty %s instance %s: %w", ci.Provider, providerID, err)
 	}
+	destroyedAt := time.Now().UTC()
+	if err := campaign.SettleRentalTeardown(context.Background(), database, client, ci.RentalBudgetID, instanceID, providerID, destroyedAt); err != nil {
+		slog.Warn("rental teardown status unknown; reservation retained", "launch_id", instanceID, "error", err)
+	}
 	intent.State = instanceintent.StateSucceeded
-	intent.DestroySucceededAtUnix = time.Now().Unix()
+	intent.DestroySucceededAtUnix = destroyedAt.Unix()
 	intent.ProviderInstanceID = providerID
 	if _, err := db.ApplyLaunchTerminalTransition(database, instanceID, db.LaunchTerminalTransition{
 		Status:               db.LaunchStatusCancelled,
@@ -140,14 +146,21 @@ func terminateInstancesParallel(database *sql.DB, instanceIDs []int64, clientFor
 				mu.Unlock()
 				return
 			}
-			if err := client.DestroyInstance(providerInstID); err != nil && !stderrors.Is(err, cloud.ErrInstanceNotFound) {
+			if intent.Provider != ci.Provider || intent.ProviderInstanceID != providerInstID || client.Provider() != cloud.Provider(ci.Provider) {
+				mu.Lock()
+				errors = append(errors, fmt.Errorf("destroy instance %s: recorded receipt identity conflicts with requested resource", ids.FormatInstanceID(instanceID)))
+				mu.Unlock()
+				return
+			}
+			if err := client.DestroyInstance(intent.ProviderInstanceID); err != nil && !stderrors.Is(err, cloud.ErrInstanceNotFound) {
 				mu.Lock()
 				errors = append(errors, fmt.Errorf("destroy %s instance %s: %w", ci.Provider, providerInstID, err))
 				mu.Unlock()
 				return
 			}
+			destroyedAt := time.Now().UTC()
 			intent.State = instanceintent.StateSucceeded
-			intent.DestroySucceededAtUnix = time.Now().Unix()
+			intent.DestroySucceededAtUnix = destroyedAt.Unix()
 
 			if _, err := db.ApplyLaunchTerminalTransition(database, instanceID, db.LaunchTerminalTransition{
 				Status:               db.LaunchStatusCancelled,
@@ -161,6 +174,9 @@ func terminateInstancesParallel(database *sql.DB, instanceIDs []int64, clientFor
 				errors = append(errors, fmt.Errorf("record terminated instance %s: %w", ids.FormatInstanceID(instanceID), err))
 				mu.Unlock()
 				return
+			}
+			if err := campaign.SettleRentalTeardown(context.Background(), database, client, ci.RentalBudgetID, instanceID, intent.ProviderInstanceID, destroyedAt); err != nil {
+				slog.Warn("rental teardown status unknown; reservation retained", "launch_id", instanceID, "error", err)
 			}
 			mu.Lock()
 			terminated++

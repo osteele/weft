@@ -108,6 +108,11 @@ type RuntimeFloor struct {
 	// (script metadata or .weft.toml) rather than backfilled from the CUDA
 	// floor.
 	DriverExplicit bool
+	// CUDAExplicit reports that MinCUDAVersion was set by an explicit source
+	// (.weft.toml, script [tool.weft], --cuda-driver-min) rather than
+	// inferred from dependency pins. Cleared when an explicit "any"/"none"
+	// value clears the floor.
+	CUDAExplicit bool
 	// ProjectEnvOwnsTorch is true when the project's uv-managed environment
 	// (as opposed to a PEP 723 script-isolated environment) is the one that
 	// will import torch/CUDA packages. Image selection uses this to decide
@@ -160,6 +165,9 @@ func (rf *RuntimeFloor) ApplyExplicit(minDriver, minCUDA, source string) error {
 			return fmt.Errorf("%s cuda-driver-min: %w", source, err)
 		}
 		rf.Req.MinCUDAVersion = parsed
+		// An explicit value replaces the inferred floor, so the explicit
+		// provenance bit replaces the inferred one; "any"/"none" clears both.
+		rf.CUDAExplicit = parsed != ""
 		if parsed == "" {
 			rf.CUDAOrigin = ""
 		} else {
@@ -227,7 +235,17 @@ func (rf *RuntimeFloor) ApplyCLIOverride(minCUDA string) error {
 // The returned error reports unparseable explicit requirements (script
 // metadata or .weft.toml); the floor still reflects the sources that parsed.
 func MinRuntimeFloorForJob(dir, command string) (RuntimeFloor, error) {
-	runtime, err := ResolveEffectiveRuntime(dir, command, EffectiveRuntimeOptions{FloorMode: RuntimeFloorFamily})
+	return MinRuntimeFloorForSetupPolicy(dir, command, "")
+}
+
+// MinRuntimeFloorForSetupPolicy resolves the effective CUDA/driver floor for a
+// job with the given environment-ownership declaration (db.Job.SetupPolicy).
+// Setup policy "none" scopes the project torch pin's contribution to command
+// steps that provably import the project environment; PEP 723 script floors
+// and command-declared library floors bind regardless. Empty or "auto" keeps
+// the conservative project fallback (MinRuntimeFloorForJob).
+func MinRuntimeFloorForSetupPolicy(dir, command, setupPolicy string) (RuntimeFloor, error) {
+	runtime, err := ResolveEffectiveRuntime(dir, command, EffectiveRuntimeOptions{FloorMode: RuntimeFloorFamily, JobSetupPolicy: setupPolicy})
 	return runtime.Floor, err
 }
 
@@ -334,8 +352,8 @@ const MaxComputeCapAny = dataloc.MaxComputeCapAny
 // torch requirement ahead of the project torch pin (see
 // dataloc.ResolveJobTorchMaxComputeCapForPersistence). Used at submit, and
 // again as a lazy backfill on the launch path for legacy/refreshed rows.
-func ResolveJobMaxComputeCapForPersistence(localDir, command string) string {
-	return dataloc.ResolveJobTorchMaxComputeCapForPersistence(localDir, command)
+func ResolveJobMaxComputeCapForPersistence(localDir, command string, envVars []string) string {
+	return dataloc.ResolveJobTorchMaxComputeCapForPersistence(localDir, command, envVars)
 }
 
 // parseComputeCap parses "9.0", "10.0", "12.0" etc. into a float. Returns

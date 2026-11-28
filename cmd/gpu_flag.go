@@ -6,13 +6,114 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/osteele/weft/internal/dataloc"
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/gpucatalog"
 )
 
+// cpuGPUSelector is the explicit CPU-only spelling of the GPU selector
+// (`--gpu cpu`, `--gpu-class cpu`, PEP 723 `gpu`/`gpu-class = "cpu"`). It is
+// input syntax, not a GPU class: it resolves to the canonical no-GPU request
+// (empty gpu_class, no GPU memory floor or ceiling, no GPU count, no device
+// pin) before GPU memory estimation, torch runtime inference, persistence and
+// placement. Only the raw submission selector in CLIResourceOverrides.GPU
+// keeps the spelling, so retries replay CPU intent ahead of script metadata.
+const cpuGPUSelector = "cpu"
+
+func isCPUGPUSelector(value string) bool {
+	return strings.EqualFold(strings.TrimSpace(value), cpuGPUSelector)
+}
+
+// cpuGPUSelection reports whether one input layer's selectors choose CPU-only
+// execution. A layer that names CPU in one selector and a GPU in the other is
+// contradictory and is rejected rather than resolved by guessing.
+func cpuGPUSelection(gpu, gpuClass string) (bool, error) {
+	gpuCPU, classCPU := isCPUGPUSelector(gpu), isCPUGPUSelector(gpuClass)
+	switch {
+	case !gpuCPU && !classCPU:
+		return false, nil
+	case gpuCPU && strings.TrimSpace(gpuClass) != "" && !classCPU:
+		return false, fmt.Errorf("gpu %q selects CPU-only execution but gpu-class %q requests a GPU", gpu, gpuClass)
+	case classCPU && strings.TrimSpace(gpu) != "" && !gpuCPU:
+		return false, fmt.Errorf("gpu-class %q selects CPU-only execution but gpu %q requests a GPU", gpuClass, gpu)
+	}
+	return true, nil
+}
+
+// validateCPUOnlyRequest rejects GPU requirements that accompany an effective
+// CPU-only selection. Zero values are absent requirements (implicit defaults or
+// explicit zeroes) and are consistent with CPU intent; an empty
+// CUDA_VISIBLE_DEVICES is the documented CPU execution mode.
+func validateCPUOnlyRequest(gpuCount, gpuMemGB, gpuMemMaxGB int, devicePin string) error {
+	var conflicts []string
+	if gpuCount > 0 {
+		conflicts = append(conflicts, fmt.Sprintf("gpus=%d", gpuCount))
+	}
+	if gpuMemGB > 0 {
+		conflicts = append(conflicts, fmt.Sprintf("gpu-mem=%dGB", gpuMemGB))
+	}
+	if gpuMemMaxGB > 0 {
+		conflicts = append(conflicts, fmt.Sprintf("gpu-mem-max=%dGB", gpuMemMaxGB))
+	}
+	if pin := strings.TrimSpace(devicePin); pin != "" {
+		conflicts = append(conflicts, "CUDA_VISIBLE_DEVICES="+pin)
+	}
+	if len(conflicts) == 0 {
+		return nil
+	}
+	return fmt.Errorf("gpu %q selects CPU-only execution but the request also declares %s; remove the GPU requirement or select a GPU",
+		cpuGPUSelector, strings.Join(conflicts, ", "))
+}
+
+// scriptMetaCPUSelection applies the CPU-only contract to PEP 723 [tool.weft]
+// metadata whose selector is in effect: CPU intent must not be combined with
+// GPU requirements declared by the same script.
+func scriptMetaCPUSelection(meta *dataloc.ScriptMeta) (bool, error) {
+	if meta == nil {
+		return false, nil
+	}
+	cpu, err := cpuGPUSelection(meta.GPU, meta.GPUClass)
+	if err != nil {
+		return false, fmt.Errorf("script metadata: %w", err)
+	}
+	if !cpu {
+		return false, nil
+	}
+	gpuMemMaxGB := 0
+	if meta.GPUMemMaxGB != nil {
+		gpuMemMaxGB = *meta.GPUMemMaxGB
+	}
+	if err := validateCPUOnlyRequest(meta.GPUCount, meta.GPUMemGB, gpuMemMaxGB, meta.Env["CUDA_VISIBLE_DEVICES"]); err != nil {
+		return false, fmt.Errorf("script metadata: %w", err)
+	}
+	return true, nil
+}
+
+// cliOverridesSelectCPU reports whether a persisted submission recorded
+// explicit CPU-only intent.
+func cliOverridesSelectCPU(o *db.CLIResourceOverrides) bool {
+	return o != nil && (isCPUGPUSelector(o.GPU) || isCPUGPUSelector(o.GPUClass))
+}
+
+// rejectCPUSelectorEdit refuses CPU-only selection on commands that edit an
+// existing job's GPU fields. Those paths would otherwise persist "cpu" as a GPU
+// class or drop the request silently; CPU intent is a submission contract.
+func rejectCPUSelectorEdit(flag, value string) error {
+	if !isCPUGPUSelector(value) {
+		return nil
+	}
+	return fmt.Errorf("%s %s: CPU-only selection is a submission-time contract; resubmit with `weft run --gpu cpu` (or PEP 723 gpu = \"cpu\")", flag, value)
+}
+
 // parseGPUFlag parses a combined GPU flag value like "nvidia>=24GB" into
 // a GPU class spec and optional memory requirement in GB.
-// If no ">=" separator is present, returns (value, 0, nil).
+// If no ">=" separator is present, returns (value, 0, nil). The CPU-only
+// selector resolves to the canonical no-GPU request: an empty class and no
+// memory requirement.
 func parseGPUFlag(value string) (gpuClass string, gpuMemGB int, err error) {
+	if isCPUGPUSelector(value) {
+		return "", 0, nil
+	}
 	parts := strings.SplitN(value, ">=", 2)
 	if len(parts) == 1 {
 		return value, 0, nil
@@ -21,6 +122,9 @@ func parseGPUFlag(value string) (gpuClass string, gpuMemGB int, err error) {
 	gpuClass = parts[0]
 	if gpuClass == "" {
 		return "", 0, fmt.Errorf("missing GPU class before '>='")
+	}
+	if isCPUGPUSelector(gpuClass) {
+		return "", 0, fmt.Errorf("%q selects CPU-only execution and cannot carry a GPU memory floor", cpuGPUSelector)
 	}
 
 	memStr := strings.TrimSpace(parts[1])
@@ -42,28 +146,27 @@ func parseGPUFlag(value string) (gpuClass string, gpuMemGB int, err error) {
 	return gpuClass, mem, nil
 }
 
-// expandGPUFlag normalizes a (gpu, gpuClass, gpuMem) triple so a non-numeric
-// gpu like "nvidia>=24GB" is split into class + mem. Callers pass the raw
-// inputs; receivers consume the expanded triple. Leaves numeric gpu (CUDA
-// device index) and empty gpu untouched. Existing non-empty class or mem are
-// not overwritten by the expansion.
-func expandGPUFlag(gpu, gpuClass string, gpuMemGB int) (string, string, int, bool, error) {
+// expandGPUFlag splits a combined selector into class, optional independent
+// physical capacity, and effective raw workload intent. Without a separate
+// reservation, >= retains its historical one-knob memory requirement.
+func expandGPUFlag(gpu, gpuClass string, gpuMemGB int, gpuMemSet bool) (string, string, int, int, bool, error) {
 	if gpu == "" || isNumericGPU(gpu) {
-		return gpu, gpuClass, gpuMemGB, false, nil
+		return gpu, gpuClass, gpuMemGB, 0, false, nil
 	}
 	parsedClass, parsedMem, err := parseGPUFlag(gpu)
 	if err != nil {
-		return "", "", 0, false, err
+		return "", "", 0, 0, false, err
 	}
 	if gpuClass == "" {
 		gpuClass = parsedClass
 	}
-	memFromGPUSelector := false
-	if gpuMemGB == 0 && parsedMem > 0 {
-		gpuMemGB = parsedMem
-		memFromGPUSelector = true
+	if parsedMem > 0 {
+		if gpuMemSet {
+			return "", gpuClass, gpuMemGB, parsedMem, false, nil
+		}
+		return "", gpuClass, parsedMem, 0, true, nil
 	}
-	return "", gpuClass, gpuMemGB, memFromGPUSelector, nil
+	return "", gpuClass, gpuMemGB, 0, false, nil
 }
 
 // validateGPUSKUMemory rejects a class whose trailing memory token names a

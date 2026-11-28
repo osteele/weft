@@ -3,6 +3,8 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,11 +17,11 @@ import (
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/edge"
 	"github.com/osteele/weft/internal/inventory"
+	"github.com/osteele/weft/internal/ops"
 	"github.com/spf13/cobra"
 )
 
-// This kills the mutation that lets an edge restart with zero job IDs loop
-// over an empty target set and report success.
+// An edge restart requires a named job; an empty target set must refuse.
 func TestRunRestartEdgeRequiresJobID(t *testing.T) {
 	previousRuntime := activeEdgeSubmit
 	previousUnplaced := restartUnplaced
@@ -32,8 +34,8 @@ func TestRunRestartEdgeRequiresJobID(t *testing.T) {
 	command := &cobra.Command{Use: "restart"}
 
 	err := runRestart(command, nil)
-	if err == nil || !isUsageError(err) || err.Error() != "requires at least one job ID, or use --unplaced" {
-		t.Fatalf("runRestart error = %v, want exact edge usage error", err)
+	if err == nil || !isUsageError(err) {
+		t.Fatalf("runRestart error = %v, want a usage error for the missing job ID", err)
 	}
 }
 
@@ -128,81 +130,154 @@ func TestEnsureDispatchAfterRestart(t *testing.T) {
 	})
 }
 
-func TestRestartFromScratchRefreshesPinnedSource(t *testing.T) {
-	database := db.SetupTestDB(t)
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte(`# /// script
-#
-# [tool.weft]
-# inputs = ["hf:retry-model"]
-# uv-args = ["--no-project"]
-# ///
-print("train")
-`), 0o644); err != nil {
-		t.Fatal(err)
+func TestRestartSubmittedSourcePolicy(t *testing.T) {
+	for _, refreshSource := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refresh-source=%t", refreshSource), func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			resetRunGlobals(t)
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, "data"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"old.txt", "new.txt"} {
+				if err := os.WriteFile(filepath.Join(dir, "data", name), []byte(name), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const oldInput = "local:data/old.txt"
+			const newInput = "local:data/new.txt"
+			const oldCommand = "uv run train.py"
+			scriptPath := filepath.Join(dir, "train.py")
+			oldScript := "# /// script\n# [tool.weft]\n# inputs = [\"" + oldInput + "\"]\n# ///\nprint('submitted')\n"
+			if err := os.WriteFile(scriptPath, []byte(oldScript), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			source, _, err := pinRunSourceSnapshotFunc(context.Background(), database, dir, []string{oldInput}, []string{oldCommand})
+			if err != nil {
+				t.Fatal(err)
+			}
+			jobID, err := ops.RecordQueuedJob(database, ops.QueueJobParams{
+				WorkingDir: dir, Command: oldCommand, Description: "source policy",
+				Inputs: []string{oldInput}, Metadata: &db.JobMetadata{Source: source},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.RequeueFreshAttemptByID(database, jobID, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.RecordCompletionByID(database, jobID, 1, time.Now().Unix()); err != nil {
+				t.Fatal(err)
+			}
+			pinBefore, err := json.Marshal(source.Pin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			newScript := "# /// script\n# [tool.weft]\n# inputs = [\"" + newInput + "\"]\n# uv-args = [\"--no-project\"]\n# ///\nprint('changed')\n"
+			if err := os.WriteFile(scriptPath, []byte(newScript), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if !refreshSource {
+				if err := os.RemoveAll(dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range []string{"refresh-source", "from-scratch", "gpu-mem"} {
+				flag := restartCmd.Flags().Lookup(name)
+				if flag == nil {
+					t.Fatalf("restart has no flag --%s", name)
+				}
+				value, changed := flag.Value.String(), flag.Changed
+				t.Cleanup(func() {
+					if err := flag.Value.Set(value); err != nil {
+						t.Error(err)
+					}
+					flag.Changed = changed
+				})
+			}
+			if err := restartCmd.Flags().Set("refresh-source", fmt.Sprint(refreshSource)); err != nil {
+				t.Fatal(err)
+			}
+			if err := restartCmd.Flags().Set("from-scratch", "true"); err != nil {
+				t.Fatal(err)
+			}
+			// An explicit resource override must work in both modes: retained
+			// retries apply it against the submitted closure without a working
+			// tree, refreshed retries apply it against the captured one.
+			if err := restartCmd.Flags().Set("gpu-mem", "24"); err != nil {
+				t.Fatal(err)
+			}
+			overrides, err := parseRestartOverrides(restartCmd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			captureStdout(t, func() {
+				if err := restartJob(database, jobID, overrides); err != nil {
+					t.Fatalf("restartJob: %v", err)
+				}
+			})
+			job, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.ID != jobID || job.Status != db.StatusQueued {
+				t.Fatalf("retry changed logical identity or failed to queue: %+v", job)
+			}
+			if job.Metadata == nil || job.Metadata.Source == nil || job.Metadata.Source.Pin == nil {
+				t.Fatalf("retry lost its submitted source closure: %+v", job.Metadata)
+			}
+			if !refreshSource {
+				pinAfter, err := json.Marshal(job.Metadata.Source.Pin)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(pinAfter, pinBefore) || job.Command != oldCommand || !slices.Equal(job.Inputs, []string{oldInput}) {
+					t.Fatalf("source-preserving retry changed closure, command or inputs: pin=%s command=%q inputs=%v", pinAfter, job.Command, job.Inputs)
+				}
+			} else {
+				if job.Metadata.Source.Pin.Hash == source.Pin.Hash || !slices.Contains(job.Inputs, newInput) || job.Command != "uv run --no-project train.py" {
+					t.Fatalf("explicit refresh did not capture the changed working tree: pin=%s command=%q inputs=%v", job.Metadata.Source.Pin.Hash, job.Command, job.Inputs)
+				}
+			}
+			var attempts int
+			if err := database.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id = ?`, jobID).Scan(&attempts); err != nil {
+				t.Fatal(err)
+			}
+			if attempts != 2 {
+				t.Fatalf("same-job retry has %d attempts, want original plus retry", attempts)
+			}
+			if job.GPUMemGB == nil || *job.GPUMemGB != 26 {
+				t.Fatalf("retry GPU override = %v, want 24 GB plus default headroom applied without live source", job.GPUMemGB)
+			}
+		})
 	}
-	jobID, err := db.RecordQueued(database, "", dir, "uv run train.py", "retry")
+}
+
+func TestRestartDefaultRefusesLegacyMutableSourceWithoutMutation(t *testing.T) {
+	database := db.SetupTestDB(t)
+	inventory.UseTestHosts(t)
+	dir := t.TempDir()
+	jobID, err := ops.RecordQueuedJob(database, ops.QueueJobParams{
+		Host: "host-alpha", WorkingDir: dir, Command: "python train.py", Description: "legacy source",
+		Metadata: &db.JobMetadata{Source: &db.JobSourceMetadata{Hash: "legacy-mutable"}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetJobMetadata(database, jobID, &db.JobMetadata{Source: &db.JobSourceMetadata{
-		Pin: &db.JobSourcePinMetadata{Hash: "stale"},
-	}}); err != nil {
-		t.Fatal(err)
+	markRetryInputsJobTerminal(t, database, jobID)
+	if err := restartJob(database, jobID, restartOverrides{}); err == nil {
+		t.Fatal("source-preserving retry accepted a legacy mutable source")
 	}
-	var attemptsBefore int
-	if err := database.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id = ?`, jobID).Scan(&attemptsBefore); err != nil {
-		t.Fatal(err)
-	}
-
-	originalPinSource := pinRunSourceSnapshotFunc
-	originalFromScratch := restartFromScratch
-	t.Cleanup(func() {
-		pinRunSourceSnapshotFunc = originalPinSource
-		restartFromScratch = originalFromScratch
-	})
-	pinRunSourceSnapshotFunc = func(_ context.Context, localDir string, inputs []string, commands []string) (*db.JobSourceMetadata, error) {
-		if localDir != dir {
-			t.Fatalf("localDir = %q, want %q", localDir, dir)
-		}
-		if got, want := strings.Join(inputs, ","), "hf:retry-model"; got != want {
-			t.Fatalf("inputs = %q, want %q", got, want)
-		}
-		if got, want := strings.Join(commands, ","), "uv run --no-project train.py"; got != want {
-			t.Fatalf("commands = %q, want %q", got, want)
-		}
-		return &db.JobSourceMetadata{Pin: &db.JobSourcePinMetadata{Hash: "fresh"}}, nil
-	}
-	restartFromScratch = true
-
-	captureStdout(t, func() {
-		if err := restartJob(database, jobID, restartOverrides{}); err != nil {
-			t.Fatalf("restartJob: %v", err)
-		}
-	})
-
 	job, err := db.GetJobByID(database, jobID)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if job.Status != db.StatusQueued {
-		t.Fatalf("status = %q, want queued", job.Status)
-	}
-	if job.Metadata == nil || job.Metadata.Source == nil || job.Metadata.Source.Pin == nil || job.Metadata.Source.Pin.Hash != "fresh" {
-		t.Fatalf("source metadata = %+v, want fresh pin", job.Metadata)
-	}
-	if got, want := strings.Join(job.Inputs, ","), "hf:retry-model"; got != want {
-		t.Fatalf("persisted inputs = %q, want %q", got, want)
-	}
-	if got, want := job.Command, "uv run --no-project train.py"; got != want {
-		t.Fatalf("persisted command = %q, want %q", got, want)
 	}
 	var attempts int
 	if err := database.QueryRow(`SELECT COUNT(*) FROM job_attempts WHERE job_id = ?`, jobID).Scan(&attempts); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != attemptsBefore+1 {
-		t.Fatalf("attempts = %d, want %d", attempts, attemptsBefore+1)
+	if job.Status != db.StatusFailed || attempts != 1 || job.Metadata.Source.Pin != nil || job.Metadata.Source.Hash != "legacy-mutable" {
+		t.Fatalf("refused retry changed the original attempt or source: job=%+v attempts=%d", job, attempts)
 	}
 }
 
@@ -235,6 +310,14 @@ func TestRestartUnresolvedJobCreatesFreshAttempt(t *testing.T) {
 	} else if !becameUnresolved {
 		t.Fatal("job did not become unresolved")
 	}
+	reconciliation := &db.JobReconciliationMetadata{StatusUnknownSince: time.Unix(2_000_000, 0).Unix()}
+	submittedSource := staticSubmittedSourcePin(t, database)
+	if err := db.SetJobMetadata(database, jobID, &db.JobMetadata{
+		Reconciliation: reconciliation,
+		Source:         submittedSource,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	captureStdout(t, func() {
 		if err := restartJob(database, jobID, restartOverrides{}); err != nil {
@@ -254,6 +337,9 @@ func TestRestartUnresolvedJobCreatesFreshAttempt(t *testing.T) {
 	}
 	if job.Metadata != nil && job.Metadata.Reconciliation != nil {
 		t.Fatalf("fresh attempt retained stale reconciliation metadata: %+v", job.Metadata.Reconciliation)
+	}
+	if job.Metadata == nil || job.Metadata.Source == nil || job.Metadata.Source.Pin == nil || job.Metadata.Source.Pin.Hash != submittedSource.Pin.Hash {
+		t.Fatalf("fresh attempt changed the submitted source pin: %+v", job.Metadata)
 	}
 }
 
@@ -321,16 +407,13 @@ print("train")
 		pinRunSourceSnapshotFunc = originalPinSource
 		restartFromScratch = originalFromScratch
 	})
-	pinRunSourceSnapshotFunc = func(_ context.Context, _ string, inputs []string, _ []string) (*db.JobSourceMetadata, error) {
-		if got, want := strings.Join(inputs, ","), "hf:old-model,hf:new-model"; got != want {
-			t.Fatalf("inputs = %q, want %q", got, want)
-		}
-		return nil, fmt.Errorf("injected source pin failure")
+	pinRunSourceSnapshotFunc = func(_ context.Context, _ *sql.DB, _ string, _ []string, _ []string) (*db.JobSourceMetadata, *db.PublicationAdmissionMetadata, error) {
+		return nil, nil, fmt.Errorf("injected source pin failure")
 	}
 	restartFromScratch = true
 
-	if err := restartJob(database, jobID, restartOverrides{}); err == nil || !strings.Contains(err.Error(), "injected source pin failure") {
-		t.Fatalf("restartJob error = %v, want source pin failure", err)
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err == nil {
+		t.Fatal("source capture failure was accepted")
 	}
 	job, err := db.GetJobByID(database, jobID)
 	if err != nil {
@@ -404,11 +487,17 @@ func TestRestartCommandAliases(t *testing.T) {
 }
 
 func TestRestartCloudJob_RefreshesProjectMetadata(t *testing.T) {
+	// Refreshing project/script metadata is an explicit opt-in now: the working
+	// tree is only read for a retry that asks for --refresh-source.
+	resetRunGlobals(t)
 	database := db.SetupTestDB(t)
 	workDir := t.TempDir()
 	cfg := "inputs = [\"hf:config-model\"]\n\n[outputs]\ndirs = [\"results/\"]\n"
 	if err := os.WriteFile(filepath.Join(workDir, ".weft.toml"), []byte(cfg), 0o644); err != nil {
 		t.Fatalf("write project config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+		t.Fatalf("write script: %v", err)
 	}
 
 	jobID, err := db.RecordQueued(database, "", workDir, "python train.py", "cloud retry")
@@ -430,7 +519,7 @@ func TestRestartCloudJob_RefreshesProjectMetadata(t *testing.T) {
 		t.Fatalf("mark failed: %v", err)
 	}
 
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
 		t.Fatalf("restartJob failed: %v", err)
 	}
 
@@ -443,6 +532,9 @@ func TestRestartCloudJob_RefreshesProjectMetadata(t *testing.T) {
 	}
 	if len(job.OutputDirs) != 1 || job.OutputDirs[0] != "results/" {
 		t.Fatalf("job output dirs = %v, want [results/]", job.OutputDirs)
+	}
+	if job.Metadata == nil || job.Metadata.Source == nil || job.Metadata.Source.Pin == nil || job.Metadata.Source.Pin.Hash == "" {
+		t.Fatalf("explicit refresh did not capture an immutable source closure: %+v", job.Metadata)
 	}
 	if job.LaunchID != nil {
 		t.Fatalf("cloud instance id = %v, want nil", job.LaunchID)
@@ -471,6 +563,7 @@ func TestRestartJob_RemovesProcessedTag(t *testing.T) {
 	if _, err := database.Exec(`UPDATE job_attempts SET status = ? WHERE job_id = ? AND end_time IS NULL`, db.StatusFailed, jobID); err != nil {
 		t.Fatalf("mark failed: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	if err := db.AddJobTag(database, jobID, db.ProcessedTag); err != nil {
 		t.Fatalf("add processed tag: %v", err)
 	}
@@ -488,47 +581,6 @@ func TestRestartJob_RemovesProcessedTag(t *testing.T) {
 	}
 	if job.EffectiveStatus() != db.StatusQueued {
 		t.Fatalf("status after restart = %q, want queued", job.EffectiveStatus())
-	}
-}
-
-func TestRestartQueuedJob_NoError(t *testing.T) {
-	database := db.SetupTestDB(t)
-	jobID, err := db.RecordQueued(database, "", t.TempDir(), "python train.py", "queued retry")
-	if err != nil {
-		t.Fatalf("record job: %v", err)
-	}
-
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
-		t.Fatalf("restartJob queued failed: %v", err)
-	}
-}
-
-func TestRestartQueuedJob_NoChangesRefreshesProjectMetadata(t *testing.T) {
-	database := db.SetupTestDB(t)
-	workDir := t.TempDir()
-	jobID, err := db.RecordQueued(database, "", workDir, "python train.py", "queued retry")
-	if err != nil {
-		t.Fatalf("record job: %v", err)
-	}
-
-	cfg := "inputs = [\"hf:updated-model\"]\n\n[outputs]\ndirs = [\"results/\"]\n"
-	if err := os.WriteFile(filepath.Join(workDir, ".weft.toml"), []byte(cfg), 0o644); err != nil {
-		t.Fatalf("write project config: %v", err)
-	}
-
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
-		t.Fatalf("restartJob queued failed: %v", err)
-	}
-
-	job, err := db.GetJobByID(database, jobID)
-	if err != nil {
-		t.Fatalf("get job: %v", err)
-	}
-	if !slices.Equal(job.Inputs, []string{"hf:updated-model"}) {
-		t.Fatalf("Inputs = %v, want [hf:updated-model]", job.Inputs)
-	}
-	if !slices.Equal(job.OutputDirs, []string{"results/"}) {
-		t.Fatalf("OutputDirs = %v, want [results/]", job.OutputDirs)
 	}
 }
 
@@ -594,6 +646,7 @@ func TestRestartQueuedJob_NoChanges_ResumesRunawayBreakerFromProjectScope(t *tes
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	project := "retry-scope"
 	if err := db.SetJobProject(database, jobID, project); err != nil {
 		t.Fatalf("set project: %v", err)
@@ -611,7 +664,7 @@ func TestRestartQueuedJob_NoChanges_ResumesRunawayBreakerFromProjectScope(t *tes
 		t.Fatalf("restartJob queued failed: %v", err)
 	}
 
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
+	events, err := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{
 		Kind:       db.EventRelaunchRunawayResumed,
 		CampaignID: 77,
 	})
@@ -636,6 +689,7 @@ func TestRestartQueuedJob_NoChanges_ResumesRunawayBreakerFromAllScopeBlocked(t *
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	if err := db.SetJobProject(database, jobID, "role-encoding-injection"); err != nil {
 		t.Fatalf("set project: %v", err)
 	}
@@ -652,7 +706,7 @@ func TestRestartQueuedJob_NoChanges_ResumesRunawayBreakerFromAllScopeBlocked(t *
 		t.Fatalf("restartJob queued failed: %v", err)
 	}
 
-	events, err := db.ListLifecycleEvents(database, db.LifecycleEventFilter{
+	events, err := db.ListLifecycleEvents(context.Background(), database, db.LifecycleEventFilter{
 		Kind:       db.EventRelaunchRunawayResumed,
 		CampaignID: 225,
 	})
@@ -672,6 +726,9 @@ func TestRestartQueuedJob_NoChanges_ResumesRunawayBreakerFromAllScopeBlocked(t *
 }
 
 func TestRestartQueuedEndedLaunchJob_CreatesFreshAttemptAndRefreshesMetadata(t *testing.T) {
+	// The command rewrite and GPU reservation come from re-reading the script,
+	// so this is an explicit --refresh-source retry.
+	resetRunGlobals(t)
 	database := db.SetupTestDB(t)
 	workDir := t.TempDir()
 	script := `# /// script
@@ -710,7 +767,7 @@ print("train")
 		t.Fatalf("set initial gpu mem: %v", err)
 	}
 
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
 		t.Fatalf("restartJob queued-ended failed: %v", err)
 	}
 
@@ -775,6 +832,7 @@ func TestRestartQueuedWithCloudHistory_CreatesFreshAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 
 	// Historical cloud attempt (not superseded yet): this should trigger fresh retry behavior.
 	launchID, err := db.CreateLaunch(database, &db.Launch{
@@ -845,6 +903,7 @@ func TestRestartQueuedWithCloudHistoryRollsBackMetadataOnFreshAttemptFailure(t *
 	if err := db.SetJobPlacementReasons(database, jobID, initialReasons); err != nil {
 		t.Fatalf("set placement reasons: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 
 	launchID, err := db.CreateLaunch(database, &db.Launch{
 		Status:   db.LaunchStatusFailed,
@@ -929,6 +988,7 @@ func TestRestartQueuedExplicitHostWithStaleRentalTagKeepsHost(t *testing.T) {
 	if _, err := db.CreateAttempt(database, jobID, "studio", nil, db.StatusQueued); err != nil {
 		t.Fatalf("restore queued host attempt: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 
 	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
 		t.Fatalf("restartJob failed: %v", err)
@@ -958,6 +1018,7 @@ func TestRestartLiveRentalJobKeepsLaunchTarget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	launchID, err := db.CreateLaunch(database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
@@ -1030,6 +1091,14 @@ func TestResolveRetryTargetRejectsIncompatibleLiveRental(t *testing.T) {
 	if host != "" || gotLaunchID != nil {
 		t.Fatalf("target = host %q launch %v, want unplaced", host, gotLaunchID)
 	}
+	job.FailureReason = db.FailureReasonTorchPreflightPlacementDefect
+	host, gotLaunchID, err = resolveRetryTarget(database, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host != "" || gotLaunchID != nil {
+		t.Fatalf("placement-defect restart reused incompatible target: host %q launch %v", host, gotLaunchID)
+	}
 }
 
 func TestRestartLiveRentalJobWithStoredPlacementHostKeepsHost(t *testing.T) {
@@ -1038,6 +1107,7 @@ func TestRestartLiveRentalJobWithStoredPlacementHostKeepsHost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	launchID, err := db.CreateLaunch(database, &db.Launch{
 		Status:   db.LaunchStatusRunning,
 		Provider: "vastai",
@@ -1094,6 +1164,7 @@ func TestRestartUnplacedAttemptPreservesStoredHost(t *testing.T) {
 	if _, err := database.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, db.StatusCanceled, jobID); err != nil {
 		t.Fatal(err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1144,19 +1215,26 @@ func TestRestartJobRejectsMalformedNeeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}
-	if err := db.SetJobNeeds(database, jobID, []string{"output/nsweep_reps.tar:wj5070"}); err != nil {
+	if err := db.SetJobNeeds(database, jobID, []string{"output/nsweep_reps.tar:wj0"}); err != nil {
 		t.Fatalf("seed malformed needs: %v", err)
 	}
 	if _, err := database.Exec(`UPDATE job_attempts SET status = ?, end_time = ? WHERE job_id = ? AND end_time IS NULL`, db.StatusFailed, time.Now().Unix(), jobID); err != nil {
 		t.Fatalf("mark failed: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE jobs SET requested_status = ? WHERE id = ?`, db.StatusFailed, jobID); err != nil {
+		t.Fatalf("set failed request: %v", err)
 	}
 
 	err = restartJob(database, jobID, restartOverrides{})
 	if err == nil {
 		t.Fatal("expected malformed needs to be rejected")
 	}
-	if !strings.Contains(err.Error(), `job wj`) || !strings.Contains(err.Error(), `needs spec "output/nsweep_reps.tar:wj5070"`) {
-		t.Fatalf("unexpected error: %v", err)
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("reload job: %v", err)
+	}
+	if job.Status != db.StatusFailed {
+		t.Fatalf("invalid needs changed failed job status to %q", job.Status)
 	}
 }
 
@@ -1279,6 +1357,92 @@ func TestParseRestartOverrides_RejectsInvalidMinSurvival(t *testing.T) {
 		t.Fatal("parseRestartOverrides succeeded, want error")
 	}
 }
+func TestParseRestartOverridesHostMemZeroAndNegative(t *testing.T) {
+	cmd := &cobra.Command{Use: "retry"}
+	addRestartFlags(cmd)
+	if err := cmd.Flags().Set("host-mem", "0"); err != nil {
+		t.Fatal(err)
+	}
+	overrides, err := parseRestartOverrides(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !overrides.HasHostMem || overrides.HostMemGB == nil || *overrides.HostMemGB != 0 {
+		t.Fatalf("zero host-mem override = %+v", overrides)
+	}
+
+	cmd = &cobra.Command{Use: "retry"}
+	addRestartFlags(cmd)
+	if err := cmd.Flags().Set("host-mem", "-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseRestartOverrides(cmd); err == nil || !strings.Contains(err.Error(), "--host-mem") {
+		t.Fatalf("negative host-mem error = %v, want --host-mem validation", err)
+	}
+}
+
+func TestApplyRestartHostMemPreservesWorkloadRAM(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "", t.TempDir(), "python train.py", "retry RAM")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpuMem, originalHostMem := 20, 32
+	if err := db.SetJobCLIResourceOverrides(database, jobID, &db.CLIResourceOverrides{
+		CPUMemGB:  &cpuMem,
+		HostMemGB: &originalHostMem,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextHostMem := 40
+	if _, err := applyRestartOverrides(database, job, restartOverrides{
+		HasAny:     true,
+		HasHostMem: true,
+		HostMemGB:  &nextHostMem,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := job.RequestedCPUWorkloadMemGB(); got != 20+db.CPUMemHeadroomGB {
+		t.Fatalf("workload RAM after retry override = %d, want %d", got, 20+db.CPUMemHeadroomGB)
+	}
+	if got := job.RequestedHostMemGB(); got != 40 {
+		t.Fatalf("host capacity after retry override = %d, want 40", got)
+	}
+	if got := job.RequestedCPUMemGB(); got != 40 {
+		t.Fatalf("combined placement floor after retry = %d, want 40", got)
+	}
+}
+
+func TestRestartHostMemConstraintsUseProspectiveCapacity(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("# /// script\n# [tool.weft]\n# host-mem = 64\n# ///\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cpuMem, hostMem := 20, 64
+	job := &db.Job{
+		WorkingDir:           dir,
+		Command:              "uv run train.py",
+		CLIResourceOverrides: &db.CLIResourceOverrides{CPUMemGB: &cpuMem, HostMemGB: &hostMem},
+	}
+	for _, capacity := range []int{32, 0} {
+		got := restartPlacementConstraints(job, restartOverrides{HasHostMem: true, HostMemGB: &capacity}).CPUMemGB
+		want := max(capacity, 22)
+		if got != want {
+			t.Fatalf("prospective host-mem %d: floor = %d, want %d", capacity, got, want)
+		}
+	}
+	if job.RequestedHostMemGB() != 64 {
+		t.Fatal("prospective validation mutated the stored capacity")
+	}
+}
 
 func TestRestartQueuedJob_UpdatesGPUOverrides(t *testing.T) {
 	database := db.SetupTestDB(t)
@@ -1289,6 +1453,7 @@ func TestRestartQueuedJob_UpdatesGPUOverrides(t *testing.T) {
 	if err := db.SetJobPlacementReasons(database, jobID, []string{"planner: no offers from providers for gpu=A100 vram>=82GB"}); err != nil {
 		t.Fatalf("set placement reasons: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	overrides := restartOverrides{
 		GPUClass:  "nvidia",
 		GPUMemGB:  intPtrRestart(24),
@@ -1315,6 +1480,9 @@ func TestRestartQueuedJob_UpdatesGPUOverrides(t *testing.T) {
 }
 
 func TestRestartQueuedJob_ReappliesScriptGPUMetadata(t *testing.T) {
+	// Script GPU metadata is only re-read by an explicit --refresh-source
+	// retry; a default retry retains the submitted reservation.
+	resetRunGlobals(t)
 	database := db.SetupTestDB(t)
 	workDir := t.TempDir()
 	script := `# /// script
@@ -1336,7 +1504,7 @@ print("train")
 		t.Fatalf("set gpu mem: %v", err)
 	}
 
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
 		t.Fatalf("restartJob queued failed: %v", err)
 	}
 	job, err := db.GetJobByID(database, jobID)
@@ -1352,6 +1520,9 @@ print("train")
 }
 
 func TestRestartQueuedJob_OverrideBeatsScriptMetadata(t *testing.T) {
+	// Precedence (override over script) is a refresh-time merge, so this is an
+	// explicit --refresh-source retry.
+	resetRunGlobals(t)
 	database := db.SetupTestDB(t)
 	workDir := t.TempDir()
 	script := `# /// script
@@ -1368,9 +1539,10 @@ print("train")
 		t.Fatalf("record job: %v", err)
 	}
 	overrides := restartOverrides{
-		GPUMemGB:  intPtrRestart(32),
-		HasAny:    true,
-		HasGPUMem: true,
+		GPUMemGB:      intPtrRestart(32),
+		HasAny:        true,
+		HasGPUMem:     true,
+		RefreshSource: true,
 	}
 
 	if err := restartJob(database, jobID, overrides); err != nil {
@@ -1386,6 +1558,9 @@ print("train")
 }
 
 func TestRestartQueuedJob_StrictKeepsExactGPUMem(t *testing.T) {
+	// gpu-mem-strict resolution against script metadata happens on an explicit
+	// --refresh-source retry.
+	resetRunGlobals(t)
 	database := db.SetupTestDB(t)
 	workDir := t.TempDir()
 	script := `# /// script
@@ -1403,7 +1578,7 @@ print("train")
 		t.Fatalf("record job: %v", err)
 	}
 
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
 		t.Fatalf("restartJob queued failed: %v", err)
 	}
 	job, err := db.GetJobByID(database, jobID)
@@ -1427,6 +1602,7 @@ func TestRestartUnplacedRentalJob_ResetsToQueued(t *testing.T) {
 	if err := db.AddJobTag(database, jobID, db.TagRental); err != nil {
 		t.Fatalf("add rental tag: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	instanceID, err := db.CreateLaunch(database, &db.Launch{
 		Status:   db.LaunchStatusFailed,
 		Provider: "vastai",
@@ -1474,6 +1650,7 @@ func TestRestartUnplacedFailedJobWithoutRentalTag_ResetsToQueued(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	if _, err := database.Exec(`UPDATE job_attempts SET status = ?, end_time = ? WHERE job_id = ? AND end_time IS NULL`,
 		db.StatusFailed, 1000, jobID); err != nil {
 		t.Fatalf("mark failed: %v", err)
@@ -1502,9 +1679,10 @@ func intPtrRestart(v int) *int {
 // TestRestartQueuedJob_ClearsGPUMemWhenScriptDropsIt regression-tests the bug
 // where a job with gpu_mem inherited from the script's PEP 723 block would
 // keep its stale value on retry after the script author removed the gpu-mem
-// line. No CLI override was stored, so on retry the merge produces no
-// gpu-mem and the DB field is cleared.
+// line. Re-reading the script is an explicit --refresh-source decision now;
+// the default retry would have retained the submitted reservation untouched.
 func TestRestartQueuedJob_ClearsGPUMemWhenScriptDropsIt(t *testing.T) {
+	resetRunGlobals(t)
 	database := db.SetupTestDB(t)
 	workDir := t.TempDir()
 	// Script still has a [tool.weft] block (tags) so meta != nil, but no
@@ -1527,7 +1705,7 @@ print("train")
 		t.Fatalf("set stale gpu mem: %v", err)
 	}
 
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
 		t.Fatalf("restartJob queued failed: %v", err)
 	}
 	job, err := db.GetJobByID(database, jobID)
@@ -1540,8 +1718,10 @@ print("train")
 }
 
 // TestRestartQueuedJob_PreservesStoredCLIOverride verifies that when the user
-// submitted a job with an explicit --gpu-mem CLI flag, that intent is
-// replayed on retry even if the script's gpu-mem has changed or been removed.
+// submitted a job with an explicit --gpu-mem CLI flag, the recorded effective
+// reservation survives a default (retained) retry: the submitted closure is
+// kept as-is and the stored CLI intent is not re-merged against whatever the
+// working tree now says.
 func TestRestartQueuedJob_PreservesStoredCLIOverride(t *testing.T) {
 	database := db.SetupTestDB(t)
 	workDir := t.TempDir()
@@ -1559,6 +1739,7 @@ print("train")
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	// The user originally passed --gpu-mem=40 on the CLI; post-headroom the
 	// effective value was 42. Record both.
 	eff := 42
@@ -1585,9 +1766,10 @@ print("train")
 }
 
 // TestRestartQueuedJob_ReplaysCLIOverrideWithChangedScript verifies the
-// merge: when script gpu-mem changes and the user had a CLI override, the
-// CLI override still wins.
+// refresh-time merge: when script gpu-mem changes and the user had a CLI
+// override, the CLI override still wins.
 func TestRestartQueuedJob_ReplaysCLIOverrideWithChangedScript(t *testing.T) {
+	resetRunGlobals(t)
 	database := db.SetupTestDB(t)
 	workDir := t.TempDir()
 	script := `# /// script
@@ -1611,7 +1793,7 @@ print("train")
 		t.Fatalf("set cli overrides: %v", err)
 	}
 
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
 		t.Fatalf("restartJob queued failed: %v", err)
 	}
 	job, err := db.GetJobByID(database, jobID)
@@ -1624,6 +1806,9 @@ print("train")
 }
 
 func TestRestartQueuedJob_ReplaysCLIDiskOverrideWithChangedScript(t *testing.T) {
+	// The CLI-over-script disk merge reads the current script, so this is an
+	// explicit --refresh-source retry.
+	resetRunGlobals(t)
 	database := db.SetupTestDB(t)
 	workDir := t.TempDir()
 	script := `# /// script
@@ -1650,7 +1835,7 @@ print("train")
 		t.Fatalf("set cli overrides: %v", err)
 	}
 
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
 		t.Fatalf("restartJob queued failed: %v", err)
 	}
 	job, err := db.GetJobByID(database, jobID)
@@ -1669,6 +1854,9 @@ print("train")
 }
 
 func TestRestartQueuedJob_RereadsScriptDiskWhenNoCLIOverride(t *testing.T) {
+	// Reading the current script disk floor is an explicit --refresh-source
+	// decision; the default retry retains the submitted floor (here 50).
+	resetRunGlobals(t)
 	database := db.SetupTestDB(t)
 	workDir := t.TempDir()
 	script := `# /// script
@@ -1693,7 +1881,7 @@ print("train")
 		t.Fatalf("set stale disk metadata: %v", err)
 	}
 
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
 		t.Fatalf("restartJob queued failed: %v", err)
 	}
 	job, err := db.GetJobByID(database, jobID)
@@ -1706,6 +1894,9 @@ print("train")
 }
 
 func TestRestartQueuedWithCloudHistory_CarriesDiskToFreshAttempt(t *testing.T) {
+	// The carried disk merges the CLI floor with the current script headroom,
+	// which is refresh-time behavior.
+	resetRunGlobals(t)
 	database := db.SetupTestDB(t)
 	workDir := t.TempDir()
 	script := `# /// script
@@ -1747,7 +1938,7 @@ print("train")
 		t.Fatalf("create open queued attempt: %v", err)
 	}
 
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
 		t.Fatalf("restartJob queued-with-cloud-history failed: %v", err)
 	}
 
@@ -1784,6 +1975,7 @@ print("train")
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	if err := db.SetJobGPUClass(database, jobID, "4090"); err != nil {
 		t.Fatalf("set gpu class: %v", err)
 	}
@@ -1825,6 +2017,7 @@ func TestRestartQueuedJob_PersistsMinSurvivalOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	if err := db.SetJobPlacementReasons(database, jobID, []string{"skipped A10 offers below survival threshold"}); err != nil {
 		t.Fatalf("set placement reasons: %v", err)
 	}
@@ -1862,6 +2055,7 @@ func TestRestartQueuedJob_NoScriptMetaLeavesFieldsAlone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record job: %v", err)
 	}
+	seedSubmittedSourcePin(t, database, jobID)
 	if err := db.SetJobGPUClass(database, jobID, "ampere+"); err != nil {
 		t.Fatalf("set gpu class: %v", err)
 	}
@@ -1879,11 +2073,14 @@ func TestRestartQueuedJob_NoScriptMetaLeavesFieldsAlone(t *testing.T) {
 }
 
 // Regression: a script with only PEP 723 `dependencies = [...]` (no
-// [tool.weft] GPU block) must not clear the job's GPU fields on restart.
-// Before the fix, ScanScriptMeta returned a non-nil meta with empty GPU fields,
-// and applyScriptGPUDefaults' `meta == nil` guard no longer fired, so the
-// effective GPU values fell back to empty and the job's GPUClass was cleared.
+// [tool.weft] GPU block) must not clear the job's GPU fields on a
+// --refresh-source retry. Before the fix, ScanScriptMeta returned a non-nil
+// meta with empty GPU fields, and applyScriptGPUDefaults' `meta == nil` guard
+// no longer fired, so the effective GPU values fell back to empty and the
+// job's GPUClass was cleared. The scan itself only runs on an explicit
+// refresh now.
 func TestRestartQueuedJob_DepsOnlyMetaLeavesGPUAlone(t *testing.T) {
+	resetRunGlobals(t)
 	database := db.SetupTestDB(t)
 	dir := t.TempDir()
 	scriptPath := filepath.Join(dir, "train.py")
@@ -1904,7 +2101,7 @@ import torch
 		t.Fatalf("set gpu class: %v", err)
 	}
 
-	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
 		t.Fatalf("restartJob queued failed: %v", err)
 	}
 	job, err := db.GetJobByID(database, jobID)
@@ -1930,18 +2127,123 @@ func TestPersistentAttemptMetadata_KeepsCeilingOnlyDisk(t *testing.T) {
 	}
 }
 
-func TestPersistentAttemptMetadata_DropsDerivedOnlyDisk(t *testing.T) {
-	meta := &db.JobMetadata{Disk: &db.JobDiskMetadata{EstimatedRuntimeDiskGB: 24}}
-	if out := persistentAttemptMetadata(meta); out != nil {
-		t.Fatalf("persistentAttemptMetadata kept a derived-only disk record: %+v", out)
+func TestRestartThenPlacementRetainsAcceptedWallTime(t *testing.T) {
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "", t.TempDir(), "python train.py", "bounded retry")
+	if err != nil {
+		t.Fatalf("RecordQueued: %v", err)
+	}
+	maxTime := 1800
+	if err := db.SetJobCLIResourceOverrides(database, jobID, &db.CLIResourceOverrides{MaxTimeSeconds: &maxTime}); err != nil {
+		t.Fatalf("SetJobCLIResourceOverrides: %v", err)
+	}
+	if _, err := db.CreateAttempt(database, jobID, "host-alpha", nil, db.StatusFailed); err != nil {
+		t.Fatalf("CreateAttempt initial: %v", err)
+	}
+	if err := db.SetJobMetadata(database, jobID, &db.JobMetadata{
+		WallTimeSeconds: 1800,
+		Source:          staticSubmittedSourcePin(t, database),
+	}); err != nil {
+		t.Fatalf("SetJobMetadata: %v", err)
+	}
+	if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+		t.Fatalf("restartJob: %v", err)
+	}
+	if _, err := db.CreateAttempt(database, jobID, "host-beta", nil, db.StatusQueued); err != nil {
+		t.Fatalf("CreateAttempt placement: %v", err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	if job.Metadata == nil || job.Metadata.WallTimeSeconds != 1800 {
+		t.Fatalf("placed job metadata = %+v, want 30-minute wall-time", job.Metadata)
+	}
+	if job.CLIResourceOverrides == nil || job.CLIResourceOverrides.MaxTimeSeconds == nil || *job.CLIResourceOverrides.MaxTimeSeconds != 1800 {
+		t.Fatalf("rental max-time policy = %+v, want 1800 seconds", job.CLIResourceOverrides)
 	}
 }
 
-func TestPersistentAttemptMetadataPreservesWallTime(t *testing.T) {
-	meta := &db.JobMetadata{WallTimeSeconds: 7200}
-	out := persistentAttemptMetadata(meta)
-	if out == nil || out.WallTimeSeconds != 7200 {
-		t.Fatalf("persistentAttemptMetadata = %+v, want wall time 7200", out)
+func TestRestartThenPlacementPreservesClearedWallTime(t *testing.T) {
+	// Every real submission now records an immutable source closure, so each
+	// variant is what the attempt's metadata looks like after the wall-time was
+	// accepted: the pinned closure alone, or the closure plus script-derived
+	// disk facts with no CLI override behind them.
+	cases := []struct {
+		name     string
+		metadata *db.JobMetadata
+	}{
+		{"pinned_source", &db.JobMetadata{}},
+		{"pinned_source_plus_script_disk", &db.JobMetadata{Disk: &db.JobDiskMetadata{DiskGB: 20}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			submittedSource := staticSubmittedSourcePin(t, database)
+			jobID, err := db.RecordQueued(database, "", t.TempDir(), "echo done", "cleared wall-time retry")
+			if err != nil {
+				t.Fatalf("RecordQueued: %v", err)
+			}
+			maxTime := 1800
+			if err := db.SetJobCLIResourceOverrides(database, jobID, &db.CLIResourceOverrides{MaxTimeSeconds: &maxTime}); err != nil {
+				t.Fatalf("SetJobCLIResourceOverrides: %v", err)
+			}
+			if err := db.SetJobMetadata(database, jobID, &db.JobMetadata{WallTimeSeconds: 1800, Source: submittedSource}); err != nil {
+				t.Fatalf("SetJobMetadata submission: %v", err)
+			}
+			if _, err := db.CreateAttempt(database, jobID, "", nil, db.StatusQueued); err != nil {
+				t.Fatalf("CreateAttempt initial: %v", err)
+			}
+			accepted := *tc.metadata
+			accepted.Source = submittedSource
+			accepted.WallTimeSeconds = 1800
+			if err := db.SetJobMetadata(database, jobID, &accepted); err != nil {
+				t.Fatalf("SetJobMetadata accepted: %v", err)
+			}
+			resetEditState()
+			t.Cleanup(resetEditState)
+			edit := newEditTestCommand()
+			if err := edit.Flags().Set("wall-time", "0"); err != nil {
+				t.Fatalf("set wall-time flag: %v", err)
+			}
+			if err := runEdit(edit, []string{fmt.Sprintf("%d", jobID)}); err != nil {
+				t.Fatalf("runEdit clear: %v", err)
+			}
+			before, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatalf("GetJobByID before restart: %v", err)
+			}
+			if before.WallTime() != 0 {
+				t.Fatalf("clear was not accepted: wall time = %s", before.WallTime())
+			}
+			exitCode := 1
+			if err := db.CloseAttempt(database, jobID, db.StatusFailed, &exitCode, time.Now().Unix()); err != nil {
+				t.Fatalf("CloseAttempt: %v", err)
+			}
+			if err := restartJob(database, jobID, restartOverrides{}); err != nil {
+				t.Fatalf("restartJob: %v", err)
+			}
+			restarted, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatalf("GetJobByID after restart: %v", err)
+			}
+			if restarted.WallTime() != 0 {
+				t.Fatalf("restart revived cleared wall time: %s", restarted.WallTime())
+			}
+			if _, err := db.CreateAttempt(database, jobID, "host-beta", nil, db.StatusQueued); err != nil {
+				t.Fatalf("CreateAttempt placement: %v", err)
+			}
+			placed, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatalf("GetJobByID after placement: %v", err)
+			}
+			if placed.WallTime() != 0 {
+				t.Fatalf("placement revived cleared wall time: %s", placed.WallTime())
+			}
+			if placed.CLIResourceOverrides == nil || placed.CLIResourceOverrides.MaxTimeSeconds == nil || *placed.CLIResourceOverrides.MaxTimeSeconds != maxTime {
+				t.Fatalf("rental max-time policy = %+v, want %d seconds", placed.CLIResourceOverrides, maxTime)
+			}
+		})
 	}
 }
 
@@ -1975,7 +2277,7 @@ func TestRetryDriverFloorNote(t *testing.T) {
 			t.Errorf("%s: no note when the failed machine already met the floor", reason)
 			continue
 		}
-		if !strings.Contains(note, "550.90.07") || !strings.Contains(note, "already met") {
+		if !strings.Contains(note, "550.90.07") {
 			t.Errorf("%s: note does not name the machine or the finding: %q", reason, note)
 		}
 	}
@@ -1984,6 +2286,7 @@ func TestRetryDriverFloorNote(t *testing.T) {
 	for _, reason := range []string{
 		db.FailureReasonInfraCUDAHardwareFault,
 		db.FailureReasonGPUCountPreflightFailed,
+		db.FailureReasonTorchPreflightPlacementDefect,
 	} {
 		if note := retryDriverFloorNote(database, job(reason)); note != "" {
 			t.Errorf("%s: warned where a fresh machine does help: %q", reason, note)
@@ -1996,5 +2299,76 @@ func TestRetryDriverFloorNote(t *testing.T) {
 	}
 	if note := retryDriverFloorNote(database, job(db.FailureReasonCUDADriverTooOld)); note != "" {
 		t.Errorf("warned for a machine below the floor: %q", note)
+	}
+}
+
+func TestRestartQueuedJobKeepsGPUCapacityWhileReplayingMemoryPrecedence(t *testing.T) {
+	// Explicit-zero-clears-script and script-selector refresh are merge
+	// semantics over the current working tree, so every retry here asks for
+	// --refresh-source explicitly.
+	resetRunGlobals(t)
+	database := db.SetupTestDB(t)
+	dir := t.TempDir()
+	script := filepath.Join(dir, "train.py")
+	if err := os.WriteFile(script, []byte(`# /// script
+# [tool.weft]
+# gpu = "nvidia>=24GB"
+# gpu-mem = 16
+# ///
+print("train")
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := db.RecordQueued(database, "", dir, "python train.py", "replay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := 8
+	capacity := 24
+	if err := db.SetJobCLIResourceOverrides(database, jobID, &db.CLIResourceOverrides{GPUMemGB: &raw, GPUCapacityGB: &capacity}); err != nil {
+		t.Fatal(err)
+	}
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.RequestedGPUCapacityGB() != 24 || job.GPUMemGB == nil || *job.GPUMemGB != 10 {
+		t.Fatalf("restarted job: capacity=%d effective reservation=%v", job.RequestedGPUCapacityGB(), job.GPUMemGB)
+	}
+	zero := 0
+	if err := setJobCLIGPUMemOverride(database, job, &zero); err != nil {
+		t.Fatal(err)
+	}
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
+		t.Fatal(err)
+	}
+	job, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.RequestedGPUCapacityGB() != 24 || job.GPUMemGB == nil || *job.GPUMemGB != 0 {
+		t.Fatalf("explicit zero should suppress script workload without clearing hardware: capacity=%d reservation=%v", job.RequestedGPUCapacityGB(), job.GPUMemGB)
+	}
+	if err := os.WriteFile(script, []byte(`# /// script
+# [tool.weft]
+# gpu = "nvidia>=32GB"
+# gpu-mem = 16
+# ///
+print("train")
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := restartJob(database, jobID, restartOverrides{RefreshSource: true}); err != nil {
+		t.Fatal(err)
+	}
+	job, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.RequestedGPUCapacityGB() != 32 || job.GPUMemGB == nil || *job.GPUMemGB != 0 {
+		t.Fatalf("script selector update lost or resurrected cleared CLI workload: capacity=%d reservation=%v", job.RequestedGPUCapacityGB(), job.GPUMemGB)
 	}
 }

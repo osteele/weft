@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,7 +22,13 @@ type liveLogUploadState struct {
 	readErr      string
 }
 
-func startLogUploader(bucket string, jobID, runID int64, logPath string) func() {
+// startLogUploader tails logPath to per-part R2 keys. ctx scopes the transfer
+// lifetime: canceling it aborts any in-flight chunk PUT (the rclone child is
+// killed via its command context) and shortens the final upload on stop, so a
+// stalled R2 cannot pin the agent after execution has finished (wb236). The
+// returned stop signals the worker, runs one final best-effort upload under
+// ctx, and joins the worker.
+func startLogUploader(ctx context.Context, bucket string, jobID, runID int64, logPath string) func() {
 	var once sync.Once
 	done := make(chan struct{})
 	stopped := make(chan struct{})
@@ -39,10 +46,10 @@ func startLogUploader(bucket string, jobID, runID int64, logPath string) func() 
 		for {
 			select {
 			case <-done:
-				uploadLiveLog(bucket, jobID, runID, logPath, state)
+				uploadLiveLog(ctx, bucket, jobID, runID, logPath, state)
 				return
 			case <-ticker.C:
-				uploadLiveLog(bucket, jobID, runID, logPath, state)
+				uploadLiveLog(ctx, bucket, jobID, runID, logPath, state)
 			}
 		}
 	})
@@ -50,7 +57,7 @@ func startLogUploader(bucket string, jobID, runID int64, logPath string) func() 
 	return stop
 }
 
-func uploadLiveLog(bucket string, jobID, runID int64, logPath string, state *liveLogUploadState) {
+func uploadLiveLog(ctx context.Context, bucket string, jobID, runID int64, logPath string, state *liveLogUploadState) {
 	data, err := os.ReadFile(logPath)
 	if err != nil {
 		// A missing file is the ordinary state before the job writes output.
@@ -77,12 +84,18 @@ func uploadLiveLog(bucket string, jobID, runID int64, logPath string, state *liv
 	}
 
 	for _, chunk := range chunks {
+		// A canceled transfer scope (the bounded post-execution diagnostics
+		// window) ends the whole upload, not just the current chunk: a
+		// per-command timeout alone is not an aggregate deadline.
+		if err := ctx.Err(); err != nil {
+			return
+		}
 		hash := hashChunk(chunk.Content)
 		if state.partHashes[chunk.Part.Part] == hash {
 			continue
 		}
 		start := time.Now()
-		if err := r2Put(bucket, chunk.Part.Key, string(chunk.Content)); err != nil {
+		if err := r2PutContext(ctx, bucket, chunk.Part.Key, string(chunk.Content)); err != nil {
 			oplog.Log(oplog.OpR2Put, oplog.WithJobID(jobID),
 				oplog.WithDetailf("live log part=%d", chunk.Part.Part),
 				oplog.WithError(err), oplog.WithDuration(time.Since(start)))
@@ -104,7 +117,7 @@ func uploadLiveLog(bucket string, jobID, runID int64, logPath string, state *liv
 	}
 
 	start := time.Now()
-	if err := r2Put(bucket, cloudlog.ManifestKeyForRun(jobID, runID), string(manifestJSON)); err != nil {
+	if err := r2PutContext(ctx, bucket, cloudlog.ManifestKeyForRun(jobID, runID), string(manifestJSON)); err != nil {
 		oplog.Log(oplog.OpR2Put, oplog.WithJobID(jobID),
 			oplog.WithDetail("live log manifest"),
 			oplog.WithError(err), oplog.WithDuration(time.Since(start)))

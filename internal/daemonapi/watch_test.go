@@ -592,7 +592,7 @@ func TestActivityInputsCacheSharesProjectScopedReads(t *testing.T) {
 
 	var cache activityInputsCache
 	now := time.Now()
-	first, err := cache.load(database, "", now)
+	first, err := cache.load(t.Context(), database, "", now)
 	if err != nil {
 		t.Fatalf("first load: %v", err)
 	}
@@ -602,7 +602,7 @@ func TestActivityInputsCacheSharesProjectScopedReads(t *testing.T) {
 
 	// A second subscriber in the same TTL window reuses the snapshot and the
 	// unprocessed views instead of rebuilding them.
-	second, err := cache.load(database, "", now.Add(activityInputsCacheTTL/2))
+	second, err := cache.load(t.Context(), database, "", now.Add(activityInputsCacheTTL/2))
 	if err != nil {
 		t.Fatalf("second load: %v", err)
 	}
@@ -614,7 +614,7 @@ func TestActivityInputsCacheSharesProjectScopedReads(t *testing.T) {
 	}
 
 	// A different project scope gets its own entry.
-	scoped, err := cache.load(database, "augur", now.Add(activityInputsCacheTTL/2))
+	scoped, err := cache.load(t.Context(), database, "augur", now.Add(activityInputsCacheTTL/2))
 	if err != nil {
 		t.Fatalf("scoped load: %v", err)
 	}
@@ -623,7 +623,7 @@ func TestActivityInputsCacheSharesProjectScopedReads(t *testing.T) {
 	}
 
 	// Past the TTL the inputs are rebuilt.
-	fresh, err := cache.load(database, "", now.Add(activityInputsCacheTTL+time.Millisecond))
+	fresh, err := cache.load(t.Context(), database, "", now.Add(activityInputsCacheTTL+time.Millisecond))
 	if err != nil {
 		t.Fatalf("post-TTL load: %v", err)
 	}
@@ -647,7 +647,7 @@ type blockingActivityBuilder struct {
 	blockAt int
 }
 
-func (b *blockingActivityBuilder) build(prev *narrate.Snapshot) (*ActivityPayload, bool, error) {
+func (b *blockingActivityBuilder) build(_ context.Context, prev *narrate.Snapshot) (*ActivityPayload, bool, error) {
 	b.mu.Lock()
 	b.builds++
 	n := b.builds
@@ -1062,6 +1062,10 @@ func TestSubscriptionLoopsExitOnClientDisconnect(t *testing.T) {
 		{name: "watch_jobs", req: Request{
 			Type: RequestWatchJobs, ClientPID: os.Getpid(), JobIDs: []int64{401},
 		}},
+		{name: "scoped_jobs subscription", req: Request{
+			Type: RequestSubscribe, ClientPID: os.Getpid(),
+			Subscribe: &SubscriptionRequest{Resource: ResourceScopedJobs, Follow: true, SubmitterSession: "session-a", ProjectRoot: "/projects/weft"},
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1123,7 +1127,7 @@ func TestBuildActivityPayloadCanOmitFormattedFields(t *testing.T) {
 	database := db.SetupTestDB(t)
 	insertWatchTestProjectJob(t, database, 304, "augur", db.StatusQueued)
 	includeFormatted := false
-	payload, _, err := buildActivityPayload(database, SubscriptionRequest{
+	payload, _, err := buildActivityPayload(t.Context(), database, SubscriptionRequest{
 		Resource:         ResourceActivity,
 		Project:          "augur",
 		IncludeDelta:     true,
@@ -1143,7 +1147,7 @@ func TestBuildActivityPayloadCanOmitFormattedFields(t *testing.T) {
 func TestBuildActivityPayloadPublishesActiveRunawayBreakers(t *testing.T) {
 	database := db.SetupTestDB(t)
 
-	payload, _, err := buildActivityPayload(database, SubscriptionRequest{Resource: ResourceActivity}, nil, false, 0)
+	payload, _, err := buildActivityPayload(t.Context(), database, SubscriptionRequest{Resource: ResourceActivity}, nil, false, 0)
 	if err != nil {
 		t.Fatalf("build activity payload without breaker: %v", err)
 	}
@@ -1172,7 +1176,7 @@ func TestBuildActivityPayloadPublishesActiveRunawayBreakers(t *testing.T) {
 		t.Fatalf("insert runaway trip: %v", err)
 	}
 
-	payload, _, err = buildActivityPayload(database, SubscriptionRequest{
+	payload, _, err = buildActivityPayload(t.Context(), database, SubscriptionRequest{
 		Resource: ResourceActivity,
 		Project:  "augur",
 	}, nil, false, 0)
@@ -1204,7 +1208,7 @@ func TestBuildActivityPayloadPublishesActiveRunawayBreakers(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert runaway reset: %v", err)
 	}
-	payload, _, err = buildActivityPayload(database, SubscriptionRequest{
+	payload, _, err = buildActivityPayload(t.Context(), database, SubscriptionRequest{
 		Resource: ResourceActivity,
 		Project:  "augur",
 	}, nil, false, 0)
@@ -1221,7 +1225,7 @@ func TestRunawayBreakerCacheBoundsRefreshes(t *testing.T) {
 	var cache runawayBreakerCache
 	now := time.Now()
 
-	infos, err := cache.load(database, now)
+	infos, err := cache.load(t.Context(), database, now)
 	if err != nil {
 		t.Fatalf("initial cache load: %v", err)
 	}
@@ -1236,14 +1240,14 @@ func TestRunawayBreakerCacheBoundsRefreshes(t *testing.T) {
 		t.Fatalf("insert runaway trip: %v", err)
 	}
 
-	infos, err = cache.load(database, now.Add(runawayBreakerRefreshInterval-time.Millisecond))
+	infos, err = cache.load(t.Context(), database, now.Add(runawayBreakerRefreshInterval-time.Millisecond))
 	if err != nil {
 		t.Fatalf("cached load: %v", err)
 	}
 	if len(infos) != 0 {
 		t.Fatalf("cache refreshed before interval: %+v", infos)
 	}
-	infos, err = cache.load(database, now.Add(runawayBreakerRefreshInterval))
+	infos, err = cache.load(t.Context(), database, now.Add(runawayBreakerRefreshInterval))
 	if err != nil {
 		t.Fatalf("refreshed load: %v", err)
 	}
@@ -1271,7 +1275,7 @@ func TestBuildActivityPayloadIncludesFastTerminalJobs(t *testing.T) {
 		t.Fatalf("close attempt: %v", err)
 	}
 
-	payload, active, err := buildActivityPayload(database, SubscriptionRequest{
+	payload, active, err := buildActivityPayload(t.Context(), database, SubscriptionRequest{
 		Resource:     ResourceActivity,
 		Project:      "quick-project",
 		IncludeDelta: true,
@@ -1307,7 +1311,7 @@ func TestBuildActivityPayloadKeepsMissingSessionUnscoped(t *testing.T) {
 		t.Fatalf("close attempt: %v", err)
 	}
 
-	payload, _, err := buildActivityPayload(database, SubscriptionRequest{
+	payload, _, err := buildActivityPayload(t.Context(), database, SubscriptionRequest{
 		Resource:      ResourceActivity,
 		Project:       "done-project",
 		IncludeStatus: true,
@@ -1364,6 +1368,94 @@ func TestDaemonInfoAndShutdown(t *testing.T) {
 	case <-shutdown:
 	case <-time.After(time.Second):
 		t.Fatal("shutdown callback was not called")
+	}
+}
+
+func TestMutationRequestTrailingBytesAndDisconnect(t *testing.T) {
+	for _, disconnect := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disconnect=%v", disconnect), func(t *testing.T) {
+			database := db.SetupTestDB(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			serverSide, clientSide := net.Pipe()
+			defer serverSide.Close()
+			defer clientSide.Close()
+			if err := clientSide.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			handlerDone := make(chan error, 1)
+			server := &Server{
+				writer: NewWriteExecutor(ctx, database),
+				mutate: func(ctx context.Context, _ *sql.DB, _ MutationRequest) (json.RawMessage, error) {
+					close(entered)
+					select {
+					case <-ctx.Done():
+						handlerDone <- ctx.Err()
+						return nil, ctx.Err()
+					case <-release:
+						handlerDone <- ctx.Err()
+						return nil, ctx.Err()
+					}
+				},
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				server.handleConn(ctx, database, serverSide)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				clientSide.Close()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("request handler did not stop")
+				}
+			})
+
+			request := `{"type":"mutate","mutation":{"op":"set_job_tag","payload":{"job_id":10075,"tag":"processed","present":true}}}`
+			request = strings.Repeat(" ", 128-len(request)) + request
+			if _, err := clientSide.Write([]byte(request)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("mutation handler did not start")
+			}
+			// Separate writes guarantee the real JSON decoder leaves trailing
+			// bytes in the connection, independently of its buffer size.
+			for _, trailer := range []string{"\n", " \r\n"} {
+				if _, err := clientSide.Write([]byte(trailer)); err != nil {
+					t.Fatalf("request canceled while client remained connected: %v", err)
+				}
+			}
+			if disconnect {
+				clientSide.Close()
+				select {
+				case err := <-handlerDone:
+					if err != context.Canceled {
+						t.Fatalf("disconnect error = %v, want context.Canceled", err)
+					}
+				case <-ctx.Done():
+					t.Fatal("disconnect did not cancel the mutation")
+				}
+				return
+			}
+			close(release)
+			var event Event
+			if err := json.NewDecoder(clientSide).Decode(&event); err != nil {
+				t.Fatal(err)
+			}
+			if event.Type != EventMutationResult {
+				t.Fatalf("mutation response after trailing whitespace = %+v", event)
+			}
+			if err := <-handlerDone; err != nil {
+				t.Fatalf("connected mutation canceled: %v", err)
+			}
+		})
 	}
 }
 

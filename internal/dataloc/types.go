@@ -23,6 +23,13 @@ const (
 	// under the assets/<name> key and can be staged onto any host with R2
 	// access, regardless of which host originally produced or uploaded them.
 	AssetNamed AssetKind = "named-asset"
+	// AssetHFFile is one immutable file in a pinned Hugging Face MODEL
+	// repository: hf-file:ORG/REPO@<full-40-hex-commit>/REPO_RELATIVE_PATH.
+	// Unlike AssetHFModel/AssetHFDataset (whole-repo contracts), sizing,
+	// staging, and locality operate on exactly the named file — see hffile.go.
+	// The persisted ID is the canonical ORG/REPO@rev/path payload; the parsed
+	// HFFileRef descriptor is transient.
+	AssetHFFile AssetKind = "hf-file"
 )
 
 // ContentType describes how asset bytes are materialized in R2.
@@ -78,6 +85,18 @@ func ParseAssetRef(ref string) (DataAsset, bool) {
 				return DataAsset{Kind: AssetCorpus, ID: id}, true
 			case "asset":
 				return DataAsset{Kind: AssetNamed, ID: id}, true
+			case "hf-file":
+				// A recognized hf-file prefix must never degrade into a local
+				// file path, so the kind is returned even for a malformed
+				// payload; ValidateExplicitHFInputs (ingress) and every
+				// staging consumer turn the malformed payload into an
+				// actionable error via ParseHFFileRef. A well-formed payload
+				// canonicalizes the revision hex so the persisted identity,
+				// cache keys, and host_data rows agree on one spelling.
+				if canonical, err := ParseHFFileRef(id); err == nil {
+					return DataAsset{Kind: AssetHFFile, ID: canonical.ID()}, true
+				}
+				return DataAsset{Kind: AssetHFFile, ID: id}, true
 			default:
 				return DataAsset{}, false
 			}
@@ -101,6 +120,8 @@ func (a DataAsset) Ref() string {
 		return "corpus:" + a.ID
 	case AssetNamed:
 		return "asset:" + a.ID
+	case AssetHFFile:
+		return "hf-file:" + a.ID
 	default:
 		return string(a.Kind) + ":" + a.ID
 	}
@@ -176,9 +197,9 @@ func CanonicalHFModelAlias(id string) (string, bool) {
 	return model, true
 }
 
-// ValidateExplicitHFInputs rejects explicit HF model refs that cannot be
-// staged as submitted. Best-effort refs came from source/command inference and
-// are allowed to fail during non-fatal prewarm.
+// ValidateExplicitHFInputs rejects explicit HF model and exact-file refs that
+// cannot be staged as submitted. Best-effort refs came from source/command
+// inference and are allowed to fail during non-fatal prewarm.
 func ValidateExplicitHFInputs(inputs, bestEffortInputs []string) error {
 	bestEffort := make(map[string]struct{}, len(bestEffortInputs))
 	for _, input := range bestEffortInputs {
@@ -189,7 +210,19 @@ func ValidateExplicitHFInputs(inputs, bestEffortInputs []string) error {
 			continue
 		}
 		asset, ok := ParseAssetRef(input)
-		if !ok || asset.Kind != AssetHFModel {
+		if !ok {
+			continue
+		}
+		if asset.Kind == AssetHFFile {
+			// Kind-specific validator at ingress: a malformed exact-file ref
+			// fails submission with the exact fix, instead of falling through
+			// to a local path, an unknown absence, or a whole-repo download.
+			if _, err := ParseHFFileRef(asset.ID); err != nil {
+				return fmt.Errorf("%s: %w", input, err)
+			}
+			continue
+		}
+		if asset.Kind != AssetHFModel {
 			continue
 		}
 		if canonical, ok := CanonicalHFModelAlias(asset.ID); ok {

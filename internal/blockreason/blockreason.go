@@ -39,7 +39,7 @@ const DefaultPendingPlacementReason = "autopilot"
 // Options controls blocker resolution for a UI surface.
 type Options struct {
 	// AutoPilotReason is the latest in-memory blocker returned by an
-	// auto-pilot pass. It is current state, unlike PlacementReasons.
+	// autopilot pass. It is current state, unlike PlacementReasons.
 	AutoPilotReason string
 
 	// CloudConfigured hides routine on-prem rejection handoff reasons from
@@ -125,7 +125,9 @@ func Reasons(job *db.Job, opts Options) []string {
 	add(job.QueueBlockedReason)
 	add(opts.AutoPilotReason)
 	for _, reason := range job.PlacementReasons {
-		add(reason)
+		if !blockkind.IsJobDependencyReason(reason) {
+			add(reason)
+		}
 	}
 	return out
 }
@@ -141,6 +143,9 @@ func LatestPlacementReason(job *db.Job, opts Options) string {
 		reason := campaign.SanitizeBlockedReason(job.PlacementReasons[i])
 		if reason == "" {
 			continue
+		}
+		if blockkind.IsJobDependencyReason(reason) {
+			return ""
 		}
 		return visibleReason(job, reason, opts)
 	}

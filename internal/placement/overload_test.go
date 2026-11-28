@@ -32,7 +32,7 @@ func TestAssessHostLoadClassifiesLiveMetrics(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := AssessHostLoad(nil, "host-alpha", tc.metrics, DefaultHostLoadOptions())
+			got := AssessHostLoad(t.Context(), nil, "host-alpha", tc.metrics, DefaultHostLoadOptions())
 			if got.State != tc.want {
 				t.Fatalf("State = %s, want %s", got.State, tc.want)
 			}
@@ -44,7 +44,7 @@ func TestAssessHostLoadClassifiesLiveMetrics(t *testing.T) {
 }
 
 func TestAssessHostsLoadIncludesOnlyNonNormalHosts(t *testing.T) {
-	got := AssessHostsLoad(nil, map[string]*HostMetrics{
+	got := AssessHostsLoad(t.Context(), nil, map[string]*HostMetrics{
 		"normal":     {GPUPercent: 10},
 		"overloaded": {RAMPercent: 97},
 	}, DefaultHostLoadOptions())

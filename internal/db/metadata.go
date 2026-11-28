@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -11,23 +12,64 @@ import (
 
 // JobMetadata stores optional derived or cached metadata for a job.
 type JobMetadata struct {
-	CPU              *JobCPUStats               `json:"cpu,omitempty"`
-	Resource         *ResourceUsage             `json:"resource,omitempty"`
-	Telemetry        *JobTelemetrySummary       `json:"telemetry,omitempty"`
-	Dependencies     *JobDependencyMetadata     `json:"dependencies,omitempty"`
-	Disk             *JobDiskMetadata           `json:"disk,omitempty"`
-	Source           *JobSourceMetadata         `json:"source,omitempty"`
-	Agent            *JobAgentMetadata          `json:"agent,omitempty"`
-	Reconciliation   *JobReconciliationMetadata `json:"reconciliation,omitempty"`
-	SubmissionNonce  string                     `json:"submission_nonce,omitempty"`
-	BestEffortInputs []string                   `json:"best_effort_inputs,omitempty"`
-	WallTimeSeconds  int                        `json:"wall_time_seconds,omitempty"`
+	CPU                   *JobCPUStats                        `json:"cpu,omitempty"`
+	Resource              *ResourceUsage                      `json:"resource,omitempty"`
+	Telemetry             *JobTelemetrySummary                `json:"telemetry,omitempty"`
+	Dependencies          *JobDependencyMetadata              `json:"dependencies,omitempty"`
+	Disk                  *JobDiskMetadata                    `json:"disk,omitempty"`
+	Source                *JobSourceMetadata                  `json:"source,omitempty"`
+	Agent                 *JobAgentMetadata                   `json:"agent,omitempty"`
+	Reconciliation        *JobReconciliationMetadata          `json:"reconciliation,omitempty"`
+	SubmissionNonce       string                              `json:"submission_nonce,omitempty"`
+	BestEffortInputs      []string                            `json:"best_effort_inputs,omitempty"`
+	WallTimeSeconds       int                                 `json:"wall_time_seconds,omitempty"`
+	AllocationCheckpoint  *dataplane.AllocationCheckpointSpec `json:"allocation_checkpoint,omitempty"`
+	CheckpointRequirement *dataplane.CheckpointRequirement    `json:"checkpoint_requirement,omitempty"`
+	// InputsReplacedByCLI records an explicit --input selection or
+	// --clear-inputs edit. Nonempty selections replace script inputs while
+	// retaining project declarations. An empty selection suppresses project,
+	// script, and inferred inputs across metadata refresh and retries.
+	// Absent or false keeps merging current project and script declarations.
+	InputsReplacedByCLI bool `json:"inputs_replaced_by_cli,omitempty"`
+	// AutoInputsSuppressed prevents source/command inference from adding HF
+	// inputs during submission, refresh and retry. Declarations remain required.
+	AutoInputsSuppressed bool `json:"auto_inputs_suppressed,omitempty"`
 	// GPUIdleTimeoutSeconds and StdoutSilenceTimeoutSeconds are per-job
 	// hang-watchdog overrides (from [tool.weft] gpu-idle-timeout /
 	// stdout-silence-timeout or the matching weft run flags). nil means the
 	// agent picks by host cost tier; a non-nil zero disables that watchdog.
 	GPUIdleTimeoutSeconds       *int `json:"gpu_idle_timeout_seconds,omitempty"`
 	StdoutSilenceTimeoutSeconds *int `json:"stdout_silence_timeout_seconds,omitempty"`
+	// DuplicateRunRisk is the job's own duplicate-run-risk policy (from
+	// `weft run --duplicate-run-risk` or [tool.weft] duplicate-run-risk). It
+	// overrides the global [autopilot] duplicate_run_risk for this job only;
+	// empty means the global setting applies. It is a submission fact and is
+	// carried across retry, restart, requeue, and re-placement. Read it with
+	// Job.DuplicateRunRiskOverride, which reports an invalid stored value.
+	DuplicateRunRisk JobDuplicateRunRisk `json:"duplicate_run_risk,omitempty"`
+	// Attributes is opaque client key/value metadata set at submission
+	// (`weft run --attr KEY=VALUE`, `weft queue add --attr KEY=VALUE`, or the
+	// daemon submission path). Weft stores, filters, and displays attributes
+	// and never reads them for behaviour: placement, admission, the runner,
+	// remediation, and every scheduler path ignore them. There is no edit
+	// path; the map is preserved across retry, restart, requeue, and move.
+	Attributes map[string]string `json:"attributes,omitempty"`
+	// Runtime is the worker's own physical runtime evidence for this exact
+	// attempt (worker hostname and worker-recorded clocks), ingested from the
+	// native worker's sidecar and completion record. It is attempt-local:
+	// carryForwardPersistentMetadata deliberately starts a retry's evidence
+	// empty because a worker observation of one attempt never describes
+	// another.
+	Runtime *AttemptRuntimeObservation `json:"runtime,omitempty"`
+	// Publication is the job's durable publication admission evidence: the
+	// source side's complete-provenance declaration (OriginsKnown) and every
+	// sealed original-origin capture reference presented at admission. The
+	// jobs INSERT itself carries it so the migration-00104 scope boundary
+	// can match sealed original roots at admission time, the insertion
+	// boundary binds the references in the same SQLite transaction, and
+	// generic metadata writes preserve it — it is admission-time custody,
+	// never caller-rewritable after the fact.
+	Publication *PublicationAdmissionMetadata `json:"publication,omitempty"`
 }
 
 // JobReconciliationMetadata records durable evidence about an attempt whose
@@ -51,6 +93,23 @@ type JobSourceMetadata struct {
 	Warnings  []string                    `json:"warnings,omitempty"`
 	Pin       *JobSourcePinMetadata       `json:"pin,omitempty"`
 	Execution *JobSourceExecutionMetadata `json:"execution,omitempty"`
+	// ReusedFrom records the immediate origin of a submitted closure that
+	// `weft run --source-of` reused instead of capturing the working tree.
+	// Absent for freshly captured closures. Its presence obliges every
+	// dispatch transport to execute the recorded pin exactly; transports
+	// that can only sync a live tree must refuse the job.
+	ReusedFrom *JobSourceReuseMetadata `json:"reused_from,omitempty"`
+}
+
+// JobSourceReuseMetadata identifies the job (and, when the closure was taken
+// from an attempt's own record, the exact attempt) whose submitted immutable
+// source closure a new job reuses. AttemptID and AttemptNumber are zero when
+// the closure came from an unplaced job's submission-time record, which is
+// the only source identity such a job has.
+type JobSourceReuseMetadata struct {
+	JobID         int64 `json:"job_id"`
+	AttemptID     int64 `json:"attempt_id,omitempty"`
+	AttemptNumber int   `json:"attempt_number,omitempty"`
 }
 
 const (
@@ -154,23 +213,18 @@ func (d *JobDiskMetadata) Equal(other *JobDiskMetadata) bool {
 
 // JobDependencyMetadata stores dependency semantics that cannot be encoded as
 // host-local queue-runner deps (e.g., rental/cloud upstream dependencies).
+// CloudAfter is the submit-time --after/--after-any ordering edge; it is not
+// an artifact edge. CloudNeeds are --needs specs, which a rental satisfies
+// only from exact-attempt R2 publications.
 type JobDependencyMetadata struct {
-	CloudAfter         []JobDependencyRef         `json:"cloud_after,omitempty"`
-	CloudNeeds         []string                   `json:"cloud_needs,omitempty"`
-	ResolvedCloudAfter []JobDependencyResolvedRef `json:"resolved_cloud_after,omitempty"`
+	CloudAfter []JobDependencyRef `json:"cloud_after,omitempty"`
+	CloudNeeds []string           `json:"cloud_needs,omitempty"`
 }
 
 // JobDependencyRef identifies a dependency on another logical job.
 type JobDependencyRef struct {
 	JobID        int64 `json:"job_id"`
 	AllowFailure bool  `json:"allow_failure,omitempty"`
-}
-
-// JobDependencyResolvedRef identifies the launch-time attempt pin shipped to a
-// same-instance cloud consumer.
-type JobDependencyResolvedRef struct {
-	JobID int64 `json:"job_id"`
-	RunID int64 `json:"run_id"`
 }
 
 // ResourceUsage stores resource consumption captured when a job completes.
@@ -243,4 +297,56 @@ func encodeJobMetadata(meta *JobMetadata) (interface{}, error) {
 		return nil, fmt.Errorf("encode job metadata: %w", err)
 	}
 	return string(data), nil
+}
+
+// RecordAttemptSourceExecution merges a worker observation into its exact
+// physical attempt. The submitted identity comes from that attempt's fresh pin;
+// unrelated metadata, including fields unknown to this process, is preserved.
+func RecordAttemptSourceExecution(ctx context.Context, database *sql.DB, jobID, attemptID int64, observed JobSourceExecutionMetadata) (bool, error) {
+	observed.SubmittedIdentityKind = ""
+	observed.SubmittedSHA256 = ""
+	changed := false
+	err := retryWriteTxOnDatabaseLocked(ctx, database, "record attempt source execution", func(tx *sql.Tx) error {
+		changed = false
+		var pinHash, current sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT
+			json_extract(job_metadata, '$.source.pin.hash'),
+			json_extract(job_metadata, '$.source.execution')
+			FROM job_attempts WHERE job_id = ? AND id = ?`, jobID, attemptID).Scan(&pinHash, &current); err != nil {
+			return fmt.Errorf("read source metadata for job %d attempt %d: %w", jobID, attemptID, err)
+		}
+		execution := observed
+		if pinHash.Valid && pinHash.String != "" {
+			execution.SubmittedIdentityKind = SourceIdentityManifestV2
+			execution.SubmittedSHA256 = pinHash.String
+			if execution.IdentityKind == SourceIdentityManifestV2 &&
+				(execution.DispatchedSHA256 != pinHash.String ||
+					execution.VerifiedSHA256 != "" && execution.VerifiedSHA256 != pinHash.String) {
+				execution.Verification = SourceVerificationMismatch
+			}
+		}
+		if current.Valid {
+			var previous JobSourceExecutionMetadata
+			if err := json.Unmarshal([]byte(current.String), &previous); err != nil {
+				return fmt.Errorf("decode source metadata for job %d attempt %d: %w", jobID, attemptID, err)
+			}
+			if previous == execution {
+				return nil
+			}
+		}
+		data, err := json.Marshal(execution)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE job_attempts
+			SET job_metadata = json_set(COALESCE(NULLIF(job_metadata, ''), '{}'),
+				'$.source', json_set(COALESCE(json_extract(job_metadata, '$.source'), '{}'),
+					'$.execution', json(?)))
+			WHERE job_id = ? AND id = ?`, string(data), jobID, attemptID); err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	})
+	return changed && err == nil, err
 }

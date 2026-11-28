@@ -7,16 +7,19 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aws/smithy-go"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/daemoncontrol"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/edge"
+	"github.com/osteele/weft/internal/issuer"
 	"github.com/osteele/weft/internal/ops"
 	"github.com/spf13/cobra"
 )
@@ -61,6 +64,158 @@ func writeAckForFirstPointer(ctx context.Context, transport edge.Transport, make
 	}
 }
 
+func TestEdgeInboxCredentialDeferralChangeAndExpiry(t *testing.T) {
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	base := &config.Config{Edge: config.EdgeConfig{Inbound: config.R2Config{Bucket: "inbox", AccountID: "account", AccessKeyID: "key-one", SecretAccessKey: "secret"}}}
+	changed := &config.Config{Edge: config.EdgeConfig{Inbound: config.R2Config{Bucket: "inbox", AccountID: "account", AccessKeyID: "key-two", SecretAccessKey: "secret"}}}
+	key, err := edgeInboxConfigurationKey(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedKey, err := edgeInboxConfigurationKey(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key == changedKey {
+		t.Fatal("credential change did not change owner configuration key")
+	}
+	state := edgeInboxState{DeferredReason: "edge inbox credentials/configuration unavailable", DeferredConfigKey: key, DeferredUntil: now.Add(edgeInboxCredentialRetry)}
+	if edgeInboxShouldResume(state, key, now.Add(time.Minute)) {
+		t.Fatal("unchanged credentials resumed before bounded retry wake")
+	}
+	if !edgeInboxShouldResume(state, changedKey, now.Add(time.Minute)) {
+		t.Fatal("relevant credential change did not wake deferred owner")
+	}
+	if !edgeInboxShouldResume(state, key, state.DeferredUntil) {
+		t.Fatal("bounded expiry did not wake deferred owner")
+	}
+}
+
+type edgeInboxListFailureTransport struct {
+	edge.Transport
+	err error
+}
+
+func (t edgeInboxListFailureTransport) List(ctx context.Context, prefix string) ([]string, error) {
+	if t.err != nil {
+		return nil, t.err
+	}
+	return t.Transport.List(ctx, prefix)
+}
+
+func TestEdgeInboxOwnerDefersAndRebuildsOnCredentialChangeAndExpiry(t *testing.T) {
+	transport, err := edge.NewFSTransport(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	database := db.SetupTestDB(t)
+	hub, _ := edgeControlFixture(t, transport)
+	cfg := &config.Config{Edge: config.EdgeConfig{Role: "hub", Inbound: config.R2Config{
+		Bucket: "inbox", AccountID: "account", AccessKeyID: "key-one", SecretAccessKey: "secret",
+	}}}
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	previousClock, previousFactory := edgeInboxNow, newEdgeInboxDeps
+	edgeInboxNow = func() time.Time { return now }
+	t.Cleanup(func() { edgeInboxNow, newEdgeInboxDeps = previousClock, previousFactory })
+	deny := true
+	builds := 0
+	newEdgeInboxDeps = func(*config.Config) (edgeInboxDeps, error) {
+		builds++
+		var listErr error
+		if deny {
+			listErr = &smithy.GenericAPIError{Code: "SignatureDoesNotMatch", Message: "test store refused authentication"}
+		}
+		return edgeInboxDeps{
+			Transport: edgeInboxListFailureTransport{Transport: transport, err: listErr},
+			Runtime:   hub, SourceStore: &filesystemSourceWriter{transport: transport}, HubHost: "hub-alpha",
+		}, nil
+	}
+	lastSuccess := now.Add(-time.Hour)
+	poller := edgeInboxPoller{state: edgeInboxState{LastSuccessfulPoll: lastSuccess, PendingPointers: 4}}
+	if !poller.poll(context.Background(), database, cfg, nil) {
+		t.Fatal("first attempt skipped")
+	}
+	if poller.state.DeferredReason == "" || !poller.state.DeferredUntil.Equal(now.Add(edgeInboxCredentialRetry)) ||
+		!poller.state.PendingStale || poller.state.PendingPointers != 4 || !poller.state.LastSuccessfulPoll.Equal(lastSuccess) {
+		t.Fatalf("credential failure lost prior observation or retry floor: %+v", poller.state)
+	}
+	now = now.Add(time.Minute)
+	if poller.poll(context.Background(), database, cfg, nil) || builds != 1 {
+		t.Fatalf("unchanged deferred tick performed work: builds=%d", builds)
+	}
+	deny = false
+	cfg.Edge.Inbound.AccessKeyID = "key-two"
+	if !poller.poll(context.Background(), database, cfg, nil) || builds != 2 ||
+		poller.state.DeferredReason != "" || poller.state.PendingStale || poller.state.PendingPointers != 0 {
+		t.Fatalf("changed credentials did not recover real empty inbox: builds=%d state=%+v", builds, poller.state)
+	}
+	deny = true
+	cfg.Edge.Inbound.AccessKeyID = "key-three"
+	poller.poll(context.Background(), database, cfg, nil)
+	if poller.state.DeferredReason == "" {
+		t.Fatal("second refusal did not defer")
+	}
+	// The already-created transport remains refused. Recovery at expiry must
+	// reconstruct it, not merely call the same runtime again.
+	deny = false
+	now = poller.state.DeferredUntil
+	if !poller.poll(context.Background(), database, cfg, nil) || builds != 4 ||
+		poller.state.DeferredReason != "" || poller.state.PendingStale {
+		t.Fatalf("expiry did not reconstruct and recover owner: builds=%d state=%+v", builds, poller.state)
+	}
+}
+
+func TestEdgeInboxOwnerConfigurationFailureDoesNotUseStaleRuntime(t *testing.T) {
+	transport, err := edge.NewFSTransport(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	database := db.SetupTestDB(t)
+	hub, _ := edgeControlFixture(t, transport)
+	cfg := &config.Config{Edge: config.EdgeConfig{Role: "hub", Inbound: config.R2Config{
+		Bucket: "inbox", AccountID: "account", AccessKeyID: "key", SecretAccessKey: "secret",
+	}}}
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	previousClock, previousFactory := edgeInboxNow, newEdgeInboxDeps
+	edgeInboxNow = func() time.Time { return now }
+	t.Cleanup(func() { edgeInboxNow, newEdgeInboxDeps = previousClock, previousFactory })
+	builds := 0
+	newEdgeInboxDeps = func(*config.Config) (edgeInboxDeps, error) {
+		builds++
+		return edgeInboxDeps{Transport: transport, Runtime: hub, SourceStore: &filesystemSourceWriter{transport: transport}}, nil
+	}
+	poller := edgeInboxPoller{}
+	poller.poll(context.Background(), database, cfg, nil)
+	lastSuccess := poller.state.LastSuccessfulPoll
+	now = now.Add(time.Minute)
+	poller.poll(context.Background(), database, nil, errors.New("configuration unreadable"))
+	if builds != 1 || poller.state.DeferredReason == "" || !poller.state.PendingStale ||
+		!poller.state.LastSuccessfulPoll.Equal(lastSuccess) {
+		t.Fatalf("unreadable configuration used cached runtime or lost freshness: %+v", poller.state)
+	}
+	now = now.Add(time.Minute)
+	if !poller.poll(context.Background(), database, cfg, nil) || builds != 2 ||
+		poller.state.DeferredReason != "" || poller.state.PendingStale {
+		t.Fatalf("repaired configuration did not wake owner: builds=%d state=%+v", builds, poller.state)
+	}
+}
+
+func TestEdgeInboxCredentialDeferralIsLimitedToListing(t *testing.T) {
+	credentialErr := &smithy.GenericAPIError{Code: "SignatureDoesNotMatch", Message: "test store refusal"}
+	if !edgeInboxDeferredCredentialError(fmt.Errorf("%w: %w", errEdgeInboxListing, credentialErr)) {
+		t.Fatal("typed listing credential refusal did not defer")
+	}
+	for _, err := range []error{
+		fmt.Errorf("pointer acknowledgement: %w", credentialErr),
+		fmt.Errorf("%w: %w", errEdgeInboxListing, context.DeadlineExceeded),
+		errors.New("signed envelope SignatureDoesNotMatch"),
+	} {
+		if edgeInboxDeferredCredentialError(err) {
+			t.Fatalf("independent pointer or unknown/transient error deferred the whole inbox: %v", err)
+		}
+	}
+}
+
 func TestShouldPollEdgeInboxPinsRoleAndConfiguration(t *testing.T) {
 	for name, testCase := range map[string]struct {
 		cfg  *config.Config
@@ -97,7 +252,7 @@ func TestEdgeInboxStateRoundTripAndDoctor(t *testing.T) {
 	if got.PendingPointers != 3 || got.PollError != want.PollError || !got.LastSuccessfulPoll.Equal(want.LastSuccessfulPoll) {
 		t.Fatalf("state = %#v, want %#v", got, want)
 	}
-	cmd := &cobra.Command{}
+	cmd := commandForTest(t)
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	printEdgeInboxDoctor(cmd, &config.Config{Edge: config.EdgeConfig{Inbound: config.R2Config{Bucket: "inbox"}}}, "hub")
@@ -119,7 +274,7 @@ func TestSubmitEdgeJobMissingAckIsUnknown(t *testing.T) {
 	if err := os.WriteFile(workingDir+"/main.go", []byte("package main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sourceMetadata, sourceDigest, sourceClosure, err := buildEdgeSourceClosure(workingDir, nil)
+	sourceMetadata, sourceDigest, sourceClosure, sourceOrigins, err := buildEdgeSourceClosure(context.Background(), workingDir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +286,7 @@ func TestSubmitEdgeJobMissingAckIsUnknown(t *testing.T) {
 	}, cfg, ops.QueueJobParams{
 		WorkingDir: workingDir, Command: "echo pending",
 		Metadata: &db.JobMetadata{Source: sourceMetadata},
-	}, sourceDigest, sourceClosure)
+	}, sourceDigest, sourceClosure, sourceOrigins)
 	if err != nil {
 		t.Fatalf("submitEdgeJob: %v", err)
 	}
@@ -179,7 +334,7 @@ func TestSubmitEdgeJobPrintsHubJobID(t *testing.T) {
 	if err := submitEdgeJob(ctx, &out, &edge.Runtime{
 		Role: "edge", Transport: transport, Signer: signer, SubmitterHost: "edge-alpha",
 	}, &config.Config{Edge: config.EdgeConfig{AdmissionWaitSeconds: &fiveSeconds}},
-		ops.QueueJobParams{WorkingDir: t.TempDir(), Command: "echo accepted"}, "", nil); err != nil {
+		ops.QueueJobParams{WorkingDir: t.TempDir(), Command: "echo accepted"}, "", nil, nil); err != nil {
 		t.Fatalf("submitEdgeJob: %v", err)
 	}
 	if err := <-ackResult; err != nil {
@@ -212,7 +367,7 @@ func TestSubmitEdgeJobPrintsRefusalCheckAndDetail(t *testing.T) {
 	err = submitEdgeJob(ctx, &out, &edge.Runtime{
 		Role: "edge", Transport: transport, Signer: signer, SubmitterHost: "edge-alpha",
 	}, &config.Config{Edge: config.EdgeConfig{AdmissionWaitSeconds: &fiveSeconds}},
-		ops.QueueJobParams{WorkingDir: t.TempDir(), Command: "echo refused"}, "", nil)
+		ops.QueueJobParams{WorkingDir: t.TempDir(), Command: "echo refused"}, "", nil, nil)
 	if err == nil {
 		t.Fatal("submitEdgeJob accepted a refusal")
 	}
@@ -250,7 +405,7 @@ func TestRunCancelEdgeBuildsControlPayloadWithoutLedger(t *testing.T) {
 			return edge.Ack{Version: 1, Nonce: nonce, Accepted: true, Detail: "Job wj42: cancel completed", AckedAt: time.Now()}
 		})
 	}()
-	cmd := &cobra.Command{}
+	cmd := commandForTest(t)
 	cmd.SetContext(ctx)
 	var out bytes.Buffer
 	cmd.SetOut(&out)
@@ -466,7 +621,7 @@ func TestEdgeSubmissionEndToEndFilesystem(t *testing.T) {
 	if err := os.WriteFile(workingDir+"/main.go", []byte("package main\n"), 0o644); err != nil {
 		t.Fatalf("write source fixture: %v", err)
 	}
-	sourceMetadata, sourceDigest, sourceClosure, err := buildEdgeSourceClosure(workingDir, nil)
+	sourceMetadata, sourceDigest, sourceClosure, _, err := buildEdgeSourceClosure(context.Background(), workingDir, nil)
 	if err != nil {
 		t.Fatalf("buildEdgeSourceClosure: %v", err)
 	}
@@ -577,7 +732,7 @@ func TestEdgeSubmissionEndToEndFilesystem(t *testing.T) {
 	var infoOut, infoErr bytes.Buffer
 	infoJob := *job
 	infoJob.Host = ""
-	if err := renderJobInfoFromLedger(&infoOut, &infoErr, database, &infoJob); err != nil {
+	if err := renderJobInfoFromLedger(t.Context(), &infoOut, &infoErr, database, &infoJob); err != nil {
 		t.Fatalf("renderJobInfoFromLedger: %v", err)
 	}
 	if line := "Submitted from: edge-alpha (key edge-alpha-plan-1, deployment sha256:deployment, nonce " + result.Nonce + ")"; !strings.Contains(infoOut.String(), line) {
@@ -597,6 +752,22 @@ func TestEdgeSubmissionEndToEndFilesystem(t *testing.T) {
 	if !ack.Accepted || ack.JobID != jobID || ack.Phase != "placement_pending" {
 		t.Errorf("ack = %#v, want accepted placement-pending job %d", ack, jobID)
 	}
+	// The acceptance is scoped to the recording hub's own name and ledger,
+	// not to the submitting edge or any execution target.
+	hubNamespace, err := issuer.LedgerNamespace(ctx, database)
+	if err != nil {
+		t.Fatalf("LedgerNamespace: %v", err)
+	}
+	if ack.Issuer == nil || ack.Issuer.Validate() != nil || ack.Issuer.ControlPlaneHost != ack.HubHost ||
+		ack.Issuer.ControlPlaneHost != "hub-alpha" || ack.Issuer.StateNamespace != hubNamespace ||
+		ack.Issuer.Coverage != issuer.CoverageLocalLedger {
+		t.Errorf("ack issuer = %+v, want hub-alpha scope %s", ack.Issuer, hubNamespace)
+	}
+	// Simulate a failed ack write: the recovery path must rewrite an ack with
+	// the same hub scope as the original acceptance.
+	if err := transport.Delete(ctx, edge.AckKey(result.Nonce)); err != nil {
+		t.Fatalf("delete original ack: %v", err)
+	}
 	if err := transport.Put(ctx, edge.InboxKey(result.Nonce), pointerObject); err != nil {
 		t.Fatalf("restore committed pointer: %v", err)
 	}
@@ -612,6 +783,35 @@ func TestEdgeSubmissionEndToEndFilesystem(t *testing.T) {
 	}
 	if admittedRows != 1 {
 		t.Errorf("admitted rows after replay = %d, want 1", admittedRows)
+	}
+	recovered, err := edgeFetchAck(ctx, hub, result.Nonce)
+	if err != nil {
+		t.Fatalf("edgeFetchAck after recovery: %v", err)
+	}
+	if !recovered.Accepted || recovered.JobID != jobID || recovered.Issuer == nil ||
+		recovered.Issuer.ControlPlaneHost != "hub-alpha" || recovered.Issuer.StateNamespace != hubNamespace {
+		t.Errorf("recovered ack = %+v issuer %+v, want hub-alpha scope %s", recovered, recovered.Issuer, hubNamespace)
+	}
+	// An acknowledgement whose issuer is malformed still identifies the
+	// accepted job, and recovery treats it as acknowledged.
+	malformedAck := fmt.Sprintf(`{"version":1,"nonce":%q,"accepted":true,"job_id":%d,"phase":"placed","hub_host":"hub-alpha","acked_at":"2026-11-18T00:00:00Z","issuer":"bad"}`, result.Nonce, jobID)
+	if err := transport.Put(ctx, edge.AckKey(result.Nonce), []byte(malformedAck)); err != nil {
+		t.Fatalf("write malformed ack: %v", err)
+	}
+	if malformed, err := edgeFetchAck(ctx, hub, result.Nonce); err != nil || malformed.JobID != jobID || malformed.Issuer != nil {
+		t.Fatalf("malformed-issuer ack = %+v, %v; want job %d with unknown issuer", malformed, err, jobID)
+	}
+	if err := transport.Put(ctx, edge.InboxKey(result.Nonce), pointerObject); err != nil {
+		t.Fatalf("restore committed pointer: %v", err)
+	}
+	if _, err := pollEdgeInboxOnce(ctx, database, edgeInboxDeps{
+		Transport: transport, Runtime: hub,
+		SourceStore: filesystemSourceWriter{transport: transport}, HubHost: "hub-alpha",
+	}); err != nil {
+		t.Fatalf("recovery with malformed-issuer ack: %v", err)
+	}
+	if _, err := transport.Get(ctx, edge.InboxKey(result.Nonce)); !errors.Is(err, edge.ErrNotFound) {
+		t.Fatalf("pointer not consumed by recovery: %v", err)
 	}
 	resolvedIDs, err := ParseJobIDs([]string{result.Nonce})
 	if err != nil {
@@ -646,6 +846,96 @@ func TestEdgeSubmissionEndToEndFilesystem(t *testing.T) {
 	}
 	if _, err := transport.Get(ctx, edge.InboxKey(blocked.Nonce)); err != nil {
 		t.Fatalf("database failure consumed the standing pointer: %v", err)
+	}
+}
+
+func TestEdgeInboxPublicationFenceAcknowledgesRefusalAndDrainsHealthyPointer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	database := db.SetupTestDB(t)
+	transport, err := edge.NewFSTransport(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub, signers := edgeControlFixture(t, transport)
+	workingDir := t.TempDir()
+	if err := os.WriteFile(workingDir+"/main.py", []byte("print('edge original')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	source, digest, closure, origins, err := buildEdgeSourceClosure(ctx, workingDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := fenceTestProject(t)
+	fenceWriteFile(t, root, "held.bin", "hub original", 0o644)
+	token := fenceSealCapture(t, database, root, []string{"held.bin"})
+	if _, err := db.EstablishPublicationFence(ctx, database, db.PublicationFenceRequest{
+		Key: "edge-terminal-refusal", ProjectRoot: root, Paths: []string{"held.bin"},
+		Change: singleChange(t, root, "held.bin", fenceVector(t, root, "held.bin"), nil),
+		Holder: "publisher", Owner: "owner", AuthorizedBy: "test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	submit := func(publication *db.PublicationAdmissionMetadata) *edge.SubmitResult {
+		t.Helper()
+		params := ops.QueueJobParams{
+			WorkingDir: workingDir, Command: "echo signed-source", Project: "edge-source",
+			Metadata: &db.JobMetadata{Source: source}, Publication: publication,
+			CLIOverrides: &db.CLIResourceOverrides{},
+		}
+		queueParams, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := edge.EncodeWeftJobPayload(edge.WeftJobPayload{
+			Command: params.Command, WorkingDir: params.WorkingDir, Project: params.Project,
+			SourceDigest: digest, SourceOrigins: origins, QueueParams: queueParams, SpendCeilingUSD: 5,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := edge.Submit(ctx, transport, signers["plan-owner"], edge.SubmitRequest{
+			SubmitterHost: "edge-alpha", DeploymentSourceDigest: "sha256:deployment",
+			Kind: edge.KindWeftJobSubmission, Payload: payload, SourceClosure: closure, SourceDigest: digest,
+		}, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	fenced := submit(&db.PublicationAdmissionMetadata{
+		OriginsKnown: true, Captures: []db.PublicationCaptureRef{{Token: token}},
+	})
+	healthy := submit(nil)
+	deps := edgeInboxDeps{
+		Transport: transport, Runtime: hub,
+		SourceStore: filesystemSourceWriter{transport: transport}, HubHost: "hub-alpha",
+	}
+	if pending, err := pollEdgeInboxOnce(ctx, database, deps); err != nil || pending != 0 {
+		t.Fatalf("signed inbox did not settle fenced and healthy pointers: pending=%d err=%v", pending, err)
+	}
+	for _, submission := range []*edge.SubmitResult{fenced, healthy} {
+		body, err := transport.Get(ctx, edge.AckKey(submission.Nonce))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ack edge.Ack
+		if err := json.Unmarshal(body, &ack); err != nil {
+			t.Fatal(err)
+		}
+		if submission == fenced {
+			if ack.Accepted || ack.ReasonCode != string(edge.ReasonPublicationFenced) {
+				t.Fatalf("fenced packet lacks a terminal publication refusal: %+v", ack)
+			}
+		} else if !ack.Accepted || ack.JobID == 0 {
+			t.Fatalf("healthy signed packet did not reach job admission: %+v", ack)
+		}
+	}
+	if _, found, err := db.FindJobIDByEdgeNonce(database, fenced.Nonce); err != nil || found {
+		t.Fatalf("refused source created a job: found=%t err=%v", found, err)
+	}
+	if pending, err := pollEdgeInboxOnce(ctx, database, deps); err != nil || pending != 0 {
+		t.Fatalf("settled refusal re-entered the retry queue: pending=%d err=%v", pending, err)
 	}
 }
 
@@ -688,6 +978,10 @@ func recordEdgeOwnedJob(t *testing.T, database *sql.DB, signingKeyID string) int
 	}
 	jobID, err := ops.RecordQueuedJobContext(context.Background(), database, ops.QueueJobParams{
 		WorkingDir: "/tmp/edge-control", Command: "echo controlled",
+		// Controls that start work (edit --retry, restart) retain the
+		// submitted closure by default; an edge-owned job is submitted like
+		// any other, with its closure pinned before admission.
+		Metadata: &db.JobMetadata{Source: staticSubmittedSourcePin(t, database)},
 		EdgeProvenance: &db.EdgeSubmissionProvenance{
 			SubmitterHost: "edge-alpha", SigningKeyID: signingKeyID,
 			DeploymentSourceDigest: "sha256:deployment", Nonce: nonce,
@@ -738,6 +1032,32 @@ func submitControlFixtureAt(t *testing.T, transport edge.Transport, signer *edge
 		t.Fatalf("submit control: %v", err)
 	}
 	return result
+}
+
+func TestEdgeInboxBadPointerDoesNotStarveHealthyPointer(t *testing.T) {
+	transport, err := edge.NewFSTransport(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	database := db.SetupTestDB(t)
+	hub, signers := edgeControlFixture(t, transport)
+	jobID := recordEdgeOwnedJob(t, database, "edge-alpha-plan-owner")
+	badNonce := "00000000000000000000000000"
+	if err := transport.Put(context.Background(), edge.InboxKey(badNonce), []byte("not a signed envelope")); err != nil {
+		t.Fatal(err)
+	}
+	healthy := submitControlFixture(t, transport, signers["plan-owner"], jobID, "healthy-after-bad", edge.ControlCancel, nil)
+	if healthy.Nonce <= badNonce {
+		t.Fatalf("fixture order: healthy nonce %s should follow bad pointer", healthy.Nonce)
+	}
+	pending, err := pollEdgeInboxOnce(context.Background(), database, edgeInboxDeps{Transport: transport, Runtime: hub, HubHost: "hub-alpha"})
+	if err != nil || pending != 0 {
+		t.Fatalf("poll: pending=%d err=%v", pending, err)
+	}
+	ack, err := edgeFetchAck(context.Background(), hub, healthy.Nonce)
+	if err != nil || !ack.Accepted {
+		t.Fatalf("healthy pointer ack=%#v err=%v", ack, err)
+	}
 }
 
 // This kills the mutation that returns from the poll loop after one pointer
@@ -823,12 +1143,42 @@ func TestEdgeInboxRecoversSeenControlWithoutJobSubmissionRow(t *testing.T) {
 
 func TestEdgeRestartRefusesNonRequeueableStatusBeforeExecution(t *testing.T) {
 	job := &db.Job{ID: 42, Host: "host-alpha", Status: db.StatusPaused}
-	refusal := edgeJobControlStateRefusal(
+	refusal, err := edgeJobControlStateRefusal(nil,
 		&edge.WeftJobControlPayload{Action: edge.ControlRestart, JobID: job.ID},
 		job,
 	)
-	if refusal == nil || refusal.Code != edge.ReasonActionFailed || !strings.Contains(refusal.Detail, "cannot retry job with status 'paused'") {
-		t.Fatalf("restart refusal = %#v", refusal)
+	if err != nil || refusal == nil || refusal.Code != edge.ReasonActionFailed {
+		t.Fatalf("restart refusal = %#v, error = %v", refusal, err)
+	}
+}
+
+func TestEdgeHeldDraftRetryAdmissionPreservesPhysicalAttempt(t *testing.T) {
+	for _, action := range []edge.JobControlAction{edge.ControlRestart, edge.ControlEdit} {
+		t.Run(string(action), func(t *testing.T) {
+			database, jobID, _, _ := terminalPinnedRetryJob(t)
+			ended := endedAttemptMetadataRaw(t, database, jobID)
+			if err := db.RecordTerminalDraftIntent(database, jobID); err != nil {
+				t.Fatal(err)
+			}
+			job, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload := &edge.WeftJobControlPayload{Action: action, JobID: jobID, Flags: map[string]string{"retry": "true"}}
+			refusal, err := edgeJobControlStateRefusal(database, payload, job)
+			if err != nil || refusal != nil {
+				t.Fatalf("held terminal retry refused: refusal=%+v error=%v", refusal, err)
+			}
+			assertAttemptCount(t, database, jobID, 1)
+			assertEndedAttemptSourceUntouched(t, database, jobID, ended)
+			if err := database.Close(); err != nil {
+				t.Fatal(err)
+			}
+			refusal, err = edgeJobControlStateRefusal(database, payload, job)
+			if err == nil || refusal != nil {
+				t.Fatalf("unknown eligibility became a terminal control decision: refusal=%+v error=%v", refusal, err)
+			}
+		})
 	}
 }
 
@@ -1368,6 +1718,7 @@ func TestEdgeControlPauseQueuesJobAsDraft(t *testing.T) {
 // This kills the mutation that routes fact payloads to the jobs database or
 // drops them after admission instead of writing the separate bug ledger.
 func TestEdgeBugReportAndNoteUseBugDatabase(t *testing.T) {
+	setupLocalBugTrackerConfig(t)
 	transport, err := edge.NewFSTransport(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1418,6 +1769,7 @@ func TestEdgeBugReportAndNoteUseBugDatabase(t *testing.T) {
 // This kills the mutation that returns the closed-fingerprint decision as an
 // untyped error, which would retain the never-expiring pointer forever.
 func TestEdgeClosedBugFingerprintDrainsAsActionFailure(t *testing.T) {
+	setupLocalBugTrackerConfig(t)
 	transport, err := edge.NewFSTransport(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1467,6 +1819,7 @@ func TestEdgeClosedBugFingerprintDrainsAsActionFailure(t *testing.T) {
 // caller treats the closed-fingerprint error as success: the hub must record
 // the occurrence even though the edge report drains as a refusal.
 func TestEdgeClosedBugFingerprintRecordsRecurrence(t *testing.T) {
+	setupLocalBugTrackerConfig(t)
 	transport, err := edge.NewFSTransport(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1525,6 +1878,7 @@ func TestEdgeClosedBugFingerprintRecordsRecurrence(t *testing.T) {
 // This kills the mutation that treats confirmed absence of a bug as an
 // unknown database failure and retains its note pointer.
 func TestEdgeMissingBugNoteDrainsAsActionFailure(t *testing.T) {
+	setupLocalBugTrackerConfig(t)
 	transport, err := edge.NewFSTransport(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1556,5 +1910,98 @@ func TestEdgeMissingBugNoteDrainsAsActionFailure(t *testing.T) {
 	}
 	if ack.Accepted || ack.ReasonCode != string(edge.ReasonActionFailed) || ack.Detail != "bug wb404 not found" {
 		t.Fatalf("missing-bug acknowledgement = %#v", ack)
+	}
+}
+
+func TestEdgeSubmissionWithFencedSubmitTokenIsRefused(t *testing.T) {
+	ctx := context.Background()
+	transport, err := edge.NewFSTransport(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSTransport: %v", err)
+	}
+	database := db.SetupTestDB(t)
+	const token = "external:fenced-edge-key"
+	if _, found, err := db.FenceSubmitToken(database, token, time.Now()); err != nil || found {
+		t.Fatalf("FenceSubmitToken: found=%t err=%v", found, err)
+	}
+
+	now := time.Now().UTC()
+	signer, publicKey, err := edge.GenerateSigner("edge-alpha-plan-1", "edge-alpha")
+	if err != nil {
+		t.Fatalf("GenerateSigner: %v", err)
+	}
+	publicKey.PlanID = "plan-1"
+	publicKey.NotBefore = now.Add(-time.Hour)
+	publicKey.NotAfter = now.Add(time.Hour)
+	publicKey.SpendCeilingUSD = 10
+	keyring := edge.NewKeyring()
+	if err := keyring.Add(publicKey); err != nil {
+		t.Fatalf("Keyring.Add: %v", err)
+	}
+	policy, err := edge.NewPolicy("hub-alpha", []string{"host-alpha"}, 10)
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	seen, err := edge.NewFileSeenSet(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileSeenSet: %v", err)
+	}
+	hub := &edge.Runtime{Transport: transport, Keyring: keyring, Policy: policy, Seen: seen, Kinds: edge.DefaultKindRegistry()}
+
+	workingDir := t.TempDir()
+	if err := os.WriteFile(workingDir+"/main.go", []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write source fixture: %v", err)
+	}
+	sourceMetadata, sourceDigest, sourceClosure, _, err := buildEdgeSourceClosure(context.Background(), workingDir, nil)
+	if err != nil {
+		t.Fatalf("buildEdgeSourceClosure: %v", err)
+	}
+	request := ops.QueueJobParams{
+		WorkingDir:   workingDir,
+		Command:      "echo fenced",
+		Project:      "edge-project",
+		Metadata:     &db.JobMetadata{Source: sourceMetadata},
+		CLIOverrides: &db.CLIResourceOverrides{},
+		SubmitToken:  token,
+	}
+	queueParams, err := json.Marshal(request)
+	if err != nil {
+		t.Fatalf("marshal queue params: %v", err)
+	}
+	payload, err := edge.EncodeWeftJobPayload(edge.WeftJobPayload{
+		Command: request.Command, WorkingDir: request.WorkingDir, Project: request.Project,
+		SourceDigest: sourceDigest, QueueParams: queueParams, SpendCeilingUSD: 5,
+	})
+	if err != nil {
+		t.Fatalf("EncodeWeftJobPayload: %v", err)
+	}
+	result, err := edge.Submit(ctx, transport, signer, edge.SubmitRequest{
+		SubmitterHost: "edge-alpha", DeploymentSourceDigest: "sha256:deployment",
+		Kind: edge.KindWeftJobSubmission, Payload: payload,
+		SourceClosure: sourceClosure, SourceDigest: sourceDigest,
+	}, now)
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	pending, err := pollEdgeInboxOnce(ctx, database, edgeInboxDeps{
+		Transport: transport, Runtime: hub,
+		SourceStore: filesystemSourceWriter{transport: transport}, HubHost: "hub-alpha",
+	})
+	if err != nil {
+		t.Fatalf("pollEdgeInboxOnce: %v", err)
+	}
+	if pending != 0 {
+		t.Fatalf("pending pointers after poll = %d, want 0 (a fenced key is a terminal refusal)", pending)
+	}
+	if _, found, err := db.FindJobIDBySubmitToken(database, token); err != nil || found {
+		t.Fatalf("fenced token bound a job: found=%t err=%v", found, err)
+	}
+	ack, err := edgeFetchAck(ctx, hub, result.Nonce)
+	if err != nil {
+		t.Fatalf("edgeFetchAck: %v", err)
+	}
+	if ack.Accepted || ack.ReasonCode != string(edge.ReasonIdempotencyKeyFenced) {
+		t.Fatalf("ack = accepted %t reason %q, want refusal %q", ack.Accepted, ack.ReasonCode, edge.ReasonIdempotencyKeyFenced)
 	}
 }

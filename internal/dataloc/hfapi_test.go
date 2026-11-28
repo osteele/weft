@@ -1,15 +1,15 @@
 package dataloc
 
 import (
+	"context"
 	"errors"
+	"github.com/osteele/weft/internal/db"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/osteele/weft/internal/db"
 )
 
 // setupHFTestServer configures the package-level HF client and URL to use the
@@ -49,7 +49,7 @@ func TestFetchHFModelSize(t *testing.T) {
 	defer server.Close()
 	setupHFTestServer(t, server)
 
-	size, err := FetchHFModelSize("meta-llama/Llama-3.1-8B")
+	size, err := FetchHFModelSize(context.Background(), "meta-llama/Llama-3.1-8B")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -58,7 +58,7 @@ func TestFetchHFModelSize(t *testing.T) {
 	}
 
 	// Second call should hit cache
-	size2, err := FetchHFModelSize("meta-llama/Llama-3.1-8B")
+	size2, err := FetchHFModelSize(context.Background(), "meta-llama/Llama-3.1-8B")
 	if err != nil {
 		t.Fatalf("unexpected error on cached call: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestFetchHFModelSize_SkipsRedundantNativeCheckpoints(t *testing.T) {
 	defer server.Close()
 	setupHFTestServer(t, server)
 
-	size, err := FetchHFModelSize("meta-llama/Llama-3.1-8B")
+	size, err := FetchHFModelSize(context.Background(), "meta-llama/Llama-3.1-8B")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestFetchHFModelSize_NotFound(t *testing.T) {
 	defer server.Close()
 	setupHFTestServer(t, server)
 
-	_, err := FetchHFModelSize("nonexistent/model")
+	_, err := FetchHFModelSize(context.Background(), "nonexistent/model")
 	if err == nil {
 		t.Fatal("expected error for nonexistent model")
 	}
@@ -130,7 +130,7 @@ func TestFetchHFModelSize_AuthRequired(t *testing.T) {
 	defer server.Close()
 	setupHFTestServer(t, server)
 
-	_, err := FetchHFModelSize("meta-llama/Llama-3.1-8B")
+	_, err := FetchHFModelSize(context.Background(), "meta-llama/Llama-3.1-8B")
 	if err == nil {
 		t.Fatal("expected auth-required error")
 	}
@@ -156,7 +156,7 @@ func TestFetchHFModelSize_SendsHFToken(t *testing.T) {
 	setupHFTestServer(t, server)
 	t.Setenv("HF_TOKEN", "test-token")
 
-	size, err := FetchHFModelSize("meta-llama/Llama-3.1-8B")
+	size, err := FetchHFModelSize(context.Background(), "meta-llama/Llama-3.1-8B")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -180,7 +180,7 @@ func TestFetchHFModelSize_EmptyTree(t *testing.T) {
 	defer server.Close()
 	setupHFTestServer(t, server)
 
-	_, err := FetchHFModelSize("meta-llama/Llama-3.1-8B")
+	_, err := FetchHFModelSize(context.Background(), "meta-llama/Llama-3.1-8B")
 	if err == nil {
 		t.Fatal("expected error for empty tree response")
 	}
@@ -217,7 +217,7 @@ func TestResolveInputSizes(t *testing.T) {
 		t.Fatalf("RecordAsset: %v", err)
 	}
 
-	total, unresolved, err := ResolveInputSizes(inputs, database)
+	total, unresolved, err := ResolveInputSizes(context.Background(), inputs, database)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestResolveInputSizes_UsesFullHFSizeOverPartialHostCache(t *testing.T) {
 	defer server.Close()
 	setupHFTestServer(t, server)
 
-	total, unresolved, err := ResolveInputSizes([]string{"hf:openai-community/gpt2"}, db)
+	total, unresolved, err := ResolveInputSizes(context.Background(), []string{"hf:openai-community/gpt2"}, db)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -278,7 +278,7 @@ func TestResolveInputSizes_PartialFailureReturnsResolvedPlusUnresolved(t *testin
 	defer server.Close()
 	setupHFTestServer(t, server)
 
-	total, unresolved, err := ResolveInputSizes([]string{"hf:good/model", "hf:missing/model"}, nil)
+	total, unresolved, err := ResolveInputSizes(context.Background(), []string{"hf:good/model", "hf:missing/model"}, nil)
 	if err == nil {
 		t.Fatalf("expected non-nil error listing the unresolved ref")
 	}
@@ -305,7 +305,7 @@ func TestResolveModelSize_DatasetRefSurfacesClearError(t *testing.T) {
 	defer server.Close()
 	setupHFTestServer(t, server)
 
-	_, err := resolveModelSize(DataAsset{Kind: AssetHFModel, ID: "wikitext"}, nil)
+	_, err := resolveModelSize(context.Background(), DataAsset{Kind: AssetHFModel, ID: "wikitext"}, nil)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -374,7 +374,7 @@ func TestResolveInputSizes_FallbackClassification(t *testing.T) {
 		"hf:allenai/c4",       // dataset mis-prefixed as model -> keeps fallback
 		"hf:acme/Gated-Model", // plausible but unreachable -> keeps fallback
 	}
-	total, unresolved, err := ResolveInputSizes(inputs, nil)
+	total, unresolved, err := ResolveInputSizes(context.Background(), inputs, nil)
 	if err == nil {
 		t.Fatal("expected aggregated errors for the problem refs")
 	}

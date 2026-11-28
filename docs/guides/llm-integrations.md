@@ -29,7 +29,7 @@ API-backed features use `~/.config/weft/config.toml`:
 [llm]
 provider = "anthropic" # or "openrouter"
 model = "claude-sonnet-4-20250514"
-# api_key = "..." # environment variables are preferred
+# api_key = "secret:openrouter_api_key" # references weft's secret store
 ```
 
 For OpenRouter:
@@ -46,8 +46,18 @@ API key lookup prefers environment variables over config:
 - OpenRouter: `OPENROUTER_API_KEY`, `CLAUDE_OPENROUTER_API_KEY`, or
   `CLAUDEM_OPENROUTER_API_KEY`
 
-As a fallback, `[llm].api_key` may be set in `config.toml`, or a matching
+As a fallback, `[llm].api_key` may be set in `config.toml` (or the legacy
+`config.yaml` weft loads when no `config.toml` exists), or a matching
 `KEY=VALUE` entry may be placed in the legacy `~/.config/weft/config` file.
+All of these accept `secret:NAME` references so the key itself never sits in
+plaintext: a value like `secret:openrouter_api_key` resolves through the
+secret store at the point of use, and a reference the store cannot serve is
+reported (naming the field, never the value) rather than silently treated as
+"no key configured". `weft secret migrate` moves plaintext values from all of
+these places into the store and leaves references behind. See
+[instances](instances.md#consolidating-plaintext-credentials) for the
+migration and [the secret doctor](instances.md#checking-credentials-weft-secret-doctor)
+for per-credential validation.
 
 There is no global `llm.enabled = false` switch. API-backed features are only
 active when the corresponding feature runs and a key is available.

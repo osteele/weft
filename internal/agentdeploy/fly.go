@@ -1,33 +1,21 @@
 package agentdeploy
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/osteele/weft/internal/config"
 )
 
-// BuildViaFly builds the linux/amd64 agent binary using Fly.io builder settings
-// from compatibility WEFT_* environment variables.
-func BuildViaFly(version, goos, goarch string, output io.Writer) (string, error) {
-	builders, err := resolveBuilders(goos, goarch)
-	if err != nil {
-		return "", err
-	}
-	for _, b := range builders {
-		if strings.EqualFold(strings.TrimSpace(b.Type), "fly") {
-			return BuildViaFlyBuilder(version, goos, goarch, CachePath(version, goos, goarch), b, output)
-		}
-	}
-	return "", fmt.Errorf("fly builder is not configured")
-}
-
 // BuildViaFlyBuilder builds linux/amd64 agent binary via a Fly machine and
-// downloads it to outputPath.
+// downloads it to outputPath. It does not lock or publish the agent cache;
+// EnsureBuilt passes a private staging path and publishes verified bytes.
 func BuildViaFlyBuilder(version, goos, goarch, outputPath string, builder config.AgentBuilder, output io.Writer) (string, error) {
 	return BuildViaFlyBuilderWithProgress(version, goos, goarch, outputPath, builder, output, nil)
 }
@@ -36,6 +24,14 @@ func BuildViaFlyBuilder(version, goos, goarch, outputPath string, builder config
 // coarse phase changes (e.g. "starting fly builder", "syncing source",
 // "building", "downloading") via onProgress.
 func BuildViaFlyBuilderWithProgress(version, goos, goarch, outputPath string, builder config.AgentBuilder, output io.Writer, onProgress BuildProgressFunc) (string, error) {
+	return BuildViaFlyBuilderWithProgressContext(context.Background(), version, goos, goarch, outputPath, builder, output, onProgress)
+}
+
+// BuildViaFlyBuilderWithProgressContext bounds builder subprocesses by ctx.
+func BuildViaFlyBuilderWithProgressContext(ctx context.Context, version, goos, goarch, outputPath string, builder config.AgentBuilder, output io.Writer, onProgress BuildProgressFunc) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if goos != "linux" || goarch != "amd64" {
 		return "", fmt.Errorf("Fly builder only supports linux/amd64, got %s/%s", goos, goarch)
 	}
@@ -60,7 +56,11 @@ func BuildViaFlyBuilderWithProgress(version, goos, goarch, outputPath string, bu
 	zigTarget := strings.TrimSpace(builder.ZigTarget)
 	zigVersion := envOrDefault(builder.ZigVersion, "0.13.0")
 
-	env := mergeEnvVars(loadRepoEnvVars(root))
+	repoEnv, err := loadRepoEnvVars(root)
+	if err != nil {
+		return "", err
+	}
+	env := mergeEnvVars(repoEnv)
 	env = maybeSetFlyAccessToken(env)
 
 	remoteWorktree := filepath.Join(baseDir, "worktree")
@@ -70,13 +70,15 @@ func BuildViaFlyBuilderWithProgress(version, goos, goarch, outputPath string, bu
 
 	onProgress("starting fly builder")
 	fmt.Fprintf(output, "Starting Fly builder %s/%s...\n", app, machine)
-	if err := runCmd(output, "", env, "flyctl", "machine", "start", machine, "-a", app); err != nil {
+	if err := runCmdContext(ctx, output, "", env, "flyctl", "machine", "start", machine, "-a", app); err != nil {
 		return "", fmt.Errorf("start Fly builder: %w", err)
 	}
 	defer func() {
 		onProgress("stopping fly builder")
 		fmt.Fprintf(output, "Stopping Fly builder %s/%s...\n", app, machine)
-		_ = runCmd(output, "", env, "flyctl", "machine", "stop", machine, "-a", app, "--wait-timeout", "2m")
+		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_ = runCmdContext(stopCtx, output, "", env, "flyctl", "machine", "stop", machine, "-a", app, "--wait-timeout", "2m")
 	}()
 
 	prepare := fmt.Sprintf(`set -euo pipefail
@@ -106,7 +108,7 @@ fi
 mkdir -p %s %s %s %s
 `, shellQuote(remoteWorktree), shellQuote(filepath.Join(baseDir, "output")), shellQuote(remoteGoCache), shellQuote(remoteGoModCache))
 	onProgress("preparing fly builder")
-	if err := runFlySSHConsole(output, env, app, machine, prepare); err != nil {
+	if err := runFlySSHConsoleContext(ctx, output, env, app, machine, prepare); err != nil {
 		return "", fmt.Errorf("prepare Fly builder: %w", err)
 	}
 
@@ -121,7 +123,7 @@ if [ ! -x "${ZIG_DIR}/zig" ]; then
     mv /data/zig-linux-x86_64-${ZIG_VERSION} ${ZIG_DIR}
 fi
 `, shellQuote(zigVersion))
-		if err := runFlySSHConsole(output, env, app, machine, installZig); err != nil {
+		if err := runFlySSHConsoleContext(ctx, output, env, app, machine, installZig); err != nil {
 			return "", fmt.Errorf("install zig on Fly builder: %w", err)
 		}
 	}
@@ -147,7 +149,7 @@ fi
 		root + "/",
 		"placeholder:" + remoteWorktree + "/",
 	}
-	if err := runCmd(output, "", env, "rsync", rsyncArgs...); err != nil {
+	if err := runCmdContext(ctx, output, "", env, "rsync", rsyncArgs...); err != nil {
 		return "", fmt.Errorf("sync source to Fly builder: %w", err)
 	}
 
@@ -161,7 +163,7 @@ GOCACHE=%s GOMODCACHE=%s CGO_ENABLED=1 GOOS=linux GOARCH=amd64`,
 	buildCmd += fmt.Sprintf(` %s build -buildvcs=false -ldflags %s -o %s ./cmd/agent`,
 		shellQuote(goBin), shellQuote("-X main.version="+version), shellQuote(remoteOutput))
 	onProgress("building")
-	if err := runFlySSHConsole(output, env, app, machine, buildCmd); err != nil {
+	if err := runFlySSHConsoleContext(ctx, output, env, app, machine, buildCmd); err != nil {
 		return "", fmt.Errorf("build on Fly builder: %w", err)
 	}
 
@@ -171,7 +173,7 @@ GOCACHE=%s GOMODCACHE=%s CGO_ENABLED=1 GOOS=linux GOARCH=amd64`,
 	tmp := outputPath + ".tmp"
 	onProgress("downloading")
 	fmt.Fprintln(output, "Downloading agent binary from Fly builder...")
-	if err := runCmd(output, "", env, "rsync", flyDownloadArgs(rshScript, remoteOutput, tmp)...); err != nil {
+	if err := runCmdContext(ctx, output, "", env, "rsync", flyDownloadArgs(rshScript, remoteOutput, tmp)...); err != nil {
 		return "", fmt.Errorf("download Fly build output: %w", err)
 	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
@@ -189,16 +191,16 @@ func flyDownloadArgs(rshScript, remoteOutput, localOutput string) []string {
 	return []string{"-az", "--progress", "-e", rshScript, "placeholder:" + remoteOutput, localOutput}
 }
 
-func runFlySSHConsole(output io.Writer, env []string, app, machine, script string) error {
-	return runCmd(output, "", env, "flyctl", "ssh", "console", "-a", app, "--machine", machine, "-q", "-C", flyRemoteShellCommand(script))
+func runFlySSHConsoleContext(ctx context.Context, output io.Writer, env []string, app, machine, script string) error {
+	return runCmdContext(ctx, output, "", env, "flyctl", "ssh", "console", "-a", app, "--machine", machine, "-q", "-C", flyRemoteShellCommand(script))
 }
 
 func flyRemoteShellCommand(script string) string {
 	return "bash -lc " + shellQuote(script)
 }
 
-func runCmd(output io.Writer, dir string, env []string, name string, args ...string) error {
-	cmd := exec.Command(name, args...)
+func runCmdContext(ctx context.Context, output io.Writer, dir string, env []string, name string, args ...string) error {
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = env
 	cmd.Stdout = output

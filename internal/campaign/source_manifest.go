@@ -2,6 +2,7 @@ package campaign
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/osteele/weft/internal/dataplane"
@@ -13,6 +14,11 @@ import (
 type sourceUploadSpec struct {
 	inputs   []string
 	commands []string
+	// jobIDs are the jobs whose dispatch consumes this directory's source
+	// upload. Publication-use capture holds are acquired per job so drain
+	// accounting reports real active use, and so a held fence refuses new
+	// work by job.
+	jobIDs []int64
 }
 
 // pinnedSourceManifest returns the immutable submit-time manifest. A nil pin
@@ -77,6 +83,9 @@ func planSourceStaging(groups []InstanceGroup) (map[string]sourceUploadSpec, map
 			spec := uploads[dir]
 			spec.inputs = mergeStringSlices(spec.inputs, job.Inputs)
 			spec.commands = mergeStringSlices(spec.commands, []string{job.Command})
+			if !slices.Contains(spec.jobIDs, job.ID) {
+				spec.jobIDs = append(spec.jobIDs, job.ID)
+			}
 			uploads[dir] = spec
 		}
 	}

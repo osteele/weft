@@ -12,7 +12,6 @@ import (
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/edgeview"
 	"github.com/osteele/weft/internal/ids"
-	"github.com/osteele/weft/internal/logcache"
 	"github.com/osteele/weft/internal/logfiles"
 	"github.com/osteele/weft/internal/ssh"
 	"github.com/spf13/cobra"
@@ -41,13 +40,19 @@ func readJobLogForView(ctx context.Context, database *sql.DB, cfg *config.Config
 		if err != nil {
 			return "", fmt.Errorf("list attempts for job %s: %w", ids.FormatJobID(job.ID), err)
 		}
-		if provenance.latestStarted == nil {
-			return queuedJobLogNotice(database, job), nil
+		hedged, err := db.IsHedgedJob(database, job.ID)
+		if err != nil {
+			return "", fmt.Errorf("check hedge history for job %s: %w", ids.FormatJobID(job.ID), err)
+		}
+		if hedged || provenance.latestStarted == nil {
+			return queuedJobLogNotice(ctx, database, job), nil
 		}
 		job = jobForAttempt(job, provenance.latestStarted)
 	}
-	if cached, err := logcache.Read(job.ID); err == nil && shouldPreferCachedLog(job.Status) && shouldUseCachedLogForJob(job) {
-		return cached, nil
+	if shouldPreferCachedLog(job.Status) {
+		if cached, err := readLogicalJobLog(database, job); err == nil {
+			return cached, nil
+		}
 	}
 	if shouldUseCloudLogs(database, job) || job.Backend == db.BackendSkyPilot {
 		return readJobLogSnapshotForView(ctx, database, cfg, job)
@@ -70,7 +75,7 @@ func readJobLogForView(ctx context.Context, database *sql.DB, cfg *config.Config
 	if err == nil {
 		return stdout, nil
 	}
-	if cached, cacheErr := logcache.Read(job.ID); cacheErr == nil && shouldUseCachedLogForJob(job) {
+	if cached, cacheErr := readLogicalJobLog(database, job); cacheErr == nil {
 		return cached, nil
 	}
 	if fallback, fallbackErr := readJobLogSnapshotForView(ctx, database, cfg, job); fallbackErr == nil {
@@ -93,7 +98,11 @@ func readJobLogSnapshotForView(ctx context.Context, database *sql.DB, cfg *confi
 	if client == nil {
 		return "", contextualizeCloudLogFetchError(database, job, fmt.Errorf("log snapshot storage not configured"))
 	}
-	fetched, err := fetchCloudLogFromR2(ctx, client, job.ID, cloudLogRunID(job), 0, 0, 0)
+	hedged, err := db.IsHedgedJob(database, job.ID)
+	if err != nil {
+		return "", fmt.Errorf("check hedge log authority: %w", err)
+	}
+	fetched, err := fetchCloudLogFromR2(ctx, client, job.ID, cloudLogRunID(job), !hedged, 0, 0, 0)
 	if err != nil {
 		return "", contextualizeCloudLogFetchError(database, job, err)
 	}
@@ -205,10 +214,10 @@ func renderJobLogFromView(cmd *cobra.Command, em *edgeMirrorRuntime, jobID int64
 	}
 }
 
-func queuedJobLogNotice(database *sql.DB, job *db.Job) string {
+func queuedJobLogNotice(ctx context.Context, database *sql.DB, job *db.Job) string {
 	var output bytes.Buffer
 	fmt.Fprintf(&output, "Job %s has not started yet; no logs are available.\n", ids.FormatJobID(job.ID))
-	printPlacementLines(&output, queuedPlacementLines(database, job), 12)
+	printPlacementLines(&output, queuedPlacementLines(ctx, database, job), 12)
 	fmt.Fprintf(&output, "Attempts:    weft info %s --all-attempts\n", ids.FormatJobID(job.ID))
 	return output.String()
 }

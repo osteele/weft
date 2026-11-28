@@ -48,6 +48,7 @@ type syncCompletedMsg struct {
 
 type logFetchedMsg struct {
 	jobID     int64
+	runID     int64
 	content   string
 	progress  *progress.Progress // extracted progress info (nil if none found)
 	err       error
@@ -223,6 +224,7 @@ type cloudDiscoveryLoadedMsg struct {
 
 type llmGeneratorLoadedMsg struct {
 	generator *llm.DescriptionGenerator
+	err       error
 }
 
 // Cloud menu messages

@@ -61,3 +61,13 @@ func warnOpenTransition(db *sql.DB, jobID int64, toStatus string, authoritative 
 		status.WarnOnInvalid(from, toStatus, authoritative, source)
 	}
 }
+
+// getAuthoritativeAttemptStatus returns the status of the job's latest
+// non-abandoned attempt, or "" when it has none.
+func getAuthoritativeAttemptStatus(db *sql.DB, jobID int64) string {
+	var s string
+	if err := db.QueryRow(`SELECT status FROM job_attempts WHERE id = `+latestAuthoritativeAttemptSubquery, jobID).Scan(&s); err != nil {
+		return ""
+	}
+	return s
+}

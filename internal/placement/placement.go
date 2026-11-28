@@ -3,6 +3,7 @@
 package placement
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -22,7 +23,9 @@ import (
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/estimate"
 	"github.com/osteele/weft/internal/inventory"
+	"github.com/osteele/weft/internal/needsizing"
 	"github.com/osteele/weft/internal/oplog"
+	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/transferbw"
 	"github.com/osteele/weft/internal/workdir"
 )
@@ -35,6 +38,7 @@ var ErrNoEligibleHost = errors.New("no eligible host found")
 
 var loadHosts = inventory.LoadHosts
 var collectMetrics = CollectMetrics
+var estimateNeedSizes = needsizing.Estimate
 
 const computeIntensiveRentalSpillMargin = 30 * time.Minute
 
@@ -63,17 +67,21 @@ type Constraints struct {
 	GPUClass             string   `enforce:"gpu_class"`    // Required GPU class (e.g., "a100"); empty = no preference
 	Provider             string   `enforce:"provider"`     // Requested rental provider (e.g., "vastai", "runpod"); empty = any
 	NumGPUs              int      `enforce:"num_gpus"`     // Exact number of GPUs requested on one host/rental (0/1 = one)
+	GPUCapacityGB        int      `enforce:"gpu_capacity"` // Independent physical per-device floor; never a reservation
 	GPUMemGB             int      `enforce:"gpu_memory"`   // Minimum GPU memory in GB; 0 = no minimum
+	GPUMemMaxGB          int      `enforce:"-"`            // Upper bound on GPU memory in GB; 0 = no upper bound
 	CPUCores             int      `enforce:"cpu_cores"`    // Minimum effective CPU cores/vCPUs
 	CPUMemGB             int      `enforce:"host_ram"`     // Minimum host/system RAM in GB (effective, headroom applied); 0 = no minimum
 	Interconnect         string   `enforce:"interconnect"` // Requested intra-host interconnect; see InterconnectValues
 	Platform             string   `enforce:"platform"`     // Required workload OS/architecture; empty = unconstrained
+	Needs                []string `enforce:"-"`            // Published artifact refs staged from R2
 	Inputs               []string `enforce:"-"`            // Asset refs the job reads (for locality scoring)
 	Command              string   `enforce:"-"`            // For predictor-based scoring; empty = skip
 	Project              string   `enforce:"-"`            // For predictor-based scoring; empty = skip
-	Tags                 []string `enforce:"-"`            // Driving tags translate into other axes (cpu-intensive -> cpu_cores, interruptible -> instance routing, benchmark -> idle-host scoring)
+	Tags                 []string `enforce:"-"`            // Driving tags translate into other axes
 	RequiredCapabilities []string `enforce:"capability"`
 	AuthorizedTargets    []string `enforce:"authorized_target"`
+	ExcludedHosts        []string `enforce:"-"`
 
 	// PreferredInstanceIDs is a soft preference toward reusing these specific
 	// rental instances. Used to co-locate a consumer on its --needs
@@ -105,6 +113,15 @@ type Constraints struct {
 	// MinDriverVersionDerived is provenance for the CUDACompatibilityChain
 	// contract in specs/campaign-lifecycle.allium, not an enforced axis.
 	MinDriverVersionDerived bool `enforce:"-"`
+	// CUDAFloorExplicit is provenance for the target-compatibility rule in
+	// target.go (cudaRuntimeCompatibilityAppliesToTarget), not an enforced
+	// axis. It records that the CUDA or driver floor came from
+	// --cuda-driver-min / min-driver (.weft.toml, script metadata, or CLI)
+	// rather than from dependency pins. On a target confirmed to have no
+	// CUDA-capable GPU, an explicit floor still binds a job requesting Apple
+	// GPUs, while an inferred one is waived; a job requesting no GPU has
+	// its floors waived there either way.
+	CUDAFloorExplicit bool `enforce:"-"`
 
 	// Minimum native userland compatibility required by the job. These apply
 	// to CPU and GPU jobs because on-prem execution uses the host userland.
@@ -117,9 +134,8 @@ type Constraints struct {
 	VersionRequirements []compat.Requirement `enforce:"-"`
 
 	// SelfJobID identifies the persisted job these constraints were resolved
-	// from (0 = not job-derived). Free-GPU accounting skips this job's own
-	// reservation so re-scoring a host the job is already targeted at does
-	// not count the job against itself.
+	// from (0 = not job-derived). Resource and distinct-group checks exclude
+	// the job's own reservation or membership when re-scoring a target.
 	SelfJobID int64 `enforce:"-"`
 
 	// MachineAffinity pins the job to specific provider physical machines
@@ -127,6 +143,23 @@ type Constraints struct {
 	// Non-empty pins make every target without a matching machine identity
 	// ineligible — including all on-prem hosts, which have none.
 	MachineAffinity []string `enforce:"machine_pin"`
+
+	// DistinctGroup is the job's `--distinct-group` key (normalized from
+	// CLIResourceOverrides). Jobs sharing a key must run on different
+	// provider-qualified physical machines. Eligibility checks the part a
+	// target can answer alone — it must have a machine identity, so every
+	// on-prem host and unidentified rental is ineligible. Which machines other
+	// members hold is ledger state, checked by the planner, the reuse matcher
+	// and the claim transaction (db.assertDistinctGroupSatisfied).
+	DistinctGroup string `enforce:"distinct_group"`
+
+	// RequiresPinnedSource marks explicit immutable-source reuse
+	// (`weft run --source-of`): the job must execute from an already
+	// recorded closure, never from a live working tree. Only targets whose
+	// execution transport is confirmed to admit a complete pinned manifest
+	// are eligible (see sourceClosureViolation); unknown support fails
+	// closed. An ordinary fresh-source pin does not set it.
+	RequiresPinnedSource bool `enforce:"source_closure"`
 }
 
 // ConstraintSource is the normalized input to placement constraint
@@ -136,13 +169,18 @@ type ConstraintSource struct {
 	GPUClass               string
 	Provider               string
 	NumGPUs                int
+	GPUCapacityGB          int
 	GPUMemGB               int
+	GPUMemMaxGB            int
 	CPUCores               int
 	CPUMemGB               int
+	HostMemGB              int
 	Interconnect           string
 	Platform               string
+	Needs                  []string
 	Inputs                 []string
 	Command                string
+	EnvVars                []string
 	Project                string
 	Tags                   []string
 	RequiredCapabilities   []string
@@ -153,6 +191,19 @@ type ConstraintSource struct {
 	CLIOverrides           *db.CLIResourceOverrides
 	ErrorDiagnosis         string
 	SelfJobID              int64
+
+	// SetupPolicy is the job's environment-ownership declaration
+	// (db.Job.SetupPolicy, `weft run --setup`). "none" declares the command
+	// owns its runtime — an installed worker that never imports the target
+	// project's environment — so torch-derived GPU-runtime constraints from
+	// the inspected project's pin do not bind it unless the command or
+	// effective environment may import the project environment.
+	SetupPolicy string
+
+	// RequiresPinnedSource is set for explicit immutable-source reuse. The
+	// CLI sets it on initial `--source-of` submission; persisted jobs derive
+	// it from metadata.source.reused_from (ConstraintSourceFromJob).
+	RequiresPinnedSource bool
 }
 
 // ResolvedConstraints is the result of resolving a ConstraintSource.
@@ -175,11 +226,14 @@ func resolveConstraints(src ConstraintSource, failOnRuntimeFloorError bool) (Res
 		GPUClass:             src.GPUClass,
 		Provider:             src.Provider,
 		NumGPUs:              src.NumGPUs,
+		GPUCapacityGB:        src.GPUCapacityGB,
 		GPUMemGB:             src.GPUMemGB,
+		GPUMemMaxGB:          src.GPUMemMaxGB,
 		CPUCores:             src.CPUCores,
 		CPUMemGB:             src.CPUMemGB,
 		Interconnect:         src.Interconnect,
 		Platform:             src.Platform,
+		Needs:                src.Needs,
 		Inputs:               src.Inputs,
 		Command:              src.Command,
 		Project:              src.Project,
@@ -188,9 +242,11 @@ func resolveConstraints(src ConstraintSource, failOnRuntimeFloorError bool) (Res
 		AuthorizedTargets:    slices.Clone(src.AuthorizedTargets),
 		PreferredInstanceIDs: src.PreferredInstanceIDs,
 		SelfJobID:            src.SelfJobID,
+		RequiresPinnedSource: src.RequiresPinnedSource,
 	}
 	if src.CLIOverrides != nil {
 		c.MachineAffinity = slices.Clone(src.CLIOverrides.MachineAffinity)
+		c.DistinctGroup = db.NormalizeDistinctGroup(src.CLIOverrides.DistinctGroup)
 		if c.Platform == "" {
 			c.Platform = src.CLIOverrides.Platform
 		}
@@ -200,17 +256,29 @@ func resolveConstraints(src ConstraintSource, failOnRuntimeFloorError bool) (Res
 			c.Provider = provider
 		}
 	}
-	if meta, err := dataloc.ScanScriptMeta(src.LocalDir, src.Command); err != nil {
+	meta, err := dataloc.ScanScriptMeta(src.LocalDir, src.Command)
+	if err != nil {
 		if failOnRuntimeFloorError {
-			return ResolvedConstraints{Constraints: c}, err
+			maxCap := strings.TrimSpace(src.PersistedMaxComputeCap)
+			if maxCap != MaxComputeCapAny {
+				c.MaxComputeCap = maxCap
+			}
+			return ResolvedConstraints{Constraints: c, MaxComputeCapForPersistence: maxCap}, err
 		}
 	} else if meta != nil {
 		if c.CPUCores == 0 && meta.CPUCores > 0 {
 			c.CPUCores = meta.CPUCores
 		}
-		if c.CPUMemGB == 0 && meta.CPUMemGB > 0 {
+		if c.CPUMemGB == 0 && meta.CPUMemGB > 0 && (src.CLIOverrides == nil || src.CLIOverrides.CPUMemGB == nil) {
 			strict := meta.CPUMemStrict != nil && *meta.CPUMemStrict
 			c.CPUMemGB = db.EffectiveCPUMemGB(meta.CPUMemGB, strict)
+		}
+		if src.HostMemGB == 0 && meta.HostMemGB > 0 && (src.CLIOverrides == nil || src.CLIOverrides.HostMemGB == nil) {
+			src.HostMemGB = meta.HostMemGB
+		}
+		if c.GPUMemMaxGB == 0 && meta.GPUMemMaxGB != nil && *meta.GPUMemMaxGB > 0 &&
+			(src.CLIOverrides == nil || src.CLIOverrides.GPUMemMaxGB == nil) {
+			c.GPUMemMaxGB = *meta.GPUMemMaxGB
 		}
 		if strings.TrimSpace(c.Interconnect) == "" && strings.TrimSpace(meta.Interconnect) != "" {
 			// Script metadata reaches placement without passing the CLI's
@@ -224,6 +292,13 @@ func resolveConstraints(src ConstraintSource, failOnRuntimeFloorError bool) (Res
 			c.Interconnect = normalized
 		}
 	}
+	if src.CLIOverrides != nil && src.CLIOverrides.GPUCapacityGB != nil {
+		c.GPUCapacityGB = max(0, *src.CLIOverrides.GPUCapacityGB)
+	}
+	if src.CLIOverrides != nil && src.CLIOverrides.HostMemGB != nil {
+		src.HostMemGB = *src.CLIOverrides.HostMemGB
+	}
+	c.CPUMemGB = db.EffectiveHostMemGB(c.CPUMemGB, true, src.HostMemGB)
 	if c.Platform != "" {
 		normalized, err := compat.NormalizePlatform(c.Platform)
 		if err != nil {
@@ -237,21 +312,65 @@ func resolveConstraints(src ConstraintSource, failOnRuntimeFloorError bool) (Res
 	// explicitly request a GPU. A torch script will use CUDA whenever a GPU is
 	// present on the worker, so a GPU-agnostic job placed on an arch-incompatible
 	// card still hits "no kernel image" — the bounds must filter that worker out.
-	if c.NeedsGPU() || dataloc.JobUsesTorch(src.LocalDir, src.Command) {
+	//
+	// The bounds follow the environment the command can import, not merely the
+	// tree the job was submitted from. A job that declares setup
+	// policy "none" owns its runtime: weft prepares no project environment, so
+	// the inspected project's torch pin is data for it unless a step provably
+	// runs project-environment Python anyway (uv run self-syncs the project
+	// env; an explicit interpreter may resolve a project venv). PEP 723 script
+	// environments are resolved by uv itself and bind either way. Without the
+	// declaration an unattributable command keeps the conservative project
+	// gate.
+	projectEnvImportable := dataloc.ProjectEnvImportable(src.LocalDir, src.Command, src.SetupPolicy, src.EnvVars, meta)
+	usesTorch := dataloc.JobUsesTorchForEnvironment(src.LocalDir, src.Command, projectEnvImportable)
+	explicitRuntimeBounds := src.PersistedMaxComputeCap != "" || src.CLIOverrides != nil && strings.TrimSpace(src.CLIOverrides.MinCUDAVersion) != ""
+	if meta != nil && (meta.GPUArchMax != "" || meta.MinCUDA != "" || meta.MinDriver != "") {
+		explicitRuntimeBounds = true
+	}
+	if c.NeedsGPU() || usesTorch || explicitRuntimeBounds {
+		derivedMaxCap := ""
+		var capErr error
+		if projectEnvImportable {
+			derivedMaxCap = ResolveJobMaxComputeCapForPersistence(src.LocalDir, src.Command, src.EnvVars)
+			if src.PersistedMaxComputeCap != "" {
+				_, capErr = dataloc.ResolveScriptTorchMaxComputeCapForPersistence(src.LocalDir, src.Command)
+			}
+		} else {
+			derivedMaxCap, capErr = dataloc.ResolveScriptTorchMaxComputeCapForPersistence(src.LocalDir, src.Command)
+		}
 		maxCap := strings.TrimSpace(src.PersistedMaxComputeCap)
-		derivedMaxCap := ResolveJobMaxComputeCapForPersistence(src.LocalDir, src.Command)
-		switch {
-		case maxCap == "":
-			maxCap = derivedMaxCap
-		case maxCap != MaxComputeCapAny && derivedMaxCap != "" && derivedMaxCap != MaxComputeCapAny && derivedMaxCap != maxCap:
-			maxCap = derivedMaxCap
+		if capErr != nil && failOnRuntimeFloorError {
+			if maxCap != MaxComputeCapAny {
+				c.MaxComputeCap = maxCap
+			}
+			return ResolvedConstraints{Constraints: c, MaxComputeCapForPersistence: maxCap}, fmt.Errorf("resolve script architecture bound: %w", capErr)
+		}
+		if capErr == nil {
+			if !projectEnvImportable && maxCap != MaxComputeCapAny {
+				// The current command's own declarations replace a cached cap
+				// from an environment it cannot import, including with no cap.
+				maxCap = derivedMaxCap
+			}
+			switch {
+			case maxCap == "":
+				maxCap = derivedMaxCap
+			case maxCap != MaxComputeCapAny && derivedMaxCap != "" && derivedMaxCap != MaxComputeCapAny && derivedMaxCap != maxCap:
+				maxCap = derivedMaxCap
+			}
 		}
 		resolved.MaxComputeCapForPersistence = maxCap
 		if maxCap != "" && maxCap != MaxComputeCapAny {
 			c.MaxComputeCap = maxCap
 		}
-		c.MinComputeCap = MinComputeCapForJob(src.LocalDir)
-		rf, rfErr := MinRuntimeFloorForJob(src.LocalDir, src.Command)
+		c.MinComputeCap = scriptTorchMinComputeCap(src.LocalDir, src.Command)
+		if projectEnvImportable {
+			if projectMin := MinComputeCapForJob(src.LocalDir); CompareComputeCap(projectMin, c.MinComputeCap) > 0 {
+				c.MinComputeCap = projectMin
+			}
+		}
+		runtime, rfErr := ResolveEffectiveRuntime(src.LocalDir, src.Command, EffectiveRuntimeOptions{FloorMode: RuntimeFloorFamily, JobSetupPolicy: src.SetupPolicy, EnvVars: src.EnvVars})
+		rf := runtime.Floor
 		if src.CLIOverrides != nil {
 			if err := rf.ApplyCLIOverride(src.CLIOverrides.MinCUDAVersion); err != nil && failOnRuntimeFloorError {
 				return resolved, err
@@ -262,6 +381,7 @@ func resolveConstraints(src ConstraintSource, failOnRuntimeFloorError bool) (Res
 		}
 		c.MinCUDAVersion = rf.Req.MinCUDAVersion
 		c.MinDriverVersion = rf.Req.MinDriverVersion
+		c.CUDAFloorExplicit = rf.CUDAExplicit || rf.DriverExplicit
 		c.MinDriverVersionDerived = rf.Req.MinDriverVersion > 0 && rf.Req.MinCUDAVersion != "" && !rf.DriverExplicit
 	}
 	if floor := ToolchainFloorForJob(src.LocalDir, src.Command); floor.GLIBCXXVersion != "" {
@@ -279,6 +399,27 @@ func resolveConstraints(src ConstraintSource, failOnRuntimeFloorError bool) (Res
 	return resolved, nil
 }
 
+// scriptTorchMinComputeCap returns the safe architecture floor for the PEP 723
+// torch environments exercised by the command, without consulting the project
+// pin. An unresolved script release cannot establish a hard lower bound.
+func scriptTorchMinComputeCap(dir, command string) string {
+	envs := dataloc.ScanCommandTorchEnvs(dir, command, nil).Scripts
+	if len(envs) == 0 {
+		return ""
+	}
+	minCap := ""
+	for _, env := range envs {
+		if env.Pin == nil {
+			continue
+		}
+		cap := dataloc.TorchMinComputeCap(env.Pin.Version, env.Pin.CudaVariant)
+		if CompareComputeCap(cap, minCap) > 0 {
+			minCap = cap
+		}
+	}
+	return minCap
+}
+
 // ConstraintSourceFromJob adapts a persisted job into the shared constraint
 // resolver input.
 func ConstraintSourceFromJob(j *db.Job) ConstraintSource {
@@ -286,26 +427,39 @@ func ConstraintSourceFromJob(j *db.Job) ConstraintSource {
 		GPUClass:               j.GPUClass,
 		NumGPUs:                j.RequestedGPUCount(),
 		CPUCores:               j.RequestedCPUCores(),
-		CPUMemGB:               j.RequestedCPUMemGB(),
+		HostMemGB:              j.RequestedHostMemGB(),
+		GPUCapacityGB:          j.RequestedGPUCapacityGB(),
 		Interconnect:           j.RequestedInterconnect(),
 		Platform:               j.RequestedPlatform(),
+		Needs:                  slices.Clone(j.Needs),
 		Inputs:                 j.Inputs,
 		Command:                j.Command,
+		EnvVars:                j.EnvVars,
 		Project:                j.Project,
 		Tags:                   j.Tags,
 		LocalDir:               workdir.ResolveLocal(j.EffectiveWorkingDir()),
 		PersistedMaxComputeCap: j.MaxComputeCap,
+		SetupPolicy:            j.SetupPolicy,
 		CLIOverrides:           j.CLIResourceOverrides,
 		ErrorDiagnosis:         j.ErrorDiagnosis,
 		SelfJobID:              j.ID,
 		AuthorizedTargets:      slices.Clone(j.EdgeAuthorizedTargets),
 	}
+	if j.CLIResourceOverrides != nil && j.CLIResourceOverrides.CPUMemGB != nil {
+		src.CPUMemGB = j.RequestedCPUWorkloadMemGB()
+	}
 	if j.GPUMemGB != nil {
 		src.GPUMemGB = *j.GPUMemGB
+	}
+	if j.GPUMemMaxGB != nil {
+		src.GPUMemMaxGB = *j.GPUMemMaxGB
 	}
 	if j.Metadata != nil && j.Metadata.Agent != nil {
 		src.RequiredCapabilities = slices.Clone(j.Metadata.Agent.RequiredCapabilities)
 	}
+	// Only recorded explicit reuse activates the closure requirement; a
+	// fresh submit-time Pin alone keeps ordinary placement (including Slurm).
+	src.RequiresPinnedSource = j.Metadata != nil && j.Metadata.Source != nil && j.Metadata.Source.ReusedFrom != nil
 	return src
 }
 
@@ -384,7 +538,8 @@ func observedGLIBCXXFloor(diagnosis string) string {
 // re-derivation must not wedge on one job's bad metadata.
 func RuntimeFloorForJob(j *db.Job) RuntimeFloor {
 	localDir := workdir.ResolveLocal(j.EffectiveWorkingDir())
-	rf, _ := MinRuntimeFloorForJob(localDir, j.Command)
+	runtime, _ := ResolveEffectiveRuntime(localDir, j.Command, EffectiveRuntimeOptions{FloorMode: RuntimeFloorFamily, JobSetupPolicy: j.SetupPolicy, EnvVars: j.EnvVars})
+	rf := runtime.Floor
 	if j.CLIResourceOverrides != nil {
 		_ = rf.ApplyCLIOverride(j.CLIResourceOverrides.MinCUDAVersion)
 	}
@@ -523,7 +678,7 @@ func InterconnectSatisfied(req string, deviceSignals []string, nvlinkBandwidth *
 
 // NeedsGPU returns true if the constraints require GPU resources.
 func (c Constraints) NeedsGPU() bool {
-	return c.GPUClass != "" || c.GPUMemGB > 0 || c.NumGPUs > 1
+	return c.GPUClass != "" || c.GPUCapacityGB > 0 || c.GPUMemGB > 0 || c.GPUMemMaxGB > 0 || c.NumGPUs > 1
 }
 
 // HasGPURuntimeBounds reports whether the constraints carry any GPU-runtime
@@ -669,55 +824,71 @@ type Score struct {
 // ScoreHosts evaluates all inventory hosts against the given constraints
 // and returns scores sorted best-first. Ineligible hosts are included
 // but marked accordingly. Does not consider live utilization.
-func ScoreHosts(db *sql.DB, constraints Constraints) ([]Score, error) {
-	return ScoreHostsWithMetrics(db, constraints, nil)
+func ScoreHosts(ctx context.Context, db *sql.DB, constraints Constraints) ([]Score, error) {
+	return ScoreHostsWithMetrics(ctx, db, constraints, nil)
+
 }
 
 // ScoreHostsWithMetrics evaluates hosts with optional live utilization data.
 // The metrics map is keyed by host name. Nil or missing entries are skipped.
-func ScoreHostsWithMetrics(db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics) ([]Score, error) {
+func ScoreHostsWithMetrics(ctx context.Context, db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics) ([]Score, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	hosts, err := loadHosts()
 	if err != nil {
 		return nil, fmt.Errorf("load inventory: %w", err)
 	}
-	scores := ScoreHostListWithMetrics(db, hosts, constraints, metrics)
-	return scores, nil
+	return ScoreHostListWithMetrics(ctx, db, hosts, constraints, metrics)
+
 }
 
 // ScoreHostListWithMetrics evaluates the given hosts with optional live utilization data.
-func ScoreHostListWithMetrics(db *sql.DB, hosts []inventory.HostSpec, constraints Constraints, metrics map[string]*HostMetrics) []Score {
-	scores := scoreAll(db, hosts, constraints, metrics)
+func ScoreHostListWithMetrics(ctx context.Context, db *sql.DB, hosts []inventory.HostSpec, constraints Constraints, metrics map[string]*HostMetrics) ([]Score, error) {
+	scores, err := scoreAll(ctx, db, hosts, constraints, metrics)
+	if err != nil {
+		return nil, err
+	}
 	sortScores(scores)
-	return scores
+	return scores, nil
 }
 
 // ScoreHostsWithPredictor evaluates hosts with optional predictor and metrics.
-func ScoreHostsWithPredictor(db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor) ([]Score, error) {
+func ScoreHostsWithPredictor(ctx context.Context, db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor) ([]Score, error) {
+	return ScoreHostsWithPredictorAndR2(ctx, db, constraints, metrics, predict, nil)
+}
+
+// ScoreHostsWithPredictorAndR2 includes need sizing when the caller already
+// has the pass's configured R2 client.
+func ScoreHostsWithPredictorAndR2(ctx context.Context, db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor, r2Client *r2.Client) ([]Score, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	hosts, err := loadHosts()
 	if err != nil {
 		return nil, fmt.Errorf("load inventory: %w", err)
 	}
-	scores := ScoreHostListWithPredictor(db, hosts, constraints, metrics, predict)
-	return scores, nil
+	scores, err := scoreAll(ctx, db, hosts, constraints, metrics, r2Client)
+	if err != nil {
+		return nil, err
+	}
+	return scoreHostListWithPredictions(ctx, hosts, scores, metrics, predict)
 }
 
-// ScoreHostListWithPredictor evaluates the given hosts with optional predictor and metrics.
-func ScoreHostListWithPredictor(db *sql.DB, hosts []inventory.HostSpec, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor) []Score {
-	scores := scoreAll(db, hosts, constraints, metrics)
-
+func scoreHostListWithPredictions(ctx context.Context, hosts []inventory.HostSpec, scores []Score, metrics map[string]*HostMetrics, predict JobPredictor) ([]Score, error) {
 	if predict == nil {
 		sortScores(scores)
-		return scores
+		return scores, nil
 	}
-
 	hostSpecs := make(map[string]inventory.HostSpec, len(hosts))
 	for _, h := range hosts {
 		hostSpecs[h.Name] = h
 	}
-
-	// Collect predictions and apply resource constraints in a single pass
 	predictions := make(map[string]*JobPrediction)
 	for i := range scores {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !scores[i].Eligible {
 			continue
 		}
@@ -726,69 +897,103 @@ func ScoreHostListWithPredictor(db *sql.DB, hosts []inventory.HostSpec, constrai
 			continue
 		}
 		predictions[scores[i].Host] = p
-
 		applyResourceHardConstraints(&scores[i], p, hostSpecs[scores[i].Host])
 		if !scores[i].Eligible {
 			continue
 		}
-
 		var m *HostMetrics
 		if metrics != nil {
 			m = metrics[scores[i].Host]
 		}
 		applyResourceSoftConstraints(&scores[i], p, m)
 	}
-
-	// Try Monte Carlo scoring first; fall back to deterministic if <2 hosts have predictions
 	estimates := SimulateCompletionTimes(scores, predictions, metrics, DefaultMonteCarloConfig())
 	if len(estimates) >= 2 {
 		ApplyMonteCarloScoring(scores, estimates)
 	} else {
 		applyDurationScoring(scores, predictions)
 	}
-
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sortScores(scores)
-	return scores
+	return scores, nil
+}
+func firstR2Client(clients []*r2.Client) *r2.Client {
+	if len(clients) == 0 {
+		return nil
+	}
+	return clients[0]
+}
+
+func ScoreHostListWithPredictorAndR2(ctx context.Context, db *sql.DB, hosts []inventory.HostSpec, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor, r2Client *r2.Client) ([]Score, error) {
+	scores, err := scoreAll(ctx, db, hosts, constraints, metrics, r2Client)
+	if err != nil {
+		return nil, err
+	}
+	return scoreHostListWithPredictions(ctx, hosts, scores, metrics, predict)
+}
+
+// ScoreHostListWithPredictor evaluates the given hosts with optional predictor and metrics.
+func ScoreHostListWithPredictor(ctx context.Context, db *sql.DB, hosts []inventory.HostSpec, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor) ([]Score, error) {
+	scores, err := scoreAll(ctx, db, hosts, constraints, metrics)
+	if err != nil {
+		return nil, err
+	}
+	return scoreHostListWithPredictions(ctx, hosts, scores, metrics, predict)
 }
 
 // scoreAll runs scoreHost for each host. Does not sort.
-func scoreAll(db *sql.DB, hosts []inventory.HostSpec, constraints Constraints, metrics map[string]*HostMetrics) []Score {
+func scoreAll(ctx context.Context, db *sql.DB, hosts []inventory.HostSpec, constraints Constraints, metrics map[string]*HostMetrics, r2Clients ...*r2.Client) ([]Score, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		cfg = nil
 	}
 	scores := make([]Score, 0, len(hosts))
 	for _, h := range hosts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var m *HostMetrics
 		if metrics != nil {
 			m = metrics[h.Name]
 		}
-		scores = append(scores, scoreHost(db, h, constraints, m, cfg))
+		scores = append(scores, scoreHost(ctx, db, h, constraints, m, cfg, r2Clients...))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
-	return scores
+	return scores, nil
+
 }
 
 // BestHostWithPredictor returns the best eligible host considering predictor and metrics.
-func BestHostWithPredictor(db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor) (*PlacementResult, error) {
-	scores, err := ScoreHostsWithPredictor(db, constraints, metrics, predict)
+func BestHostWithPredictor(ctx context.Context, db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics, predict JobPredictor) (*PlacementResult, error) {
+	scores, err := ScoreHostsWithPredictor(ctx, db, constraints, metrics, predict)
 	if err != nil {
 		return nil, err
 	}
 	return bestFromScores(scores, constraints, metrics)
+
 }
 
 // BestHost returns the best eligible host, or an error if none qualify.
-func BestHost(db *sql.DB, constraints Constraints) (*PlacementResult, error) {
-	return BestHostWithMetrics(db, constraints, nil)
+func BestHost(ctx context.Context, db *sql.DB, constraints Constraints) (*PlacementResult, error) {
+	return BestHostWithMetrics(ctx, db, constraints, nil)
+
 }
 
 // BestHostWithMetrics returns the best eligible host considering live metrics.
-func BestHostWithMetrics(db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics) (*PlacementResult, error) {
-	scores, err := ScoreHostsWithMetrics(db, constraints, metrics)
+func BestHostWithMetrics(ctx context.Context, db *sql.DB, constraints Constraints, metrics map[string]*HostMetrics) (*PlacementResult, error) {
+	scores, err := ScoreHostsWithMetrics(ctx, db, constraints, metrics)
 	if err != nil {
 		return nil, err
 	}
 	return bestFromScores(scores, constraints, metrics)
+
 }
 
 func bestFromScores(scores []Score, constraints Constraints, metrics map[string]*HostMetrics) (*PlacementResult, error) {
@@ -810,26 +1015,31 @@ func bestFromScores(scores []Score, constraints Constraints, metrics map[string]
 // It collects live metrics from eligible hosts (which also proves reachability),
 // scores them with utilization data, and returns the highest-scored reachable host.
 // Returns ErrNoReachableHost if no eligible host responds.
-func BestReachableHost(db *sql.DB, constraints Constraints, probeTimeout time.Duration) (*PlacementResult, error) {
-	return BestReachableHostWithPredictor(db, constraints, probeTimeout, nil)
+func BestReachableHost(ctx context.Context, db *sql.DB, constraints Constraints, probeTimeout time.Duration) (*PlacementResult, error) {
+	return BestReachableHostWithPredictor(ctx, db, constraints, probeTimeout, nil)
+
 }
 
 // BestReachableHostWithPredictor returns the best eligible reachable host using
 // live metrics and optional predictor-based resource scoring.
-func BestReachableHostWithPredictor(db *sql.DB, constraints Constraints, probeTimeout time.Duration, predict JobPredictor) (*PlacementResult, error) {
-	return bestReachableHostWithPredictor(db, constraints, probeTimeout, predict, nil)
+func BestReachableHostWithPredictor(ctx context.Context, db *sql.DB, constraints Constraints, probeTimeout time.Duration, predict JobPredictor) (*PlacementResult, error) {
+	return bestReachableHostWithPredictor(ctx, db, constraints, probeTimeout, predict, nil)
+
 }
 
 // bestReachableHostWithPredictor is the internal implementation that accepts
 // optional pre-collected metrics to avoid redundant SSH probes when placing
 // multiple jobs in a single cycle.
-func bestReachableHostWithPredictor(db *sql.DB, constraints Constraints, probeTimeout time.Duration, predict JobPredictor, preMetrics map[string]*HostMetrics) (*PlacementResult, error) {
+func bestReachableHostWithPredictor(ctx context.Context, db *sql.DB, constraints Constraints, probeTimeout time.Duration, predict JobPredictor, preMetrics map[string]*HostMetrics, r2Clients ...*r2.Client) (*PlacementResult, error) {
 	// First pass: static scoring to determine eligible hosts
 	hosts, err := loadHosts()
 	if err != nil {
 		return nil, fmt.Errorf("load inventory: %w", err)
 	}
-	staticScores := scoreAll(db, hosts, constraints, nil)
+	staticScores, err := scoreAll(ctx, db, hosts, constraints, nil)
+	if err != nil {
+		return nil, err
+	}
 	var eligible []string
 	for _, s := range staticScores {
 		if s.Eligible {
@@ -875,7 +1085,10 @@ func bestReachableHostWithPredictor(db *sql.DB, constraints Constraints, probeTi
 		return nil, ErrNoReachableHost
 	}
 
-	scores := ScoreHostListWithPredictor(db, reachableHosts, constraints, metrics, predict)
+	scores, err := ScoreHostListWithPredictorAndR2(ctx, db, reachableHosts, constraints, metrics, predict, firstR2Client(r2Clients))
+	if err != nil {
+		return nil, err
+	}
 
 	for _, s := range scores {
 		if s.Eligible && metrics[s.Host] != nil {
@@ -890,23 +1103,29 @@ func bestReachableHostWithPredictor(db *sql.DB, constraints Constraints, probeTi
 	}
 
 	return nil, fmt.Errorf("no eligible host found for constraints: %s: %w", DescribeConstraints(constraints), ErrNoEligibleHost)
+
 }
 
 // PlaceOnPrem tries live on-prem placement with contention-aware metrics.
 // Returns ErrNoEligibleHost if no inventory host matches.
 // Does not compare against rental — use Evaluate for cross-strategy comparison.
-func PlaceOnPrem(database *sql.DB, constraints Constraints, predict JobPredictor) (*PlacementResult, error) {
-	return placeOnPremWithMetrics(database, constraints, predict, nil)
+func PlaceOnPrem(ctx context.Context, database *sql.DB, constraints Constraints, predict JobPredictor) (*PlacementResult, error) {
+	return placeOnPremWithMetrics(ctx, database, constraints, predict, nil)
+
 }
 
 // placeOnPremWithMetrics is like PlaceOnPrem but accepts optional pre-collected
 // metrics to avoid redundant SSH probes.
-func placeOnPremWithMetrics(database *sql.DB, constraints Constraints, predict JobPredictor, preMetrics map[string]*HostMetrics) (*PlacementResult, error) {
+func placeOnPremWithMetricsAndR2(ctx context.Context, database *sql.DB, constraints Constraints, predict JobPredictor, preMetrics map[string]*HostMetrics, r2Client *r2.Client) (*PlacementResult, error) {
+	return placeOnPremWithMetrics(ctx, database, constraints, predict, preMetrics, r2Client)
+}
+
+func placeOnPremWithMetrics(ctx context.Context, database *sql.DB, constraints Constraints, predict JobPredictor, preMetrics map[string]*HostMetrics, r2Clients ...*r2.Client) (*PlacementResult, error) {
 	if db.HasRentalTag(constraints.Tags) || constraints.Provider != "" {
 		return nil, ErrNoEligibleHost
 	}
 
-	result, err := bestReachableHostWithPredictor(database, constraints, 5*time.Second, predict, preMetrics)
+	result, err := bestReachableHostWithPredictor(ctx, database, constraints, 5*time.Second, predict, preMetrics, r2Clients...)
 	if err == nil {
 		return result, nil
 	}
@@ -914,33 +1133,7 @@ func placeOnPremWithMetrics(database *sql.DB, constraints Constraints, predict J
 		return nil, err
 	}
 	return nil, err
-}
 
-// PlaceWithFallback tries on-prem placement, then compares against rental
-// completion time. If rental is faster, returns spill info alongside ErrNoEligibleHost.
-//
-// Deprecated: callers should migrate to Evaluate for unified cross-strategy placement.
-func PlaceWithFallback(database *sql.DB, constraints Constraints, predict JobPredictor) (*PlacementResult, error) {
-	result, err := PlaceOnPrem(database, constraints, predict)
-	if err != nil {
-		return nil, err
-	}
-
-	// Compare on-prem completion time against rental estimate.
-	if result.CompletionEst.Mean > 0 && !db.HasInventoryTag(constraints.Tags) {
-		rentalEst := EstimateRentalCompletion(database, constraints, predict)
-		if rentalEst != nil && ShouldSpillToRental(result.CompletionEst, rentalEst.Total, constraints.Tags) {
-			slog.Info("rental faster than on-prem, spilling to rental",
-				"host", result.Host,
-				"onprem_min", fmt.Sprintf("%.0f", result.CompletionEst.Mean.Minutes()),
-				"rental_min", fmt.Sprintf("%.0f", rentalEst.Total.Mean.Minutes()))
-			result.SpilledToRental = true
-			totalEst := rentalEst.Total
-			result.RentalEst = &totalEst
-			return result, ErrNoEligibleHost
-		}
-	}
-	return result, nil
 }
 
 func ShouldSpillToRental(onPrem, rental estimate.Estimate, tags []string) bool {
@@ -953,11 +1146,38 @@ func ShouldSpillToRental(onPrem, rental estimate.Estimate, tags []string) bool {
 	return rental.Mean < onPrem.Mean
 }
 
-func scoreHost(database *sql.DB, host inventory.HostSpec, c Constraints, metrics *HostMetrics, cfg *config.Config) Score {
+func scoreHost(ctx context.Context, database *sql.DB, host inventory.HostSpec, c Constraints, metrics *HostMetrics, cfg *config.Config, r2Clients ...*r2.Client) Score {
 	s := Score{Host: host.Name, Eligible: true}
+	if slices.Contains(c.ExcludedHosts, host.Name) {
+		s.Eligible = false
+		s.Reasons = append(s.Reasons, "excluded for this job after staging timeout")
+		return s
+	}
+	target := TargetSpecFromHostSpec(host, nil, nil)
+
+	if c.HasGPURuntimeBounds() {
+		if reason, incompatible := staticGPUHardBoundsViolation(c, target); incompatible {
+			s.Eligible = false
+			s.Reasons = append(s.Reasons, reason.Message)
+			return s
+		}
+	}
 
 	busyPenalty := 0.0
-	load := AssessHostLoad(database, host.Name, metrics, DefaultHostLoadOptions())
+	load := AssessHostLoad(ctx, database, host.Name, metrics, DefaultHostLoadOptions())
+	if err := ctx.Err(); err != nil {
+		s.Eligible = false
+		s.Reasons = append(s.Reasons, "host eligibility unknown: "+err.Error())
+		return s
+	}
+	cordoned, cordonReason, err := db.IsInventoryExecutionTargetCordoned(ctx, database, host.Name)
+	if err != nil {
+		s.Eligible = false
+		s.Reasons = append(s.Reasons, "host cordon state unknown: "+err.Error())
+		return s
+	}
+	target.Cordoned = cordoned
+	target.CordonReason = cordonReason
 	if load.State == HostLoadBusy {
 		busyPenalty = 2.0
 		if load.Reason != "" {
@@ -970,16 +1190,14 @@ func scoreHost(database *sql.DB, host inventory.HostSpec, c Constraints, metrics
 	var gc GPUConstraint
 	if c.HasGPURuntimeBounds() {
 		gc = ParseGPUConstraint(c.GPUClass)
-		target := TargetSpecFromHostSpec(host, nil, activeGPUReservations(database, host.Name))
-		target.CapabilityAvailability, target.AgentSlotsRemaining = activeCapabilityAvailability(database, host, c.SelfJobID)
-		if cordoned, reason, err := db.IsInventoryExecutionTargetCordoned(database, host.Name); err == nil && cordoned {
-			target.Cordoned = true
-			target.CordonReason = reason
-		}
+		target.Reservations = activeGPUReservations(ctx, database, host.Name)
+		target.ReservationsKnown = target.Reservations != nil
+		target.CapabilityAvailability, target.AgentSlotsRemaining = activeCapabilityAvailability(ctx, database, host, c.SelfJobID)
 		target.OptInOnly = cfg != nil && cfg.HostOptInOnly(host.Name)
-		target.LoadKnown = true
+		target.LoadKnown = hostLoadEvidenceKnown(ctx, database, host.Name, metrics)
 		target.LoadState = load.State
 		target.LoadReason = load.Reason
+		target = withInventoryExecutionBackend(ctx, target, c, database, cfg)
 		verdict := EvaluateEligibility(c, target)
 		if !verdict.Eligible {
 			s.Eligible = false
@@ -989,16 +1207,12 @@ func scoreHost(database *sql.DB, host inventory.HostSpec, c Constraints, metrics
 		s.Reasons = append(s.Reasons, hostGPUPassReasons(host, c)...)
 		s.Reasons = append(s.Reasons, freeGPUCapacityPassReason(target, c)...)
 	} else {
-		target := TargetSpecFromHostSpec(host, nil, nil)
-		target.CapabilityAvailability, target.AgentSlotsRemaining = activeCapabilityAvailability(database, host, c.SelfJobID)
-		if cordoned, reason, err := db.IsInventoryExecutionTargetCordoned(database, host.Name); err == nil && cordoned {
-			target.Cordoned = true
-			target.CordonReason = reason
-		}
+		target.CapabilityAvailability, target.AgentSlotsRemaining = activeCapabilityAvailability(ctx, database, host, c.SelfJobID)
 		target.OptInOnly = cfg != nil && cfg.HostOptInOnly(host.Name)
-		target.LoadKnown = true
+		target.LoadKnown = hostLoadEvidenceKnown(ctx, database, host.Name, metrics)
 		target.LoadState = load.State
 		target.LoadReason = load.Reason
+		target = withInventoryExecutionBackend(ctx, target, c, database, cfg)
 		verdict := EvaluateEligibility(c, target)
 		if !verdict.Eligible {
 			s.Eligible = false
@@ -1007,7 +1221,12 @@ func scoreHost(database *sql.DB, host inventory.HostSpec, c Constraints, metrics
 		}
 	}
 
-	applyHistoricalFailureRisk(database, &s, host, c)
+	applyHistoricalFailureRisk(ctx, database, &s, host, c)
+	if err := ctx.Err(); err != nil {
+		s.Eligible = false
+		s.Reasons = append(s.Reasons, "host eligibility unknown: "+err.Error())
+		return s
+	}
 
 	// Hard constraint: benchmark-isolation jobs require an idle host.
 	if hasBenchmarkTag(c.Tags) {
@@ -1035,7 +1254,7 @@ func scoreHost(database *sql.DB, host inventory.HostSpec, c Constraints, metrics
 	// Compute estimated completion time as: queue drain + data transfer + job run.
 	// Score = -completion_time_minutes (lower time = higher score).
 
-	// Transfer time estimate: how long to download missing inputs
+	// Transfer time estimate: missing assets and published artifact needs.
 	if database != nil && len(c.Inputs) > 0 {
 		localCount := 0
 		var totalMissingBytes int64
@@ -1045,7 +1264,7 @@ func scoreHost(database *sql.DB, host inventory.HostSpec, c Constraints, metrics
 			if !ok {
 				continue
 			}
-			entries, err := dataloc.FindAssetHosts(database, asset)
+			entries, err := dataloc.FindAssetHosts(context.Background(), database, asset)
 			if err != nil {
 				slog.Warn("failed to find asset hosts", "component", "placement", "asset", asset, "error", err)
 				continue
@@ -1076,7 +1295,7 @@ func scoreHost(database *sql.DB, host inventory.HostSpec, c Constraints, metrics
 		if totalMissingBytes > 0 {
 			staticBW := host.NetworkBWBytesPerSec()
 			destKey := transferbw.OnPremEndpoint(host.Name).Key()
-			effectiveBW, nObs := transferbw.EffectiveBandwidthToDest(database, destKey, staticBW)
+			effectiveBW, nObs := transferbw.EffectiveBandwidthToDest(ctx, database, destKey, staticBW)
 			if effectiveBW > 0 {
 				s.TransferEst = estimate.TransferTime(totalMissingBytes, effectiveBW)
 				bwSource := "static"
@@ -1086,6 +1305,39 @@ func scoreHost(database *sql.DB, host inventory.HostSpec, c Constraints, metrics
 				s.Reasons = append(s.Reasons, fmt.Sprintf("~%.0fm transfer for %d missing inputs (%s)",
 					s.TransferEst.Mean.Minutes(), missingCount, bwSource))
 			}
+		}
+	}
+	var needBytes int64
+	needKnown := len(c.Needs) == 0
+	if len(c.Needs) > 0 {
+		var client *r2.Client
+		if len(r2Clients) > 0 {
+			client = r2Clients[0]
+		}
+		bytes, unknown := estimateNeedSizes(ctx, database, client, c.Needs)
+		needBytes = bytes
+		needKnown = unknown == "" && bytes > 0
+		if unknown != "" {
+			s.Reasons = append(s.Reasons, "need transfer estimate incomplete; unknown size omitted, not measured zero: "+unknown)
+		}
+	}
+	if needBytes > 0 {
+		staticBW := host.NetworkBWBytesPerSec()
+		destKey := transferbw.OnPremEndpoint(host.Name).Key()
+		effectiveBW, nObs := transferbw.EffectiveBandwidthFromSourceToDest(ctx, database, transferbw.R2Endpoint().Key(), destKey, staticBW)
+		if effectiveBW > 0 {
+			needSeconds := float64(needBytes) / effectiveBW
+			if needKnown && nObs >= transferbw.MinObservations && needSeconds > inventory.DefaultStagingTimeout.Seconds()*1.10 {
+				s.Eligible = false
+				s.Reasons = append(s.Reasons, fmt.Sprintf("known need staging estimate %.0fm exceeds the %.0fm staging timeout with 10%% margin (learned bandwidth, n=%d)", needSeconds/60, inventory.DefaultStagingTimeout.Minutes(), nObs))
+				return s
+			}
+			s.TransferEst = s.TransferEst.Add(estimate.TransferTime(needBytes, effectiveBW))
+			bwSource := "static"
+			if nObs >= transferbw.MinObservations {
+				bwSource = fmt.Sprintf("learned, n=%d", nObs)
+			}
+			s.Reasons = append(s.Reasons, fmt.Sprintf("~%.0fm transfer for %d need bytes (%s)", needSeconds/60, needBytes, bwSource))
 		}
 	}
 
@@ -1171,6 +1423,7 @@ func scoreHost(database *sql.DB, host inventory.HostSpec, c Constraints, metrics
 	}
 
 	return s
+
 }
 
 func missingNonTransportableInputReason(database *sql.DB, host string, inputs []string) string {
@@ -1182,7 +1435,7 @@ func missingNonTransportableInputReason(database *sql.DB, host string, inputs []
 		if !ok || !isNonTransportableInput(asset.Kind) {
 			continue
 		}
-		entries, err := dataloc.FindAssetHosts(database, asset)
+		entries, err := dataloc.FindAssetHosts(context.Background(), database, asset)
 		if err != nil {
 			slog.Warn("failed to find asset hosts", "component", "placement", "asset", asset, "error", err)
 			continue
@@ -1232,32 +1485,32 @@ func isNonTransportableInput(kind dataloc.AssetKind) bool {
 // all flow through EvaluateEligibility so pinned-host gates and placement
 // scoring enforce the same predicate.
 func CheckHostConstraints(host inventory.HostSpec, c Constraints) Verdict {
-	return EvaluateEligibility(c, TargetSpecFromHostSpec(host, nil, nil))
+	return EvaluateEligibility(c, withInventoryExecutionBackend(context.Background(), TargetSpecFromHostSpec(host, nil, nil), c, nil, nil))
 }
 
 // CheckHostConstraintsWithActiveJobs also applies configured capability-slot
 // limits. It is used by atomic admission paths that must not enqueue work for
 // a worker whose authenticated agent pool is already full.
-func CheckHostConstraintsWithActiveJobs(database *sql.DB, host inventory.HostSpec, c Constraints) Verdict {
-	target := TargetSpecFromHostSpec(host, nil, activeGPUReservations(database, host.Name))
-	target.CapabilityAvailability, target.AgentSlotsRemaining = activeCapabilityAvailability(database, host, c.SelfJobID)
-	return EvaluateEligibility(c, target)
+func CheckHostConstraintsWithActiveJobs(ctx context.Context, database *sql.DB, host inventory.HostSpec, c Constraints) Verdict {
+	target := TargetSpecFromHostSpec(host, nil, activeGPUReservations(ctx, database, host.Name))
+	target.CapabilityAvailability, target.AgentSlotsRemaining = activeCapabilityAvailability(ctx, database, host, c.SelfJobID)
+	return EvaluateEligibility(c, withInventoryExecutionBackend(ctx, target, c, database, nil))
 }
 
 // CheckHostConstraintsWithActiveJobsChecked applies the same constraints while
 // preserving active-job lookup errors for callers that must distinguish an
 // unavailable inventory view from an empty one.
-func CheckHostConstraintsWithActiveJobsChecked(database *sql.DB, host inventory.HostSpec, c Constraints) (Verdict, error) {
-	reservations, err := activeGPUReservationsChecked(database, host.Name)
+func CheckHostConstraintsWithActiveJobsChecked(ctx context.Context, database *sql.DB, host inventory.HostSpec, c Constraints) (Verdict, error) {
+	reservations, err := activeGPUReservationsChecked(ctx, database, host.Name)
 	if err != nil {
 		return Verdict{}, err
 	}
 	target := TargetSpecFromHostSpec(host, nil, reservations)
-	target.CapabilityAvailability, target.AgentSlotsRemaining, err = activeCapabilityAvailabilityChecked(database, host, c.SelfJobID)
+	target.CapabilityAvailability, target.AgentSlotsRemaining, err = activeCapabilityAvailabilityChecked(ctx, database, host, c.SelfJobID)
 	if err != nil {
 		return Verdict{}, err
 	}
-	return EvaluateEligibility(c, target), nil
+	return EvaluateEligibility(c, withInventoryExecutionBackend(ctx, target, c, database, nil)), nil
 }
 
 // CheckHostCapabilitiesWithActiveJobs applies required-capability matching and
@@ -1265,7 +1518,7 @@ func CheckHostConstraintsWithActiveJobsChecked(database *sql.DB, host inventory.
 func CheckHostCapabilitiesWithActiveJobs(database *sql.DB, host inventory.HostSpec, required []string, selfJobID int64) (Verdict, error) {
 	target := TargetSpecFromHostSpec(host, nil, nil)
 	var err error
-	target.CapabilityAvailability, target.AgentSlotsRemaining, err = activeCapabilityAvailabilityChecked(database, host, selfJobID)
+	target.CapabilityAvailability, target.AgentSlotsRemaining, err = activeCapabilityAvailabilityChecked(context.Background(), database, host, selfJobID)
 	if err != nil {
 		return Verdict{}, err
 	}
@@ -1278,8 +1531,8 @@ func CheckHostCapabilitiesWithActiveJobs(database *sql.DB, host inventory.HostSp
 // activeGPUReservations derives the reservation slice consumed by
 // EvaluateEligibility. If active-job state cannot be read, placement degrades
 // to the historical "all matching GPUs free" approximation.
-func activeGPUReservations(database *sql.DB, host string) []GPUReservation {
-	reservations, err := activeGPUReservationsChecked(database, host)
+func activeGPUReservations(ctx context.Context, database *sql.DB, host string) []GPUReservation {
+	reservations, err := activeGPUReservationsChecked(ctx, database, host)
 	if err != nil {
 		// Planning approximation only: an unreadable active-job view (e.g. a
 		// partial schema in read-only tooling) degrades to "all matching
@@ -1291,19 +1544,19 @@ func activeGPUReservations(database *sql.DB, host string) []GPUReservation {
 	return reservations
 }
 
-func activeGPUReservationsChecked(database *sql.DB, host string) ([]GPUReservation, error) {
+func activeGPUReservationsChecked(ctx context.Context, database *sql.DB, host string) ([]GPUReservation, error) {
 	if database == nil {
 		return nil, nil
 	}
-	active, err := db.ListActiveJobs(database, host)
+	active, err := db.ListActiveJobs(ctx, database, host)
 	if err != nil {
 		return nil, fmt.Errorf("list active jobs on %s: %w", host, err)
 	}
 	return GPUReservationsForJobs(active), nil
 }
 
-func activeCapabilityAvailability(database *sql.DB, host inventory.HostSpec, selfJobID int64) (map[string]int, *int) {
-	available, totalRemaining, err := activeCapabilityAvailabilityChecked(database, host, selfJobID)
+func activeCapabilityAvailability(ctx context.Context, database *sql.DB, host inventory.HostSpec, selfJobID int64) (map[string]int, *int) {
+	available, totalRemaining, err := activeCapabilityAvailabilityChecked(ctx, database, host, selfJobID)
 	if err == nil {
 		return available, totalRemaining
 	}
@@ -1316,7 +1569,7 @@ func activeCapabilityAvailability(database *sql.DB, host inventory.HostSpec, sel
 	return available, totalRemaining
 }
 
-func activeCapabilityAvailabilityChecked(database *sql.DB, host inventory.HostSpec, selfJobID int64) (map[string]int, *int, error) {
+func activeCapabilityAvailabilityChecked(ctx context.Context, database *sql.DB, host inventory.HostSpec, selfJobID int64) (map[string]int, *int, error) {
 	if len(host.AgentConcurrency) == 0 {
 		return nil, nil, nil
 	}
@@ -1334,7 +1587,7 @@ func activeCapabilityAvailabilityChecked(database *sql.DB, host inventory.HostSp
 	if database == nil {
 		return available, totalRemaining, nil
 	}
-	active, err := db.ListActiveJobs(database, host.Name)
+	active, err := db.ListActiveJobs(ctx, database, host.Name)
 	if err != nil {
 		return available, totalRemaining, fmt.Errorf("list active jobs on %s: %w", host.Name, err)
 	}
@@ -1388,7 +1641,8 @@ func hostGPUPassReasons(host inventory.HostSpec, c Constraints) []string {
 	var firstMatch *inventory.GPUSpec
 	for i, gpu := range host.GPUs {
 		device := TargetDeviceFromGPU(gpu.Class, gpu.Name, inventory.ParseMemGB(gpu.Memory), gpuDeviceCount(gpu), gpu.Indices)
-		if !deviceSatisfiesPerDeviceConstraints(device, gc, c, false) {
+		device.MemoryMiB = inventory.ParseMemMiB(gpu.Memory)
+		if !deviceSatisfiesPerDeviceConstraints(device, gc, c, false, true) {
 			continue
 		}
 		if firstMatch == nil {
@@ -1400,6 +1654,9 @@ func hostGPUPassReasons(host inventory.HostSpec, c Constraints) []string {
 		return nil
 	}
 	reasons := []string{fmt.Sprintf("has %s GPU", displayGPUName(*firstMatch))}
+	if c.GPUCapacityGB > 0 {
+		reasons = append(reasons, fmt.Sprintf("has GPU with >=%dGB physical capacity", c.GPUCapacityGB))
+	}
 	if c.GPUMemGB > 0 {
 		reasons = append(reasons, fmt.Sprintf("has GPU with >=%dGB", c.GPUMemGB))
 	}
@@ -1461,7 +1718,7 @@ func displayGPUName(gpu inventory.GPUSpec) string {
 	return "matching"
 }
 
-func applyHistoricalFailureRisk(database *sql.DB, s *Score, host inventory.HostSpec, c Constraints) {
+func applyHistoricalFailureRisk(ctx context.Context, database *sql.DB, s *Score, host inventory.HostSpec, c Constraints) {
 	if database == nil || s == nil || !s.Eligible || strings.TrimSpace(c.Command) == "" {
 		return
 	}
@@ -1469,7 +1726,7 @@ func applyHistoricalFailureRisk(database *sql.DB, s *Score, host inventory.HostS
 	if gpuClass == "" && len(host.GPUs) > 0 {
 		gpuClass = host.GPUs[0].Class
 	}
-	predictions, err := db.PredictFailureModes(database, c.Command, host.Name, gpuClass)
+	predictions, err := db.PredictFailureModes(ctx, database, c.Command, host.Name, gpuClass)
 	if err != nil || len(predictions) == 0 {
 		return
 	}
@@ -1497,6 +1754,7 @@ func applyHistoricalFailureRisk(database *sql.DB, s *Score, host inventory.HostS
 		return
 	}
 	s.Total -= math.Min(maxFailurePenalty, totalPenalty)
+
 }
 
 // applyDurationScoring adds a relative bonus to hosts with duration predictions.
@@ -1812,6 +2070,9 @@ func DescribeConstraints(c Constraints) string {
 	if c.Provider != "" {
 		parts = append(parts, "provider="+c.Provider)
 	}
+	if c.GPUCapacityGB > 0 {
+		parts = append(parts, fmt.Sprintf("gpu-capacity>=%dGB", c.GPUCapacityGB))
+	}
 	if c.GPUMemGB > 0 {
 		parts = append(parts, fmt.Sprintf("gpu-mem>=%dGB", c.GPUMemGB))
 	}
@@ -1851,7 +2112,7 @@ func DescribeConstraints(c Constraints) string {
 
 // ExplainUnplaced returns compact user-facing reasons for why local placement
 // left a job unplaced.
-func ExplainUnplaced(database *sql.DB, constraints Constraints) ([]string, error) {
+func ExplainUnplaced(ctx context.Context, database *sql.DB, constraints Constraints) ([]string, error) {
 	if db.HasRentalTag(constraints.Tags) {
 		return []string{"rental-tagged job skips local placement"}, nil
 	}
@@ -1859,7 +2120,7 @@ func ExplainUnplaced(database *sql.DB, constraints Constraints) ([]string, error
 		return []string{fmt.Sprintf("provider=%s skips local placement", constraints.Provider)}, nil
 	}
 
-	scores, err := ScoreHostsWithMetrics(database, constraints, nil)
+	scores, err := ScoreHostsWithMetrics(ctx, database, constraints, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1906,6 +2167,7 @@ func ExplainUnplaced(database *sql.DB, constraints Constraints) ([]string, error
 		reasons = append(reasons, "inventory-tagged job will not use rental GPUs")
 	}
 	return reasons, nil
+
 }
 
 func pluralSuffix(n int) string {

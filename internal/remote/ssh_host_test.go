@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/osteele/weft/internal/ssh"
 )
 
 // TestIsJobInQueueShellCommand validates that the shell command used by IsJobInQueue
@@ -847,5 +849,36 @@ func TestSSHProberProbeProcessRunning(t *testing.T) {
 				t.Errorf("ProbeProcessRunning() = %v, want %v", got, tt.wantProbe)
 			}
 		})
+	}
+}
+
+func TestGetRecentlyModifiedJobIDsEmptyResultIsConfirmedEmpty(t *testing.T) {
+	cleanup := ssh.SetRunner(func(string, string) (string, string, error) { return "", "", nil })
+	defer cleanup()
+	ids, err := NewSSHHost("host-alpha", time.Second).GetRecentlyModifiedJobIDs(time.Now().Add(-time.Minute))
+	if err != nil || ids == nil || len(ids) != 0 {
+		t.Fatalf("empty recent result = %#v, %v", ids, err)
+	}
+}
+
+func TestGetRecentlyModifiedJobIDsFindFailureIsUnknown(t *testing.T) {
+	cleanup := ssh.SetRunner(func(string, string) (string, string, error) {
+		return "", "find: unavailable", errors.New("exit status 1")
+	})
+	defer cleanup()
+	ids, err := NewSSHHost("host-alpha", time.Second).GetRecentlyModifiedJobIDs(time.Now().Add(-time.Minute))
+	if err == nil || ids != nil {
+		t.Fatalf("failed recent lookup = %#v, %v; want error and unknown result", ids, err)
+	}
+}
+
+func TestGetRecentlyModifiedJobIDsDeduplicatesAndSorts(t *testing.T) {
+	cleanup := ssh.SetRunner(func(string, string) (string, string, error) {
+		return "/var/logs/200-run.pid\n/var/logs/100-run.status\n/var/logs/200-run.status\n", "", nil
+	})
+	defer cleanup()
+	ids, err := NewSSHHost("host-alpha", time.Second).GetRecentlyModifiedJobIDs(time.Now().Add(-time.Minute))
+	if err != nil || len(ids) != 2 || ids[0] != 100 || ids[1] != 200 {
+		t.Fatalf("recent IDs = %v, %v", ids, err)
 	}
 }

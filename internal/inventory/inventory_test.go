@@ -3,6 +3,7 @@ package inventory
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/osteele/weft/internal/config"
@@ -354,5 +355,39 @@ func TestFindTestHost(t *testing.T) {
 	}
 	if h := FindTestHost("nonexistent"); h != nil {
 		t.Error("FindTestHost(nonexistent) should return nil")
+	}
+}
+
+func TestCordonScheduleValidation(t *testing.T) {
+	valid := &CordonSchedule{Timezone: "Asia/Shanghai", Windows: []CordonWindow{{Days: []string{"wed"}, Start: "09:00", End: "16:00"}}}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid schedule: %v", err)
+	}
+	cases := []struct {
+		name     string
+		schedule CordonSchedule
+		want     string
+	}{
+		{"day", CordonSchedule{Windows: []CordonWindow{{Days: []string{"wednesday"}, Start: "09:00", End: "10:00"}}}, "unknown day"},
+		{"time", CordonSchedule{Windows: []CordonWindow{{Days: []string{"wed"}, Start: "9:00", End: "10:00"}}}, "HH:MM"},
+		{"timezone", CordonSchedule{Timezone: "Not/AZone", Windows: []CordonWindow{{Days: []string{"wed"}, Start: "09:00", End: "10:00"}}}, "timezone"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.schedule.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadHostsFromDirRejectsInvalidCordonSchedule(t *testing.T) {
+	dir := t.TempDir()
+	data := "name: host\ncordon_schedule:\n  windows:\n    - days: [wed]\n      start: '20:00'\n      end: '08:0'\n"
+	if err := os.WriteFile(filepath.Join(dir, "host.yaml"), []byte(data), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadHostsFromDir(dir); err == nil || !strings.Contains(err.Error(), "HH:MM") {
+		t.Fatalf("error = %v, want overnight validation", err)
 	}
 }

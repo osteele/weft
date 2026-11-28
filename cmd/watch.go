@@ -1,16 +1,15 @@
 package cmd
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
-	"time"
 
 	"github.com/osteele/weft/internal/agentdeploy"
 	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/ids"
-	"github.com/osteele/weft/internal/queueblock"
 	"github.com/osteele/weft/internal/ui/terminal"
 	"github.com/spf13/cobra"
 )
@@ -89,9 +88,6 @@ func runWatchCommand(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("open database: %w", err)
 		}
 		defer database.Close()
-		if watchOneShotSummary() {
-			return printWatchJobSummary(database, jobIDs)
-		}
 		return terminal.WatchJobsPlain(database, jobIDs, watchPlainOptions())
 	}
 
@@ -113,37 +109,9 @@ func runWatchCommand(cmd *cobra.Command, args []string) error {
 	defer database.Close()
 
 	if useTUI {
-		return runWatchLoop(database, cfg)
+		return runWatchLoop(cmd.Context(), database, cfg)
 	}
 	return terminal.WatchAllPlain(database, cfg, watchPlainOptions())
-}
-
-func watchOneShotSummary() bool {
-	return !watchFollow && !watchTransitionsOnly && !watchJSONLines && !watchUntilAnyTerminal && !watchTUI
-}
-
-func printWatchJobSummary(database *sql.DB, jobIDs []int64) error {
-	jobs, missing, err := listJobsByID(database, jobIDs)
-	if err != nil {
-		return err
-	}
-	for _, id := range missing {
-		fmt.Printf("Job %s: not found\n", ids.FormatJobID(id))
-	}
-	if len(jobs) == 0 {
-		return nil
-	}
-	applyAttemptOutcomeOverrides(database, jobs)
-	queueblock.Apply(jobs, queueblock.Fetch(jobs, 5*time.Second))
-	if err := terminal.WriteListPlainOutput(terminal.RenderJobListPlainWithOptions(jobs, terminal.ListOutputWidth(), []string{"id", "host", "status", "started", "project", "description"}, false)); err != nil {
-		return err
-	}
-	for _, job := range jobs {
-		if progress := jobProgressSummary(database, job); progress != "" {
-			fmt.Printf("%s progress: %s\n", ids.FormatJobID(job.ID), progress)
-		}
-	}
-	return nil
 }
 
 func runInstanceWatch(cmd *cobra.Command, args []string) error {
@@ -170,10 +138,10 @@ func runInstanceWatch(cmd *cobra.Command, args []string) error {
 	defer database.Close()
 
 	if len(instanceIDs) > 0 {
-		return watchAndReport(database, useTUI, terminal.ModeInstances, instanceIDs, nil, "")
+		return watchAndReport(cmd.Context(), database, useTUI, terminal.ModeInstances, instanceIDs, nil, "")
 	}
 	if useTUI {
-		return runWatchLoop(database, cfg)
+		return runWatchLoop(cmd.Context(), database, cfg)
 	}
 	return terminal.WatchAllPlain(database, cfg, watchPlainOptions())
 }
@@ -190,10 +158,10 @@ func parseInstanceWatchIDs(args []string) ([]int64, error) {
 	return instanceIDs, nil
 }
 
-func runWatchLoop(database *sql.DB, cfg *config.Config) error {
-	return terminal.RunWatchLoop(database, cfg)
+func runWatchLoop(ctx context.Context, database *sql.DB, cfg *config.Config) error {
+	return terminal.RunWatchLoop(ctx, database, cfg)
 }
 
-func runLaunchProgram(database *sql.DB, cfg *config.Config, groups []campaign.InstanceGroup, opts campaign.LaunchOpts, gpuFilter string, jobIDFilter map[int64]bool, reconciling bool, fromWatch bool, inlineWatchEnabled bool) (terminal.LaunchResult, error) {
-	return terminal.RunLaunchProgram(database, cfg, groups, opts, gpuFilter, jobIDFilter, reconciling, fromWatch, inlineWatchEnabled)
+func runLaunchProgram(ctx context.Context, database *sql.DB, cfg *config.Config, groups []campaign.InstanceGroup, opts campaign.LaunchOpts, gpuFilter string, jobIDFilter map[int64]bool, reconciling bool, fromWatch bool, inlineWatchEnabled bool) (terminal.LaunchResult, error) {
+	return terminal.RunLaunchProgram(ctx, database, cfg, groups, opts, gpuFilter, jobIDFilter, reconciling, fromWatch, inlineWatchEnabled)
 }

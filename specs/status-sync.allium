@@ -29,6 +29,18 @@
 -- overlap attempts are retained for audit but do not drive sync-derived job
 -- status, info, artifacts, or telemetry.
 --
+-- Host-sync ordering: active-job status freshness is recorded immediately after
+-- Steps 1-2, independently of restart discovery and later maintenance. Step 6
+-- records contact time only. Restart discovery must stop at cancellation points,
+-- process a bounded candidate set per pass, filter successful empty recent-file
+-- results to no jobs, and treat lookup errors as unknown (fallback discovery).
+-- A completed runner entry for the same terminal latest attempt is not a new
+-- restart and must not trigger another completion/telemetry harvest.
+-- A missing telemetry file is settled only between two successful exact-run
+-- completion-seal checks; otherwise it remains unknown and is persistently
+-- deferred with capped exponential backoff. The reason records "absent on host
+-- at <time>", never "never produced".
+
 -- Physical attempt selection: a helper that mutates or reads "the latest
 -- attempt" for a job must pick one of three sanctioned scopes and never
 -- inline its own ORDER BY attempt_number selector (enforced by
@@ -89,6 +101,58 @@ enum SyncMode { full | status_only | repair }
 
 enum QueueTransport { ssh | r2_pull }
 
+-- Queued descriptor refreshes use command protocol 3, distinct from the
+-- rental control-plane protocol. Basic queue commands retain protocol 1;
+-- GPU-capacity additions retain their protocol-2 requirement.
+--
+-- A scheduling-tag mutation and its exact-run pending update commit in one
+-- transaction. Publication requires fresh compatible receiver evidence and
+-- retains the intent on unknown or failed delivery. A successful append
+-- proves publication, not application. Each update carries its monotonic
+-- outbox ID; the intent remains pending until fresh receiver state acknowledges
+-- that exact job/run/update as applied. A receiver rejection is retained with
+-- its reason and surfaced as a not-applied job blocker; publication alone never
+-- reports an edit as applied. Execution-field edits first require fresh state
+-- proving the exact inventory attempt is pending; missing, stale, or older-runner
+-- state refuses the edit before local mutation.
+--
+-- Ordinary protocol-3 updates apply only to a matching still-pending run,
+-- never a running, preparing, finished, or source-rebound attempt. Source
+-- dispatch bindings survive these refreshes; no refresh allocates an attempt,
+-- materializes source, or re-adds a job. An invalid refresh does not prevent
+-- independent bound refreshes from being published.
+--
+-- Protocol 4 adds explicit queued source adoption: compare the existing pinned
+-- manifest with the expected base, validate the target closure identity, and
+-- atomically store desired metadata with an execution hold. Dependency edges
+-- remain unchanged. The held descriptor cannot begin preparation or execution,
+-- including with older stageable bindings. Its serialized command also refuses
+-- legacy execution. Ordinary updates retain the immutable-source check.
+--
+-- Adoption publication does not clear the deferred readiness intent. A fresh
+-- positive observation of the exact run, manifest, command, and update generation
+-- acknowledges metadata only. Authoritative producer publication and required
+-- input readiness gate a ready update of that same generation; this transition
+-- alone may reuse an observed ordinal. Older or duplicate adoption cannot
+-- roll back or re-hold a ready generation.
+--
+-- queue-source-inspect (SSH) and R2 descriptor inventory expose stored metadata
+-- with agent, protocol and observation clocks. source inspect --receiver keeps
+-- it separate from worker execution verification. Unknown, stale, missing or
+-- mismatched observations do not prove application or exclusion of future
+-- commands. Unknown running-job isolation defers concurrent admission.
+
+-- Admission evidence is the runner's persisted PendingReasons entry for a
+-- pending job. batch-status carries it as an optional base64url field so pipes
+-- and newlines cannot split the line protocol. Missing or empty evidence stays
+-- unknown; consumers do not infer a cause. R2 state consumers read the same
+-- pending_reasons map when that state envelope includes it. The SSH runner
+-- status probe emits its diagnostic BLOCKED_B64 record using standard base64
+-- for the same reason. A current queued observation exposes the reason through
+-- the existing QueueBlockedReason
+-- status surface; a valid running/terminal observation clears it. A stale
+-- attempt observation must not replace or clear current admission evidence.
+
 -- The three states used in three-way merge reconciliation.
 value ThreeWayState {
     base: String?       -- last_synced_status: remote state at last successful sync
@@ -145,13 +209,13 @@ value SyncResult {
 }
 
 -- Cloud dependency readiness for queued jobs is derived from synced DB state:
---   - cloud_after(success): upstream status must be completed
---   - cloud_after(any): upstream status must be terminal
+--   - --after (strict): upstream status must be completed
+--   - --after-any: upstream status must be terminal
 -- These dependencies are evaluated during queue dispatch, not by remote
--- queue-runner status files.
--- cloud_after itself is derived at placement/launch time from the consumer's
--- Job.needs list and the current state of each referenced producer job; it is
--- not a user-facing input.
+-- queue-runner status files. Artifact `--needs` are separate: rental delivery
+-- is always the producer's authoritative attempt's verified R2 publication
+-- (wb281), never co-location, and is admitted controller-side before the
+-- consumer is claimed.
 
 -- Outcome of three-way merge reconciliation.
 value ReconcileResult {
@@ -254,6 +318,10 @@ rule R2PullInventoryQueue {
     -- at least once and queue operations must remain idempotent.
     -- Runner state older than 30 seconds, malformed, addressed to another
     -- host, or from another protocol version is unknown, never an empty queue.
+    -- A cursor is from the last observed runner snapshot: failure to confirm
+    -- consumption of a prior dispatch leaves current consumption/progress
+    -- unknown. Retain the durable dispatch pending a confirming observation;
+    -- do not infer runner stall or redispatch from that absence of evidence.
     -- Each fresh state envelope also contains a complete inventory of local
     -- job payload files. Omission proves absence only when the envelope marks
     -- that inventory complete; old agents and failed directory scans remain
@@ -296,6 +364,39 @@ rule RunnerFinishedObservationIsAttemptFenced {
     -- Publication readiness remains a separate fact.
 }
 
+rule FinishedInventoryPublicationIsReread {
+    when: HostSyncPass(host)
+
+    requires: HostUsesR2Queue(host)
+
+    ensures: AttemptPublicationReportsReread(FinishedJobsWithUnsettledPublication(host))
+
+    -- @guidance
+    -- A job leaves the active sync set when execution completes, often while
+    -- its result is still uploading, and its agent rewrites the attempt
+    -- report when publication settles. The batch status sync refreshes only
+    -- active jobs, so a finished job is re-read on each pass, unless this
+    -- pass already handled it, while either its stored report has a complete
+    -- execution facet and a required-artifact or drain facet that is not yet
+    -- ready or failed (for seven days after that report was observed), or no
+    -- report was ever stored (for one day after the job ended: the first
+    -- upload can fail or land after completion is synced). A stored row is
+    -- never downgraded, since terminal facets are kept.
+}
+
+rule SettlingPublicationBringsSyncToIdleHost {
+    when: DefaultSyncHostsSelected()
+
+    for host in Hosts:
+        if HostUsesR2Queue(host) and FinishedJobsWithUnsettledPublication(host) != {}:
+            ensures: host in DefaultSyncHosts()
+
+    -- @guidance
+    -- Without this, a host whose last active job has finished is never
+    -- visited by an unnamed `weft sync`, `weft status --sync`, or daemon pass,
+    -- and FinishedInventoryPublicationIsReread never runs for it.
+}
+
 rule BatchStatusWriteFailureIsIsolated {
     when: BatchStatusWriteFailed(host, job)
 
@@ -323,22 +424,24 @@ rule ActiveExactQueueWriterOwnsStartHandoff {
     -- queue_outcome_unknown_bound as confirmed absence: within the bound the
     -- open attempt and every pending intent are preserved (a start must not
     -- launch a duplicate writer; a terminal intent must not accept a false
-    -- terminal status). Past it, a pending start becomes unresolved through
-    -- the shared bounded-outcome machinery; terminal intents remain preserved
-    -- and retryable because unresolved has no killed/canceled/dead transition.
+    -- terminal status). Past it, attempts with no pending intent retain the
+    -- existing bounded-unresolved behavior, and a pending start becomes
+    -- unresolved through the shared machinery. Terminal and pause intents
+    -- remain preserved and retryable; unresolved has no transition to those
+    -- targets, so do not strand them there.
     if ExactQueueWriterObservation(job.latest_attempt) = unknown:
         if QueueAbsenceAge(job.latest_attempt) < queue_outcome_unknown_bound:
             ensures: JobStatusPreserved(job)
             ensures: PendingIntentPreserved(job.latest_attempt)
             ensures: not DuplicateAttemptWriterStarted(job.latest_attempt)
         else:
-            ensures: PendingIntentPreserved(job.latest_attempt)
-            if job.latest_attempt.pending_status = running:
+            if job.latest_attempt.pending_status in {null, running}:
                 ensures: job.status = unresolved
                 ensures: job.latest_attempt.exit_code = null
                 ensures: job.latest_attempt.end_time = null
                 ensures: JobDoesNotConsumePlacementCapacity(job)
             else:
+                ensures: PendingIntentPreserved(job.latest_attempt)
                 ensures: JobStatusPreserved(job)
 
     if AuthoritativeCompletionObserved(job.latest_attempt, exit_code):
@@ -723,8 +826,9 @@ rule ExternalExecutorCancel {
 -- Status file detection: job completed on remote host.
 rule RemoteJobCompleted {
     when: StatusFileFound(job, exit_code, mtime)
+    requires: CurrentAttemptCaptureReady(job.latest_attempt)
 
-    if exit_code = 0:
+    if exit_code = 0 and not DeclaredWorkerSemanticFailure(job.latest_attempt):
         ensures: job.status = completed
     else:
         ensures: job.status = failed
@@ -899,6 +1003,54 @@ rule AgentDeployRestart {
         --   internal/agentdeploy/deploy.go SendRestartSignal()
 }
 
+rule AgentDeployFailureRetry {
+    when: AgentBuildDeployOrRestartFails(host)
+
+    ensures: HostAgentObservation(host).deploy_last_error != null
+    ensures: HostAgentObservation(host).deploy_next_retry_at != null
+    ensures: ExistingDeploymentAndRuntimeObservationsPreserved(host)
+    ensures: ExistingHostSyncSchedulerRetriesAfterBackoff(host)
+
+    -- legacy annotation: @guidance
+        -- A failed local target build, remote copy/install/verification, runner
+        -- start, or runner restart is persisted in host_agent_state with the
+        -- desired target fingerprint attempted, bounded diagnostic text,
+        -- current attempt count, failure time, and next retry time. A changed
+        -- desired target fingerprint is immediately eligible for automatic
+        -- retry and starts a fresh failure streak.
+        --
+        -- The daemon's host-sync recovery worker reads persisted failure hosts
+        -- at startup and every 30 seconds, independently of job reconciliation.
+        -- Idle hosts and R2-pull hosts without queued payloads remain eligible.
+        -- Checks use the worker's parallel limit, oldest check first.
+        -- Healthy hosts do not trigger source discovery. A stored failure's
+        -- source comparison runs in a worker goroutine, outside the scheduler
+        -- lock and event loop, without caching source identity across checks.
+        -- Eligibility is rechecked under the deployment lock. All automatic
+        -- runner-start callbacks use persisted failure and per-host lock gates.
+        -- Ticks during an attempt cannot retain retry intent past the next
+        -- failure's backoff boundary. Explicit full-sync requests remain pending
+        -- for the next pass.
+        -- Manual and automatic deployment share a nonblocking advisory file
+        -- lock per host, held through source resolution, build, installation,
+        -- and runner recovery. Ownership never expires; close or process exit
+        -- releases it. Lock files remain in the shared appdirs state directory
+        -- after release so contenders always lock the same inode.
+        --
+        -- Failed installation must preserve deployed_version and running_version.
+        -- Successful installation may record deployed_version even if runner
+        -- recovery then fails. That outstanding failure still requires a start
+        -- or restart when the next attempt finds the binary already current.
+        -- Recovery clears retry state only after deployment verification and
+        -- the queue-runner start/restart contract complete.
+        --
+        -- Implementation:
+        --   internal/db/host_agent_state.go
+        --   internal/app/hostsync/queue_runner.go
+        --   internal/app/hostsync/worker.go
+        --   cmd/daemon.go
+}
+
 invariant ExitCodesPreservedAcrossRestart {
     -- Jobs that completed during a runner restart must have their actual
     -- exit code recorded, not a default value.
@@ -928,7 +1080,7 @@ rule ThreeWayMerge {
 
     -- Case 2: Remote changed, no local intent → accept remote (pure sync)
     else if local = null and base != remote_status:
-        ensures: job.status = remote_status
+        ensures: job.latest_attempt.status = remote_status
         ensures: job.latest_attempt.last_synced_status = remote_status
 
     -- Case 3: Local intent, remote unchanged → apply intent to remote
@@ -937,7 +1089,7 @@ rule ThreeWayMerge {
 
     -- Case 4: Both changed to same state → convergence
     else if local != null and local = remote_status:
-        ensures: job.status = remote_status
+        ensures: job.latest_attempt.status = remote_status
         ensures: job.latest_attempt.pending_status = null
         ensures: job.latest_attempt.last_synced_status = remote_status
 
@@ -960,8 +1112,8 @@ rule ResolveConflict {
             -- Requeue intent overrides stale terminal state
             ensures: PendingAppliedToRemote(job, queued)
         else:
-            -- Accept terminal remote state, discard local intent
-            ensures: job.status = remote
+            -- Accept physical completion; requested user stop stays distinct.
+            ensures: job.latest_attempt.status = remote
             ensures: job.latest_attempt.pending_status = null
     else:
         -- Remote not terminal — keep trying local intent
@@ -991,17 +1143,18 @@ rule ApplyPendingToRemote {
         ensures: RemoteRequeueRequested(job)
 
     ensures: job.latest_attempt.pending_status = null
-    ensures: job.status = target_status
-    ensures: job.latest_attempt.last_synced_status = target_status
+    if target_status in {killed, canceled}:
+        -- Signal delivery is a request, not proof of physical termination.
+        ensures: job.requested_status = target_status
+    else:
+        ensures: job.status = target_status
+        ensures: job.latest_attempt.last_synced_status = target_status
 }
 
--- Stamp the attempt's status and last_synced_status in a single write.
--- When the new status is terminal (completed, failed, dead, killed,
--- canceled), end_time is stamped in the same statement if it was not
--- already set. This preserves the TerminalJobsHaveEndTime invariant
--- (jobs/job-lifecycle.allium) for ALL terminal transitions, including
--- the user-cancel path that goes through this writer rather than the
--- normal RemoteJobCompleted exit-code path.
+-- Stamp an observed physical status and last_synced_status in one write.
+-- A physically terminal attempt receives an end_time if it has none.
+-- User stop requests use requested_status and cannot enter this writer
+-- merely because a kill marker or signal was sent.
 rule StampAttemptStatus {
     when: AttemptStatusUpdateRequested(attempt, new_status)
 
@@ -1091,7 +1244,7 @@ rule SyncCloudInstanceState {
         -- bootstrap/<id>/stage — bootstrap progress during startup
         -- instance/<id>/termination-intent.json — cleanup control
         -- instance/<id>/agent-version — agent build ID (source-hash-derived)
-        -- jobs/<jobID>/runs/<runID>/.complete — per-job exit code
+        -- jobs/<jobID>/runs/<runID>/.complete — atomic process exit and semantic summary
         --
         -- The runID in R2 key paths is the job_attempts.id from the DB.
         -- Both agent (writer) and sync (reader) derive it from the same
@@ -1174,10 +1327,31 @@ rule ParallelCloudSyncPhases {
         -- RepairHistoricalCloudCompletions.
 }
 
--- Raw telemetry is durable job data, not permanent operational database
--- state. Active attempts may retain relational rows for live summaries; a
--- terminal attempt may discard them only after its immutable stream and
--- per-attempt rollup are both positively recorded.
+-- A failed host-stream observation is unknown and has a bounded owning retry.
+rule HostTelemetryReadDeferral {
+    when: SyncSSHHostTelemetry(job)
+
+    ensures: CurrentJobAndLatestAttemptReadBeforeDeferredState()
+    ensures: CompleteTerminalReceiptCheckedBeforeDeferredState()
+    ensures: DeferredStateScopedToDatabaseAttemptAndSourceIdentity()
+    ensures: DeferredStateBoundedInProcessMemory()
+    ensures: NoConfirmedAbsenceSamplesOrReceiptsInferredFromReadFailure()
+    ensures: IndependentTelemetryImportRemainsEligible()
+    ensures: SQLDecodeAndPublicationErrorsKeepTheirOwnClassification()
+
+    if TypedRemoteHostStreamReadUnknown():
+        ensures: RetryFloorStartsAfterFailedReadReturns(30.seconds)
+        ensures: RepeatedUnchangedReadsReturnCauseAgeAndRetryDeadline()
+    if AttemptOrSourceIdentityChanged() or DeferredRetryExpired():
+        ensures: OwningHostStreamReadEligibleAgain()
+    if OwningHostStreamReadSucceeded():
+        ensures: MatchingDeferredObservationCleared()
+}
+
+-- Raw telemetry is durable in R2, not permanent operational database state.
+-- A terminal attempt may discard relational cache rows only after verified
+-- R2 bytes cover them and their per-attempt summary is positively recorded.
+-- Byte custody does not imply complete producer-stream authority.
 rule TerminalTelemetryArchivesBeforePrune {
     when: SyncTerminalAttemptTelemetry(attempt, raw_stream)
 
@@ -1188,12 +1362,28 @@ rule TerminalTelemetryArchivesBeforePrune {
         ensures: RawTelemetryRowsRetained(attempt)
 
     -- legacy annotation: @guidance
-        -- Object absence, an R2 error, a local write failure, or malformed
-        -- JSONL is not permission to prune. Ordinary info/summary reads use
-        -- the per-attempt rollup; explicit raw reads resolve the verified
-        -- local object, then R2, then legacy relational rows.
-        -- Implementation: internal/telemetryarchive, internal/db/telemetry.go,
-        -- internal/db/timeseries.go, and cmd/telemetry.go.
+        -- DurableTelemetryObjectVerified means an exact R2 byte receipt at
+        -- the attempt's canonical stream key or its content-addressed
+        -- <canonical-key>.snapshots/<sha256> key. Publication is create-only;
+        -- R2 confirms the size and an ETag (or, for an unknown part layout,
+        -- streamed bytes) matching the recorded SHA-256. A snapshot permits
+        -- covered-row eviction but never closes complete-source backfill.
+        -- A later complete producer stream can supersede that snapshot.
+        -- A client data-root copy is never durable. Object absence, an R2
+        -- error or unknown upload outcome, a local write, or malformed JSONL
+        -- is not permission to prune. Every current row must be covered;
+        -- coverage, summary, receipt binding and eviction share one transaction.
+        -- Ordinary info/summary reads use the per-attempt rollup; explicit
+        -- raw reads use the registered receipt through a verified,
+        -- OS-evictable cache, then R2, and report failures rather than
+        -- substituting empty data. Relational rows serve only attempts
+        -- without a registered object. Legacy local-only archives are read
+        -- in place until `weft db archive-telemetry` banks them to R2 and
+        -- releases the local blob.
+        -- Implementation: internal/telemetryarchive, internal/db/
+        -- raw_telemetry_receipts.go, internal/db/timeseries.go,
+        -- internal/ops/telemetry_sync.go, internal/syncorch, cmd/db.go and
+        -- cmd/telemetry.go.
 }
 
 -- Sync current cloud attempts from exact R2 marker keys derived from the DB.
@@ -1256,6 +1446,13 @@ rule SyncActiveCloudAttemptsFromR2 {
         -- synchronously before the agent moves to the next job. Reading
         -- exact keys keeps queued→running and running→terminal transitions
         -- responsive without listing historical job artifacts.
+        -- Versioned markers carry worker_result and factual exit atomically;
+        -- legacy bare-integer markers remain readable. A worker semantic
+        -- failure overrides status but never rewrites exit_code. A marker with
+        -- unreadable or contradictory evidence does not establish completion.
+        -- Diagnostic result JSON is not required for marker-only ingestion.
+        -- Current agents require a captured completion token before reporting
+        -- terminal status; old tokenless records retain process-exit semantics.
         --
         -- The run_id used to construct the R2 key comes from
         -- job.latest_attempt.id (the job_attempts row); the agent and sync
@@ -1420,7 +1617,14 @@ rule AgentReportsPhase {
 
     -- legacy annotation: @guidance
         -- Written to: instance/<instanceID>/phase
-        -- Format: "verb:jobID" (e.g., "setup:123", "running:123")
+        -- Format: "verb:jobID" (e.g., "setup:123", "running:123"), or
+        -- "verb:jobID:<gate>|<runID>|<deadlineUnix>|<observation>" for a
+        -- pre-command gate. The positive run ID binds the observation to a
+        -- physical attempt; diagnosis rejects a different current run.
+        -- The base phase verb and job ID retain their existing semantics.
+        -- Gate detail has a fail-closed checker. Phase PUTs are serialized
+        -- and superseded queued observations are coalesced, so an older
+        -- waiting observation cannot overwrite its clear.
         -- Or bare verb for non-job phases: "grace", "destroying"
         -- Phase sequence per job: setup → running → finalizing → uploading
         -- Grace/reuse source extraction for a single accepted job is job
@@ -1552,6 +1756,12 @@ rule ReconcilePass {
         ensures: CloudSyncRequested(instance)
         ensures: InstanceReconciled(instance)
 
+    -- WatchInstance uses the same executeReconcileAction lifecycle as this
+    -- pass. Before any terminal action closes or resets attempts, ingest
+    -- durable per-job completions; for completed instances also credit the
+    -- completion manifest. Watching must not requeue successfully published
+    -- work merely because the routine status sync has not reached it yet.
+
     -- Reset jobs stranded on dead cloud instances
     ensures: OrphanedCloudJobsReset()
 
@@ -1582,11 +1792,17 @@ rule ReconcilePass {
 rule InstanceCleanupAuditUsesThreeStateEvidence {
 	when: UserAuditsInstance(instance)
 
-    if instance.provider_instance_id = null:
+    if instance.provider_instance_id = null or provider.observed_at = null:
         ensures: instance.audit_resource_state = unknown
-    else if provider.observation = confirmed_not_found:
+    else if provider.observation = confirmed_not_found
+        and instance.termination_intent != null
+        and instance.termination_intent.provider_instance_id = instance.provider_instance_id
+        and instance.termination_intent.effective_state = succeeded
+        and instance.termination_intent.destroy_succeeded_at != null
+        and provider.observed_at >= instance.termination_intent.destroy_succeeded_at:
         ensures: instance.audit_resource_state = gone
-    else if provider.observation = confirmed_present:
+    else if provider.observation = confirmed_present
+        and provider.provider_instance_id = instance.provider_instance_id:
         ensures: instance.audit_resource_state = remaining
     else:
         ensures: instance.audit_resource_state = unknown
@@ -1595,6 +1811,9 @@ rule InstanceCleanupAuditUsesThreeStateEvidence {
         -- A launch row proves that Weft intended to create a rental; it does
         -- not prove that the provider accepted one. In particular,
         -- provider_status=not_recorded must not be rendered as remaining.
+        -- Confirmed observations are successful, attempted, and timestamped.
+        -- Absence without a successful teardown bound to the same provider ID,
+        -- or an observation older than that teardown, leaves cleanup unknown.
         -- Implementation: cmd/instance.go auditResourceState.
 }
 
@@ -1642,19 +1861,20 @@ rule NormalizePendingPlacementAfterLaunchProgress {
         -- launch status has already advanced and sync updates lag.
 }
 
--- R2 completion can authoritatively override terminal job states.
--- This corrects race conditions where SSH sync marked a job dead/failed
--- but the agent actually completed it successfully.
+-- R2 completion is authoritative only for the attempt identified by its record.
+-- Other attempts retain their own execution state and timestamps.
 rule AuthoritativeR2Completion {
-    when: R2CompletionFound(job, exit_code)
-    requires: job.status in {failed, dead, killed, canceled, queued}
+    when: R2CompletionFound(job, attempt, exit_code)
+    requires: attempt.status in {failed, dead, killed, canceled, queued}
 
     if exit_code = 0:
-        ensures: job.status = completed
-        ensures: job.exit_code = 0
-        ensures: job.latest_attempt.last_synced_status = completed
+        ensures: attempt.status = completed
+        ensures: attempt.exit_code = 0
 
     -- legacy annotation: @guidance
+        -- A historical completion must not complete or supersede newer attempts,
+        -- even on the same instance. Missing start metadata on a completed
+        -- attempt requires backfill, not cancellation or automatic re-execution.
         -- R2 completion is the only non-user source that can override
         -- terminal states. The agent on the remote host has direct
         -- knowledge of actual job outcome, making it authoritative.
@@ -1784,10 +2004,12 @@ rule TUIPeriodicSync {
         --   - Status/footer block is bottom-anchored.
         --   - Keep at least one blank separator line above the footer block.
         --   - If the viewport is too short, abbreviate grouped job rows by
-        --     replacing the tail of a section with "..." (only when 2+ lines
-        --     are elided). If all jobs in a section are elided, render
-        --     "Section (N)" (without a colon), preserving section order and
-        --     omitting blank separator lines between abbreviated sections.
+        --     replacing the tail of a section with a single "  … N more" line
+        --     counting the hidden job rows (only when 2+ lines are elided;
+        --     "  …" alone when only non-job rows are hidden). If all jobs in
+        --     a section are elided, render "Section (N)" (without a colon),
+        --     preserving section order and omitting blank separator lines
+        --     between abbreviated sections.
         --
         -- When a row is selected (cursor navigation), the abbreviation is
         -- cursor-aware and obeys these guarantees, in priority order:
@@ -1808,10 +2030,18 @@ rule TUIPeriodicSync {
         --      section stays collapsed.
         --   4. Sections farther (by display-order distance) from the cursor
         --      section collapse before nearer ones.
-        -- A selected section that runs off the top shows a leading "..." and a
-        -- window containing the cursor; otherwise it is anchored at the section
+        -- A selected section that runs off the top shows a leading
+        -- "  … N above" line counting the hidden job rows and a window
+        -- containing the cursor; otherwise it is anchored at the section
         -- head. Implementation: selectGroupedRowsForViewport in
         -- internal/ui/terminal/list_tui.go.
+        -- Section visibility belongs exclusively to this allocator. Every job
+        -- stays in the navigation model, including jobs in abbreviated
+        -- sections; there is no persistent manual section-collapse override.
+        -- Clicking a section header selects it, reveals its context through
+        -- the allocator, and shows its summary. Abbreviated headers retain
+        -- their selection targets. Enter and left/right control per-job
+        -- placement breakdowns, not section visibility.
         --
         -- Grouped status buckets (in display order):
         --   - Running:   job.status in {running, starting}.
@@ -1882,14 +2112,17 @@ rule TUIPeriodicSync {
         -- Blocked/waiting-reason consolidation (Queued and Unplaced sections
         -- only): within each of these sections, jobs carrying a visible
         -- reason are grouped by that reason and emitted under a subheader of
-        -- the form "  blocked: <reason> (<count>)" for actionable blockers or
-        -- "  waiting: <reason> (<count>)" for routine handoff/wait states,
-        -- followed by their indented job rows ("  - wj<id> — …"). Reason
-        -- groups appear in first-seen order (matching the section's job
-        -- order). Jobs without a visible reason trail the grouped output at
-        -- the normal indent, without a subheader. No per-job
-        -- "    blocked: …" line is emitted — the reason is surfaced once per
-        -- group, not per job.
+        -- the form "  blocked: <reason> — N jobs" for actionable blockers or
+        -- "  waiting: <reason> — N jobs" for routine handoff/wait states (the
+        -- count is always shown, even for a single job), followed by their
+        -- job rows indented one level deeper than the subheader. In the
+        -- interactive TUI the subheader renders as "  ▾ blocked: …" — the
+        -- disclosure marker sits after the two-space indent so the header
+        -- lands at column 2. Reason groups appear in first-seen order
+        -- (matching the section's job order). Jobs without a visible reason
+        -- trail the grouped output at the normal indent, without a
+        -- subheader. No per-job "    blocked: …" line is emitted — the
+        -- reason is surfaced once per group, not per job.
         -- Implementation: appendBlockedGroupedJobRows in
         -- internal/ui/terminal/list_grouped_status.go.
         --
@@ -2158,6 +2391,30 @@ rule HostSyncLease {
         -- across processes.
 }
 
+-- Bounded daemon host sync: one in-flight sync per host, observation first.
+rule BoundedDaemonHostSync {
+    when: DaemonHostSyncPass(host)
+
+    requires: not HostSyncInFlight(host)
+
+    ensures: RunnerObservationRecordedBeforeReconciliation(host)
+    ensures: HostSyncCanceledAtLifetimeBound(host)
+
+    -- @guidance
+    -- internal/syncorch.SyncHosts reports a host that misses the caller's
+    -- budget as slow (unknown), never unreachable. The sync itself runs
+    -- under a lifetime bound (NormalHostTimeout, starting when that sync
+    -- begins) plus the caller's explicit cancellation; when either ends,
+    -- internal/ops.SyncHost stops at its next stage boundary or cancelable
+    -- statement. The per-host claim is released
+    -- only when the sync returns, so while an abandoned sync is still running
+    -- a later pass reports the host as unknown and starts no second sync.
+    -- R2-pull hosts record the fresh runner-state envelope before deferred
+    -- queue operations and reconciliation, so a stalled later stage cannot
+    -- keep running_observed_at from advancing. A missing or stale observation
+    -- is unknown, never evidence that the runner or host is down.
+}
+
 -- DB as shared notification bus: all processes read/write the same SQLite DB.
 -- Any process that updates job or instance state makes changes visible to all
 -- other processes on their next DB read. Watch-style processes subscribe to
@@ -2227,6 +2484,10 @@ rule ActivitySubscriptionJobFeed {
     for row in ActivityJobRows:
         ensures: row.status = row.job.stored_status
         ensures: row.effective_status = EffectiveStatus(row.job)
+        if row.job.recorded_submitter_session != null:
+            ensures: row.submitter_session = row.job.recorded_submitter_session
+        else:
+            ensures: not exists row.submitter_session
         ensures: row.start_time = row.job.authoritative_execution_start
 
         -- placement_at and state_since are optional when their matching
@@ -2275,6 +2536,74 @@ rule ActivitySubscriptionJobFeed {
         -- internal/narrate/snapshot.go JobView.
 }
 
+-- Session-scoped change feed for read-only dashboards. One dashboard runs per
+-- agent session for the session's whole life, so a feed that woke it on every
+-- unrelated database write would cost CPU in proportion to the number of
+-- sessions. The feed emits only when the scope's own rows change; the
+-- dashboard re-reads the database itself.
+rule ScopedJobsSubscriptionFeed {
+    when: DaemonSubscriptionRequested(
+        resource = "scoped_jobs",
+        submitter_session = session,
+        project_root = root,
+    )
+
+    requires: session != "" and root != ""
+
+    let scoped = ScopedJobStatusRows(session, root)
+
+    ensures: FirstEventAfterReadyIsCompleteSnapshot()
+    ensures: NoRemoteSyncTriggered()
+
+    -- The version covers every job_status column of every scoped row, not a
+    -- chosen subset, so no displayed field can change without it.
+    ensures: SnapshotVersion = Digest(scoped)
+    ensures: SnapshotJobIDs = scoped.id
+
+    -- Emission tracks the scope only: a write that leaves the scoped rows
+    -- unchanged emits nothing.
+    ensures: EmitsOnlyWhen(SnapshotVersion != LastEmittedVersion)
+
+    -- A missed change notification delays a change by at most the backstop.
+    ensures: RecheckedWithin(30.seconds)
+
+    -- Heartbeats prove liveness without asserting a newer observation.
+    ensures: HeartbeatReemitsLastSnapshotUnchanged(45.seconds)
+
+    -- legacy annotation: @guidance
+        -- Request and payload contract: docs/design/daemon-subscription-api.md
+        -- `scoped_jobs`. Implementation: internal/daemonapi/scoped_jobs.go;
+        -- the digest is internal/db/scoped_fingerprint.go.
+}
+
+-- The read-only, session-scoped dashboard is always open, one per agent
+-- session, so its idle cost is paid continuously and multiplied by the number
+-- of sessions. It learns of changes from ScopedJobsSubscriptionFeed rather
+-- than from database writes, and it may start a missing daemon but never
+-- stops or restarts one, since several dashboards share it.
+rule ReadOnlyDashboardIdleCost {
+    when: ReadOnlyDashboardOpen(session, root)
+
+    ensures: SubscribedTo(resource = "scoped_jobs", submitter_session = session, project_root = root)
+
+    if not DaemonLive():
+        ensures: DaemonStartAttempted()
+    ensures: not DaemonStoppedOrRestarted()
+
+    if FeedUnavailable():
+        ensures: StatusShowsLiveUpdatesUnavailableSince(FeedLostAt())
+        ensures: RetriesWithBackoff(min = 1.seconds, max = 60.seconds)
+
+    -- With no change to the scope and no input, averaged over 60 seconds.
+    ensures: IdleCPUFractionOfOneCore() <= 0.01
+
+    -- legacy annotation: @guidance
+        -- Measured by `just check-tui-idle` (internal/tuiidle). User-facing
+        -- statement: docs/reference/commands.md `weft tui --read-only`.
+        -- Implementation: internal/ui/dashboard/scoped_feed.go; the render
+        -- rate is set in cmd/tui.go.
+}
+
 -- CLI readers are expected to be agents, so the default must not depend on
 -- the observer's workstation timezone. Interactive displays remain local.
 rule TimestampDisplayRespectsSurface {
@@ -2294,6 +2623,30 @@ rule TimestampDisplayRespectsSurface {
     -- offset applicable at the timestamp, including daylight-saving changes.
     -- Configuration changes presentation only: stored epochs, numeric JSON
     -- fields, relative durations, input parsing, and raw job logs are intact.
+}
+
+-- Cached owner observations remain readable independently of SQL or remote work.
+rule CachedDaemonHealthObservation {
+    when: DaemonHealthRequested()
+
+    ensures: VersionedHealthSnapshotChecked()
+    ensures: NoSQLConnectionAcquiredForHealthRead()
+    ensures: NoRemoteProbeOrDaemonStartForHealthRead()
+    ensures: ResponseCaptureTimeDistinctFromCachedObservationTime()
+    ensures: CacheGenerationAdvancedOnlyByOwnerTransitions()
+    ensures: CurrentAndLastCompletedIterationsReportedSeparately()
+    ensures: WorkingIterationIncludesWakeStateObservation()
+    ensures: CompletionMeansWaitBoundaryNotSuccessfulOperations()
+    ensures: ReportedDaemonStartTimeIsNotKernelProcessIdentity()
+    ensures: NoJobHostOrProviderHealthVerdictInferred()
+
+    if LoopObservationUnavailable():
+        ensures: LoopIsNullWithExplicitUnknownReasonAndZeroGeneration()
+    if ClockReversed():
+        ensures: NegativeAgeOrDurationReportedAsUnknownNotZero()
+    if DaemonHealthUnavailableOrIncompatible():
+        ensures: CheckedUnknownHealthAndNonzeroCLIExit()
+        ensures: NoDatabaseFallbackOrLifecycleMutation()
 }
 
 -- Socket probes distinguish confirmed staleness from unknown reachability.

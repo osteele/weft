@@ -11,9 +11,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// edgeMode is the edge-role classification of one command. Every runnable
-// command in the tree has exactly one mode; the tree-walk test in
-// edge_mode_test.go keeps the table and the tree in lockstep.
+// edgeMode classifies one command. Unclassified commands fail closed before
+// accessing the local ledger.
 type edgeMode int
 
 const (
@@ -122,6 +121,7 @@ var edgeCommandModes = map[string]edgeModeEntry{
 	"campaign diagnose":    {edgeModeMirror, ""},
 	"campaign stats":       {edgeModeMirror, ""},
 	"campaign survival":    {edgeModeMirror, ""},
+	"cost budgets":         {edgeModeMirror, ""},
 	"cost campaigns":       {edgeModeMirror, ""},
 	"cost instances":       {edgeModeMirror, ""},
 	"cost jobs":            {edgeModeMirror, ""},
@@ -140,6 +140,7 @@ var edgeCommandModes = map[string]edgeModeEntry{
 	"info":                 {edgeModeMirror, ""},
 	"instance diagnose":    {edgeModeMirror, ""}, // same handler as diagnose instance
 	"instance info":        {edgeModeMirror, ""}, // same handler as instance status
+	"instance inspect":     {edgeModeDisabled, "instance inspection requires the hub's authoritative ledger and provider observations"},
 	"instance list":        {edgeModeMirror, ""},
 	"instance status":      {edgeModeMirror, ""},
 	"instance cost":        {edgeModeMirror, ""},
@@ -152,34 +153,48 @@ var edgeCommandModes = map[string]edgeModeEntry{
 	"job info":             {edgeModeMirror, ""},
 	"job inspect":          {edgeModeMirror, ""},
 	"job list":             {edgeModeMirror, ""},
-	"job log":              {edgeModeMirror, ""},
-	"job predict":          {edgeModeMirror, ""},
-	"job recommend":        {edgeModeMirror, ""},
-	"job status":           {edgeModeMirror, ""},
-	"job telemetry":        {edgeModeMirror, ""},
-	"job timeseries":       {edgeModeMirror, ""},
-	"list":                 {edgeModeMirror, ""},
-	"list artifacts":       {edgeModeMirror, ""},
-	"list campaigns":       {edgeModeMirror, ""},
-	"list hosts":           {edgeModeMirror, ""},
-	"list instances":       {edgeModeMirror, ""},
-	"list jobs":            {edgeModeMirror, ""},
-	"list projects":        {edgeModeMirror, ""},
-	"list queues":          {edgeModeMirror, ""},
-	"queue list":           {edgeModeMirror, ""},
-	"log":                  {edgeModeMirror, ""},
-	"project":              {edgeModeMirror, ""},
-	"project jobs":         {edgeModeMirror, ""},
-	"project list":         {edgeModeMirror, ""},
-	"project spent":        {edgeModeMirror, ""},
-	"session unprocessed":  {edgeModeMirror, ""},
-	"show":                 {edgeModeMirror, ""},
-	"source cat":           {edgeModeMirror, ""},
-	"source diff":          {edgeModeMirror, ""},
-	"source inspect":       {edgeModeMirror, ""},
-	"source ls":            {edgeModeMirror, ""},
-	"status":               {edgeModeMirror, ""},
-	"telemetry":            {edgeModeMirror, ""},
+	"job lookup":           {edgeModeMirror, ""},
+	// --- disabled: hub-authoritative ledger administration ---
+	"job fence": {edgeModeDisabled, "an idempotency key is fenced in the ledger that admits its job, which only the hub holds"},
+	// `weft fence stop`/`status`/`release` hold, observe, and lift durable
+	// fences in the hub's publication fence ledger, so like the rest of the
+	// fence store they have no meaning on an edge: the ledger that gates job
+	// admission exists only on the hub.
+	"fence release": {edgeModeDisabled, edgeReasonLocalDB},
+	"fence status":  {edgeModeDisabled, edgeReasonLocalDB},
+	"fence stop":    {edgeModeDisabled, edgeReasonLocalDB},
+	// `weft fence use` registers durable read/capture leases in the hub's
+	// publication fence ledger, so like the rest of the fence store it has no
+	// meaning on an edge.
+	"fence use":           {edgeModeDisabled, edgeReasonLocalDB},
+	"job log":             {edgeModeMirror, ""},
+	"job predict":         {edgeModeMirror, ""},
+	"job recommend":       {edgeModeMirror, ""},
+	"job status":          {edgeModeMirror, ""},
+	"job telemetry":       {edgeModeMirror, ""},
+	"job timeseries":      {edgeModeMirror, ""},
+	"list":                {edgeModeMirror, ""},
+	"list artifacts":      {edgeModeMirror, ""},
+	"list campaigns":      {edgeModeMirror, ""},
+	"list hosts":          {edgeModeMirror, ""},
+	"list instances":      {edgeModeMirror, ""},
+	"list jobs":           {edgeModeMirror, ""},
+	"list projects":       {edgeModeMirror, ""},
+	"list queues":         {edgeModeMirror, ""},
+	"queue list":          {edgeModeMirror, ""},
+	"log":                 {edgeModeMirror, ""},
+	"project":             {edgeModeMirror, ""},
+	"project jobs":        {edgeModeMirror, ""},
+	"project list":        {edgeModeMirror, ""},
+	"project spent":       {edgeModeMirror, ""},
+	"session unprocessed": {edgeModeMirror, ""},
+	"show":                {edgeModeMirror, ""},
+	"source cat":          {edgeModeMirror, ""},
+	"source diff":         {edgeModeMirror, ""},
+	"source inspect":      {edgeModeMirror, ""},
+	"source ls":           {edgeModeMirror, ""},
+	"status":              {edgeModeMirror, ""},
+	"telemetry":           {edgeModeMirror, ""},
 
 	// --- submit: the hub executes these on the edge's behalf ---
 	"bug close":            {edgeModeSubmit, ""},
@@ -225,29 +240,35 @@ var edgeCommandModes = map[string]edgeModeEntry{
 	"unpause job":          {edgeModeSubmit, ""},
 
 	// --- disabled: placement and instance lifecycle ---
-	"autopilot budget reset":          {edgeModeDisabled, edgeReasonPlacement},
-	"autopilot pause":                 {edgeModeDisabled, edgeReasonPlacement},
-	"autopilot resume":                {edgeModeDisabled, edgeReasonPlacement},
-	"autopilot run":                   {edgeModeDisabled, edgeReasonPlacement},
-	"budget":                          {edgeModeDisabled, edgeReasonPlacement},
-	"campaign launch":                 {edgeModeDisabled, edgeReasonPlacement},
-	"campaign safety resume":          {edgeModeDisabled, edgeReasonPlacement},
-	"campaign terminate":              {edgeModeDisabled, edgeReasonPlacement},
-	"cordon":                          {edgeModeDisabled, edgeReasonPlacement},
-	"instance audit":                  {edgeModeDisabled, edgeReasonPlacement},
-	"instance cordon":                 {edgeModeDisabled, edgeReasonPlacement},
-	"instance disk-report":            {edgeModeDisabled, edgeReasonPlacement},
-	"instance extend":                 {edgeModeDisabled, edgeReasonPlacement},
-	"instance launch":                 {edgeModeDisabled, edgeReasonPlacement},
-	"instance mark-credit-exhausted":  {edgeModeDisabled, edgeReasonPlacement},
-	"instance mark-weft-bug":          {edgeModeDisabled, edgeReasonPlacement},
-	"instance new":                    {edgeModeDisabled, edgeReasonPlacement},
-	"instance release":                {edgeModeDisabled, edgeReasonPlacement},
-	"instance ssh":                    {edgeModeDisabled, edgeReasonPlacement},
-	"instance submit":                 {edgeModeDisabled, edgeReasonPlacement},
-	"instance terminate":              {edgeModeDisabled, edgeReasonPlacement},
+	"autopilot budget reset":         {edgeModeDisabled, edgeReasonPlacement},
+	"autopilot pause":                {edgeModeDisabled, edgeReasonPlacement},
+	"autopilot resume":               {edgeModeDisabled, edgeReasonPlacement},
+	"autopilot run":                  {edgeModeDisabled, edgeReasonPlacement},
+	"budget":                         {edgeModeDisabled, edgeReasonPlacement},
+	"campaign launch":                {edgeModeDisabled, edgeReasonPlacement},
+	"campaign safety resume":         {edgeModeDisabled, edgeReasonPlacement},
+	"campaign terminate":             {edgeModeDisabled, edgeReasonPlacement},
+	"cordon":                         {edgeModeDisabled, edgeReasonPlacement},
+	"instance audit":                 {edgeModeDisabled, edgeReasonPlacement},
+	"instance cordon":                {edgeModeDisabled, edgeReasonPlacement},
+	"instance disk-report":           {edgeModeDisabled, edgeReasonPlacement},
+	"instance extend":                {edgeModeDisabled, edgeReasonPlacement},
+	"instance launch":                {edgeModeDisabled, edgeReasonPlacement},
+	"instance mark-credit-exhausted": {edgeModeDisabled, edgeReasonPlacement},
+	"instance mark-weft-bug":         {edgeModeDisabled, edgeReasonPlacement},
+	"instance new":                   {edgeModeDisabled, edgeReasonPlacement},
+	"instance reconcile-create":      {edgeModeDisabled, edgeReasonPlacement},
+	"instance reconcile-teardown":    {edgeModeDisabled, edgeReasonPlacement},
+	"instance release":               {edgeModeDisabled, edgeReasonPlacement},
+	"instance ssh":                   {edgeModeDisabled, edgeReasonPlacement},
+	"instance submit":                {edgeModeDisabled, edgeReasonPlacement},
+	"instance terminate":             {edgeModeDisabled, edgeReasonPlacement},
+	// The reaper reads only provider listings and R2, never the ledger, so it
+	// can run on the always-on host whatever its edge configuration.
+	"instance reap":                   {edgeModeLocal, ""},
 	"instance uncordon":               {edgeModeDisabled, edgeReasonPlacement},
 	"job authorize-price":             {edgeModeDisabled, edgeReasonPlacement},
+	"job authorize-retry-time":        {edgeModeDisabled, edgeReasonPlacement},
 	"job move":                        {edgeModeDisabled, edgeReasonPlacement},
 	"job place":                       {edgeModeDisabled, edgeReasonPlacement},
 	"job unplace":                     {edgeModeDisabled, edgeReasonPlacement},
@@ -317,6 +338,7 @@ var edgeCommandModes = map[string]edgeModeEntry{
 	"cleanup":                       {edgeModeDisabled, edgeReasonLocalDB},
 	"data evict":                    {edgeModeDisabled, edgeReasonLocalDB},
 	"data fetch":                    {edgeModeDisabled, edgeReasonLocalDB},
+	"data requests reconcile":       {edgeModeDisabled, edgeReasonLocalDB},
 	"db archive-telemetry":          {edgeModeDisabled, edgeReasonLocalDB},
 	"db gc":                         {edgeModeDisabled, edgeReasonLocalDB},
 	"db snapshot":                   {edgeModeDisabled, edgeReasonLocalDB},
@@ -329,9 +351,12 @@ var edgeCommandModes = map[string]edgeModeEntry{
 	"sync":                          {edgeModeDisabled, edgeReasonLocalDB},
 
 	// --- disabled: local secrets ---
-	"secret list":   {edgeModeDisabled, edgeReasonSecret},
-	"secret remove": {edgeModeDisabled, edgeReasonSecret},
-	"secret set":    {edgeModeDisabled, edgeReasonSecret},
+	"secret doctor":    {edgeModeDisabled, edgeReasonSecret},
+	"secret hf-access": {edgeModeDisabled, edgeReasonSecret},
+	"secret list":      {edgeModeDisabled, edgeReasonSecret},
+	"secret migrate":   {edgeModeDisabled, edgeReasonSecret},
+	"secret remove":    {edgeModeDisabled, edgeReasonSecret},
+	"secret set":       {edgeModeDisabled, edgeReasonSecret},
 
 	// --- disabled: raw results-store access ---
 	"r2 cat":          {edgeModeDisabled, edgeReasonResults},
@@ -392,14 +417,13 @@ type edgeGateJSON struct {
 	} `json:"edge"`
 }
 
-// applyEdgeGate enforces the edge-role command classification for one
-// invocation. args are the post-alias-rewrite command arguments (no program
-// name). It returns nil when the command may run: in the hub role, for local
-// commands, for help output, and for anything cobra itself will reject. A
-// non-nil return is an *EdgeGateError with its output already written.
-func applyEdgeGate(cfg *config.Config, args []string) error {
+// applyEdgeGate classifies an invocation and installs the ledger backstop
+// before Cobra runs. args are post-alias-rewrite arguments without the program
+// name. The returned initializer runs after Cobra parses flags and before the
+// command's own pre-run hook. A gate error already has its output written.
+func applyEdgeGate(cfg *config.Config, args []string) (func(*cobra.Command, []string) error, error) {
 	if cfg == nil || !cfg.Edge.IsEdge() {
-		return nil
+		return nil, nil
 	}
 	annotateEdgeHelp()
 
@@ -410,10 +434,10 @@ func applyEdgeGate(cfg *config.Config, args []string) error {
 	resolved, _, err := rootCmd.Find(args)
 	if err != nil || resolved == nil {
 		// Not a resolvable invocation; cobra's own error path will report it.
-		return nil
+		return nil, nil
 	}
 	if resolved == rootCmd || !resolved.Runnable() || edgeHelpRequested(args) {
-		return nil
+		return nil, nil
 	}
 	path := edgeCommandPath(resolved)
 	// The ledger backstop covers every command, including local ones: a code
@@ -424,9 +448,9 @@ func applyEdgeGate(cfg *config.Config, args []string) error {
 
 	entry, ok := edgeCommandModes[path]
 	if !ok {
-		// The tree-walk test makes this unreachable for a command in this
-		// binary; a command that somehow slips through is blocked, never run.
-		return edgeBlock(resolved, args, &EdgeGateError{
+		// Unclassified routes fail closed before their command can access the
+		// local ledger or produce a misleading local result.
+		return nil, edgeBlock(resolved, args, &EdgeGateError{
 			Outcome:  "blocked",
 			Detail:   fmt.Sprintf("no edge-mode classification for %q (this is a bug in weft)", path),
 			ExitCode: edgeExitBlocked,
@@ -434,9 +458,9 @@ func applyEdgeGate(cfg *config.Config, args []string) error {
 	}
 	switch entry.mode {
 	case edgeModeLocal:
-		return nil
+		return nil, nil
 	case edgeModeDisabled:
-		return edgeBlock(resolved, args, &EdgeGateError{
+		return nil, edgeBlock(resolved, args, &EdgeGateError{
 			Outcome:  "disabled",
 			Detail:   entry.reason,
 			ExitCode: edgeExitDisabled,
@@ -445,42 +469,46 @@ func applyEdgeGate(cfg *config.Config, args []string) error {
 		if _, served := edgeMirrorServed[path]; !served {
 			// A mirror command with no view section yet blocks honestly rather
 			// than falling through to the ledger.
-			return edgeBlock(resolved, args, &EdgeGateError{
+			return nil, edgeBlock(resolved, args, &EdgeGateError{
 				Outcome:  "blocked",
 				Detail:   edgeCauseNoViewReader,
 				ExitCode: edgeExitBlocked,
 			})
 		}
-		runtime, err := newEdgeMirrorRuntime(cfg, edgeAllowStale, args)
-		if err != nil {
-			return edgeBlock(resolved, args, &EdgeGateError{
-				Outcome:  "blocked",
-				Detail:   err.Error(),
-				ExitCode: edgeExitBlocked,
-			})
-		}
-		activeEdgeMirror = runtime
-		return nil
+		return func(*cobra.Command, []string) error {
+			runtime, err := newEdgeMirrorRuntime(cfg, edgeAllowStale, args)
+			if err != nil {
+				return edgeBlock(resolved, args, &EdgeGateError{
+					Outcome:  "blocked",
+					Detail:   err.Error(),
+					ExitCode: edgeExitBlocked,
+				})
+			}
+			activeEdgeMirror = runtime
+			return nil
+		}, nil
 	case edgeModeSubmit:
 		if _, served := edgeSubmitServed[path]; !served {
-			return edgeBlock(resolved, args, &EdgeGateError{
+			return nil, edgeBlock(resolved, args, &EdgeGateError{
 				Outcome:  "blocked",
 				Detail:   edgeCauseNoSubmitPath,
 				ExitCode: edgeExitBlocked,
 			})
 		}
-		runtime, _, err := edgeRuntime("")
-		if err != nil {
-			return edgeBlock(resolved, args, &EdgeGateError{
-				Outcome:  "blocked",
-				Detail:   err.Error(),
-				ExitCode: edgeExitBlocked,
-			})
-		}
-		activeEdgeSubmit = runtime
-		return nil
+		return func(*cobra.Command, []string) error {
+			runtime, _, err := edgeRuntime("")
+			if err != nil {
+				return edgeBlock(resolved, args, &EdgeGateError{
+					Outcome:  "blocked",
+					Detail:   err.Error(),
+					ExitCode: edgeExitBlocked,
+				})
+			}
+			activeEdgeSubmit = runtime
+			return nil
+		}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // edgeBlock emits the blocked point — JSON on stdout when the command

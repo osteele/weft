@@ -3,11 +3,14 @@ package db
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"time"
+
+	"github.com/osteele/weft/internal/dataplane"
 )
 
 // TimeseriesSample represents a single telemetry sample for a job.
@@ -53,9 +56,13 @@ type TimeseriesSummary struct {
 	Tenant             string  `json:"tenant,omitempty"`
 }
 
-// RawTelemetryObject records a verified durable object for one raw per-sample
-// stream. StoredPath is relative to Weft's durable artifact data root; R2Key
-// identifies the optional remote copy.
+// RawTelemetryObject is the registry row for one attempt's raw per-sample
+// stream. A row is durable only when it binds the exact bytes (size and
+// SHA-256) to an R2 key: R2 is the authoritative copy and any client file is a
+// disposable cache. StoredPath is set only on legacy rows written before R2
+// publication was required; it names a local blob under the artifact data
+// root that must be banked to R2 before it can be released. A legacy row with
+// an empty R2Key is pending publication, not evidence that R2 lacks the bytes.
 type RawTelemetryObject struct {
 	JobID         int64
 	AttemptID     int64
@@ -70,32 +77,129 @@ type RawTelemetryObject struct {
 	CreatedAt     int64
 }
 
-// TimeseriesRawObject is retained for source compatibility with the original
-// timeseries-only object catalog.
-type TimeseriesRawObject = RawTelemetryObject
+// ErrRawTelemetryReceiptRequired marks an attempt to record or prune raw
+// telemetry without a verified R2 receipt. Local writes and unknown upload
+// outcomes never satisfy it.
+var ErrRawTelemetryReceiptRequired = errors.New("raw telemetry requires a verified R2 receipt")
 
-// ParseTimeseriesJSONL parses raw JSONL samples, skipping malformed lines and
-// samples at or before minTS. Tenant, when non-empty, overrides file content.
-func ParseTimeseriesJSONL(data string, minTS int64, tenant string) []TimeseriesSample {
-	var samples []TimeseriesSample
-	for _, line := range strings.Split(data, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
+// ErrRawTelemetryIdentityConflict marks an attempt to bind an attempt/kind to
+// bytes other than the ones already recorded for it.
+var ErrRawTelemetryIdentityConflict = errors.New("raw telemetry receipt conflicts with the recorded object")
+
+// RawTelemetryKey returns the immutable attempt-scoped R2 key that owns one
+// raw telemetry kind. Run identity is part of the key, so the only key a
+// receipt may bind for a job/attempt/kind is this one.
+func RawTelemetryKey(kind string, jobID, runID int64) (string, error) {
+	if jobID <= 0 || runID <= 0 {
+		return "", fmt.Errorf("raw telemetry key requires a job and attempt, got job %d attempt %d", jobID, runID)
+	}
+	switch kind {
+	case TimeseriesRawKind:
+		return dataplane.JobAttemptRawTimeseries(jobID, runID), nil
+	case TelemetryRawKind:
+		return dataplane.JobAttemptRawTelemetry(jobID, runID), nil
+	case HostTelemetryRawKind:
+		return dataplane.JobAttemptRawHostTelemetry(jobID, runID), nil
+	default:
+		return "", fmt.Errorf("unknown raw telemetry kind %q", kind)
+	}
+}
+
+// RawTelemetrySnapshotKey identifies immutable known bytes without claiming
+// that they are the producer's complete stream. A later complete stream uses
+// RawTelemetryKey and cannot collide with this content-addressed snapshot.
+func RawTelemetrySnapshotKey(kind string, jobID, runID int64, digest string) (string, error) {
+	if !validRawTelemetryDigest(digest) {
+		return "", fmt.Errorf("raw telemetry snapshot requires a lower-case SHA-256")
+	}
+	key, err := RawTelemetryKey(kind, jobID, runID)
+	if err != nil {
+		return "", err
+	}
+	return key + ".snapshots/" + digest, nil
+}
+
+// Durable reports whether exact bytes are bound to this attempt's complete
+// stream key or a content-addressed snapshot key. A durable snapshot is not
+// evidence that the producer's complete stream has been captured.
+func (o RawTelemetryObject) Durable() bool {
+	if o.SizeBytes <= 0 || !validRawTelemetryDigest(o.SHA256) {
+		return false
+	}
+	key, err := RawTelemetryKey(o.Kind, o.JobID, o.AttemptID)
+	return err == nil && (o.R2Key == key || o.R2Key == key+".snapshots/"+o.SHA256)
+}
+
+// Complete is the authority used to stop producer backfill. Local legacy
+// blobs and durable snapshots preserve known bytes but do not establish EOF.
+func (o RawTelemetryObject) Complete() bool {
+	if !o.Durable() {
+		return false
+	}
+	key, err := RawTelemetryKey(o.Kind, o.JobID, o.AttemptID)
+	return err == nil && o.R2Key == key
+}
+
+// RawTelemetryCompleteSQL is Complete with positive attempt-ownership evidence.
+// Snapshot receipts deliberately remain eligible for producer backfill.
+const RawTelemetryCompleteSQL = `(` + rawTelemetryIdentitySQL +
+	` AND job_timeseries_raw_objects.r2_key = ` + rawTelemetryCanonicalKeySQL + `)`
+
+// rawTelemetryDurableSQL is Durable with positive attempt-ownership evidence.
+// The Go/SQL contract regression evaluates both key forms in SQLite.
+const rawTelemetryDurableSQL = `(` + rawTelemetryIdentitySQL +
+	` AND (job_timeseries_raw_objects.r2_key = ` + rawTelemetryCanonicalKeySQL +
+	` OR job_timeseries_raw_objects.r2_key = ` + rawTelemetryCanonicalKeySQL +
+	` || '.snapshots/' || job_timeseries_raw_objects.sha256))`
+
+const rawTelemetryIdentitySQL = `(typeof(job_timeseries_raw_objects.job_id) = 'integer'` +
+	` AND job_timeseries_raw_objects.job_id > 0` +
+	` AND typeof(job_timeseries_raw_objects.attempt_id) = 'integer'` +
+	` AND job_timeseries_raw_objects.attempt_id > 0` +
+	` AND typeof(job_timeseries_raw_objects.size_bytes) = 'integer'` +
+	` AND job_timeseries_raw_objects.size_bytes > 0` +
+	` AND job_timeseries_raw_objects.sha256 IS NOT NULL` +
+	` AND length(job_timeseries_raw_objects.sha256) = 64` +
+	` AND job_timeseries_raw_objects.sha256 NOT GLOB '*[^0-9a-f]*'` +
+	` AND EXISTS (SELECT 1 FROM job_attempts receipt_owner` +
+	` WHERE receipt_owner.id = job_timeseries_raw_objects.attempt_id` +
+	` AND receipt_owner.job_id = job_timeseries_raw_objects.job_id))`
+
+const rawTelemetryCanonicalKeySQL = `(CASE job_timeseries_raw_objects.kind` +
+	` WHEN '` + TimeseriesRawKind + `' THEN 'jobs/' || job_timeseries_raw_objects.job_id` +
+	` || '/runs/' || job_timeseries_raw_objects.attempt_id || '/telemetry/timeseries.jsonl'` +
+	` WHEN '` + TelemetryRawKind + `' THEN 'jobs/' || job_timeseries_raw_objects.job_id` +
+	` || '/runs/' || job_timeseries_raw_objects.attempt_id || '/telemetry/resource.jsonl'` +
+	` WHEN '` + HostTelemetryRawKind + `' THEN 'jobs/' || job_timeseries_raw_objects.job_id` +
+	` || '/runs/' || job_timeseries_raw_objects.attempt_id || '/raw-host-telemetry.jsonl'` +
+	` END)`
+
+func validRawTelemetryDigest(digest string) bool {
+	if len(digest) != 64 {
+		return false
+	}
+	for _, r := range digest {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
 		}
-		var s TimeseriesSample
-		if err := json.Unmarshal([]byte(line), &s); err != nil {
-			continue
-		}
+	}
+	return true
+}
+
+// ParseTimeseriesJSONL reads raw JSONL samples from r in one streaming pass,
+// keeping samples after minTS. Tenant, when non-empty, overrides file content.
+// A malformed record fails the whole read (see JSONLMode for the one
+// in-progress tail a checkpoint may carry); it is never skipped.
+func ParseTimeseriesJSONL(r io.Reader, minTS int64, tenant string, mode JSONLMode) ([]TimeseriesSample, error) {
+	return decodeTelemetryJSONL(r, mode, func(s *TimeseriesSample) bool {
 		if s.Ts <= minTS {
-			continue
+			return false
 		}
 		if tenant != "" {
 			s.Tenant = tenant
 		}
-		samples = append(samples, s)
-	}
-	return samples
+		return true
+	})
 }
 
 // InsertTimeseries bulk-inserts time series samples for a job.
@@ -227,8 +331,9 @@ func SummarizeTimeseries(jobID, attemptID int64, samples []TimeseriesSample) *Ti
 	return summary
 }
 
-// UpsertTimeseriesSummary stores the retained summary for one attempt.
-func UpsertTimeseriesSummary(database *sql.DB, summary *TimeseriesSummary) error {
+// UpsertTimeseriesSummary stores the retained summary for one attempt. It is
+// a single statement; pass a *sql.Tx to make it part of a larger unit.
+func UpsertTimeseriesSummary(database dbExecer, summary *TimeseriesSummary) error {
 	if summary == nil || summary.AttemptID == 0 {
 		return nil
 	}
@@ -302,50 +407,10 @@ func RefreshTimeseriesSummaryFromRows(database *sql.DB, jobID, runID int64) erro
 	return UpsertTimeseriesSummary(database, SummarizeTimeseries(jobID, runID, samples))
 }
 
-// UpsertRawTelemetryObject records a confirmed durable raw object.
-func UpsertRawTelemetryObject(database *sql.DB, obj RawTelemetryObject) error {
-	if obj.Kind == "" {
-		obj.Kind = TimeseriesRawKind
-	}
-	if obj.SchemaVersion == 0 {
-		obj.SchemaVersion = 1
-	}
-	now := time.Now().Unix()
-	if obj.ConfirmedAt == 0 {
-		obj.ConfirmedAt = now
-	}
-	if obj.CreatedAt == 0 {
-		obj.CreatedAt = now
-	}
-	_, err := database.Exec(`
-		INSERT INTO job_timeseries_raw_objects (
-			job_id, attempt_id, kind, r2_key, stored_path, size_bytes, sha256,
-			etag, schema_version, confirmed_at, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(attempt_id, kind) DO UPDATE SET
-			job_id = excluded.job_id,
-			r2_key = excluded.r2_key,
-			stored_path = COALESCE(excluded.stored_path, job_timeseries_raw_objects.stored_path),
-			size_bytes = excluded.size_bytes,
-			sha256 = COALESCE(excluded.sha256, job_timeseries_raw_objects.sha256),
-			etag = excluded.etag,
-			schema_version = excluded.schema_version,
-			confirmed_at = excluded.confirmed_at`,
-		obj.JobID, obj.AttemptID, obj.Kind, obj.R2Key, nullString(obj.StoredPath), obj.SizeBytes,
-		nullString(obj.SHA256), nullString(obj.ETag), obj.SchemaVersion, obj.ConfirmedAt, obj.CreatedAt,
-	)
-	if err != nil {
-		return fmt.Errorf("upsert timeseries raw object: %w", err)
-	}
-	return nil
-}
-
-func UpsertTimeseriesRawObject(database *sql.DB, obj TimeseriesRawObject) error {
-	return UpsertRawTelemetryObject(database, obj)
-}
-
-// GetRawTelemetryObject returns durable raw-object metadata for one attempt.
-func GetRawTelemetryObject(database *sql.DB, runID int64, kind string) (*RawTelemetryObject, error) {
+// GetRawTelemetryObject returns the registry row for one attempt's raw
+// stream, or nil when none is recorded. Callers decide durability with
+// RawTelemetryObject.Durable; a returned row is not itself proof of custody.
+func GetRawTelemetryObject(database dbExecer, runID int64, kind string) (*RawTelemetryObject, error) {
 	if kind == "" {
 		kind = TimeseriesRawKind
 	}
@@ -354,39 +419,14 @@ func GetRawTelemetryObject(database *sql.DB, runID int64, kind string) (*RawTele
 		       etag, schema_version, confirmed_at, created_at
 		  FROM job_timeseries_raw_objects
 		 WHERE attempt_id = ? AND kind = ?`, runID, kind)
-	var obj RawTelemetryObject
-	var storedPath, sha256Digest, etag sql.NullString
-	if err := row.Scan(&obj.JobID, &obj.AttemptID, &obj.Kind, &obj.R2Key, &storedPath,
-		&obj.SizeBytes, &sha256Digest, &etag, &obj.SchemaVersion, &obj.ConfirmedAt, &obj.CreatedAt); err != nil {
-		if err == sql.ErrNoRows {
+	obj, err := scanRawTelemetryObject(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("get timeseries raw object: %w", err)
-	}
-	if storedPath.Valid {
-		obj.StoredPath = storedPath.String
-	}
-	if sha256Digest.Valid {
-		obj.SHA256 = sha256Digest.String
-	}
-	if etag.Valid {
-		obj.ETag = etag.String
+		return nil, fmt.Errorf("get raw telemetry object: %w", err)
 	}
 	return &obj, nil
-}
-
-func GetTimeseriesRawObject(database *sql.DB, runID int64, kind string) (*TimeseriesRawObject, error) {
-	return GetRawTelemetryObject(database, runID, kind)
-}
-
-// DeleteTimeseriesByRun removes raw SQLite samples after durable R2 retention
-// has been confirmed. Summaries and raw-object metadata remain.
-func DeleteTimeseriesByRun(database *sql.DB, runID int64) error {
-	_, err := database.Exec(`DELETE FROM job_timeseries WHERE attempt_id = ?`, runID)
-	if err != nil {
-		return fmt.Errorf("delete timeseries raw rows: %w", err)
-	}
-	return nil
 }
 
 func nullString(s string) sql.NullString {
@@ -399,12 +439,13 @@ func GetTimeseries(database *sql.DB, jobID int64) ([]TimeseriesSample, error) {
 }
 
 // GetTimeseriesByRun reads all time series samples for a specific execution
-// attempt, ordered by timestamp.
-func GetTimeseriesByRun(database *sql.DB, runID int64) ([]TimeseriesSample, error) {
+// attempt, ordered by timestamp. Pass a *sql.Tx to read inside a write
+// transaction.
+func GetTimeseriesByRun(database dbQuerier, runID int64) ([]TimeseriesSample, error) {
 	return getTimeseriesWhere(database, `WHERE attempt_id = ? ORDER BY ts`, runID)
 }
 
-func getTimeseriesWhere(database *sql.DB, where string, args ...any) ([]TimeseriesSample, error) {
+func getTimeseriesWhere(database dbQuerier, where string, args ...any) ([]TimeseriesSample, error) {
 	rows, err := database.Query(`
 		SELECT attempt_id, ts, cpu_pct, rss_kb, gpu_mib, COALESCE(disk_free_bytes, 0), COALESCE(disk_total_bytes, 0), host_rss_kb, host_mem_total_kb,
 		       gpu_util_pct, gpu_mem_used_mib, gpu_mem_total_mib,

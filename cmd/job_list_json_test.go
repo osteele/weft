@@ -59,6 +59,68 @@ func requireJobListJSONConstraint(t *testing.T, constraints []any, kind string) 
 	return nil
 }
 
+func TestJobListJSONActivePreservesQueuedRetryAfterFailedCloudAttempt(t *testing.T) {
+	restoreListFlags(t)
+	stubEmptyQueueStatus(t)
+	database := db.SetupTestDB(t)
+	failedRetry, _ := createUnstartedRetryWithFailedCloudAttempt(t, database)
+	queuedID, err := db.RecordQueued(database, "studio", "/tmp/queued", "echo queued", "")
+	if err != nil {
+		t.Fatalf("record queued job: %v", err)
+	}
+	runningID, err := db.RecordQueued(database, "studio", "/tmp/running", "echo running", "")
+	if err != nil {
+		t.Fatalf("record running job: %v", err)
+	}
+	if err := db.UpdateQueuedToRunning(database, runningID); err != nil {
+		t.Fatalf("make running job: %v", err)
+	}
+	failedID, err := db.RecordQueued(database, "studio", "/tmp/failed", "echo failed", "")
+	if err != nil {
+		t.Fatalf("record failed job: %v", err)
+	}
+	exitCode := 1
+	if err := db.CloseAttempt(database, failedID, db.StatusFailed, &exitCode, time.Now().Unix()); err != nil {
+		t.Fatalf("fail job: %v", err)
+	}
+	completedID, err := db.RecordQueued(database, "studio", "/tmp/completed", "echo completed", "")
+	if err != nil {
+		t.Fatalf("record completed job: %v", err)
+	}
+	if err := db.CloseAttempt(database, completedID, db.StatusCompleted, nil, time.Now().Unix()); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+	draftID, err := db.RecordDraftJob(database, "studio", "/tmp/draft", "echo draft", "", "", "")
+	if err != nil {
+		t.Fatalf("record draft job: %v", err)
+	}
+
+	document := executeJobListJSON(t, []string{
+		"job", "list", "--active", "--all", "--all-hosts", "--no-sync", "--format", "json",
+	})
+	rows, ok := document["jobs"].([]any)
+	if !ok {
+		t.Fatalf("jobs = %T(%v), want rows", document["jobs"], document["jobs"])
+	}
+	got := make(map[int64]string, len(rows))
+	for _, raw := range rows {
+		row := raw.(map[string]any)
+		got[int64(row["id"].(float64))] = row["status"].(string)
+	}
+	want := map[int64]string{failedRetry.ID: db.StatusQueued, queuedID: db.StatusQueued, runningID: db.StatusRunning, draftID: db.StatusDraft}
+	for id, status := range want {
+		if got[id] != status {
+			t.Errorf("active row %d status = %q, want %q", id, got[id], status)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("active rows = %v, want only queued, running, and draft rows", got)
+	}
+	if selection := requireJobListJSONSelection(t, document); selection["complete"] != true {
+		t.Errorf("selection.complete = %v, want true", selection["complete"])
+	}
+}
+
 func TestJobListJSONEnvelopeCarriesRealSelectionBounds(t *testing.T) {
 	restoreListFlags(t)
 	stubEmptyQueueStatus(t)
@@ -131,6 +193,157 @@ func TestJobListJSONEnvelopeCarriesRealSelectionBounds(t *testing.T) {
 			t.Errorf("jobs[0] missing existing row field %q: %v", field, row)
 		}
 	}
+}
+
+func TestJobListJSONHostFilterMatchesCanonicalRentalTarget(t *testing.T) {
+	restoreListFlags(t)
+	stubEmptyQueueStatus(t)
+	database := db.SetupTestDB(t)
+
+	launchIDs := make([]int64, 2)
+	for i := range launchIDs {
+		id, err := db.CreateLaunch(database, &db.Launch{Status: db.LaunchStatusCompleted, Provider: "vastai"})
+		if err != nil {
+			t.Fatalf("create rental %d: %v", i, err)
+		}
+		launchIDs[i] = id
+	}
+	matchingJob, err := db.RecordQueued(database, "", "/tmp/matching", "echo matching", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobLaunchID(database, matchingJob, launchIDs[0]); err != nil {
+		t.Fatal(err)
+	}
+	otherRentalJob, err := db.RecordQueued(database, "different-raw-host", "/tmp/other", "echo matching", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobLaunchID(database, otherRentalJob, launchIDs[1]); err != nil {
+		t.Fatal(err)
+	}
+	otherDistinctJob, err := db.RecordQueued(database, "different-raw-host", "/tmp/other-distinct", "echo distinct", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetJobLaunchID(database, otherDistinctJob, launchIDs[1]); err != nil {
+		t.Fatal(err)
+	}
+	legacyJob, err := db.RecordQueued(database, db.LaunchHost(launchIDs[0]), "/tmp/legacy", "echo matching", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventoryJob, err := db.RecordQueued(database, "host-alpha", "/tmp/inventory", "echo matching", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	args := []string{"job", "list", "--all-hosts", "--all", "--limit", "0", "--no-sync", "--format", "json"}
+	unfiltered := executeJobListJSON(t, args)
+	target := fmt.Sprintf("wi%d", launchIDs[0])
+	want := make(map[float64]bool)
+	for _, raw := range unfiltered["jobs"].([]any) {
+		row := raw.(map[string]any)
+		if row["host"] == target {
+			want[row["id"].(float64)] = true
+		}
+	}
+	if !want[float64(matchingJob)] || !want[float64(legacyJob)] {
+		t.Fatalf("unfiltered canonical target %s rows = %v; expected typed and legacy rentals", target, want)
+	}
+	if want[float64(otherRentalJob)] || want[float64(inventoryJob)] {
+		t.Fatalf("unfiltered host %s unexpectedly includes unrelated jobs: %v", target, want)
+	}
+	if selection := requireJobListJSONSelection(t, unfiltered); selection["complete"] != true {
+		t.Errorf("unfiltered selection.complete = %v, want true", selection["complete"])
+	}
+
+	limited := append([]string(nil), args...)
+	limited = append(limited, "--host", target, "--limit", "1")
+	limitedDocument := executeJobListJSON(t, limited)
+	limitedRows := limitedDocument["jobs"].([]any)
+	if len(limitedRows) != 1 || !want[limitedRows[0].(map[string]any)["id"].(float64)] {
+		t.Fatalf("limited canonical host rows = %v, want one matching row", limitedRows)
+	}
+	limitedSelection := requireJobListJSONSelection(t, limitedDocument)
+	limitedConstraints := requireJobListJSONConstraints(t, limitedSelection)
+	if len(limitedConstraints) != 1 {
+		t.Fatalf("limited selection.constraints = %v, want only the requested limit", limitedConstraints)
+	}
+	limitConstraint := requireJobListJSONConstraint(t, limitedConstraints, string(jobListJSONConstraintLimit))
+	if limitConstraint["value"] != float64(1) || limitConstraint["hidden"] != float64(1) {
+		t.Errorf("limit constraint = %v, want value 1 hidden 1 (the cap applies after the host match)", limitConstraint)
+	}
+	if limitedSelection["complete"] != false {
+		t.Errorf("limited selection.complete = %v, want false", limitedSelection["complete"])
+	}
+
+	// The second rental includes a command excluded by search, so ordinary
+	// listing and search must exercise distinct selections for the same target.
+	otherTarget := fmt.Sprintf("wi%d", launchIDs[1])
+	for _, tc := range []struct {
+		target     string
+		wantRows   map[float64]bool
+		searchRows map[float64]bool
+	}{
+		{target: target, wantRows: want, searchRows: want},
+		{target: otherTarget, wantRows: map[float64]bool{float64(otherRentalJob): true, float64(otherDistinctJob): true}, searchRows: map[float64]bool{float64(otherRentalJob): true}},
+	} {
+		for _, search := range []bool{false, true} {
+			listSearch = ""
+			query := append([]string(nil), args...)
+			query = append(query, "--host", tc.target)
+			wantRows := tc.wantRows
+			if search {
+				query = append(query, "--search", "matching")
+				wantRows = tc.searchRows
+			}
+			got := executeJobListJSON(t, query)
+			rows := got["jobs"].([]any)
+			if len(rows) != len(wantRows) {
+				t.Fatalf("host %s search=%v filtered rows = %v, want %d canonical target matches", tc.target, search, rows, len(wantRows))
+			}
+			for _, raw := range rows {
+				row := raw.(map[string]any)
+				if !wantRows[row["id"].(float64)] || row["host"] != tc.target {
+					t.Errorf("host %s search=%v returned nonmatching row %v", tc.target, search, row)
+				}
+			}
+			if selection := requireJobListJSONSelection(t, got); selection["complete"] != true {
+				t.Errorf("host %s search=%v selection.complete = %v, want true", tc.target, search, selection["complete"])
+			}
+		}
+	}
+}
+
+func executeJobListJSON(t *testing.T, args []string) map[string]any {
+	t.Helper()
+	previousArgs := rootCmd.Flags().Args()
+	previousOut, previousErr := rootCmd.OutOrStdout(), rootCmd.ErrOrStderr()
+	t.Cleanup(func() {
+		rootCmd.SetArgs(previousArgs)
+		rootCmd.SetOut(previousOut)
+		rootCmd.SetErr(previousErr)
+	})
+	rootCmd.SetOut(&bytes.Buffer{})
+	rootCmd.SetErr(&bytes.Buffer{})
+	rootCmd.SetArgs(args)
+	// The job-list renderer writes the envelope to process stdout, the same
+	// stream renderListPlain uses, so the consumer-visible document must be
+	// read back from real stdout rather than Cobra's out writer.
+	var stdout string
+	captureStderr(t, func() {
+		stdout = captureStdout(t, func() {
+			if _, err := rootCmd.ExecuteC(); err != nil {
+				t.Fatalf("execute %v: %v", args, err)
+			}
+		})
+	})
+	var document map[string]any
+	if err := json.Unmarshal([]byte(stdout), &document); err != nil {
+		t.Fatalf("decode output for %v: %v; output=%s", args, err, stdout)
+	}
+	return document
 }
 
 func TestJobListJSONEnvelopeAlwaysCarriesCompleteUnboundedSelection(t *testing.T) {
@@ -375,5 +588,78 @@ func TestRunningJobJSONPreservesExactProjectAndSubmitterAttribution(t *testing.T
 		if job.ProjectRoot != root {
 			t.Errorf("database-free model job %d root = %q, want %q", job.ID, job.ProjectRoot, root)
 		}
+	}
+}
+
+func TestJobListJSONStartedIsActualStartOrUnknown(t *testing.T) {
+	restoreListFlags(t)
+	stubEmptyQueueStatus(t)
+	database := db.SetupTestDB(t)
+	knownID, err := db.RecordQueued(database, "studio", "/tmp/known", "echo known", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownID, err := db.RecordQueued(database, "studio", "/tmp/unknown", "echo unknown", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceledID, err := db.RecordQueued(database, "studio", "/tmp/canceled", "echo canceled", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runningID, err := db.RecordQueued(database, "studio", "/tmp/running", "echo running", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, end := int64(1700000000), int64(1700000061)
+	runningStart := int64(1700000300)
+	for _, tc := range []struct {
+		id    int64
+		start any
+	}{{knownID, start}, {unknownID, nil}} {
+		if _, err := database.Exec(`UPDATE job_attempts SET status='completed', start_time=?, end_time=?, exit_code=0 WHERE job_id=?`, tc.start, end, tc.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET status='canceled', start_time=?, end_time=? WHERE job_id=?`, start, end, canceledID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE job_attempts SET status='running', start_time=? WHERE job_id=?`, runningStart, runningID); err != nil {
+		t.Fatal(err)
+	}
+	listFormat, listAllHosts, listAll, listLimit = "json", true, true, 0
+	listColumns = []string{"id", "status_code", "started"}
+	document := renderJobListJSONDocument(t, database)
+	rows := document["jobs"].([]any)
+	got := map[int64]any{}
+	status := map[int64]any{}
+	for _, raw := range rows {
+		row := raw.(map[string]any)
+		id := int64(row["id"].(float64))
+		got[id] = row["started"]
+		status[id] = row["status_code"]
+	}
+	wantStart := time.Unix(start, 0).UTC().Format(time.RFC3339)
+	endText := time.Unix(end, 0).UTC().Format(time.RFC3339)
+	for _, tc := range []struct {
+		name   string
+		id     int64
+		status string
+	}{{"completed", knownID, db.StatusCompleted}, {"canceled", canceledID, db.StatusCanceled}} {
+		if status[tc.id] != tc.status {
+			t.Fatalf("%s fixture status = %v, want %s", tc.name, status[tc.id], tc.status)
+		}
+		if got[tc.id] != wantStart {
+			t.Errorf("%s started = %v, want recorded start %s", tc.name, got[tc.id], wantStart)
+		}
+		if got[tc.id] == endText {
+			t.Errorf("%s started equals terminal time %v", tc.name, got[tc.id])
+		}
+	}
+	if value, exists := got[unknownID]; !exists || value != nil {
+		t.Errorf("unavailable started = %v (exists=%v), want null, not end time %s", value, exists, endText)
+	}
+	if want := time.Unix(runningStart, 0).UTC().Format(time.RFC3339); status[runningID] != db.StatusRunning || got[runningID] != want {
+		t.Errorf("running row = status %v started %v, want running started %s", status[runningID], got[runningID], want)
 	}
 }

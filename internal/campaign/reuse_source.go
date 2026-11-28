@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -14,16 +15,33 @@ import (
 // cloud instances (running or in grace period).
 type ReuseSource struct{}
 
-func (s *ReuseSource) Collect(database *sql.DB, constraints placement.Constraints, _ placement.JobPredictor) ([]placement.Candidate, error) {
-	instances, err := FindReusableInstances(database)
+func (s *ReuseSource) Collect(ctx context.Context, database *sql.DB, constraints placement.Constraints, _ placement.JobPredictor) ([]placement.Candidate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	instances, err := FindReusableInstances(ctx, database)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil || len(instances) == 0 {
 		return nil, nil
 	}
 
 	job := &db.Job{
+		ID:       constraints.SelfJobID,
 		GPUClass: constraints.GPUClass,
 		Inputs:   constraints.Inputs,
 		Tags:     constraints.Tags,
+	}
+	if constraints.GPUCapacityGB > 0 {
+		v := constraints.GPUCapacityGB
+		job.CLIResourceOverrides = &db.CLIResourceOverrides{GPUCapacityGB: &v}
+	}
+	if constraints.DistinctGroup != "" {
+		if job.CLIResourceOverrides == nil {
+			job.CLIResourceOverrides = &db.CLIResourceOverrides{}
+		}
+		job.CLIResourceOverrides.DistinctGroup = constraints.DistinctGroup
 	}
 	if constraints.GPUMemGB > 0 {
 		v := constraints.GPUMemGB

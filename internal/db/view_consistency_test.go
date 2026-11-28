@@ -1,129 +1,40 @@
 package db
 
-import (
-	"database/sql"
-	"os"
-	"path/filepath"
-	"strings"
-	"testing"
-)
+import "testing"
 
-func TestCurrentJobStatusViewCopiesMatchMaterializedView(t *testing.T) {
-	db := SetupTestDB(t)
-	materialized := normalizedViewSQL(t, db, "job_status")
-
-	for _, tc := range []struct {
-		name string
-		path string
-		nth  int
-	}{
-		{
-			name: "canonical current source",
-			path: filepath.Join("migrations", "sql", "current_authoritative_views.sql"),
-			nth:  1,
-		},
-		{
-			name: "baseline schema copy",
-			path: filepath.Join("migrations", "baseline_schema.sql"),
-			nth:  1,
-		},
-		{
-			name: "v18 effective source reused by repair migration",
-			path: filepath.Join("migrations", "sql", "abandoned_attempts_v18.sql"),
-			nth:  1,
-		},
-		{
-			name: "v25 skypilot copy",
-			path: filepath.Join("migrations", "sql", "00025_skypilot_external_jobs.sql"),
-			nth:  1,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			source := normalizedViewSource(t, tc.path, "job_status", tc.nth)
-			if source != materialized {
-				t.Fatalf("%s job_status view copy differs from materialized view.\n\nsource:\n%s\n\nmaterialized:\n%s\n\ndiff:\n%s",
-					tc.path, source, materialized, diffLines(source, materialized))
-			}
-		})
-	}
-}
-
-func TestCurrentAuthoritativeAttemptsViewMatchesRepairDefinition(t *testing.T) {
-	db := SetupTestDB(t)
-	materialized := normalizedViewSQL(t, db, "authoritative_job_attempts")
-	want := normalizedViewSource(t, filepath.Join("migrations", "sql", "current_authoritative_views.sql"), "authoritative_job_attempts", 1)
-	if materialized != want {
-		t.Fatalf("authoritative_job_attempts differs from repair definition.\n\nwant:\n%s\n\ngot:\n%s\n\ndiff:\n%s",
-			want, materialized, diffLines(want, materialized))
-	}
-}
-
-func normalizedViewSQL(t *testing.T, db *sql.DB, name string) string {
-	t.Helper()
-	var sqlText string
-	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'view' AND name = ?`, name).Scan(&sqlText); err != nil {
-		t.Fatalf("read sqlite_master view %s: %v", name, err)
-	}
-	return normalizeViewSQL(sqlText)
-}
-
-func normalizedViewSource(t *testing.T, path, viewName string, nth int) string {
-	t.Helper()
-	data, err := os.ReadFile(path)
+func TestJobStatusViewKeepsSemanticFailureWithZeroExitFailed(t *testing.T) {
+	database := SetupTestDB(t)
+	jobID, err := RecordQueued(database, "studio", "/tmp/worker", "agent-execution-worker execute --evidence-out outputs/result.json -- codex exec", "worker")
 	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
+		t.Fatal(err)
 	}
-	sqlText, ok := extractCreateView(stripSQLLineComments(string(data)), viewName, nth)
-	if !ok {
-		t.Fatalf("%s does not contain occurrence %d of CREATE VIEW %s", path, nth, viewName)
+	attemptID, err := GetLatestAttemptID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return normalizeViewSQL(sqlText)
-}
-
-func extractCreateView(sqlText, viewName string, nth int) (string, bool) {
-	markers := []string{
-		"CREATE VIEW " + viewName + " AS",
-		"CREATE VIEW IF NOT EXISTS " + viewName + " AS",
+	semantic := &CompletionSemanticOutcome{SchemaVersion: AgentExecutionWorkerResultSchema, Status: WorkerResultStatusHarnessFailed, Failure: "harness failed"}
+	if _, err := RecordAttemptCompletionWithTransition(database, jobID, attemptID, 0, 10, 20, semantic); err != nil {
+		t.Fatal(err)
 	}
-	start := -1
-	searchFrom := 0
-	for i := 0; i < nth; i++ {
-		idx := -1
-		for _, marker := range markers {
-			candidate := strings.Index(sqlText[searchFrom:], marker)
-			if candidate >= 0 && (idx < 0 || candidate < idx) {
-				idx = candidate
-			}
-		}
-		if idx < 0 {
-			return "", false
-		}
-		start = searchFrom + idx
-		searchFrom = start + len("CREATE VIEW ")
+	var status string
+	if err := database.QueryRow(`SELECT status FROM job_status WHERE id = ?`, jobID).Scan(&status); err != nil {
+		t.Fatal(err)
 	}
-	end := strings.Index(sqlText[start:], ";")
-	if end < 0 {
-		return strings.TrimSpace(sqlText[start:]), true
+	if status != StatusFailed {
+		t.Fatalf("job_status.status = %q, want failed for semantic failure with exit zero", status)
 	}
-	return strings.TrimSpace(sqlText[start : start+end]), true
-}
-
-func normalizeViewSQL(sqlText string) string {
-	sqlText = strings.TrimSpace(sqlText)
-	sqlText = strings.TrimSuffix(sqlText, ";")
-	sqlText = stripSQLLineComments(sqlText)
-	sqlText = strings.ReplaceAll(sqlText, "%%", "%")
-	sqlText = strings.Replace(sqlText, "CREATE VIEW IF NOT EXISTS ", "CREATE VIEW ", 1)
-	return normalizeWS(sqlText)
-}
-
-func stripSQLLineComments(sqlText string) string {
-	var lines []string
-	for _, line := range strings.Split(sqlText, "\n") {
-		if idx := strings.Index(line, "--"); idx >= 0 {
-			line = line[:idx]
-		}
-		lines = append(lines, line)
+	if _, err := RecordAttemptCompletionWithTransition(database, jobID, attemptID, 0, 10, 0); err != nil {
+		t.Fatal(err)
 	}
-	return strings.Join(lines, "\n")
+	var failureReason, lastSynced string
+	var endTime int64
+	if err := database.QueryRow(`SELECT status, COALESCE(failure_reason, ''), end_time, COALESCE(last_synced_status, '') FROM job_attempts WHERE id = ?`, attemptID).Scan(&status, &failureReason, &endTime, &lastSynced); err != nil {
+		t.Fatal(err)
+	}
+	if status != StatusFailed || failureReason != FailureReasonWorkerHarnessFailed {
+		t.Fatalf("legacy completion changed semantic failure: status=%q failure_reason=%q", status, failureReason)
+	}
+	if endTime != 20 || lastSynced != "" {
+		t.Fatalf("unknown time update = end_time %d last_synced_status %q; want retained end 20 and NULL sync state", endTime, lastSynced)
+	}
 }

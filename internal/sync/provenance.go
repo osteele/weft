@@ -1,6 +1,8 @@
 package sync
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,28 +29,57 @@ func PerJobSourceMarkerFile(jobID int64) string {
 // ComputeSourceSHA256 computes a deterministic SHA-256 fingerprint of the
 // canonical tar stream for the source snapshot that SyncSources would send
 // (same exclude rules). It does not hash the gzip representation.
-func ComputeSourceSHA256(localDir string) (string, error) {
-	return ComputeSourceSHA256ForCommands(localDir, nil)
+//
+// Hashing reads live source, so it runs under an active read publication-use
+// hold bound to jobID (0 for unbound work); a held matching fence refuses the
+// hash rather than letting bytes be read unowned.
+func ComputeSourceSHA256(ctx context.Context, database *sql.DB, localDir string, jobID int64) (string, error) {
+	return ComputeSourceSHA256ForCommands(ctx, database, localDir, nil, jobID)
 }
 
-func ComputeSourceSHA256ForCommands(localDir string, commands []string) (string, error) {
-	roots, _, err := ResolveSourceRootsForCommands(localDir, commands)
+func ComputeSourceSHA256ForCommands(ctx context.Context, database *sql.DB, localDir string, commands []string, jobID int64) (string, error) {
+	// Root discovery reads pyproject.toml, PEP 723 script metadata, and the
+	// project config, so the base whole-root read hold is acquired from
+	// metadata-only canonical identity before the first original read. The
+	// hashing below reacquires its own ownership — read for a single root,
+	// capture for a multi-root manifest build — so the discovery hold is
+	// released once the root set is known instead of overlapping it.
+	var roots []SourceRoot
+	err := UnderSourceDiscoveryHold(ctx, database, []int64{jobID}, localDir, func() error {
+		var resolveErr error
+		roots, _, resolveErr = ResolveSourceRootsForCommands(localDir, commands)
+		return resolveErr
+	})
 	if err != nil {
 		return "", err
 	}
 	if len(roots) > 1 {
-		manifest, tmpPaths, err := BuildSourceManifestForInputsAndCommands(localDir, nil, commands)
+		// Multi-root hashing captures every root into private trees under
+		// capture holds inside the manifest build, then hashes those trees.
+		manifest, tmpPaths, err := BuildSourceManifestForInputsAndCommands(ctx, database, localDir, nil, commands)
 		if err != nil {
 			return "", err
 		}
 		removeFiles(tmpPaths)
 		return manifest.Hash, nil
 	}
-	tarPath, sha256hex, err := CreateSourceTarball(localDir)
+	origin, err := PublicationOriginForDir(localDir)
 	if err != nil {
 		return "", err
 	}
-	_ = os.Remove(tarPath)
+	var sha256hex string
+	err = withPublicationUses(ctx, database, PublicationUseKindRead, []int64{jobID}, []PublicationOrigin{origin}, func() error {
+		tarPath, hash, tarErr := CreateSourceTarball(localDir)
+		if tarErr != nil {
+			return tarErr
+		}
+		sha256hex = hash
+		_ = os.Remove(tarPath)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
 	return sha256hex, nil
 }
 

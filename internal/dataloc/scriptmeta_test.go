@@ -92,6 +92,15 @@ import torch
 			want: &ScriptMeta{CPUMemGB: 64, CPUMemStrict: boolPtr(true)},
 		},
 		{
+			name: "host-mem string with >= and GB",
+			content: `# /// script
+# [tool.weft]
+# host-mem = ">=32GB"
+# ///
+`,
+			want: &ScriptMeta{HostMemGB: 32},
+		},
+		{
 			name: "wall time",
 			content: `# /// script
 # [tool.weft]
@@ -964,7 +973,7 @@ import torch
 	if !ScriptUsesTorch(dir, "uv run train.py") {
 		t.Fatal("ScriptUsesTorch = false, want true")
 	}
-	envs := ScanCommandTorchEnvs(dir, "uv run train.py").Scripts
+	envs := ScanCommandTorchEnvs(dir, "uv run train.py", nil).Scripts
 	if len(envs) != 1 || envs[0].Pin != nil {
 		t.Fatalf("ScanCommandTorchEnvs = %+v, want one env with no determined release", envs)
 	}
@@ -986,7 +995,7 @@ import torch
 		t.Fatalf("write train.py: %v", err)
 	}
 
-	envs := ScanCommandTorchEnvs(dir, "uv run train.py").Scripts
+	envs := ScanCommandTorchEnvs(dir, "uv run train.py", nil).Scripts
 	if len(envs) != 1 || envs[0].Pin == nil {
 		t.Fatalf("ScanCommandTorchEnvs = %+v, want one pinned env", envs)
 	}

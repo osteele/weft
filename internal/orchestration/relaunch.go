@@ -1,6 +1,7 @@
 package orchestration
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
@@ -15,8 +16,13 @@ import (
 )
 
 // RelaunchOrphanedJobs resets jobs on terminal cloud instances and launches
-// replacement instances for scoped unplaced cloud jobs.
+// replacement instances for scoped unplaced cloud jobs. ctx is the owning
+// pass/request context; the disk estimation inside the relaunch honors its
+// cancellation. needs is how rental --needs readiness is learned before
+// planning: the autopilot pass passes its loop's observer, one-shot manual
+// relaunches pass campaign.AwaitNeeds.
 func RelaunchOrphanedJobs(
+	ctx context.Context,
 	database *sql.DB,
 	cfg *config.Config,
 	extraAttempts int,
@@ -25,6 +31,7 @@ func RelaunchOrphanedJobs(
 	scopeProject string,
 	restrictToReset bool,
 	includeFreshUnplaced bool,
+	needs campaign.NeedsSource,
 ) (*campaign.RelaunchResult, error) {
 	// Placement intents are now created per-group inside campaign.RelaunchOrphanedJobs,
 	// scoped to jobs that are about to actually launch. Opening them upfront for the
@@ -51,9 +58,13 @@ func RelaunchOrphanedJobs(
 	overheadModel := buildOverheadModel(database)
 	predCfg := buildPredictorConfig(cfg)
 	minReliability := cfg.CampaignReliability()
+	r2Cfg, err := cfg.R2Settings().ToCloudR2Config()
+	if err != nil {
+		return nil, fmt.Errorf("resolve R2 credentials: %w", err)
+	}
 	relaunchCfg := campaign.RelaunchConfig{
 		Clients:               clients,
-		R2Cfg:                 cfg.Vastai.R2.ToCloudR2Config(),
+		R2Cfg:                 r2Cfg,
 		CreateOptsForProvider: cfg.CloudCreateOpts,
 		LaunchOpts:            campaign.LaunchOpts{GracePeriodSeconds: 15 * 60, GPUWarmup: cfg.Campaign.GPUWarmup},
 		MaxAttempts:           retrypolicy.MaxAttemptsWithExtra(extraAttempts),
@@ -68,7 +79,7 @@ func RelaunchOrphanedJobs(
 		IncludeFreshUnplaced:  includeFreshUnplaced,
 		ScopeJobIDs:           scopeJobIDs,
 		ScopeProject:          scopeProject,
-		SetupFactory:          campaign.OfferSetupOverheadFactory(database, overheadModel),
+		SetupFactory:          campaign.OfferSetupOverheadFactory(ctx, database, overheadModel),
 		RetryBudget: &campaign.RetryBudget{
 			FirstTimeLimit: cfg.RetryFirstTimeLimit(),
 			FirstCostCents: cfg.RetryFirstCostLimitCents(),
@@ -87,6 +98,7 @@ func RelaunchOrphanedJobs(
 			AutoProbeRecentSuccessWindow:        campaign.DefaultAutoProbeRecentSuccessWindow,
 		},
 		RetryBudgetMultiplierByFailedInstance: retryBudgetMultiplierByFailedInstance,
+		Needs:                                 needs,
 	}
 
 	// Auto-resume the breaker if a previously-launched probe completed
@@ -96,7 +108,7 @@ func RelaunchOrphanedJobs(
 		slog.Warn("auto-probe resume check failed", "component", "auto-relaunch", "error", err)
 	}
 
-	result, err := campaign.RelaunchOrphanedJobs(relaunchCfg)
+	result, err := campaign.RelaunchOrphanedJobs(ctx, relaunchCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +120,7 @@ func RelaunchOrphanedJobs(
 	// MaybeLaunchAutoProbe is rate-limited internally so it won't fire
 	// more often than AutoProbeInterval.
 	if result.BlockedReason != "" {
-		if probeID, err := campaign.MaybeLaunchAutoProbe(relaunchCfg); err != nil {
+		if probeID, err := campaign.MaybeLaunchAutoProbe(ctx, relaunchCfg); err != nil {
 			slog.Warn("auto-probe launch failed", "component", "auto-relaunch", "error", err)
 		} else if probeID > 0 {
 			slog.Info("auto-probe launched", "component", "auto-relaunch", "launch_id", probeID)

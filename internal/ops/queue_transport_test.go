@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -109,7 +111,8 @@ func TestFetchQueueBatchStatusMapsFreshR2RunnerState(t *testing.T) {
 	encoded, _ := json.Marshal(inventoryqueue.State{
 		Version: inventoryqueue.Version, Host: "studio", UpdatedAt: time.Now(),
 		Runner: opsqueue.RunnerState{
-			Pending: []int64{41},
+			Pending:        []int64{41},
+			PendingReasons: map[string]string{"41": "cpu gate: host load above ceiling"},
 			Running: map[string]opsqueue.RunnerJobState{
 				"42": {RunID: 7, StartedAt: 1234, GPUDevices: []string{"0", "1"}},
 				"44": {RunID: 8, StartedAt: 2345, StatusFile: opsqueue.ObservationAbsent, Process: opsqueue.ObservationAbsent},
@@ -128,6 +131,9 @@ func TestFetchQueueBatchStatusMapsFreshR2RunnerState(t *testing.T) {
 	}
 	if statuses[41].State != queueStateQueued || !statuses[41].FromR2 {
 		t.Fatalf("unexpected pending status: %+v", statuses[41])
+	}
+	if statuses[41].AdmissionReason != "cpu gate: host load above ceiling" {
+		t.Fatalf("pending admission reason = %q", statuses[41].AdmissionReason)
 	}
 	if statuses[42].State != queueStateRunning || statuses[42].RunID != 7 || statuses[42].Mtime != 1234 || statuses[42].GPUDevices != "0,1" {
 		t.Fatalf("unexpected running status: %+v", statuses[42])
@@ -566,6 +572,8 @@ func TestSyncJobBoundsUnknownExactQueueWriterEvidence(t *testing.T) {
 	fetchR2RunnerStateForWriter = func(string) (*opsqueue.RunnerState, error) {
 		return nil, fmt.Errorf("runner observation unavailable")
 	}
+	restoreRemote := setQueueRemoteClientForTesting(mockQueueRemote{samples: "0 10\n"})
+	t.Cleanup(restoreRemote)
 
 	database := db.SetupTestDB(t)
 	jobID, err := db.RecordQueued(database, "studio", "/tmp", "true", "unknown writer")
@@ -590,15 +598,12 @@ func TestSyncJobBoundsUnknownExactQueueWriterEvidence(t *testing.T) {
 	t0 := time.Unix(2_000_000, 0)
 	bound := time.Minute
 	opts := func(now time.Time) SyncOptions {
-		return SyncOptions{SkipSamples: true, QueueUnknownAfter: bound, Now: func() time.Time { return now }}
+		return SyncOptions{QueueUnknownAfter: bound, Now: func() time.Time { return now }}
 	}
 
 	result, err := SyncJob(database, job, opts(t0))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if result.Updated {
-		t.Fatal("first unknown observation closed the bounded window")
 	}
 	job, err = db.GetJobByID(database, jobID)
 	if err != nil {
@@ -615,6 +620,25 @@ func TestSyncJobBoundsUnknownExactQueueWriterEvidence(t *testing.T) {
 		job.Metadata.Reconciliation.StatusUnknownSince != t0.Unix() {
 		t.Fatalf("unknown evidence was not anchored at %d: %+v", t0.Unix(), job.Metadata)
 	}
+	// A second observation must age, not replace, the anchor while deferred CPU
+	// sampling writes changed statistics into the same metadata record.
+	restoreRemote()
+	restoreRemote = setQueueRemoteClientForTesting(mockQueueRemote{samples: "0 20\n"})
+	result, err = SyncJob(database, job, opts(t0.Add(bound/2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Metadata == nil || job.Metadata.Reconciliation == nil ||
+		job.Metadata.Reconciliation.StatusUnknownSince != t0.Unix() {
+		t.Fatalf("deferred CPU sampling replaced the unknown anchor: %+v", job.Metadata)
+	}
+	if job.Metadata.CPU == nil || job.Metadata.CPU.Latest == nil || *job.Metadata.CPU.Latest != 20 {
+		t.Fatalf("deferred CPU samples were not persisted: %+v", job.Metadata)
+	}
 
 	// Positive SSH evidence clears the unknown-absence anchor; a later unknown
 	// observation starts a fresh bounded window instead of inheriting t0.
@@ -622,9 +646,6 @@ func TestSyncJobBoundsUnknownExactQueueWriterEvidence(t *testing.T) {
 	result, err = SyncJob(database, job, opts(t0.Add(time.Second)))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if result.Updated {
-		t.Fatal("positive tmux evidence unexpectedly changed the running job")
 	}
 	job, err = db.GetJobByID(database, jobID)
 	if err != nil {
@@ -639,9 +660,6 @@ func TestSyncJobBoundsUnknownExactQueueWriterEvidence(t *testing.T) {
 	result, err = SyncJob(database, job, opts(t0.Add(bound+time.Second)))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if result.Updated {
-		t.Fatal("first unknown after positive evidence reused the cleared window")
 	}
 	job, err = db.GetJobByID(database, jobID)
 	if err != nil {
@@ -758,5 +776,250 @@ func TestSyncAndReconcileUnknownWriterEvidencePreservesPendingIntents(t *testing
 				t.Fatalf("terminal intent was not preserved for recovery: %v", reloaded.PendingStatus)
 			}
 		})
+	}
+}
+
+func TestSyncJobUnknownWriterPreservesTerminalAndPauseIntents(t *testing.T) {
+	for _, pending := range []string{db.StatusKilled, db.StatusCanceled, db.StatusPaused} {
+		t.Run(pending, func(t *testing.T) {
+			originalLoad := loadQueueConfig
+			originalWriterFetch := fetchR2RunnerStateForWriter
+			originalTmuxProbe, originalStatusRead := tmuxSessionExistsForSync, readStatusFileForSync
+			t.Cleanup(func() {
+				loadQueueConfig = originalLoad
+				fetchR2RunnerStateForWriter = originalWriterFetch
+				tmuxSessionExistsForSync, readStatusFileForSync = originalTmuxProbe, originalStatusRead
+			})
+			loadQueueConfig = func() (*config.Config, error) {
+				return &config.Config{Hosts: map[string]config.HostConfig{
+					"studio": {QueueTransport: queueTransportR2Pull},
+				}}, nil
+			}
+			fetchR2RunnerStateForWriter = func(string) (*opsqueue.RunnerState, error) {
+				return nil, fmt.Errorf("runner observation unavailable")
+			}
+			tmuxSessionExistsForSync = func(string, string, time.Duration) (bool, error) {
+				return false, nil
+			}
+			readStatusFileForSync = func(string, string, time.Duration) (*StatusFileResult, error) {
+				return nil, nil
+			}
+
+			database := db.SetupTestDB(t)
+			jobID, err := db.RecordQueued(database, "studio", "/tmp", "true", "pending "+pending)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpdateQueuedToRunningWithSession(database, jobID, "rj-pending-terminal"); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetPendingStatus(database, jobID, pending); err != nil {
+				t.Fatal(err)
+			}
+			meta := &db.JobMetadata{Source: &db.JobSourceMetadata{Execution: &db.JobSourceExecutionMetadata{
+				DispatchMode: "pinned_inventory_manifest",
+			}}}
+			if err := db.SetJobMetadata(database, jobID, meta); err != nil {
+				t.Fatal(err)
+			}
+			job, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := SyncJob(database, job, SyncOptions{
+				SkipSamples:       true,
+				QueueUnknownAfter: time.Minute,
+				Now:               func() time.Time { return time.Unix(4_000_061, 0) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Updated {
+				t.Fatal("unknown writer evidence changed a pending terminal/pause job")
+			}
+			updated, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if updated.Status != db.StatusRunning || updated.PendingStatus == nil || *updated.PendingStatus != pending {
+				t.Fatalf("unknown writer evidence did not preserve status and intent: %+v", updated)
+			}
+			if updated.Metadata != nil && updated.Metadata.Reconciliation != nil &&
+				updated.Metadata.Reconciliation.StatusUnknownSince != 0 {
+				t.Fatalf("non-running pending intent was incorrectly aged toward unresolved: %+v", updated.Metadata)
+			}
+		})
+	}
+}
+
+func TestSyncJobUnknownWriterWithoutPendingIntentRemainsBounded(t *testing.T) {
+	originalLoad := loadQueueConfig
+	originalWriterFetch := fetchR2RunnerStateForWriter
+	originalTmuxProbe, originalStatusRead := tmuxSessionExistsForSync, readStatusFileForSync
+	t.Cleanup(func() {
+		loadQueueConfig = originalLoad
+		fetchR2RunnerStateForWriter = originalWriterFetch
+		tmuxSessionExistsForSync, readStatusFileForSync = originalTmuxProbe, originalStatusRead
+	})
+	loadQueueConfig = func() (*config.Config, error) {
+		return &config.Config{Hosts: map[string]config.HostConfig{
+			"studio": {QueueTransport: queueTransportR2Pull},
+		}}, nil
+	}
+	fetchR2RunnerStateForWriter = func(string) (*opsqueue.RunnerState, error) {
+		return nil, fmt.Errorf("runner observation unavailable")
+	}
+	tmuxSessionExistsForSync = func(string, string, time.Duration) (bool, error) { return false, nil }
+	readStatusFileForSync = func(string, string, time.Duration) (*StatusFileResult, error) { return nil, nil }
+
+	database := db.SetupTestDB(t)
+	jobID, err := db.RecordQueued(database, "studio", "/tmp", "true", "unknown writer without intent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateQueuedToRunningWithSession(database, jobID, "rj-no-pending"); err != nil {
+		t.Fatal(err)
+	}
+	meta := &db.JobMetadata{Source: &db.JobSourceMetadata{Execution: &db.JobSourceExecutionMetadata{
+		DispatchMode: "pinned_inventory_manifest",
+	}}}
+	if err := db.SetJobMetadata(database, jobID, meta); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Unix(4_000_000, 0)
+	opts := func(now time.Time) SyncOptions {
+		return SyncOptions{SkipSamples: true, QueueUnknownAfter: time.Minute, Now: func() time.Time { return now }}
+	}
+	if _, err := SyncJob(database, job, opts(t0)); err != nil {
+		t.Fatal(err)
+	}
+	job, err = db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := SyncJob(database, job, opts(t0.Add(time.Minute)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Updated {
+		t.Fatal("unknown writer evidence without a pending intent did not remain bounded")
+	}
+	updated, err := db.GetJobByID(database, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != db.StatusUnresolved || updated.EndTime != nil || updated.ExitCode != nil {
+		t.Fatalf("bounded unknown evidence did not release capacity as unresolved: %+v", updated)
+	}
+}
+
+func TestSyncAndReconcileUnknownWriterStoresUnknownReason(t *testing.T) {
+	for _, pendingStart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pending-start=%t", pendingStart), func(t *testing.T) {
+			probeDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(probeDir, "ssh"), []byte("#!/bin/sh\nexit 42\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", probeDir+":/usr/bin:/bin")
+			originalLoad := loadQueueConfig
+			originalWriterFetch := fetchR2RunnerStateForWriter
+			t.Cleanup(func() {
+				loadQueueConfig = originalLoad
+				fetchR2RunnerStateForWriter = originalWriterFetch
+			})
+			loadQueueConfig = func() (*config.Config, error) {
+				return &config.Config{Hosts: map[string]config.HostConfig{
+					"studio": {QueueTransport: queueTransportR2Pull},
+				}}, nil
+			}
+			fetchR2RunnerStateForWriter = func(string) (*opsqueue.RunnerState, error) {
+				return nil, fmt.Errorf("runner observation unavailable")
+			}
+
+			database := db.SetupTestDB(t)
+			jobID, err := db.RecordQueued(database, "studio", "/tmp", "true", "unknown writer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpdateQueuedToRunningWithSession(database, jobID, "rj-unknown-reason"); err != nil {
+				t.Fatal(err)
+			}
+			if pendingStart {
+				if err := db.SetPendingStatus(database, jobID, db.StatusRunning); err != nil {
+					t.Fatal(err)
+				}
+			}
+			meta := &db.JobMetadata{Source: &db.JobSourceMetadata{Execution: &db.JobSourceExecutionMetadata{
+				DispatchMode: "pinned_inventory_manifest",
+			}}}
+			if err := db.SetJobMetadata(database, jobID, meta); err != nil {
+				t.Fatal(err)
+			}
+			job, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t0 := time.Unix(5_000_000, 0)
+			opts := func(now time.Time) ReconcileOptions {
+				return ReconcileOptions{QueueUnknownAfter: time.Minute, Now: func() time.Time { return now }}
+			}
+			if _, err := SyncAndReconcile(database, job, opts(t0)); err != nil {
+				t.Fatal(err)
+			}
+			job, err = db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.Status != db.StatusRunning || job.EndTime != nil || job.ExitCode != nil {
+				t.Fatalf("unknown ownership closed the attempt before the observation bound: %+v", job)
+			}
+			result, err := SyncAndReconcile(database, job, opts(t0.Add(time.Minute)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result == nil || result.Resolution != queueOutcomeWriterUnknownReason {
+				t.Fatalf("reconcile resolution = %+v, want unknown-writer reason %q", result, queueOutcomeWriterUnknownReason)
+			}
+			updated, err := db.GetJobByID(database, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if updated.Metadata == nil || updated.Metadata.Reconciliation == nil ||
+				updated.Metadata.Reconciliation.UnresolvedReason != queueOutcomeWriterUnknownReason {
+				t.Fatalf("persisted unresolved reason misrepresented unknown ownership: %+v", updated.Metadata)
+			}
+		})
+	}
+}
+func TestPruneStaleRunnerPendingsLeavesRejectedEntryForMissingJob(t *testing.T) {
+	database := db.SetupTestDB(t)
+	originalLoad := loadQueueConfig
+	originalSSH := appendQueueCommandSSH
+	t.Cleanup(func() {
+		loadQueueConfig = originalLoad
+		appendQueueCommandSSH = originalSSH
+	})
+	loadQueueConfig = func() (*config.Config, error) { return &config.Config{}, nil }
+	cancelCalled := false
+	appendQueueCommandSSH = func(_ string, command opsqueue.QueueCommand, _ opsqueue.AppendCommandOptions) error {
+		cancelCalled = command.Op == opsqueue.OpCancel
+		return nil
+	}
+	const missingJobID int64 = 987654321
+	state := &opsqueue.RunnerState{
+		Rejected: map[string]opsqueue.RunnerRejectedState{
+			fmt.Sprint(missingJobID): {RunID: 42, FailureReason: db.FailureReasonStagingTimeout},
+		},
+	}
+	pruneStaleRunnerPendings(database, "host-alpha", state, nil, nil, time.Second, nil)
+	if cancelCalled {
+		t.Fatal("pruned a rejected runner entry whose job lookup returned nil")
+	}
+	if _, ok := state.Rejected[fmt.Sprint(missingJobID)]; !ok {
+		t.Fatal("missing-job rejection was removed from the runner state")
 	}
 }

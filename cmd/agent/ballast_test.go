@@ -15,6 +15,7 @@ func TestCurrentJobIDFromPhase(t *testing.T) {
 		{"finalizing:66", 66},
 		{"uploading:77", 77},
 		{"disk-full:88", 88},
+		{"setup:42:benchmark_gpu_idle|77|1|x", 42},
 		{"grace", 0},
 		{"running:not-a-number", 0},
 	}

@@ -15,7 +15,10 @@ var httpClient = &http.Client{Timeout: 30 * time.Second}
 // Post sends a text message to the configured Slack webhook.
 // Returns nil if no webhook is configured.
 func Post(message string) error {
-	webhook := GetWebhook()
+	webhook, err := GetWebhook()
+	if err != nil {
+		return err
+	}
 	if webhook == "" {
 		return nil
 	}

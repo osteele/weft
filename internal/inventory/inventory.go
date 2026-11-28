@@ -124,6 +124,57 @@ type HostSpec struct {
 	Benchmark           BenchmarkGateSpec `yaml:"benchmark,omitempty"`
 	Capabilities        []string          `yaml:"capabilities,omitempty"`
 	AgentConcurrency    map[string]int    `yaml:"agent_concurrency,omitempty"`
+	CordonSchedule      *CordonSchedule   `yaml:"cordon_schedule,omitempty"`
+}
+
+// CordonSchedule declares recurring local-time windows during which an
+// inventory host should not receive newly placed work.
+type CordonSchedule struct {
+	Timezone string         `yaml:"timezone,omitempty"`
+	Windows  []CordonWindow `yaml:"windows"`
+}
+
+// CordonWindow is a weekday interval in HH:MM local time; end <= start means it ends the next day.
+type CordonWindow struct {
+	Days  []string `yaml:"days"`
+	Start string   `yaml:"start"`
+	End   string   `yaml:"end"`
+}
+
+var weekdayNames = map[string]time.Weekday{"sun": time.Sunday, "mon": time.Monday, "tue": time.Tuesday, "wed": time.Wednesday, "thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday}
+
+// Validate checks schedule syntax and rejects overnight intervals explicitly.
+func (s *CordonSchedule) Validate() error {
+	if s == nil {
+		return nil
+	}
+	if s.Timezone != "" {
+		if _, err := time.LoadLocation(s.Timezone); err != nil {
+			return fmt.Errorf("cordon_schedule timezone %q: %w", s.Timezone, err)
+		}
+	}
+	if len(s.Windows) == 0 {
+		return fmt.Errorf("cordon_schedule.windows must not be empty")
+	}
+	for i, w := range s.Windows {
+		if len(w.Days) == 0 {
+			return fmt.Errorf("cordon_schedule.windows[%d].days must not be empty", i)
+		}
+		for _, d := range w.Days {
+			if _, ok := weekdayNames[strings.ToLower(d)]; !ok {
+				return fmt.Errorf("cordon_schedule.windows[%d]: unknown day %q (use sun, mon, tue, wed, thu, fri, sat)", i, d)
+			}
+		}
+		start, err := time.Parse("15:04", w.Start)
+		if err != nil || start.Format("15:04") != w.Start {
+			return fmt.Errorf("cordon_schedule.windows[%d].start must be HH:MM", i)
+		}
+		end, err := time.Parse("15:04", w.End)
+		if err != nil || end.Format("15:04") != w.End {
+			return fmt.Errorf("cordon_schedule.windows[%d].end must be HH:MM", i)
+		}
+	}
+	return nil
 }
 
 // Platform returns the canonical execution platform, or empty when inventory
@@ -301,6 +352,33 @@ func HostMaxGPUMemoryGB(name string) int {
 	return maxMem
 }
 
+// ParseMemMiB reads reported GPU memory without losing fractional GiB.
+// Unknown units or missing memory provide no evidence of capacity.
+func ParseMemMiB(s string) int {
+	s = strings.ToLower(strings.TrimSpace(s))
+	i := 0
+	for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
+		i++
+	}
+	if i == 0 {
+		return 0
+	}
+	value, err := strconv.ParseFloat(s[:i], 64)
+	if err != nil || value <= 0 {
+		return 0
+	}
+	switch strings.TrimSpace(s[i:]) {
+	case "", "g", "gb", "gib":
+		return int(math.Floor(value * 1024))
+	case "m", "mb":
+		return int(math.Floor(value * 1024 / 1000))
+	case "mi", "mib":
+		return int(math.Floor(value))
+	default:
+		return 0
+	}
+}
+
 // ParseMemGB extracts an integer GiB/GB value from strings like "24GB",
 // "80gb", "24576MiB", or "80".
 func ParseMemGB(s string) int {
@@ -428,3 +506,7 @@ func applyHostConfig(base HostSpec, cfg config.HostConfig) HostSpec {
 	}
 	return base
 }
+
+// DefaultStagingTimeout bounds source and input materialization per attempt.
+// It matches the existing one-hour rental staging supervisor default.
+const DefaultStagingTimeout = time.Hour

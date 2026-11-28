@@ -255,22 +255,31 @@ func TestListBugsSurfacesClosedWithRecentRecurrences(t *testing.T) {
 }
 
 func TestBugRecurrenceMigrationAddsColumns(t *testing.T) {
-	// Kills the mutation that removes or misnumbers the bugs recurrence
-	// migration: opening a one-version-behind database must apply it and
-	// produce the recurrence columns.
-	path := filepath.Join(t.TempDir(), "jobs.db")
-	seedPendingMigrationTestDBFile(t, path)
-	restorePath := SetDBPath(path)
-	t.Cleanup(restorePath)
-
-	database, err := Open()
+	// The recurrence migration is v63. Starting before that fixed boundary
+	// makes a missing or misnumbered migration observable as history grows.
+	const recurrenceVersion = 63
+	database, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "jobs.db"))
 	if err != nil {
-		t.Fatalf("Open pending-migration database: %v", err)
+		t.Fatalf("open historical database: %v", err)
 	}
 	t.Cleanup(func() { database.Close() })
-	version := migrations.Version(t.Context(), database)
-	if version != migrations.Target() {
-		t.Fatalf("version = %d, want %d", version, migrations.Target())
+	if err := migrations.UpTo(t.Context(), database, recurrenceVersion-1); err != nil {
+		t.Fatalf("prepare pre-recurrence schema: %v", err)
+	}
+	for _, col := range bugColumnDDLs() {
+		present, err := bugColumnPresent(database, col[0])
+		if err != nil {
+			t.Fatalf("check column %s before migration: %v", col[0], err)
+		}
+		if present {
+			t.Fatalf("column %s already present before recurrence migration", col[0])
+		}
+	}
+	if err := migrations.UpTo(t.Context(), database, recurrenceVersion); err != nil {
+		t.Fatalf("apply recurrence migration: %v", err)
+	}
+	if version, err := migrations.Version(t.Context(), database); err != nil || version != recurrenceVersion {
+		t.Fatalf("version = %d (%v), want %d", version, err, recurrenceVersion)
 	}
 	for _, col := range bugColumnDDLs() {
 		present, err := bugColumnPresent(database, col[0])
@@ -278,7 +287,7 @@ func TestBugRecurrenceMigrationAddsColumns(t *testing.T) {
 			t.Fatalf("check column %s after migration: %v", col[0], err)
 		}
 		if !present {
-			t.Fatalf("column %s missing after applying the last migration", col[0])
+			t.Fatalf("column %s missing after applying recurrence migration v%d", col[0], recurrenceVersion)
 		}
 	}
 }

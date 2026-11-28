@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/osteele/weft/internal/config"
+	"github.com/osteele/weft/internal/secrets"
 )
 
 const (
@@ -23,7 +24,9 @@ const (
 )
 
 // summarizeJobLogs calls the configured LLM API to produce a brief summary of job logs.
-// Returns empty string if no API key is configured or on error.
+// Returns empty string if no API key is configured or on error; a configured
+// key that cannot be resolved is logged with the named resolution error
+// before the empty result, never silently dropped.
 func summarizeJobLogs(jobLogs map[int64]string) string {
 	if len(jobLogs) == 0 {
 		return ""
@@ -34,7 +37,11 @@ func summarizeJobLogs(jobLogs map[int64]string) string {
 		return ""
 	}
 	provider := cfg.LLMProvider()
-	key := lookupSummaryAPIKey(provider, cfg.LLM.APIKey)
+	key, err := lookupSummaryAPIKey(provider, cfg.LLM.APIKey)
+	if err != nil {
+		slog.Warn("job-log summary disabled: provider key is configured but cannot be resolved", "component", "slack", "error", err)
+		return ""
+	}
 	if key == "" {
 		return ""
 	}
@@ -58,32 +65,68 @@ func summarizeJobLogs(jobLogs map[int64]string) string {
 	return summary
 }
 
-func lookupSummaryAPIKey(provider, configured string) string {
+// lookupSummaryAPIKey applies the provider's key precedence: environment
+// variables first, then structured config, then the legacy config file
+// lines. The first configured candidate wins. A configured candidate that
+// cannot be resolved stops the search with a named error: falling through a
+// broken reference to a wider credential would silently change which key
+// signs the request.
+func lookupSummaryAPIKey(provider, configured string) (string, error) {
+	env := func(names ...string) func() (string, error) {
+		return func() (string, error) {
+			for _, name := range names {
+				if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+					return v, nil
+				}
+			}
+			return "", nil
+		}
+	}
 	if strings.EqualFold(strings.TrimSpace(provider), "openrouter") {
-		return firstConfigured(
-			os.Getenv("OPENROUTER_API_KEY"),
-			os.Getenv("CLAUDE_OPENROUTER_API_KEY"),
-			os.Getenv("CLAUDEM_OPENROUTER_API_KEY"),
-			configured,
-			getConfigValue("OPENROUTER_API_KEY", "OPENROUTER_API_KEY"),
-			getConfigValue("CLAUDE_OPENROUTER_API_KEY", "CLAUDE_OPENROUTER_API_KEY"),
-			getConfigValue("CLAUDEM_OPENROUTER_API_KEY", "CLAUDEM_OPENROUTER_API_KEY"),
+		return firstConfiguredKey(
+			env("OPENROUTER_API_KEY", "CLAUDE_OPENROUTER_API_KEY", "CLAUDEM_OPENROUTER_API_KEY"),
+			func() (string, error) {
+				value, err := secrets.ResolveRef(configured)
+				if err != nil {
+					return "", fmt.Errorf("llm.api_key: %w", err)
+				}
+				return value, nil
+			},
+			func() (string, error) { return getConfigValue("OPENROUTER_API_KEY", "OPENROUTER_API_KEY") },
+			func() (string, error) {
+				return getConfigValue("CLAUDE_OPENROUTER_API_KEY", "CLAUDE_OPENROUTER_API_KEY")
+			},
+			func() (string, error) {
+				return getConfigValue("CLAUDEM_OPENROUTER_API_KEY", "CLAUDEM_OPENROUTER_API_KEY")
+			},
 		)
 	}
-	return firstConfigured(
-		os.Getenv("ANTHROPIC_API_KEY"),
-		configured,
-		getConfigValue("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
+	return firstConfiguredKey(
+		env("ANTHROPIC_API_KEY"),
+		func() (string, error) {
+			value, err := secrets.ResolveRef(configured)
+			if err != nil {
+				return "", fmt.Errorf("llm.api_key: %w", err)
+			}
+			return value, nil
+		},
+		func() (string, error) { return getConfigValue("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY") },
 	)
 }
 
-func firstConfigured(values ...string) string {
-	for _, value := range values {
-		if trimmed := strings.TrimSpace(value); trimmed != "" {
-			return trimmed
+// firstConfiguredKey returns the first candidate with a non-empty value. An
+// error from any candidate aborts: an unreadable source is not "unconfigured".
+func firstConfiguredKey(candidates ...func() (string, error)) (string, error) {
+	for _, get := range candidates {
+		value, err := get()
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(value) != "" {
+			return value, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func truncateTail(s string, maxBytes int) string {

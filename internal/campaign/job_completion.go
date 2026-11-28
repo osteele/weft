@@ -29,6 +29,18 @@ const (
 	SourceMarkerFallback = "marker-fallback"
 )
 
+// finalizeCheckAndSyncJobCompleteRun re-evaluates processed evidence only for
+// the completed-launch safety net. Ordinary reconciliation keeps its gate.
+var finalizeCheckAndSyncJobCompleteRun = func(ctx context.Context, r2c *r2.Client, database *sql.DB, jobID, runID int64) (bool, error) {
+	if r2c == nil || !r2c.IsConfigured() {
+		return false, fmt.Errorf("completion observation unavailable: R2 is not configured")
+	}
+	if runID <= 0 {
+		return false, fmt.Errorf("completion observation requires an exact attempt")
+	}
+	return checkAndSyncJobCompleteRun(ctx, r2c, database, jobID, runID, false, true)
+}
+
 // CheckAndSyncJobComplete checks whether R2 has a .complete marker for a
 // specific job and, if so, records the completion in the DB. This provides a
 // fast path for job completion during watch: instead of waiting for the full
@@ -65,6 +77,14 @@ func CheckAndSyncJobComplete(ctx context.Context, r2c *r2.Client, database *sql.
 				"component", "reconcile", "job_id", jobID, "error", err)
 			return false
 		}
+		if !needsBackfill && latestRunID.Valid {
+			needsBackfill, err = CloudSourceReceiptPending(database, jobID, latestRunID.Int64)
+			if err != nil {
+				slog.Warn("failed to evaluate cloud source receipt backfill need",
+					"component", "reconcile", "job_id", jobID, "run_id", latestRunID.Int64, "error", err)
+				return false
+			}
+		}
 		if !needsBackfill {
 			slog.Debug("skipping completion sync for terminal job with complete metadata",
 				"component", "reconcile", "job_id", jobID, "reason", "terminal_complete_skip")
@@ -81,14 +101,26 @@ func CheckAndSyncJobComplete(ctx context.Context, r2c *r2.Client, database *sql.
 	if latestRunID.Valid {
 		runID = latestRunID.Int64
 	}
-	return checkAndSyncJobCompleteRun(ctx, r2c, database, jobID, runID, allowAnyRunFallback)
+	recorded, _ := checkAndSyncJobCompleteRun(ctx, r2c, database, jobID, runID, allowAnyRunFallback, false)
+	return recorded
 }
 
-func CheckAndSyncJobCompleteRun(ctx context.Context, r2c *r2.Client, database *sql.DB, jobID, runID int64) bool {
-	if !r2c.IsConfigured() || runID <= 0 {
-		return false
+// CheckAndSyncJobCompleteRun probes an exact attempt during ordinary
+// reconciliation, preserving the processed-marker gate. False without error
+// means confirmed marker absence; unusable or already processed evidence
+// retains an error instead of permitting destructive inference.
+func CheckAndSyncJobCompleteRun(ctx context.Context, r2c *r2.Client, database *sql.DB, jobID, runID int64) (bool, error) {
+	if r2c == nil || !r2c.IsConfigured() {
+		return false, fmt.Errorf("completion observation unavailable: R2 is not configured")
 	}
-	return checkAndSyncJobCompleteRun(ctx, r2c, database, jobID, runID, false)
+	if runID <= 0 {
+		return false, fmt.Errorf("completion observation requires an exact attempt")
+	}
+	recorded, err := checkAndSyncJobCompleteRun(ctx, r2c, database, jobID, runID, false, false)
+	if err != nil {
+		slog.Debug("completion observation unavailable", "component", "reconcile", "job_id", jobID, "run_id", runID, "error", err)
+	}
+	return recorded, err
 }
 
 // ProcessedMarkerWriter is the subset of r2.Client needed to mark a completion
@@ -103,9 +135,23 @@ type ProcessedMarkerWriter interface {
 // Transition-validation rejections and abandoned/missing attempt completions
 // are permanent; transient errors (e.g. DB I/O) are left unprocessed so a
 // later pass can retry. Returns true if the marker was written.
+//
+// Chronology conflicts (db.ErrCloudCompletionChronologyConflict) are settled
+// only for identity-less keys (runID<=0): an unscoped legacy marker carries no
+// attempt identity, so the writer could never attribute its payload to
+// anything but the current authoritative attempt, and re-reading it can only
+// re-reject. An attempt-scoped key stays unprocessed: the contradiction
+// proves the payload does not describe that attempt, and that attempt's own
+// completion may still arrive at the same key — consuming the scoped marker
+// would suppress exactly that completion instead of merely silencing a retry.
 func MarkRejectedCompletionProcessed(ctx context.Context, w ProcessedMarkerWriter, jobID, runID int64, err error) bool {
 	var ite *status.InvalidTransitionError
-	if !errors.As(err, &ite) && !db.IsPermanentCloudCompletionNoop(err) {
+	switch {
+	case errors.As(err, &ite):
+	case errors.Is(err, db.ErrCloudCompletionChronologyConflict) && runID > 0:
+		return false
+	case db.IsPermanentCloudCompletionNoop(err) || errors.Is(err, db.ErrCloudCompletionChronologyConflict):
+	default:
 		return false
 	}
 	_ = w.PutMarker(ctx, r2keys.JobAttemptProcessed(jobID, runID))
@@ -132,7 +178,7 @@ func nonTerminalCompletionFallbackAllowed(database *sql.DB, currentStatus string
 	return !(ok && verb == PhaseRunning && phaseJobID == jobID)
 }
 
-func checkAndSyncJobCompleteRun(ctx context.Context, r2c *r2.Client, database *sql.DB, jobID, runID int64, allowAnyRunFallback bool) bool {
+func checkAndSyncJobCompleteRun(ctx context.Context, r2c *r2.Client, database *sql.DB, jobID, runID int64, allowAnyRunFallback, recoverProcessed bool) (bool, error) {
 	// Check for .complete marker at the latest_run_id; on miss, when the job
 	// is terminal and needs backfill, scan the job's prefix for any other
 	// run_id that has a marker (cleanupStaleAttempts may have advanced
@@ -140,34 +186,60 @@ func checkAndSyncJobCompleteRun(ctx context.Context, r2c *r2.Client, database *s
 	completeKey := r2keys.JobAttemptComplete(jobID, runID)
 	SyncAttemptPublicationReport(ctx, r2c, database, jobID, runID)
 	markerData, markerLastModified, markerErr := r2c.GetObjectWithMeta(ctx, completeKey)
-	if markerErr != nil || len(markerData) == 0 {
+	if markerErr != nil {
+		if !r2.IsNotFound(markerErr) {
+			return false, fmt.Errorf("observe completion for job %d attempt %d: %w", jobID, runID, markerErr)
+		}
 		if !allowAnyRunFallback {
-			return false
+			return false, nil
 		}
 		altRunID, ok := findAnyCompletedRunID(ctx, r2c, jobID)
 		if !ok {
-			return false
+			return false, fmt.Errorf("older-attempt completion lookup for job %d was not confirmed", jobID)
 		}
 		runID = altRunID
 		SyncAttemptPublicationReport(ctx, r2c, database, jobID, runID)
 		completeKey = r2keys.JobAttemptComplete(jobID, runID)
 		markerData, markerLastModified, markerErr = r2c.GetObjectWithMeta(ctx, completeKey)
-		if markerErr != nil || len(markerData) == 0 {
-			return false
+		if markerErr != nil {
+			return false, fmt.Errorf("observe listed completion for job %d attempt %d: %w", jobID, runID, markerErr)
 		}
 		slog.Debug("recovered completion marker at older run_id",
 			"component", "reconcile", "job_id", jobID, "run_id", runID,
 			"reason", "run_id_mismatch_backfill")
 	}
+	if len(markerData) == 0 {
+		return false, fmt.Errorf("completion marker for job %d attempt %d is empty", jobID, runID)
+	}
+	marker, markerParseErr := db.ParseJobCompletionMarker(markerData)
+	if markerParseErr != nil {
+		slog.Warn("failed to parse cloud completion marker", "component", "reconcile", "job_id", jobID, "run_id", runID, "error", markerParseErr)
+		return false, markerParseErr
+	}
+	if marker.RunID != 0 && marker.RunID != runID {
+		slog.Warn("cloud completion marker run mismatch", "component", "reconcile", "job_id", jobID, "run_id", runID, "marker_run_id", marker.RunID)
+		return false, fmt.Errorf("completion marker identifies attempt %d instead of %d", marker.RunID, runID)
+	}
 
-	// Skip completions already marked processed — either ingested by the full
-	// sync pass, or permanently rejected by transition validation. Without
-	// this gate a permanently-rejected completion would be re-downloaded and
-	// re-rejected on every reconcile/backfill pass.
-	if processed, err := r2c.ObjectExists(ctx, r2keys.JobAttemptProcessed(jobID, runID)); err == nil && processed {
-		slog.Debug("skipping completion already marked processed",
-			"component", "reconcile", "job_id", jobID, "run_id", runID)
-		return false
+	if err := db.RecordJobRentalReceipt(database, jobID, runID, marker.RentalSpend); err != nil {
+		return false, err
+	}
+
+	// Ordinary sync skips processed evidence. Exact-attempt recovery must
+	// re-evaluate it: an acknowledgement can outlive the local transition or
+	// record permanent rejection rather than successful ingestion.
+	if !recoverProcessed {
+		if processed, err := r2c.ObjectExists(ctx, r2keys.JobAttemptProcessed(jobID, runID)); err == nil && processed {
+			pending, pendingErr := CloudSourceReceiptPending(database, jobID, runID)
+			if pendingErr == nil && pending {
+				if _, sourceErr := SyncCloudSourceExecution(ctx, r2c, database, jobID, runID, "", time.Time{}); sourceErr != nil {
+					slog.Warn("processed completion source receipt remains pending", "component", "reconcile", "job_id", jobID, "run_id", runID, "error", sourceErr)
+				}
+			}
+			slog.Debug("skipping completion already marked processed",
+				"component", "reconcile", "job_id", jobID, "run_id", runID)
+			return false, fmt.Errorf("completion marker for job %d attempt %d is already processed", jobID, runID)
+		}
 	}
 
 	// Download results to parse exit code and times
@@ -175,16 +247,34 @@ func checkAndSyncJobCompleteRun(ctx context.Context, r2c *r2.Client, database *s
 	var exitCode *int
 	var startTimeUnix, endTimeUnix int64
 	var failureReason, killReason string
+	semantic := marker.WorkerResult
 	source := SourceResults
 
 	if tmpDir, err := os.MkdirTemp("", fmt.Sprintf("weft-complete-%d-*", jobID)); err == nil {
 		defer os.RemoveAll(tmpDir)
 		if err := r2c.DownloadResults(ctx, resultPrefix, tmpDir); err != nil {
-			slog.Warn("results download failed, trying .complete marker fallback",
+			slog.Warn("results download failed, using .complete marker fallback",
 				"component", "reconcile", "job_id", jobID, "run_id", runID, "error", err)
 		} else {
 			jobIDStr := strconv.FormatInt(jobID, 10)
-			exitCode, startTimeUnix, endTimeUnix, failureReason, killReason = db.ParseCloudJobResult(tmpDir, jobIDStr)
+			result := db.ParseCloudJobResult(tmpDir, jobIDStr)
+			exitCode, startTimeUnix, endTimeUnix = result.ExitCode, result.StartTimeUnix, result.EndTimeUnix
+			failureReason, killReason = result.FailureReason, result.KillReason
+			if result.RunID != 0 && result.RunID != runID {
+				slog.Warn("cloud completion record run mismatch", "component", "reconcile", "job_id", jobID, "run_id", runID, "record_run_id", result.RunID)
+				return false, fmt.Errorf("completion record identifies attempt %d instead of %d", result.RunID, runID)
+			}
+			if semantic != nil && result.Semantic != nil && *semantic != *result.Semantic {
+				slog.Warn("cloud completion evidence contradicts marker outcome", "component", "reconcile", "job_id", jobID, "run_id", runID)
+				return false, fmt.Errorf("completion record contradicts the marker outcome")
+			}
+			if semantic == nil {
+				semantic = result.Semantic
+			}
+			if marker.RunID != 0 && exitCode != nil && *exitCode != marker.ExitCode {
+				slog.Warn("cloud completion record exit contradicts marker", "component", "reconcile", "job_id", jobID, "run_id", runID)
+				return false, fmt.Errorf("completion record contradicts the marker exit code")
+			}
 			if _, ingestErr := db.IngestCloudJobPublicationReport(database, tmpDir, jobIDStr, jobID, runID); ingestErr != nil {
 				slog.Warn("failed to ingest completion publication report",
 					"component", "reconcile", "job_id", jobID, "run_id", runID, "error", ingestErr)
@@ -192,19 +282,12 @@ func checkAndSyncJobCompleteRun(ctx context.Context, r2c *r2.Client, database *s
 		}
 	}
 
-	// Fallback to .complete marker content if results haven't been uploaded yet
 	if exitCode == nil {
-		if code, parseErr := strconv.Atoi(strings.TrimSpace(string(markerData))); parseErr == nil {
-			exitCode = &code
-			source = SourceMarkerFallback
-			slog.Debug("using exit code from .complete marker (results not yet available)",
-				"component", "reconcile", "job_id", jobID, "run_id", runID, "exit_code", code)
-		} else {
-			slog.Warn("failed to parse exit code from .complete marker",
-				"component", "reconcile", "job_id", jobID, "run_id", runID,
-				"marker_content", string(markerData), "error", parseErr)
-			return false
-		}
+		code := marker.ExitCode
+		exitCode = &code
+		startTimeUnix, endTimeUnix = marker.StartTime, marker.EndTime
+		source = SourceMarkerFallback
+		failureReason, killReason = marker.FailureReason, marker.KillReason
 	}
 
 	// If no start_time from completion record, try .started marker
@@ -214,19 +297,24 @@ func checkAndSyncJobCompleteRun(ctx context.Context, r2c *r2.Client, database *s
 		}
 	}
 
-	recordResult, err := db.RecordCloudJobCompletionWithTransition(database, jobID, *exitCode, startTimeUnix, endTimeUnix, failureReason, killReason, markerLastModified, runID)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	recordResult, err := db.RecordCloudJobCompletionWithTransition(database, jobID, *exitCode, startTimeUnix, endTimeUnix, failureReason, killReason, markerLastModified, runID, semantic)
 	if err != nil {
 		if MarkRejectedCompletionProcessed(ctx, r2c, jobID, runID, err) {
 			slog.Debug("marked permanently unrecordable cloud completion processed",
 				"component", "reconcile", "job_id", jobID, "run_id", runID, "source", source, "error", err)
-			return false
+			return false, err
 		}
 		slog.Warn("failed to record completion for job",
 			"component", "reconcile", "job_id", jobID, "source", source, "error", err)
-		return false
+		return false, err
 	}
-	if source == SourceResults {
-		persistCloudSourceVerification(database, jobID, runID, failureReason, markerLastModified)
+	if source == SourceResults || failureReason == db.FailureReasonSourceRestoreFailed {
+		if _, sourceErr := SyncCloudSourceExecution(ctx, r2c, database, jobID, runID, failureReason, markerLastModified); sourceErr != nil {
+			slog.Warn("cloud source receipt remains pending", "component", "reconcile", "job_id", jobID, "run_id", runID, "error", sourceErr)
+		}
 	}
 	launchID := recordResult.LaunchID
 
@@ -236,7 +324,7 @@ func checkAndSyncJobCompleteRun(ctx context.Context, r2c *r2.Client, database *s
 		host = db.LaunchHost(launchID)
 	}
 	if recordResult.Transitioned {
-		if *exitCode == 0 {
+		if *exitCode == 0 && (semantic == nil || !semantic.Failed()) {
 			oplog.LogJob(oplog.OpJobComplete, jobID, host, oplog.WithDetailf("cloud exit=0 source=%s", source))
 			notify.JobTerminal(database, jobID, db.StatusCompleted, exitCode)
 		} else {
@@ -244,13 +332,17 @@ func checkAndSyncJobCompleteRun(ctx context.Context, r2c *r2.Client, database *s
 			notify.JobTerminal(database, jobID, db.StatusFailed, exitCode)
 		}
 	}
+	if recordResult.StopEvidenceApplied {
+		oplog.LogJob(oplog.OpJobSync, jobID, host,
+			oplog.WithDetailf("synthetic bookkeeping on run %d replaced by its own completion: start=%d end=%d exit=%d source=%s", runID, startTimeUnix, endTimeUnix, *exitCode, source))
+	}
 
 	// Don't clean up R2 markers here — leave them for the full sync pass
 	// which also imports phase timings and caches logs.
 
 	slog.Debug("synced job completion", "component", "reconcile", "job_id", jobID,
 		"exit_code", *exitCode, "source", source)
-	return true
+	return true, nil
 }
 
 // SyncAttemptPublicationReport ingests the durable standalone publication
@@ -318,6 +410,31 @@ func CreditManifestCompletions(database *sql.DB, r2Client *r2.Client, instanceID
 		return
 	}
 	creditManifestCompletions(database, instanceID, manifest)
+	jobs, err := db.GetLaunchJobsIncludingAttempts(database, instanceID)
+	if err != nil {
+		slog.Warn("manifest source recovery: load launch jobs", "component", "reconcile", "instance", instanceID, "error", err)
+		return
+	}
+	jobsByID := make(map[int64]*db.Job, len(jobs))
+	for _, job := range jobs {
+		jobsByID[job.ID] = job
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, summary := range manifest.Jobs {
+		job := jobsByID[summary.JobID]
+		if summary.ExitCode != 0 || job == nil || job.LatestRunID == nil || *job.LatestRunID <= 0 {
+			continue
+		}
+		runID := *job.LatestRunID
+		observedAt := time.Time{}
+		if manifest.CompletedAtUnix > 0 {
+			observedAt = time.Unix(manifest.CompletedAtUnix, 0)
+		}
+		if _, err := SyncCloudSourceExecution(ctx, r2Client, database, summary.JobID, runID, "", observedAt); err != nil {
+			slog.Warn("manifest completion source receipt remains pending", "component", "reconcile", "instance", instanceID, "job_id", summary.JobID, "run_id", runID, "error", err)
+		}
+	}
 }
 
 // creditManifestCompletions is the DB-only core of CreditManifestCompletions,
@@ -371,7 +488,6 @@ func creditManifestCompletions(database *sql.DB, instanceID int64, manifest *run
 				"job_id", summary.JobID, "error", err)
 			continue
 		}
-		persistCloudSourceVerification(database, summary.JobID, runID, "", marker)
 		if recordResult.Transitioned {
 			oplog.LogJob(oplog.OpJobComplete, summary.JobID, db.LaunchHost(instanceID),
 				oplog.WithDetailf("cloud exit=0 source=%s", SourceManifest))
@@ -387,29 +503,42 @@ func creditManifestCompletions(database *sql.DB, instanceID int64, manifest *run
 // and attempts R2 sync before marking them dead. This prevents incorrectly
 // marking jobs as dead when the agent uploaded results after the reconciler's
 // initial R2 sync but before this safety-net runs.
-func FinalizeStuckJobsWithR2Check(database *sql.DB, r2Client *r2.Client) ([]int64, error) {
-	stuck, err := db.FindStuckJobsOnCompletedLaunches(database)
+func FinalizeStuckJobsWithR2Check(ctx context.Context, database *sql.DB, r2Client *r2.Client) ([]int64, error) {
+	stuck, err := db.FindStuckJobsOnCompletedLaunches(ctx, database)
 	if err != nil {
 		return nil, err
 	}
 
-	ctx := context.Background()
 	var finalized []int64
+	var observationErrors []error
 	for _, s := range stuck {
+		if err := ctx.Err(); err != nil {
+			return finalized, errors.Join(append(observationErrors, err)...)
+		}
 		// Try R2 sync first — the .complete marker may have arrived since
 		// the reconciler last checked.
-		if r2Client != nil && reconcileCheckAndSyncJobComplete(ctx, r2Client, database, s.JobID) {
+		recorded, probeErr := finalizeCheckAndSyncJobCompleteRun(ctx, r2Client, database, s.JobID, s.AttemptID)
+		if probeErr != nil && !db.IsPermanentCloudCompletionNoop(probeErr) {
+			observationErrors = append(observationErrors, fmt.Errorf("completion status unknown for job %d attempt %d: %w", s.JobID, s.AttemptID, probeErr))
+			continue
+		}
+		if recorded {
 			slog.Debug("recovered stuck job from R2 (would have been marked dead)",
 				"component", "sync", "job_id", s.JobID)
 			finalized = append(finalized, s.JobID)
 			continue
 		}
 
-		// R2 sync failed — mark as dead
-		if err := db.MarkStuckJobDead(database, s.AttemptID); err != nil {
-			return finalized, err
+		// Exact confirmed absence or authoritative permanent rejection permits
+		// closing this orphan physical attempt on its completed launch. A
+		// processed acknowledgement alone is never failure evidence.
+		changed, err := db.MarkStuckJobDead(ctx, database, s.AttemptID)
+		if err != nil {
+			return finalized, errors.Join(append(observationErrors, err)...)
 		}
-		finalized = append(finalized, s.JobID)
+		if changed {
+			finalized = append(finalized, s.JobID)
+		}
 	}
-	return finalized, nil
+	return finalized, errors.Join(observationErrors...)
 }

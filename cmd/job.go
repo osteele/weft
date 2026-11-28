@@ -19,6 +19,7 @@ import (
 	"github.com/osteele/weft/internal/explain"
 	"github.com/osteele/weft/internal/gpucatalog"
 	"github.com/osteele/weft/internal/ids"
+	"github.com/osteele/weft/internal/issuer"
 	"github.com/osteele/weft/internal/logging"
 	"github.com/osteele/weft/internal/ops"
 	"github.com/osteele/weft/internal/orchestration"
@@ -217,6 +218,9 @@ var jobInfoCmd = &cobra.Command{
 	Long: `Show full details for a job including command, working directory,
 environment variables, and timing information.
 
+info shows recorded metadata; it does not recompute estimates. To recompute the
+disk estimate placement would use for one job, run weft job disk-estimate <job-id>.
+
 Examples:
   weft job info 42`,
 	Args: usageArgs(cobra.MinimumNArgs(1)),
@@ -343,6 +347,8 @@ var jobUnplaceCmd = &cobra.Command{
 	Long: `Remove the host or instance assignment from a queued job, returning it
 to the unplaced pool where it can be re-placed on a different host or instance.
 
+Scheduling tags and resource constraints are preserved.
+
 Works for both on-prem (inventory host) and cloud (rental instance) jobs.
 Only queued jobs can be unplaced — running jobs must be killed first.
 
@@ -414,6 +420,8 @@ func init() {
 	jobCmd.AddCommand(jobDraftCmd)
 	jobCmd.AddCommand(jobStartCmd)
 	jobCmd.AddCommand(jobInfoCmd)
+	jobCmd.AddCommand(jobLookupCmd)
+	jobCmd.AddCommand(jobFenceCmd)
 	jobPriorityCmd.Flags().BoolVar(&jobPriorityClear, "clear", false, "Clear priority instead of setting it")
 	jobCmd.AddCommand(jobPriorityCmd)
 	jobCmd.AddCommand(jobCancelCmd)
@@ -448,6 +456,7 @@ func init() {
 	jobRunCmd.Flags().StringVar(&runFromRaw, "from", "", "Copy settings from existing job ID before running")
 	jobRunCmd.Flags().StringSliceVar(&runTags, "tag", nil, "Tag to attach to the job (can be repeated). Reserved tags: 'exclusive' runs alone; 'benchmark-isolation' waits for system-wide idle; 'rental' skips local placement; 'inventory' blocks rental placement")
 	jobRunCmd.Flags().StringVar(&runProvider, "provider", "", "Cloud provider for rental placement (vastai or runpod)")
+	jobRunCmd.Flags().IntVar(&runHostMem, "host-mem", 0, "Minimum reported host RAM capacity in GiB (no headroom)")
 	addJobAddFlagAliases(jobRunCmd)
 
 	// Copy flags from log command to job log
@@ -466,10 +475,13 @@ func init() {
 	jobDescribeCmd.Flags().StringVar(&describeCommand, "command", "", "Set command")
 	jobDescribeCmd.Flags().StringVar(&describeGPU, "gpu", "", "Set GPU: device index, class, or class>=NGB (e.g., 1, a100, nvidia>=24GB)")
 	jobDescribeCmd.Flags().StringVar(&describeGPUs, "gpus", "", "Set GPUs (CUDA_VISIBLE_DEVICES)")
-	jobDescribeCmd.Flags().IntVar(&describeGPUMem, "gpu-mem", 0, "Set GPU memory reservation in GB per device")
+	jobDescribeCmd.Flags().IntVar(&describeGPUMem, "gpu-mem", 0, "Set workload GPU VRAM reservation in GiB per device (independent capacity floor from --gpu >= selector is retained)")
+	jobDescribeCmd.Flags().IntVar(&describeGPUMemMax, "gpu-mem-max", 0, "Set maximum GPU memory in GB per device (0 clears)")
+	jobDescribeCmd.Flags().StringVar(&describeGPUClass, "gpu-class", "", "GPU class or generation (e.g., a100, ampere, ampere+); '+' means that generation or newer")
 	jobDescribeCmd.Flags().IntVar(&describeCPU, "cpu", 0, "Set CPU allotment percent")
 	jobDescribeCmd.Flags().IntVar(&describeCPUCores, "cpu-cores", 0, "Set minimum CPU cores/vCPUs for rental placement (0 clears)")
-	jobDescribeCmd.Flags().IntVar(&describeCPUMem, "cpu-mem", 0, "Set host/system RAM floor in GB (0 clears)")
+	jobDescribeCmd.Flags().IntVar(&describeCPUMem, "cpu-mem", 0, "Set workload RAM floor in GiB; placement adds 2 GiB headroom unless strict (0 clears)")
+	jobDescribeCmd.Flags().IntVar(&describeHostMem, "host-mem", 0, "Set reported host RAM capacity floor in GiB, without headroom (0 clears)")
 	jobDescribeCmd.Flags().IntVar(&describeCPUReserve, "cpu-reserve", 0, "Set per-job CPU reservation in cores, normalized on the destination host (0 clears)")
 	jobDescribeCmd.Flags().StringVar(&describeProvider, "provider", "", "Cloud provider preference for rental placement (vastai or runpod)")
 
@@ -486,7 +498,7 @@ func init() {
 }
 
 func runJobMove(cmd *cobra.Command, args []string) error {
-	return runJobMoveOrPlace(args, jobMoveProject, jobMoveEach, false, jobMoveTo, jobMoveFrom, jobMoveTUI, jobMovePlain || jobMoveNoTUI, jobMoveForce)
+	return runJobMoveOrPlace(cmd.Context(), args, jobMoveProject, jobMoveEach, false, jobMoveTo, jobMoveFrom, jobMoveTUI, jobMovePlain || jobMoveNoTUI, jobMoveForce)
 }
 
 func runJobPriority(cmd *cobra.Command, args []string) error {
@@ -552,7 +564,7 @@ func addJobMoveFlags(cmd *cobra.Command, each *bool, project *string, destinatio
 	}
 }
 
-func runJobMoveOrPlace(args []string, project string, each bool, unplacedOnly bool, destinationFlag string, from string, forceTUI bool, forcePlain bool, force bool) error {
+func runJobMoveOrPlace(ctx context.Context, args []string, project string, each bool, unplacedOnly bool, destinationFlag string, from string, forceTUI bool, forcePlain bool, force bool) error {
 	dest, jobArgs, err := resolveMoveDestination(args, destinationFlag)
 	if err != nil {
 		return err
@@ -588,7 +600,7 @@ func runJobMoveOrPlace(args []string, project string, each bool, unplacedOnly bo
 		if err != nil {
 			return err
 		}
-		return moveJobsToNewInstances(database, eligible, each, useTUI, force)
+		return moveJobsToNewInstances(ctx, database, eligible, each, useTUI, force)
 	default:
 		if each {
 			return usageErrorf("--each is only valid with 'new', 'create', or 'distinct' destination")
@@ -648,9 +660,8 @@ func validateMoveSelectors(jobArgs []string, project string, from string) error 
 // resolveEligibleJobs fetches jobs by ID list and/or --project, filtering to
 // queued jobs. When unplacedOnly is true (place command), already-placed jobs
 // are also skipped. When force is true, running/starting/paused jobs are also
-// admitted; the move pipeline will atomically supersede the source attempt via
-// TransferClaim and then SSH-kill the source process via
-// orchestration.SnapshotForcedSources / TerminateForcedSources.
+// admitted; the move pipeline pins the source attempt before target handoff
+// and delivers its exact durable queue fence only after destination acceptance.
 func resolveEligibleJobs(database *sql.DB, jobArgs []string, project string, from string, unplacedOnly bool, force bool) ([]*db.Job, error) {
 	jobIDs, err := ParseJobIDs(jobArgs)
 	if err != nil {
@@ -682,7 +693,9 @@ func moveJobsToHost(database *sql.DB, jobs []*db.Job, host string) error {
 }
 
 func moveJobsToAuto(database *sql.DB, jobs []*db.Job) error {
-	errorsList := unplaceJobs(database, jobs, ops.DefaultOptions(), true, unplaceJobCallbacks{
+	opts := ops.DefaultOptions()
+	opts.UnplaceReason = "automatic placement requested"
+	errorsList := unplaceJobs(database, jobs, opts, true, unplaceJobCallbacks{
 		OnAlreadyUnplaced: func(job *db.Job) {
 			fmt.Printf("Job %s already auto\n", ids.FormatJobID(job.ID))
 		},
@@ -708,7 +721,7 @@ func moveJobsToInstance(database *sql.DB, jobs []*db.Job, instanceID int64) erro
 	return err
 }
 
-func moveJobsToNewInstances(database *sql.DB, jobs []*db.Job, separateEach bool, useLaunchTUI bool, force bool) error {
+func moveJobsToNewInstances(ctx context.Context, database *sql.DB, jobs []*db.Job, separateEach bool, useLaunchTUI bool, force bool) error {
 	if !verbose {
 		restore := logging.Suppress()
 		defer restore()
@@ -720,7 +733,7 @@ func moveJobsToNewInstances(database *sql.DB, jobs []*db.Job, separateEach bool,
 	}
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		err = moveJobsToNewInstancesOnce(database, jobs, separateEach, useLaunchTUI, force)
+		err = moveJobsToNewInstancesOnce(ctx, database, jobs, separateEach, useLaunchTUI, force)
 		if err == nil {
 			return nil
 		}
@@ -743,7 +756,7 @@ func moveJobsToNewInstances(database *sql.DB, jobs []*db.Job, separateEach bool,
 	return err
 }
 
-func moveJobsToNewInstancesOnce(database *sql.DB, jobs []*db.Job, separateEach bool, useLaunchTUI bool, force bool) error {
+func moveJobsToNewInstancesOnce(ctx context.Context, database *sql.DB, jobs []*db.Job, separateEach bool, useLaunchTUI bool, force bool) error {
 	// Keep single-job move-to-new on the same implementation path as TUI move,
 	// so behavior and instrumentation stay consistent across interfaces.
 	if len(jobs) == 1 && !separateEach {
@@ -762,7 +775,7 @@ func moveJobsToNewInstancesOnce(database *sql.DB, jobs []*db.Job, separateEach b
 		return nil
 	}
 	var launchTUI *terminal.LaunchProgressTUI
-	result, err := moveQueuedJobsToNewInstances(database, jobs, separateEach, force, orchestration.BulkCallbacks{
+	result, err := moveQueuedJobsToNewInstances(ctx, database, jobs, separateEach, force, orchestration.BulkCallbacks{
 		OnStatus: func(message string) {
 			if shouldPrintMoveLaunchStatus(useLaunchTUI, launchTUI != nil) {
 				fmt.Println(message)
@@ -839,7 +852,9 @@ func runJobUnplace(cmd *cobra.Command, args []string) error {
 	defer database.Close()
 
 	jobs, errorsList := loadJobsForUnplace(database, jobIDs)
-	errorsList = append(errorsList, unplaceJobs(database, jobs, ops.OptionsForMode(ops.TimeoutNormal), false, unplaceJobCallbacks{
+	opts := ops.OptionsForMode(ops.TimeoutNormal)
+	opts.UnplaceReason = "manually unplaced"
+	errorsList = append(errorsList, unplaceJobs(database, jobs, opts, false, unplaceJobCallbacks{
 		OnUnplaced: func(_ *db.Job, result ops.Result) {
 			fmt.Println(result.Message)
 		},
@@ -898,7 +913,7 @@ func unplaceJobs(database *sql.DB, jobs []*db.Job, opts ops.ExecuteOptions, allo
 	return errorsList
 }
 
-func runJobDiagnose(_ *cobra.Command, args []string) error {
+func runJobDiagnose(cmd *cobra.Command, args []string) error {
 	jobIDs, err := ParseJobIDs(args)
 	if err != nil {
 		return err
@@ -910,16 +925,19 @@ func runJobDiagnose(_ *cobra.Command, args []string) error {
 	defer database.Close()
 
 	jobs, errorsList := loadJobsForUnplace(database, jobIDs)
-	hydrateQueueBlockedReasons(jobs)
-	placementDiagnoser := newLivePlacementDiagnoser(database)
+	hydrateQueueBlockedReasons(cmd.Context(), jobs)
+	placementDiagnoser := newLivePlacementDiagnoser(cmd.Context(), database)
 	for i, job := range jobs {
 		if i > 0 {
 			fmt.Println("---")
 		}
-		x := explain.ForJob(database, job, time.Now())
+		x := explain.ForJob(cmd.Context(), database, job, time.Now())
 		fmt.Println(explain.DiagnoseText(x))
 		if placement := placementDiagnoser.diagnose(job); placement != "" {
 			fmt.Println(placement)
+		}
+		if needs := needsAdmissionDetailLine(cmd.Context(), database, job); needs != "" {
+			fmt.Println(needs)
 		}
 	}
 	if len(errorsList) > 0 {
@@ -1010,6 +1028,9 @@ func runInfo(cmd *cobra.Command, args []string) error {
 	run := runJobInfoFromInfoFunc
 	if sawInstance {
 		run = runInstanceStatusFromInfoFunc
+		previousInstanceJSON := instanceInfoJSON
+		instanceInfoJSON = jobInfoJSON
+		defer func() { instanceInfoJSON = previousInstanceJSON }()
 	}
 	if err := run(cmd, args); err != nil {
 		return err
@@ -1024,6 +1045,8 @@ func runJobInfo(cmd *cobra.Command, args []string) error {
 	if activeEdgeMirror != nil {
 		return runJobInfoEdge(cmd, args, activeEdgeMirror)
 	}
+	db.MarkCLITiming("info_query", "not_reached")
+	db.MarkCLITiming("info_render", "not_reached")
 	jobIDs, err := ParseJobIDs(args)
 	if err != nil {
 		return err
@@ -1069,21 +1092,30 @@ func runJobInfo(cmd *cobra.Command, args []string) error {
 	var errorsList []string
 	printed := 0
 	views := make([]jobPresentationView, 0, len(jobIDs))
+	var issuerScope *issuer.Envelope
+	if jobInfoJSON {
+		issuerScope = observeLedgerIssuer(cmd.Context(), database, "", cmd.ErrOrStderr())
+	}
 	for _, jobID := range jobIDs {
+		queryDone := db.BeginCLITiming("info_query", false)
 		job, err := db.GetJobByID(database, jobID)
 		if err != nil {
+			queryDone()
 			errorsList = append(errorsList, fmt.Sprintf("job %s: get job: %v", ids.FormatJobID(jobID), err))
 			continue
 		}
 		if job == nil {
+			queryDone()
 			errorsList = append(errorsList, fmt.Sprintf("job %s not found", ids.FormatJobID(jobID)))
 			continue
 		}
-		view, err := buildJobInfoPresentation(database, jobID)
+		view, err := buildJobInfoPresentation(cmd.Context(), database, jobID)
+		queryDone()
 		if err != nil {
 			errorsList = append(errorsList, err.Error())
 			continue
 		}
+		view.Issuer = issuerScope
 		views = append(views, view)
 		if jobInfoJSON {
 			continue
@@ -1092,7 +1124,10 @@ func runJobInfo(cmd *cobra.Command, args []string) error {
 			fmt.Fprintln(cmd.OutOrStdout(), "---")
 		}
 		printed++
-		if err := renderJobPresentation(cmd.OutOrStdout(), cmd.ErrOrStderr(), view); err != nil {
+		renderDone := db.BeginCLITiming("info_render", false)
+		err = renderJobPresentation(cmd.OutOrStdout(), cmd.ErrOrStderr(), view)
+		renderDone()
+		if err != nil {
 			return err
 		}
 	}
@@ -1101,7 +1136,13 @@ func runJobInfo(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("errors: %s", strings.Join(errorsList, "; "))
 	}
 	if jobInfoJSON {
-		return writeJobPresentationJSON(cmd.OutOrStdout(), views)
+		renderDone := db.BeginCLITiming("info_render", false)
+		err := writeJobPresentationJSON(cmd.OutOrStdout(), views)
+		renderDone()
+		return err
+	}
+	if len(views) == 0 {
+		db.MarkCLITiming("info_render", "not_executed")
 	}
 	return nil
 }
@@ -1110,7 +1151,7 @@ func printJobPayloads(w io.Writer, database *sql.DB, jobID int64) error {
 	if w == nil || database == nil || jobID <= 0 {
 		return nil
 	}
-	payloads, err := db.ListJobPayloads(database, jobID)
+	payloads, err := db.ListJobPayloads(context.Background(), database, jobID)
 	if err != nil {
 		return fmt.Errorf("read payloads for job %s: %w", ids.FormatJobID(jobID), err)
 	}
@@ -1130,26 +1171,70 @@ func printJobLifecycleProof(w io.Writer, database *sql.DB, job *db.Job) {
 		return
 	}
 	targetKind := string(job.TargetKind())
-	if launchID := jobLifecycleLaunchID(database, job); launchID != nil {
+	attempts, attemptsErr := db.ListAttempts(database, job.ID)
+	var selected *db.JobAttempt
+	if attemptsErr == nil {
+		selected = selectedJobInfoAttempt(attempts)
+	}
+	if selected != nil {
+		targetKind = "unknown"
+		if selected.LaunchID != nil && *selected.LaunchID > 0 {
+			targetKind = "rental"
+		} else if strings.TrimSpace(selected.Host) != "" {
+			targetKind = "inventory_host"
+		}
+	}
+	attemptProof := ""
+	if selected != nil {
+		attemptProof = fmt.Sprintf(" attempt_id=%d attempt_number=%d host=%s", selected.ID, selected.AttemptNumber, lifecycleValue(selected.Host))
+	}
+	legacyLaunchAssociation := attemptsErr == nil && len(attempts) == 0 && job.LaunchID != nil && *job.LaunchID > 0
+	attemptHistoryUnknown := attemptsErr != nil && job.LaunchID != nil && *job.LaunchID > 0
+	attemptAttributionUnknown := legacyLaunchAssociation || attemptHistoryUnknown
+	attemptReason := ""
+	if legacyLaunchAssociation {
+		attemptReason = "no attempt record identifies execution"
+	} else if attemptHistoryUnknown {
+		attemptReason = "attempt history unknown"
+	}
+	if attemptAttributionUnknown {
+		targetKind = "rental"
+		attemptProof = " attempt_attribution=unknown"
+	}
+	var launchID *int64
+	if attemptsErr == nil {
+		launchID = jobLifecycleLaunchIDFromAttempts(job, attempts)
+	} else if attemptHistoryUnknown {
+		launchID = job.LaunchID
+	}
+	if launchID != nil {
 		launch, err := db.GetLaunch(database, *launchID)
 		if err != nil || launch == nil {
-			fmt.Fprintf(w, "Lifecycle:   target_kind=%s instance_id=%s\n", targetKind, ids.FormatInstanceID(*launchID))
+			lifecycle := fmt.Sprintf("Lifecycle:   target_kind=%s%s instance_id=%s", targetKind, attemptProof, ids.FormatInstanceID(*launchID))
+			if attemptReason != "" {
+				lifecycle += " reason=" + attemptReason
+			}
+			fmt.Fprintln(w, lifecycle)
 			return
 		}
-		lifecycle := fmt.Sprintf("Lifecycle:   target_kind=%s provider=%s instance_id=%s provider_instance_id=%s teardown_policy=%s teardown_started_at=%s teardown_completed_at=%s",
-			lifecycleTargetKind(job, launch),
+		lifecycle := fmt.Sprintf("Lifecycle:   target_kind=%s%s provider=%s instance_id=%s provider_instance_id=%s machine_id=%s teardown_policy=%s teardown_started_at=%s teardown_completed_at=%s",
+			lifecycleTargetKind(job, launch), attemptProof,
 			lifecycleValue(launch.Provider),
 			ids.FormatInstanceID(launch.ID),
 			lifecycleValue(launch.EffectiveProviderID()),
+			lifecycleMachineID(launch),
 			lifecycleTeardownPolicy(launch),
 			lifecycleUnixValue(lifecycleTeardownStartedAt(launch)),
 			lifecycleUnixValue(lifecycleTeardownCompletedAt(launch)),
 		)
 		lifecycle += lifecycleTeardownDiagnostics(launch)
+		if attemptReason != "" {
+			lifecycle += " reason=" + attemptReason
+		}
 		fmt.Fprintln(w, lifecycle)
 		return
 	}
-	fmt.Fprintf(w, "Lifecycle:   target_kind=%s\n", targetKind)
+	fmt.Fprintf(w, "Lifecycle:   target_kind=%s%s\n", targetKind, attemptProof)
 }
 
 // printDeliveredGPU reports the hardware a rental actually provided, and warns
@@ -1212,21 +1297,39 @@ func jobLaunch(database *sql.DB, job *db.Job) *db.Launch {
 	return launch
 }
 
+// lifecycleMachineID names the physical machine recorded for a rental at
+// launch, provider-qualified. A launch with none recorded says so rather than
+// printing an empty value: some providers expose no machine identity, and an
+// older launch may predate recording it.
+func lifecycleMachineID(launch *db.Launch) string {
+	if launch == nil || strings.TrimSpace(launch.MachineID) == "" {
+		return "not_recorded"
+	}
+	return db.FormatMachineRef(launch.Provider, launch.MachineID)
+}
+
 func jobLifecycleLaunchID(database *sql.DB, job *db.Job) *int64 {
 	if job == nil {
 		return nil
-	}
-	if job.LaunchID != nil {
-		return job.LaunchID
 	}
 	attempts, err := db.ListAttempts(database, job.ID)
 	if err != nil {
 		return nil
 	}
-	for _, attempt := range attempts {
-		if attempt.LaunchID != nil {
-			return attempt.LaunchID
-		}
+	return jobLifecycleLaunchIDFromAttempts(job, attempts)
+}
+
+func jobLifecycleLaunchIDFromAttempts(job *db.Job, attempts []db.JobAttempt) *int64 {
+	if job == nil {
+		return nil
+	}
+	if attempt := selectedJobInfoAttempt(attempts); attempt != nil {
+		return attempt.LaunchID
+	}
+	// Legacy jobs may predate attempt rows. Preserve their job-level launch
+	// identity only when there is no attempt evidence to select.
+	if job.LaunchID != nil && len(attempts) == 0 {
+		return job.LaunchID
 	}
 	return nil
 }
@@ -1665,7 +1768,7 @@ func cloudRuntimeFloorForJobInfo(job *db.Job) placement.RuntimeFloor {
 		return placement.RuntimeFloor{}
 	}
 	localDir := workdir.ResolveLocal(job.EffectiveWorkingDir())
-	_, rf, _ := campaign.ResolveJobImageSettings(localDir, job.EffectiveCommand())
+	_, rf, _ := campaign.ResolveJobImageSettings(localDir, job.EffectiveCommand(), job.SetupPolicy, job.EnvVars)
 	if job.CLIResourceOverrides != nil {
 		_ = rf.ApplyCLIOverride(job.CLIResourceOverrides.MinCUDAVersion)
 	}
@@ -1748,8 +1851,12 @@ func interconnectTopologyWarning(requested, deliveredName string, numGPUs int) s
 		"    host. Use --interconnect nvlink-uniform to require every pair.\n", numGPUs)
 }
 
-func renderJobInfoFromLedger(w, errW io.Writer, database *sql.DB, job *db.Job) error {
-	hydrateQueueBlockedReasons([]*db.Job{job})
+// renderJobInfoFromLedger renders the full `weft info` view from the live
+// ledger. ctx is the owning CLI request context: the blocker detail lines
+// and the explanation trace resolve producer declarations on the ledger and
+// must stop when the request is canceled.
+func renderJobInfoFromLedger(ctx context.Context, w, errW io.Writer, database *sql.DB, job *db.Job) error {
+	hydrateQueueBlockedReasons(ctx, []*db.Job{job})
 	display := queueblock.Display(job, nil)
 
 	// Show full job details
@@ -1780,7 +1887,7 @@ func renderJobInfoFromLedger(w, errW io.Writer, database *sql.DB, job *db.Job) e
 				fmt.Fprintf(w, "             %s\n", line)
 			}
 		} else {
-			reasons := blockedReasonDetailLines(database, job, display.Reason)
+			reasons := blockedReasonDetailLines(ctx, database, job, display.Reason)
 			for i, reason := range reasons {
 				if i == 0 {
 					fmt.Fprintf(w, "Reason:      %s\n", reason)
@@ -1800,9 +1907,9 @@ func renderJobInfoFromLedger(w, errW io.Writer, database *sql.DB, job *db.Job) e
 		}
 		fmt.Fprintf(w, "Status:      %s%s\n", statusText, tombstone)
 	}
-	maybeWarnStaleRunning(w, job)
+	maybeWarnStaleRunning(w, database, job)
 	printExternalBindingSummary(w, database, job, "External:    ", "             ")
-	printPlacementLines(w, queuedPlacementLines(database, job), 12)
+	printPlacementLines(w, queuedPlacementLines(ctx, database, job), 12)
 	if job.Priority > 0 {
 		fmt.Fprintf(w, "Priority:    %d\n", job.Priority)
 	}
@@ -1812,14 +1919,14 @@ func renderJobInfoFromLedger(w, errW io.Writer, database *sql.DB, job *db.Job) e
 	// gives no actionable info; the structured trip metrics tell
 	// the operator which threshold actually fired.
 	if job.EffectiveStatus() == "queued" {
-		if info, err := campaign.LookupRunawayBreakerForJob(database, job); err == nil && info != nil {
+		if info, err := campaign.LookupRunawayBreakerForJob(ctx, database, job); err == nil && info != nil {
 			age := time.Since(info.TrippedAt).Truncate(time.Second)
 			fmt.Fprintf(w, "Blocked by:  runaway-breaker (%s), tripped %s ago\n", info.ScopeLabel(), age)
 			fmt.Fprintf(w, "             %s\n", info.MetricsLine())
 			fmt.Fprintf(w, "             reset: weft autopilot blocked --unblock\n")
 		}
 	}
-	x := explain.ForJob(database, job, time.Now())
+	x := explain.ForJob(ctx, database, job, time.Now())
 	if explanationHasHighConfidenceBlocker(x) {
 		fmt.Fprintf(w, "%-12s %s\n", explanationBlockerLabel(x)+":", explanationBlockerSummary(x))
 	}
@@ -1832,6 +1939,16 @@ func renderJobInfoFromLedger(w, errW io.Writer, database *sql.DB, job *db.Job) e
 	fmt.Fprintf(w, "Description: %s\n", job.Description)
 	fmt.Fprintf(w, "Directory:   %s\n", job.DisplayWorkingDir())
 	fmt.Fprintf(w, "Command:     %s\n", job.Command)
+	printJobRAMRequirements(w, job)
+	if r := jobGPURequirementsFor(job); r != nil {
+		fmt.Fprintln(w, "GPU requirements:")
+		if r.DeclaredCapacityGiB != nil {
+			fmt.Fprintf(w, "  Physical per-device capacity floor: %d GiB (not reserved)\n", *r.DeclaredCapacityGiB)
+		}
+		if r.EffectiveReservationGiB != nil {
+			fmt.Fprintf(w, "  Effective per-device VRAM reservation: %d GiB (checked against free memory)\n", *r.EffectiveReservationGiB)
+		}
+	}
 	if err := printJobPayloads(w, database, job.ID); err != nil {
 		return err
 	}
@@ -1896,11 +2013,17 @@ func renderJobInfoFromLedger(w, errW io.Writer, database *sql.DB, job *db.Job) e
 			fmt.Fprintf(w, "             a pinned job waits for that machine to reappear; \"queued\" here is expected, not stuck\n")
 		}
 	}
+	if group := job.RequestedDistinctGroup(); group != "" {
+		fmt.Fprintf(w, "Distinct group: %s (no two jobs in this group share a provider physical machine)\n", group)
+	}
 	if policy := formatJobRentalPolicy(job); policy != "" {
 		fmt.Fprintf(w, "Rental policy: %s\n", policy)
 	}
 	if wallTime := job.WallTime(); wallTime > 0 {
-		fmt.Fprintf(w, "Wall time:   %s (includes setup)\n", wallTime)
+		fmt.Fprintf(w, "Wall time:   %s (setup and command; excludes staging)\n", wallTime)
+	}
+	if line := jobDuplicateRunRiskInfoLine(job); line != "" {
+		fmt.Fprintf(w, "Duplicate-run risk: %s\n", line)
 	}
 	// Torch-derived GPU-runtime constraints apply only to GPU jobs; a
 	// CPU-only job must not display an inert "Arch cap" that reads as
@@ -1922,6 +2045,9 @@ func renderJobInfoFromLedger(w, errW io.Writer, database *sql.DB, job *db.Job) e
 			label = "Queued"
 		}
 		fmt.Fprintf(w, "%-12s %s\n", label+":", formatUnixTime(job.CreatedAt))
+	}
+	if staged, ok := recordedStagingDuration(job.ID); ok {
+		fmt.Fprintf(w, "Staged:      %s\n", db.FormatDuration(int64(staged.Seconds())))
 	}
 	if job.StartTime > 0 {
 		if liveRentalTiming {
@@ -1961,23 +2087,45 @@ func renderJobInfoFromLedger(w, errW io.Writer, database *sql.DB, job *db.Job) e
 		fmt.Fprintf(w, "Error:       %s\n", job.ErrorMessage)
 	}
 	printJobLocalDiagnostics(w, database, job)
-	historyCost, hasHistoryCost := estimate.RentalHistoryCostSummary(database, job, now)
-	if rentalSummary, ok := estimate.RentalCostSummary(database, job, now); ok {
+	costView, costErr := jobCostForAttempts(database, job, now)
+	if costErr != nil {
+		fmt.Fprintf(errW, "warning: rental cost: %v\n", costErr)
+	} else {
+		if len(costView.Attempts) > 0 {
+			fmt.Fprintln(w, "Attempt costs:")
+		}
+		for _, attemptCost := range costView.Attempts {
+			if attemptCost.Cost == nil {
+				fmt.Fprintf(w, "  #%d (attempt_id=%d): unknown (%s)\n", attemptCost.AttemptNumber, attemptCost.AttemptID, attemptCost.Reason)
+			} else {
+				fmt.Fprintf(w, "  #%d (attempt_id=%d): $%.2f (%s)\n", attemptCost.AttemptNumber, attemptCost.AttemptID, attemptCost.Cost.USD, attemptCost.Cost.Basis)
+			}
+		}
 		label := "Cost:"
-		if hasHistoryCost {
+		if len(costView.Attempts) > 1 {
 			label = "Latest cost:"
 		}
-		if rentalSummary.Provisional {
-			fmt.Fprintf(w, "%-12s $%.2f (provisional; %s to date, finalized after teardown)\n", label, rentalSummary.Cost, rentalSummary.Basis)
-		} else {
-			fmt.Fprintf(w, "%-12s $%.2f (%s)\n", label, rentalSummary.Cost, rentalSummary.Basis)
+		if costView.Latest != nil {
+			attemptLabel := ""
+			if costView.LatestAttemptID > 0 {
+				attemptLabel = fmt.Sprintf("; attempt #%d (attempt_id=%d)", costView.LatestAttemptNumber, costView.LatestAttemptID)
+			}
+			if costView.Latest.Provisional {
+				fmt.Fprintf(w, "%-12s $%.2f (provisional; %s to date, finalized after teardown%s)\n", label, costView.Latest.USD, costView.Latest.Basis, attemptLabel)
+			} else {
+				fmt.Fprintf(w, "%-12s $%.2f (%s%s)\n", label, costView.Latest.USD, costView.Latest.Basis, attemptLabel)
+			}
+		} else if costView.LatestReason != "" {
+			fmt.Fprintf(w, "%-12s unknown (%s)\n", label, costView.LatestReason)
 		}
-	}
-	if hasHistoryCost {
-		if historyCost.Provisional {
-			fmt.Fprintf(w, "Total cost:  $%.2f (provisional; %d rental instances to date)\n", historyCost.Cost, historyCost.Launches)
-		} else {
-			fmt.Fprintf(w, "Total cost:  $%.2f (%d rental instances)\n", historyCost.Cost, historyCost.Launches)
+		if costView.Total != nil {
+			if costView.Total.Provisional {
+				fmt.Fprintf(w, "Total cost:  $%.2f (provisional; %d rental instances to date)\n", costView.Total.USD, costView.RentalInstanceCount)
+			} else {
+				fmt.Fprintf(w, "Total cost:  $%.2f (%d rental instances)\n", costView.Total.USD, costView.RentalInstanceCount)
+			}
+		} else if costView.TotalReason != "" && costView.RentalInstanceCount > 0 {
+			fmt.Fprintf(w, "Total cost:  unknown (%s)\n", costView.TotalReason)
 		}
 	}
 	if progress := jobProgressSummary(database, job); progress != "" {
@@ -2047,4 +2195,55 @@ func renderJobInfoFromLedger(w, errW io.Writer, database *sql.DB, job *db.Job) e
 		}
 	}
 	return nil
+}
+
+func recordedStagingDuration(jobID int64) (time.Duration, bool) {
+	entries, err := readOpsEntries()
+	if err != nil {
+		return 0, false
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		if entry.JobID != jobID || entry.Operation != "job.inputs_staged" {
+			continue
+		}
+		if entry.Duration > 0 {
+			return time.Duration(entry.Duration) * time.Millisecond, true
+		}
+		for _, field := range strings.Fields(entry.Detail) {
+			if value, ok := strings.CutPrefix(field, "staged_for="); ok {
+				duration, parseErr := time.ParseDuration(value)
+				if parseErr == nil {
+					return duration, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func printJobRAMRequirements(w io.Writer, job *db.Job) {
+	requirements := jobRAMRequirementsFor(job)
+	if requirements == nil {
+		return
+	}
+	fmt.Fprintln(w, "RAM requirements:")
+	if requirements.DeclaredCPUWorkloadGiB != nil {
+		reason := "2 GiB default headroom"
+		if requirements.CPUWorkloadAdjustment == "strict_no_headroom" {
+			reason = "strict; no headroom"
+		}
+		fmt.Fprintf(w, "  CPU workload: declared %d GiB, effective %d GiB (%s)\n",
+			*requirements.DeclaredCPUWorkloadGiB,
+			*requirements.EffectiveCPUWorkloadGiB,
+			reason)
+	}
+	if requirements.DeclaredHostCapacityGiB != nil {
+		if requirements.DeclaredCPUWorkloadGiB == nil {
+			fmt.Fprintf(w, "  Host capacity floor (placement only): %d GiB (no headroom)\n", *requirements.DeclaredHostCapacityGiB)
+		} else {
+			fmt.Fprintf(w, "  Host capacity floor: %d GiB (no headroom)\n", *requirements.DeclaredHostCapacityGiB)
+		}
+	}
+	fmt.Fprintf(w, "  Combined placement floor: %d GiB\n", *requirements.EffectivePlacementFloorGiB)
 }

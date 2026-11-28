@@ -215,11 +215,17 @@ func TestGitHubBugReportCreatesIssueWithMetadata(t *testing.T) {
 		Fingerprint: "unit.github.report",
 		Detail:      "maintainer detail",
 	}
+	var reportID string
 	out := captureStdout(t, func() {
-		if err := newGitHubBugTracker("osteele/weft").Report(report); err != nil {
+		var err error
+		reportID, err = newGitHubBugTracker("osteele/weft").Report(report)
+		if err != nil {
 			t.Fatalf("Report: %v", err)
 		}
 	})
+	if reportID != "#42" {
+		t.Fatalf("report id = %q, want #42", reportID)
+	}
 	if !strings.Contains(out, "Reported #42: github backed bug") {
 		t.Fatalf("report output = %q", out)
 	}

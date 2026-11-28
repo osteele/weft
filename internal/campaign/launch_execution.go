@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 
@@ -25,22 +26,22 @@ type LaunchExecutionPlanOptions struct {
 	MachineAffinity        map[string]struct{}
 }
 
-func PrepareLaunchExecutionPlan(database *sql.DB, clients []cloud.Client, providerErr error, groups []InstanceGroup, selected map[int64]bool, profile bidding.ScoreProfile, minSurvival float64, minReliability float64, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, survivalModel *bidding.SurvivalModel) (LaunchExecutionPlan, error) {
-	return PrepareLaunchExecutionPlanWithProgress(database, clients, providerErr, groups, selected, profile, minSurvival, minReliability, predCfg, overheadModel, survivalModel, nil)
+func PrepareLaunchExecutionPlan(ctx context.Context, database *sql.DB, clients []cloud.Client, providerErr error, groups []InstanceGroup, selected map[int64]bool, profile bidding.ScoreProfile, minSurvival float64, minReliability float64, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, survivalModel *bidding.SurvivalModel) (LaunchExecutionPlan, error) {
+	return PrepareLaunchExecutionPlanWithProgress(ctx, database, clients, providerErr, groups, selected, profile, minSurvival, minReliability, predCfg, overheadModel, survivalModel, nil)
 }
 
-func PrepareLaunchExecutionPlanWithProgress(database *sql.DB, clients []cloud.Client, providerErr error, groups []InstanceGroup, selected map[int64]bool, profile bidding.ScoreProfile, minSurvival float64, minReliability float64, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, survivalModel *bidding.SurvivalModel, onProgress PlanProgressFunc) (LaunchExecutionPlan, error) {
-	return PrepareLaunchExecutionPlanWithProgressAndOptions(database, clients, providerErr, groups, selected, profile, minSurvival, minReliability, predCfg, overheadModel, survivalModel, onProgress, LaunchExecutionPlanOptions{})
+func PrepareLaunchExecutionPlanWithProgress(ctx context.Context, database *sql.DB, clients []cloud.Client, providerErr error, groups []InstanceGroup, selected map[int64]bool, profile bidding.ScoreProfile, minSurvival float64, minReliability float64, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, survivalModel *bidding.SurvivalModel, onProgress PlanProgressFunc) (LaunchExecutionPlan, error) {
+	return PrepareLaunchExecutionPlanWithProgressAndOptions(ctx, database, clients, providerErr, groups, selected, profile, minSurvival, minReliability, predCfg, overheadModel, survivalModel, onProgress, LaunchExecutionPlanOptions{})
 }
 
-func PrepareLaunchExecutionPlanWithProgressAndOptions(database *sql.DB, clients []cloud.Client, providerErr error, groups []InstanceGroup, selected map[int64]bool, profile bidding.ScoreProfile, minSurvival float64, minReliability float64, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, survivalModel *bidding.SurvivalModel, onProgress PlanProgressFunc, options LaunchExecutionPlanOptions) (LaunchExecutionPlan, error) {
+func PrepareLaunchExecutionPlanWithProgressAndOptions(ctx context.Context, database *sql.DB, clients []cloud.Client, providerErr error, groups []InstanceGroup, selected map[int64]bool, profile bidding.ScoreProfile, minSurvival float64, minReliability float64, predCfg *predictor.Config, overheadModel *estimate.OverheadModel, survivalModel *bidding.SurvivalModel, onProgress PlanProgressFunc, options LaunchExecutionPlanOptions) (LaunchExecutionPlan, error) {
 	selectedGroups, requestedJobs := SelectLaunchGroups(groups, selected)
 	plan := LaunchExecutionPlan{RequestedJobs: requestedJobs}
 	if requestedJobs == 0 {
 		return plan, nil
 	}
 
-	reusable, _ := FindReusableInstances(database)
+	reusable, _ := FindReusableInstances(ctx, database)
 	if providerErr != nil && len(reusable) == 0 {
 		return plan, providerErr
 	}
@@ -48,6 +49,7 @@ func PrepareLaunchExecutionPlanWithProgressAndOptions(database *sql.DB, clients 
 	effectiveMinSurvival := survivalModel.HealthFloor(minSurvival)
 
 	plans, _ := BuildProfilePlansWithProgressAndOptions(
+		ctx,
 		database,
 		clients,
 		selectedGroups,
@@ -112,6 +114,7 @@ func SelectLaunchGroups(groups []InstanceGroup, selected map[int64]bool) ([]Inst
 // chooseReuseGroups returns no decisions; the full set of split groups then
 // proceeds through new-candidate evaluation.
 func PrepareNewInstanceLaunchPlan(
+	ctx context.Context,
 	database *sql.DB,
 	clients []cloud.Client,
 	providerErr error,
@@ -125,10 +128,11 @@ func PrepareNewInstanceLaunchPlan(
 	survivalModel *bidding.SurvivalModel,
 	onProgress PlanProgressFunc,
 ) (LaunchExecutionPlan, error) {
-	return PrepareNewInstanceLaunchPlanWithOptions(database, clients, providerErr, groups, selected, profile, minSurvival, minReliability, predCfg, overheadModel, survivalModel, onProgress, LaunchExecutionPlanOptions{})
+	return PrepareNewInstanceLaunchPlanWithOptions(ctx, database, clients, providerErr, groups, selected, profile, minSurvival, minReliability, predCfg, overheadModel, survivalModel, onProgress, LaunchExecutionPlanOptions{})
 }
 
 func PrepareNewInstanceLaunchPlanWithOptions(
+	ctx context.Context,
 	database *sql.DB,
 	clients []cloud.Client,
 	providerErr error,
@@ -154,6 +158,7 @@ func PrepareNewInstanceLaunchPlanWithOptions(
 
 	effectiveMinSurvival := survivalModel.HealthFloor(minSurvival)
 	plans, _ := BuildProfilePlansWithProgressAndOptions(
+		ctx,
 		database,
 		clients,
 		selectedGroups,

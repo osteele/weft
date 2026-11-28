@@ -1,6 +1,7 @@
 package dataloc
 
 import (
+	"context"
 	"crypto/md5"
 	"database/sql"
 	"fmt"
@@ -38,7 +39,10 @@ func InitSchema(db *sql.DB) error {
 		size_bytes INTEGER DEFAULT 0,
 		requested_at INTEGER NOT NULL,
 		started_at INTEGER,
-		completed_at INTEGER
+		completed_at INTEGER,
+		remote_host TEXT NOT NULL DEFAULT '',
+		remote_run_id TEXT NOT NULL DEFAULT '',
+		bound_at INTEGER
 	);
 	CREATE INDEX IF NOT EXISTS idx_data_requests_host ON data_requests(host);
 	CREATE INDEX IF NOT EXISTS idx_data_requests_status ON data_requests(status);
@@ -94,8 +98,8 @@ func HostAssetSnapshotHash(db *sql.DB, host string) (string, int, error) {
 }
 
 // FindAssetHosts returns all hosts that have a given asset.
-func FindAssetHosts(db *sql.DB, asset DataAsset) ([]HostDataEntry, error) {
-	rows, err := db.Query(`
+func FindAssetHosts(ctx context.Context, db *sql.DB, asset DataAsset) ([]HostDataEntry, error) {
+	rows, err := db.QueryContext(ctx, `
 		SELECT host, asset_kind, asset_id, path, size_bytes, content_hash, content_type, last_seen
 		FROM host_data WHERE asset_kind = ? AND asset_id = ?
 		ORDER BY last_seen DESC
@@ -138,6 +142,7 @@ func FindAssetsNotUsedSince(db *sql.DB, host string, cutoff time.Time) ([]HostDa
 		             AND j.inputs IS NOT NULL
 		             AND je.value = CASE hd.asset_kind
 		                 WHEN 'hf-model'   THEN 'hf:' || hd.asset_id
+		                 WHEN 'hf-file'    THEN 'hf-file:' || hd.asset_id
 		                 WHEN 'hf-dataset' THEN 'hf-dataset:' || hd.asset_id
 		                 WHEN 'checkpoint' THEN 'checkpoint:' || hd.asset_id
 		                 WHEN 'job-output' THEN 'job-output:' || hd.asset_id

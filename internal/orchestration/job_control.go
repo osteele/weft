@@ -21,6 +21,21 @@ import (
 
 // KillOrCancelCloudJob handles kill/cancel for cloud jobs.
 // Returns (message, nil) when handled, ("", nil) when not a cloud job.
+//
+// The request is user intent and is recorded on the job, where it is
+// authoritative for status (job_status reads requested canceled/killed). It is
+// not a physical observation, so it never closes, stamps, or re-statuses an
+// attempt an instance may hold: only a truly undispatched attempt (no rental
+// binding, no observed start) closes locally, through the fenced
+// db.CloseUndispatchedAttemptForStop. Every other attempt keeps its observed
+// facts and stays open for its own start, exit and completion reports, the
+// kill marker, or the teardown record. A missing launch row, a terminal
+// launch, or a failure to read the launch is never treated as proof the
+// attempt did not run (wb303).
+//
+// Because the request writes no attempt status, it also emits no attempt
+// job.terminal lifecycle event: that event — and its hooks — fire once, when
+// the attempt's physical end is actually recorded.
 func KillOrCancelCloudJob(database *sql.DB, jobID int64, targetStatus string, attribution ops.StopAttribution) (string, error) {
 	job, err := db.GetJobByID(database, jobID)
 	if err != nil {
@@ -29,51 +44,89 @@ func KillOrCancelCloudJob(database *sql.DB, jobID int64, targetStatus string, at
 	if job == nil {
 		return "", fmt.Errorf("job %s not found", ids.FormatJobID(jobID))
 	}
-	if !job.IsLaunchJob() {
+	if job.Backend == db.BackendSkyPilot {
 		return "", nil
 	}
-	if targetStatus == db.StatusKilled {
-		actor := strings.TrimSpace(attribution.Actor)
-		if actor == "" {
-			actor = "weft"
-		}
-		requestedAt := attribution.RequestedAt
-		if requestedAt.IsZero() {
-			requestedAt = time.Now()
-		}
-		if err := db.SetKillRequestedStatus(database, jobID, actor, attribution.Reason, requestedAt.Unix()); err != nil {
+	if targetStatus != db.StatusKilled && targetStatus != db.StatusCanceled {
+		return "", fmt.Errorf("unsupported stop status %q for job %s", targetStatus, ids.FormatJobID(jobID))
+	}
+	// A settled worker result is not new stop intent. Canceled and killed
+	// requests can still owe physical completion evidence, so they remain
+	// eligible for stop signalling.
+	switch status := job.EffectiveStatus(); status {
+	case db.StatusCompleted, db.StatusFailed:
+		return "", fmt.Errorf("job %s is %s; no stop request recorded", ids.FormatJobID(jobID), status)
+	}
+	custody, err := db.StopCustodyForJob(database, jobID)
+	if err != nil {
+		return "", err
+	}
+	// A recorded rental association — on the job view or on any open
+	// attempt — still owns stop intent after the target becomes ineligible
+	// for placement. External executors remain separate.
+	if !job.IsLaunchJob() && job.LaunchID == nil && custody.LaunchID == 0 {
+		return "", nil
+	}
+
+	actor := strings.TrimSpace(attribution.Actor)
+	if actor == "" {
+		actor = "weft"
+	}
+	requestedAt := attribution.RequestedAt
+	if requestedAt.IsZero() {
+		requestedAt = time.Now()
+	}
+	if err := db.RecordStopIntent(database, jobID, targetStatus, actor, attribution.Reason, requestedAt.Unix()); err != nil {
+		if targetStatus == db.StatusKilled {
 			return "", fmt.Errorf("record kill intent: %w", err)
 		}
-	} else if err := db.SetRequestedStatus(database, jobID, targetStatus); err != nil {
 		return "", fmt.Errorf("set requested status: %w", err)
 	}
 
-	effectiveStatus := job.EffectiveStatus()
-	if effectiveStatus == db.StatusQueued && job.LaunchID == nil {
-		if err := db.UpdateStatusAndLastSynced(database, jobID, targetStatus); err != nil {
-			return "", err
+	if !custody.MayHaveExecuted() {
+		closeErr := db.CloseUndispatchedAttemptForStop(database, jobID, targetStatus)
+		switch {
+		case closeErr == nil:
+			if job.LaunchID == nil {
+				return fmt.Sprintf("Job %s %s (was awaiting rental instance)", ids.FormatJobID(jobID), targetStatus), nil
+			}
+		case errors.Is(closeErr, db.ErrStopNotUndispatched):
+			if custody, err = db.StopCustodyForJob(database, jobID); err != nil {
+				return "", err
+			}
+		default:
+			return "", closeErr
 		}
-		return fmt.Sprintf("Job %s %s (was awaiting rental instance)", ids.FormatJobID(jobID), targetStatus), nil
 	}
 
-	var inst *db.Launch
-	if job.LaunchID != nil {
-		inst, _ = db.GetLaunch(database, *job.LaunchID)
+	launchID := custody.LaunchID
+	if launchID == 0 && job.LaunchID != nil {
+		launchID = *job.LaunchID
 	}
-	if inst == nil || campaign.IsInstanceTerminal(inst.Status) {
-		if err := db.UpdateStatusAndLastSynced(database, jobID, targetStatus); err != nil {
-			return "", err
-		}
-		suffix := ""
-		if inst != nil {
-			suffix = " (cloud instance already terminated)"
-		}
-		return fmt.Sprintf("Job %s %s%s", ids.FormatJobID(jobID), targetStatus, suffix), nil
+	if launchID == 0 {
+		// Observed start with no recorded instance: no agent to signal and
+		// no observation of its end. The intent stands and the attempt stays
+		// open for whatever observes it next.
+		return fmt.Sprintf("Job %s %s recorded; its attempt was observed starting with no rental instance recorded, so it stays open until its own exit is observed",
+			ids.FormatJobID(jobID), targetStatus), nil
 	}
 
-	if err := db.UpdateStatusAndLastSynced(database, jobID, targetStatus); err != nil {
-		return "", err
+	inst, err := db.GetLaunch(database, launchID)
+	if err != nil {
+		// Intent is already durable. Failing to observe the launch says
+		// nothing about the attempt, so nothing physical is written.
+		return "", fmt.Errorf("job %s %s recorded, but rental instance %s could not be read: %w",
+			ids.FormatJobID(jobID), targetStatus, ids.FormatInstanceID(launchID), err)
 	}
+	if inst == nil {
+		return fmt.Sprintf("Job %s %s recorded; rental instance %s is not recorded locally — whether the attempt ran and when it stopped are known only from its own reports",
+			ids.FormatJobID(jobID), targetStatus, ids.FormatInstanceID(launchID)), nil
+	}
+	if campaign.IsInstanceTerminal(inst.Status) {
+		return fmt.Sprintf("Job %s %s recorded (cloud instance already terminated); the attempt keeps its observed facts until its completion report or teardown record closes it",
+			ids.FormatJobID(jobID), targetStatus), nil
+	}
+
 	empty, emptyErr := CancelLaunchIfNoActiveJobs(database, inst.ID)
 	if empty.Requested {
 		// The launch-level destroy intent supersedes the per-job signal. Record
@@ -96,10 +149,9 @@ var signalCloudJobKillForControl = SignalCloudJobKill
 //
 // This is the one channel that reaches a running agent: the agent reads R2
 // rather than the database, so a local status write alone never stops work
-// already dispatched. Callers that have established the job should not be
-// running are expected to reach this directly — the job-level helpers above
-// refuse a job whose effective status is already terminal, which is exactly
-// the state a cancelled-but-running job is in.
+// already dispatched. Reissuing an unresolved canceled/killed request through
+// the job-level stop route also reaches this channel. Neither route treats
+// stop intent as an observation that the physical attempt ended.
 //
 // Recording the job's intent belongs to the caller, so a caller that must not
 // escalate until the marker is known to be written can order the two itself.
@@ -215,10 +267,9 @@ const cancelSweepSignalTimeout = 15 * time.Second
 // is bounded without needing a counter, because selection ends as soon as the
 // attempt reaches a terminal status.
 //
-// Only a cloud attempt carries an instance to signal. An on-prem attempt
-// records no launch, so no agent polls a marker for it: the job is landed
-// locally and reported, because the remote process is still running. Stopping
-// it would need a bounded ops.StopJob and is not done here.
+// A start without recorded rental identity cannot receive a marker here.
+// The sweep retains cancel intent and the attempt's physical observations,
+// reporting unknown stop delivery rather than declaring the execution ended.
 //
 // The count is what was signalled. A job that could not be reached is reported
 // rather than counted, because a sweep that counted attempts would report
@@ -235,11 +286,7 @@ func StopJobsStartedAfterCancel(database *sql.DB) (int, error) {
 			"started %s after cancel requested %s; stopping work the user canceled",
 			start.StartedAt.Format(time.RFC3339), start.CancelRequestedAt.Format(time.RFC3339)))
 		if start.LaunchID == nil {
-			if err := landUnsignalledCancel(database, start.JobID); err != nil {
-				failures = append(failures, fmt.Errorf("job %s: %w", ids.FormatJobID(start.JobID), err))
-				continue
-			}
-			failures = append(failures, fmt.Errorf("job %s started after its cancel with no instance recorded; marked killed locally, but no agent could be signalled and any remote process is still running", ids.FormatJobID(start.JobID)))
+			failures = append(failures, fmt.Errorf("job %s started after cancel without recorded rental identity; stop delivery is unconfirmed and physical execution remains open", ids.FormatJobID(start.JobID)))
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), cancelSweepSignalTimeout)
@@ -256,23 +303,4 @@ func StopJobsStartedAfterCancel(database *sql.DB) (int, error) {
 		stopped++
 	}
 	return stopped, errors.Join(failures...)
-}
-
-// landUnsignalledCancel records a post-cancel start that has no agent to
-// signal as killed locally.
-//
-// The attempt status is written as well as the intent. Intent alone leaves the
-// job reading killed through job_status while its latest attempt stays open
-// with no end_time and no agent left to close it — the shape
-// TerminalJobsHaveEndTime exists to exclude. The attempt closes first: if that
-// write fails the job keeps its cancel intent and the next pass retries it,
-// whereas escalating the intent first would strand the open attempt.
-func landUnsignalledCancel(database *sql.DB, jobID int64) error {
-	if err := db.UpdateStatusAndLastSynced(database, jobID, db.StatusKilled); err != nil {
-		return fmt.Errorf("close attempt as killed: %w", err)
-	}
-	if err := db.SetRequestedStatus(database, jobID, db.StatusKilled); err != nil {
-		return fmt.Errorf("record killed intent: %w", err)
-	}
-	return nil
 }

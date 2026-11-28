@@ -52,13 +52,13 @@ func TestListTUIExitSummaryAt_PrintsGroupedPlainReceipt(t *testing.T) {
 
 	out := model.exitSummaryAt(now, 96)
 	for _, want := range []string{
-		"Unprocessed jobs · grouped by status · ordered by job id",
-		"Running (1):",
+		"Unprocessed jobs · grouped by status · ordered by job id, failures newest first",
+		"Running (1)",
 		"wj707",
 		"baseline sweep",
-		"Queued (1):",
+		"Queued (1)",
 		"wj1841",
-		"Unplaced (1):",
+		"Unplaced (1)",
 		"wj1241",
 	} {
 		if !strings.Contains(out, want) {
@@ -104,7 +104,7 @@ func TestListTUIExitSummaryHeader_ComposesOptionalClauses(t *testing.T) {
 			model: listTUIModel{
 				groupedByStatus: true,
 			},
-			want: "Jobs · grouped by status · ordered by job id",
+			want: "Jobs · grouped by status · ordered by job id, failures newest first",
 		},
 		{
 			name: "unprocessed project",
@@ -121,7 +121,7 @@ func TestListTUIExitSummaryHeader_ComposesOptionalClauses(t *testing.T) {
 				statusView:      db.StatusFailed,
 				groupMode:       listGroupStatus,
 			},
-			want: "Unprocessed failed jobs · grouped by status · ordered by job id",
+			want: "Unprocessed failed jobs · grouped by status · ordered by job id, failures newest first",
 		},
 	}
 	for _, tt := range tests {

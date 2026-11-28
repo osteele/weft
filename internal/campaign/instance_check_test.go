@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -68,7 +69,7 @@ func TestExecuteAction_LocalFailureRollsBackTerminalTransition(t *testing.T) {
 		ResetJobs:         true,
 		AttemptOutcome:    db.AttemptOutcomeOrphaned,
 	}
-	reconciled, terminated := ExecuteAction(database, client, launch, action)
+	reconciled, terminated := ExecuteAction(context.Background(), database, client, launch, action)
 	if reconciled || terminated {
 		t.Fatalf("ExecuteAction = (%v, %v), want rollback result (false, false)", reconciled, terminated)
 	}
@@ -91,7 +92,7 @@ func TestExecuteAction_LocalFailureRollsBackTerminalTransition(t *testing.T) {
 	if _, err := database.Exec(`DROP TRIGGER fail_reconcile_job_reset`); err != nil {
 		t.Fatalf("drop failure trigger: %v", err)
 	}
-	reconciled, terminated = ExecuteAction(database, client, launch, action)
+	reconciled, terminated = ExecuteAction(context.Background(), database, client, launch, action)
 	if !reconciled || !terminated {
 		t.Fatalf("ExecuteAction retry = (%v, %v), want confirmed absence to finalize", reconciled, terminated)
 	}
@@ -115,7 +116,7 @@ func TestExecuteAction_DestroyRequiredWithoutProviderClientFailsClosed(t *testin
 		t.Fatalf("GetLaunch: %v", err)
 	}
 
-	reconciled, terminated := ExecuteAction(database, nil, launch, InstanceAction{
+	reconciled, terminated := ExecuteAction(context.Background(), database, nil, launch, InstanceAction{
 		Kind:              ActionRunningStalled,
 		TerminalStatus:    db.LaunchStatusFailed,
 		TerminationReason: db.TerminationReasonInfraFailure,
@@ -150,7 +151,7 @@ func TestExecuteAction_DestroyRequiredWithoutProviderIDFailsClosed(t *testing.T)
 		t.Fatalf("GetLaunch: %v", err)
 	}
 
-	reconciled, terminated := ExecuteAction(database, &cloud.MockClient{ProviderVal: cloud.ProviderVastai}, launch, InstanceAction{
+	reconciled, terminated := ExecuteAction(context.Background(), database, &cloud.MockClient{ProviderVal: cloud.ProviderVastai}, launch, InstanceAction{
 		Kind:              ActionRunningStalled,
 		TerminalStatus:    db.LaunchStatusFailed,
 		TerminationReason: db.TerminationReasonInfraFailure,
@@ -535,9 +536,10 @@ func TestCheckInstance_SelfDestructFailed(t *testing.T) {
 			ID:     1,
 			Status: db.LaunchStatusRunning,
 		},
-		ProviderInst: &cloud.Instance{Status: cloud.ProviderStatusRunning},
-		JobState:     JobState{HasStartedJob: true, AllJobsTerminal: true, AllJobsCompleted: true, LatestJobEnd: latestEnd},
-		Now:          time.Now(),
+		ProviderInst:      &cloud.Instance{Status: cloud.ProviderStatusRunning},
+		JobState:          JobState{HasStartedJob: true, AllJobsTerminal: true, AllJobsCompleted: true, LatestJobEnd: latestEnd},
+		LaunchPublication: settledReadyPublication(),
+		Now:               time.Now(),
 	})
 	if action.Kind != ActionSelfDestructFailed {
 		t.Fatalf("action.Kind = %d, want ActionSelfDestructFailed (%d)", action.Kind, ActionSelfDestructFailed)
@@ -561,7 +563,8 @@ func TestCheckInstance_SelfDestructFailed_FailedJobsMarksLaunchFailed(t *testing
 			AllJobsTerminal: true,
 			LatestJobEnd:    latestEnd,
 		},
-		Now: time.Now(),
+		LaunchPublication: settledReadyPublication(),
+		Now:               time.Now(),
 	})
 	if action.Kind != ActionSelfDestructFailed {
 		t.Fatalf("action.Kind = %d, want ActionSelfDestructFailed (%d)", action.Kind, ActionSelfDestructFailed)
@@ -582,10 +585,11 @@ func TestCheckInstance_SelfDestructFailed_BeatsStaleHeartbeatWarning(t *testing.
 			ID:     1,
 			Status: db.LaunchStatusRunning,
 		},
-		ProviderInst: &cloud.Instance{Status: cloud.ProviderStatusRunning},
-		HeartbeatAge: 5 * time.Minute,
-		JobState:     JobState{HasStartedJob: true, AllJobsTerminal: true, AllJobsCompleted: true, LatestJobEnd: latestEnd},
-		Now:          time.Now(),
+		ProviderInst:      &cloud.Instance{Status: cloud.ProviderStatusRunning},
+		HeartbeatAge:      5 * time.Minute,
+		JobState:          JobState{HasStartedJob: true, AllJobsTerminal: true, AllJobsCompleted: true, LatestJobEnd: latestEnd},
+		LaunchPublication: settledReadyPublication(),
+		Now:               time.Now(),
 	})
 	if action.Kind != ActionSelfDestructFailed {
 		t.Fatalf("action.Kind = %d, want ActionSelfDestructFailed (%d)", action.Kind, ActionSelfDestructFailed)
@@ -599,9 +603,10 @@ func TestCheckInstance_SelfDestructFailed_ZeroLatestJobEnd(t *testing.T) {
 			ID:     1,
 			Status: db.LaunchStatusRunning,
 		},
-		ProviderInst: &cloud.Instance{Status: cloud.ProviderStatusRunning},
-		JobState:     JobState{HasStartedJob: true, AllJobsTerminal: true, AllJobsCompleted: true, LatestJobEnd: 0},
-		Now:          time.Now(),
+		ProviderInst:      &cloud.Instance{Status: cloud.ProviderStatusRunning},
+		JobState:          JobState{HasStartedJob: true, AllJobsTerminal: true, AllJobsCompleted: true, LatestJobEnd: 0},
+		LaunchPublication: settledReadyPublication(),
+		Now:               time.Now(),
 	})
 	if action.Kind != ActionSelfDestructFailed {
 		t.Fatalf("action.Kind = %d, want ActionSelfDestructFailed (%d); LatestJobEnd=0 should still trigger cleanup", action.Kind, ActionSelfDestructFailed)
@@ -784,7 +789,7 @@ func TestExecuteAction_BillableTerminalProviderDestroyedBeforeLocalTransition(t 
 					return nil
 				},
 			}
-			ExecuteAction(database, client, ci, action)
+			ExecuteAction(context.Background(), database, client, ci, action)
 			if !destroyed {
 				t.Fatal("DestroyInstance was not called for billable terminal provider state")
 			}
@@ -864,18 +869,25 @@ func TestExecuteActionUsesTerminationIntentDestroyTime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLaunch: %v", err)
 	}
+	if err := db.SetLaunchProviderID(database, instanceID, "recorded-destroy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLaunchTerminationIntent(database, instanceID, &instanceintent.Marker{
+		Provider: "vastai", ProviderInstanceID: "recorded-destroy",
+		TerminalStatus: db.LaunchStatusCompleted, TerminationReason: db.TerminationReasonCompleted,
+		State: instanceintent.StateSucceeded, RequestedAtUnix: destroyedAt.Add(-4 * time.Second).Unix(),
+		DestroyStartedAtUnix:   destroyedAt.Add(-2 * time.Second).Unix(),
+		DestroySucceededAtUnix: destroyedAt.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	launch, err := db.GetLaunch(database, instanceID)
 	if err != nil {
 		t.Fatalf("GetLaunch: %v", err)
 	}
 
-	reconciled, terminated := ExecuteAction(database, nil, launch, InstanceAction{
-		Kind:              ActionTerminationIntent,
-		TerminalStatus:    db.LaunchStatusCompleted,
-		TerminalAt:        destroyedAt,
-		TerminationReason: db.TerminationReasonCompleted,
-		AttemptOutcome:    db.AttemptOutcomeCompleted,
-	})
+	action := NewReconciler().checkTerminationIntent(launch, nil, launch.TerminationIntent, false)
+	reconciled, terminated := ExecuteAction(context.Background(), database, nil, launch, action)
 	if !reconciled || !terminated {
 		t.Fatalf("ExecuteAction = (%v, %v), want (true, true)", reconciled, terminated)
 	}
@@ -940,13 +952,9 @@ func TestCheckInstance_ProviderDead_NoHysteresis(t *testing.T) {
 	}
 }
 
-// Not-found is non-authoritative for initiating termination: vast.ai
-// transiently reports not-found for still-booting instances (see
-// TestReconcileLaunches_FallbackInstanceNotFound_DoesNotMarkDead), so a
-// nil instance with the ErrInstanceNotFound sentinel must not enter the
-// provider-dead path. Confirmed-gone instances are reaped by the
-// heartbeat/bootstrap watchdogs, which not-found does not defer.
-func TestCheckInstance_ConfirmedNotFound_NotProviderDead(t *testing.T) {
+// A confirmed absence from the authoritative per-instance lookup enters the
+// same provider-dead hysteresis as a terminal provider status.
+func TestCheckInstance_ConfirmedNotFound_ProviderDead(t *testing.T) {
 	r := &Reconciler{
 		firstDeadAt:        make(map[int64]time.Time),
 		probeFailures:      make(map[int64]probeFailureState),
@@ -963,15 +971,11 @@ func TestCheckInstance_ConfirmedNotFound_NotProviderDead(t *testing.T) {
 			LaunchedAt:         &launchedAt,
 			AgentReadyAtUnix:   &agentReadyAt,
 		},
-		ProviderInst: nil,
-		ProviderErr:  fmt.Errorf("provider instance test-123: %w", cloud.ErrInstanceNotFound),
-		Now:          time.Now(),
+		ProviderErr: fmt.Errorf("provider instance test-123: %w", cloud.ErrInstanceNotFound),
+		Now:         time.Now(),
 	})
-	if action.Kind == ActionProviderDead {
-		t.Fatalf("not-found must not enter the provider-dead path; got %v", action.Kind)
-	}
-	if action.TerminalStatus != "" {
-		t.Fatalf("not-found must not reach a terminal status; got %q", action.TerminalStatus)
+	if action.Kind != ActionProviderDead || action.TerminalStatus != db.LaunchStatusFailed {
+		t.Fatalf("confirmed absence action = %+v, want failed provider-dead action", action)
 	}
 }
 
@@ -1551,7 +1555,7 @@ func TestCheckInstance_DudProvider_QuietWhenBootstrapActivitySeen(t *testing.T) 
 func TestCheckInstance_OnStartFailureMarker_Terminates(t *testing.T) {
 	now := time.Now()
 	launchedAt := now.Add(-30 * time.Minute).Unix()
-	for _, stage := range []string{"apt-failed", "uv-failed", "rclone-failed", "rclone-missing-exit"} {
+	for _, stage := range []string{"apt-failed", "uv-failed", "rclone-failed", "rclone-missing-exit", "bootstrap-config-failed", "bootstrap-fetch-failed", "bootstrap-missing-exit"} {
 		t.Run(stage, func(t *testing.T) {
 			r := NewReconciler()
 			action := r.CheckInstance(CheckInstanceParams{
@@ -1577,6 +1581,36 @@ func TestCheckInstance_OnStartFailureMarker_Terminates(t *testing.T) {
 			}
 			if action.TerminationReason != db.TerminationReasonInfraFailure {
 				t.Errorf("TerminationReason = %q, want infra failure", action.TerminationReason)
+			}
+		})
+	}
+}
+
+func TestCheckInstance_OnStartFailureRequiresConfirmedNoBootstrapActivity(t *testing.T) {
+	now := time.Now()
+	launched := now.Add(-time.Minute).Unix()
+	for _, tc := range []struct {
+		name    string
+		observe func(*CheckInstanceParams)
+	}{
+		{"heartbeat unknown", func(p *CheckInstanceParams) { p.HeartbeatUnknown = true }},
+		{"instance phase unknown", func(p *CheckInstanceParams) { p.InstancePhaseUnknown = true }},
+		{"bootstrap stage unknown", func(p *CheckInstanceParams) { p.BootstrapStageUnknown = true }},
+		{"bootstrap activity observed", func(p *CheckInstanceParams) { p.BootstrapActivitySeen = true }},
+		{"heartbeat observed", func(p *CheckInstanceParams) { p.HeartbeatAge = time.Second }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := CheckInstanceParams{
+				CI:                  &db.Launch{ID: 1, Status: db.LaunchStatusRunning, LaunchedAt: &launched, ProviderInstanceID: "test-onstart-progress"},
+				ProviderInst:        &cloud.Instance{Status: cloud.ProviderStatusRunning},
+				OnStartProbePresent: true,
+				OnStartStage:        "uv-failed",
+				Now:                 now,
+			}
+			tc.observe(&p)
+			action := NewReconciler().CheckInstance(p)
+			if action.DestroyProvider || action.ResetJobs {
+				t.Fatalf("OnStart marker destroyed/requeued work without confirmed absence of bootstrap activity: %+v", action)
 			}
 		})
 	}
@@ -1735,72 +1769,6 @@ func TestCheckInstance_OnStartStall_QuietOnceBootstrapStarted(t *testing.T) {
 	})
 	if strings.Contains(action.StallMessage, "OnStart") {
 		t.Fatalf("OnStart watchdog fired after bootstrap.sh took over: %q", action.StallMessage)
-	}
-}
-
-func TestCheckInstance_HedgeCull_FiresWhenSiblingIsReady(t *testing.T) {
-	cohort := int64(42)
-	now := time.Now()
-	r := NewReconciler()
-	for _, st := range []string{db.LaunchStatusLaunching, db.LaunchStatusRunning} {
-		t.Run(st, func(t *testing.T) {
-			action := r.CheckInstance(CheckInstanceParams{
-				CI: &db.Launch{
-					ID:                 1,
-					Status:             st,
-					CreatedAt:          now.Add(-2 * time.Minute).Unix(),
-					ProviderInstanceID: "test-loser",
-					HedgeCohortID:      &cohort,
-				},
-				HedgeCohortHasReadySibling: true,
-				Now:                        now,
-			})
-			if action.Kind != ActionHedgeCull {
-				t.Fatalf("status=%s: action.Kind = %d, want ActionHedgeCull", st, action.Kind)
-			}
-			if action.TerminalStatus != db.LaunchStatusCancelled {
-				t.Errorf("TerminalStatus = %q, want %q", action.TerminalStatus, db.LaunchStatusCancelled)
-			}
-			if !action.DestroyProvider {
-				t.Error("DestroyProvider should be true")
-			}
-		})
-	}
-}
-
-func TestCheckInstance_HedgeCull_DoesNotCullSurvivor(t *testing.T) {
-	cohort := int64(42)
-	ready := time.Now().Add(-30 * time.Second).Unix()
-	r := NewReconciler()
-	action := r.CheckInstance(CheckInstanceParams{
-		CI: &db.Launch{
-			ID:                 1,
-			Status:             db.LaunchStatusRunning,
-			AgentReadyAtUnix:   &ready,
-			ProviderInstanceID: "test-winner",
-			HedgeCohortID:      &cohort,
-		},
-		HedgeCohortHasReadySibling: true,
-		Now:                        time.Now(),
-	})
-	if action.Kind == ActionHedgeCull {
-		t.Fatal("survivor must never be culled even if HedgeCohortHasReadySibling is true")
-	}
-}
-
-func TestCheckInstance_HedgeCull_NoCohortNoOp(t *testing.T) {
-	r := NewReconciler()
-	action := r.CheckInstance(CheckInstanceParams{
-		CI: &db.Launch{
-			ID:                 1,
-			Status:             db.LaunchStatusLaunching,
-			ProviderInstanceID: "test-non-hedge",
-		},
-		HedgeCohortHasReadySibling: true,
-		Now:                        time.Now(),
-	})
-	if action.Kind == ActionHedgeCull {
-		t.Fatal("non-hedge launch must never be culled")
 	}
 }
 
@@ -2533,7 +2501,7 @@ func TestExecuteAction_RunningStallFailsJobWithoutRequeue(t *testing.T) {
 		DestroyProvider:   true,
 		AttemptOutcome:    db.AttemptOutcomeFailed,
 	}
-	reconciled, terminated := ExecuteAction(database, &cloud.MockClient{ProviderVal: cloud.ProviderVastai}, launch, action)
+	reconciled, terminated := ExecuteAction(context.Background(), database, &cloud.MockClient{ProviderVal: cloud.ProviderVastai}, launch, action)
 	if !reconciled || !terminated {
 		t.Fatalf("ExecuteAction = (%v, %v), want (true, true)", reconciled, terminated)
 	}
@@ -2598,7 +2566,7 @@ func TestCheckInstance_ProviderUnknownDefersEveryDestructiveLivenessAction(t *te
 		})
 	}
 
-	for _, kind := range []InstanceActionKind{ActionTerminationIntent, ActionProviderDead, ActionSelfDestructFailed, ActionGraceExpired, ActionDonorComplete, ActionHedgeCull} {
+	for _, kind := range []InstanceActionKind{ActionTerminationIntent, ActionProviderDead, ActionSelfDestructFailed, ActionGraceExpired, ActionDonorComplete} {
 		if isDestructiveLivenessAction(kind) {
 			t.Fatalf("positive/non-liveness action %v incorrectly classified as liveness-derived", kind)
 		}
@@ -3117,16 +3085,15 @@ func TestCheckInstance_UnknownStatus_InterruptibleStillRequiresProbePastBound(t 
 	}
 }
 
-// A definitive provider not-found is an answer, not a failed poll: the
-// deferral must not delay requeue of a genuinely destroyed interruptible
-// instance's jobs.
-func TestCheckInstance_NotFoundStatus_InterruptibleTerminates(t *testing.T) {
+// Ambiguous not-found text is an unknown poll and cannot trigger termination,
+// even once the interruptible unknown-status deferral has elapsed.
+func TestCheckInstance_NotFoundStatus_InterruptibleRequiresConfirmation(t *testing.T) {
 	r := NewReconciler()
 	params := unknownStatusStaleHeartbeatParams(cloud.InstanceTypeInterruptible, 5*time.Minute)
-	params.ProviderErr = fmt.Errorf("provider instance test-123: %w", cloud.ErrInstanceNotFound)
+	params.ProviderErr = errors.New("provider instance test-123 not found")
 	action := r.CheckInstance(params)
-	if action.Kind != ActionDisplayOnly {
-		t.Fatalf("action.Kind = %v, want ActionDisplayOnly — transient not-found plus heartbeat silence is not terminal evidence", action.Kind)
+	if action.Kind == ActionProviderDead || action.DestroyProvider || action.ResetJobs || action.TerminalStatus != "" {
+		t.Fatalf("ambiguous not-found caused a destructive action: %+v", action)
 	}
 }
 
@@ -4112,4 +4079,274 @@ func TestCheckInstance_SpendCap(t *testing.T) {
 			t.Fatalf("terminated with no ceiling declared: %+v", action)
 		}
 	})
+}
+
+// preCommandParams reproduces wb186: wj9624 wrote .started, the agent never
+// launched its command, the heartbeat stayed fresh in phase "starting", the R2
+// phase marker was never written, and reconciliation reported running:9624.
+func preCommandParams(sinceStarted, heartbeatAge time.Duration, heartbeatPhase string) CheckInstanceParams {
+	now := time.Now()
+	launchedAt := now.Add(-sinceStarted - 5*time.Minute).Unix()
+	readyAt := now.Add(-sinceStarted - time.Minute).Unix()
+	started := now.Add(-sinceStarted)
+	alive := true
+	return CheckInstanceParams{
+		CI: &db.Launch{
+			ID:               8040,
+			Status:           db.LaunchStatusRunning,
+			LaunchedAt:       &launchedAt,
+			AgentReadyAtUnix: &readyAt,
+		},
+		ProviderInst:     &cloud.Instance{Status: cloud.ProviderStatusRunning},
+		InstancePhase:    "running:9624",
+		RawInstancePhase: "",
+		PreCommandSince:  &started,
+		PhaseChangedAt:   &started,
+		Heartbeat:        &HeartbeatSample{Phase: heartbeatPhase, AgentAlive: &alive},
+		HeartbeatAge:     heartbeatAge,
+		JobState:         JobState{HasStartedJob: true},
+		Now:              now,
+	}
+}
+
+func newPreCommandReconciler() *Reconciler {
+	return &Reconciler{
+		firstDeadAt:        make(map[int64]time.Time),
+		probeFailures:      make(map[int64]probeFailureState),
+		lastProviderStatus: make(map[int64]string),
+		deadConfirmTime:    -1,
+	}
+}
+
+// Display-only: a fresh heartbeat in a pre-command phase does not show the
+// agent is stuck, since HF prewarm runs in that window. wj9762, declaring six
+// models, was destroyed three times at ~47m by the terminating version.
+func TestCheckInstance_PreCommandStall_WarnsAndNeverTerminates(t *testing.T) {
+	for _, since := range []time.Duration{110 * time.Minute, 3 * time.Hour} {
+		action := newPreCommandReconciler().CheckInstance(preCommandParams(since, 30*time.Second, PhaseStarting))
+		if action.Kind != ActionDisplayOnly {
+			t.Fatalf("after %s: action.Kind = %s (%q), want ActionDisplayOnly", since, action.Kind, action.StallMessage)
+		}
+		if action.DestroyProvider || action.ResetJobs {
+			t.Fatalf("after %s: pre-command rule must not destroy or reset: %+v", since, action)
+		}
+	}
+}
+
+func TestCheckInstance_PreCommandStall_SetupPhaseNamedByHeartbeat(t *testing.T) {
+	p := preCommandParams(50*time.Minute, 30*time.Second, "setup:9624")
+	p.RawInstancePhase = "setup:9624"
+	action := newPreCommandReconciler().CheckInstance(p)
+	if action.Kind != ActionDisplayOnly || !strings.Contains(action.StallMessage, "setup:9624") {
+		t.Fatalf("action = %s (%q), want a display-only warning naming setup:9624", action.Kind, action.StallMessage)
+	}
+}
+
+func TestCheckInstance_PreCommandStall_WarnsAtThreshold(t *testing.T) {
+	action := newPreCommandReconciler().CheckInstance(preCommandParams(30*time.Minute, 30*time.Second, PhaseStarting))
+	if action.Kind != ActionDisplayOnly {
+		t.Fatalf("action.Kind = %s (%q), want ActionDisplayOnly", action.Kind, action.StallMessage)
+	}
+}
+
+func TestCheckInstance_PreCommandStall_UnderThreshold(t *testing.T) {
+	action := newPreCommandReconciler().CheckInstance(preCommandParams(10*time.Minute, 30*time.Second, PhaseStarting))
+	if action.Kind != ActionNone {
+		t.Fatalf("action.Kind = %s (%q), want ActionNone", action.Kind, action.StallMessage)
+	}
+}
+
+func TestCheckInstance_PreCommandStall_UsesLearnedSetupThreshold(t *testing.T) {
+	p := preCommandParams(50*time.Minute, 30*time.Second, PhaseStarting)
+	p.SetupSurvival = &db.SetupSurvival{
+		SampleSize: 50, Warn: db.LearnedThreshold(60 * time.Minute), Terminate: db.LearnedThreshold(90 * time.Minute),
+	}
+	if action := newPreCommandReconciler().CheckInstance(p); action.Kind != ActionNone {
+		t.Fatalf("action.Kind = %s (%q), want ActionNone under the learned 90m threshold", action.Kind, action.StallMessage)
+	}
+}
+
+// Each case removes the positive evidence that the agent is still pre-command.
+// None may terminate the instance through the pre-command rule.
+func TestCheckInstance_PreCommandStall_RequiresPositiveEvidence(t *testing.T) {
+	dead := false
+	cases := map[string]func(*CheckInstanceParams){
+		// A dropped running:<job> PUT leaves R2 at setup while the heartbeat,
+		// re-sent every tick, says the command is running.
+		"heartbeat says running": func(p *CheckInstanceParams) {
+			p.Heartbeat.Phase = "running:9624"
+			p.RawInstancePhase = "setup:9624"
+		},
+		"R2 phase says running":   func(p *CheckInstanceParams) { p.RawInstancePhase = "running:9624" },
+		"phase read unknown":      func(p *CheckInstanceParams) { p.InstancePhaseUnknown = true },
+		"heartbeat read unknown":  func(p *CheckInstanceParams) { p.HeartbeatUnknown = true },
+		"no heartbeat":            func(p *CheckInstanceParams) { p.Heartbeat = nil; p.HeartbeatAge = 0 },
+		"heartbeat stale":         func(p *CheckInstanceParams) { p.HeartbeatAge = 20 * time.Minute },
+		"agent reported dead":     func(p *CheckInstanceParams) { p.Heartbeat.AgentAlive = &dead },
+		"no started job":          func(p *CheckInstanceParams) { p.JobState.HasStartedJob = false },
+		"no start time":           func(p *CheckInstanceParams) { p.PreCommandSince = nil },
+		"between jobs":            func(p *CheckInstanceParams) { p.Heartbeat.Phase = "ready_for_next_job" },
+		"slotted execution":       func(p *CheckInstanceParams) { p.Heartbeat.Phase = "running_slotted:3" },
+		"grace":                   func(p *CheckInstanceParams) { p.Heartbeat.Phase = PhaseGrace },
+		"uploading after the job": func(p *CheckInstanceParams) { p.Heartbeat.Phase = "uploading:9624" },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := preCommandParams(110*time.Minute, 30*time.Second, PhaseStarting)
+			lastProgress := p.Now.Add(-50 * time.Minute).Unix()
+			p.Heartbeat.ProgressAt = &lastProgress
+			mutate(&p)
+			action := newPreCommandReconciler().CheckInstance(p)
+			if action.Kind == ActionSetupStalled || strings.Contains(action.StallMessage, "its command has not launched") {
+				t.Fatalf("pre-command rule fired without positive evidence: %q", action.StallMessage)
+			}
+		})
+	}
+}
+
+// TestCheckInstance_ProviderUnknownDeferralFreshHeartbeatNotDeferred: a fresh
+// heartbeat is positive evidence the container is running, so an unknown
+// provider status must not defer termination.
+func TestCheckInstance_ProviderUnknownDeferralFreshHeartbeatNotDeferred(t *testing.T) {
+	now := time.Now()
+	providerErr := errors.New("provider status unavailable")
+	base := CheckInstanceParams{
+		CI: &db.Launch{
+			ID:           1,
+			Status:       db.LaunchStatusRunning,
+			InstanceType: cloud.InstanceTypeInterruptible,
+		},
+		ProviderErr:              providerErr,
+		ProviderStatusUnknownFor: time.Hour,
+		Heartbeat:                &HeartbeatSample{Ts: now.Add(-30 * time.Second).Unix()},
+		HeartbeatAge:             30 * time.Second,
+		Now:                      now,
+	}
+	if _, ok := deferTerminationForUnknownStatus(base, "test watchdog"); ok {
+		t.Fatal("fresh heartbeat: termination deferred on unknown provider status")
+	}
+
+	stale := base
+	stale.HeartbeatAge = heartbeatStaleThreshold + time.Minute
+	if _, ok := deferTerminationForUnknownStatus(stale, "test watchdog"); !ok {
+		t.Fatal("stale heartbeat should keep the deferral")
+	}
+
+	unknown := base
+	unknown.HeartbeatUnknown = true
+	if _, ok := deferTerminationForUnknownStatus(unknown, "test watchdog"); !ok {
+		t.Fatal("unknown heartbeat read should keep the deferral")
+	}
+
+	noHeartbeat := base
+	noHeartbeat.Heartbeat = nil
+	noHeartbeat.HeartbeatAge = 0
+	if _, ok := deferTerminationForUnknownStatus(noHeartbeat, "test watchdog"); !ok {
+		t.Fatal("absent heartbeat should keep the deferral")
+	}
+}
+
+// TestCheckInstance_SpendCapNeverDeferredOnUnknownStatus: a declared spend
+// ceiling is not conditional on provider status, so the spend-cap rule
+// terminates even while status polls fail.
+func TestCheckInstance_SpendCapNeverDeferredOnUnknownStatus(t *testing.T) {
+	launchedAt := time.Now().Add(-2 * time.Hour).Unix()
+	action := (&Reconciler{
+		firstDeadAt:        make(map[int64]time.Time),
+		probeFailures:      make(map[int64]probeFailureState),
+		lastProviderStatus: make(map[int64]string),
+		deadConfirmTime:    -1,
+	}).CheckInstance(CheckInstanceParams{
+		CI: &db.Launch{
+			ID:               1,
+			Status:           db.LaunchStatusRunning,
+			LaunchedAt:       &launchedAt,
+			InstanceType:     cloud.InstanceTypeInterruptible,
+			MaxSpendCents:    250, // $4.00 spent against a $2.50 ceiling
+			CostPerHourCents: 200,
+		},
+		ProviderErr:              errors.New("provider status unavailable"),
+		ProviderStatusUnknownFor: time.Hour,
+		InstancePhase:            "running:531",
+		HeartbeatAge:             65 * time.Minute, // stale: not fresh-heartbeat evidence
+		JobState:                 JobState{HasStartedJob: true},
+		Now:                      time.Now(),
+	})
+	if action.Kind != ActionSpendCapReached {
+		t.Fatalf("action.Kind = %v, want ActionSpendCapReached — spend cap deferred on unknown status: %+v", action.Kind, action)
+	}
+	if !action.DestroyProvider {
+		t.Error("expected DestroyProvider = true")
+	}
+}
+
+type cancelOnProviderClient struct {
+	*cloud.MockClient
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnProviderClient) Provider() cloud.Provider {
+	c.cancel()
+	return cloud.ProviderVastai
+}
+
+func TestExecuteActionCancellationAfterDestroyIntentSkipsProviderDestroy(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+	instanceID, err := db.CreateLaunch(database, &db.Launch{
+		Status: db.LaunchStatusRunning, Provider: string(cloud.ProviderVastai), GPUSpec: "RTX_4090",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetLaunchProviderID(database, instanceID, "cancel-before-destroy"); err != nil {
+		t.Fatal(err)
+	}
+	launch, err := db.GetLaunch(database, instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	destroys := 0
+	client := &cancelOnProviderClient{
+		MockClient: &cloud.MockClient{
+			ProviderVal: cloud.ProviderVastai,
+			DestroyInstanceFunc: func(string) error {
+				destroys++
+				return nil
+			},
+		},
+		cancel: cancel,
+	}
+	action := InstanceAction{
+		Kind: ActionProviderDead, TerminalStatus: db.LaunchStatusFailed,
+		TerminationReason: db.TerminationReasonProviderFailure, DestroyProvider: true,
+	}
+	reconciled, terminated := ExecuteAction(ctx, database, client, launch, action)
+	if reconciled || terminated || destroys != 0 {
+		t.Fatalf("ExecuteAction = (%v, %v), destroys = %d; want no reconciliation or provider destroy after cancellation", reconciled, terminated, destroys)
+	}
+}
+
+func TestSettleRentalTeardownCancellationDuringDestroySkipsShow(t *testing.T) {
+	f := newFailedCreateCustodyFixture(t, false, true)
+	f.makeAllocated(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	shows := 0
+	client := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		DestroyInstanceFunc: func(string) error {
+			cancel()
+			return nil
+		},
+		ShowInstanceFunc: func(string) (*cloud.Instance, error) {
+			shows++
+			return nil, cloud.ErrInstanceNotFound
+		},
+	}
+	err := SettleRentalTeardown(ctx, f.database, client, 0, f.launchID, f.providerID, time.Time{})
+	if err == nil || shows != 0 {
+		t.Fatalf("settlement error = %v, ShowInstance calls = %d; want cancellation and no follow-up provider observation", err, shows)
+	}
 }

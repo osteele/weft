@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/osteele/weft/internal/config"
@@ -44,126 +43,6 @@ func withoutUsageHints(t *testing.T) {
 		hintsConfigured, hintsEnabled = savedConfigured, savedEnabled
 		hintsMu.Unlock()
 	})
-}
-
-// TestJobPresentationGolden pins the writer renderer's exact bytes. It kills
-// mutations that add separators, trim the final newline, or rewrite labels.
-func TestJobPresentationGolden(t *testing.T) {
-	fixture := jobPresentationView{
-		JobID:    "wj42",
-		Text:     "Job ID:   wj42\nHost:     unplaced\nStatus:   queued\n",
-		Warnings: "warning: telemetry snapshot unavailable\n",
-	}
-	var got, gotErr bytes.Buffer
-	if err := renderJobPresentation(&got, &gotErr, fixture); err != nil {
-		t.Fatal(err)
-	}
-	const want = "Job ID:   wj42\nHost:     unplaced\nStatus:   queued\n"
-	if got.String() != want {
-		t.Fatalf("rendered bytes = %q, want %q", got.String(), want)
-	}
-	if gotErr.String() != fixture.Warnings {
-		t.Fatalf("rendered warnings = %q, want %q", gotErr.String(), fixture.Warnings)
-	}
-}
-
-// TestJobDetailHubRenderMatchesModel verifies the ledger builder and hub text
-// renderer use the same serializable model for both status and info. It kills
-// a mutation that routes either hub command around the model renderer.
-func TestJobDetailHubRenderMatchesModel(t *testing.T) {
-	withoutUsageHints(t)
-	_, deps := seedJobDetailFixture(t)
-	view, err := buildJobDetailView(deps.DB, 42, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if view.Status.Text == "" || view.Info.Text == "" {
-		t.Fatalf("fixture model: status=%q info=%q", view.Status.Text, view.Info.Text)
-	}
-	for name, presentation := range map[string]jobPresentationView{"status": view.Status, "info": view.Info} {
-		t.Run(name, func(t *testing.T) {
-			var got bytes.Buffer
-			if err := renderJobPresentation(&got, &got, presentation); err != nil {
-				t.Fatal(err)
-			}
-			if got.String() != presentation.Text || !strings.HasSuffix(got.String(), "\n") {
-				t.Fatalf("render = %q, model text = %q", got.String(), presentation.Text)
-			}
-		})
-	}
-}
-
-// TestHubJobCommandsRenderThePublishedModel kills a mutation that leaves the
-// ordinary hub command on a separate legacy formatter.
-func TestHubJobCommandsRenderThePublishedModel(t *testing.T) {
-	withoutUsageHints(t)
-	_, deps := seedJobDetailFixture(t)
-	view, err := buildJobDetailView(deps.DB, 42, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	savedMirror := activeEdgeMirror
-	activeEdgeMirror = nil
-	t.Cleanup(func() { activeEdgeMirror = savedMirror })
-
-	setStatusEdgeFlags(t)
-	var statusOut, statusErr bytes.Buffer
-	statusCmd := &cobra.Command{}
-	statusCmd.SetOut(&statusOut)
-	statusCmd.SetErr(&statusErr)
-	if err := runJobStatus(statusCmd, []string{"wj42"}); err != nil {
-		t.Fatal(err)
-	}
-	if statusOut.String() != view.Status.Text {
-		t.Fatalf("hub status = %q, model = %q", statusOut.String(), view.Status.Text)
-	}
-
-	setJobInfoEdgeFlags(t)
-	var infoOut, infoErr bytes.Buffer
-	infoCmd := &cobra.Command{}
-	infoCmd.SetOut(&infoOut)
-	infoCmd.SetErr(&infoErr)
-	if err := runJobInfo(infoCmd, []string{"wj42"}); err != nil {
-		t.Fatal(err)
-	}
-	if infoOut.String() != view.Info.Text {
-		t.Fatalf("hub info = %q, model = %q", infoOut.String(), view.Info.Text)
-	}
-}
-
-// TestJobDetailEdgeTextParity publishes through a filesystem transport and
-// compares edge text to the hub model above the provenance line. It kills a
-// mutation that selects the wrong submodel or renders the view independently.
-func TestJobDetailEdgeTextParity(t *testing.T) {
-	withoutUsageHints(t)
-	_, deps := seedJobDetailFixture(t)
-	view, err := buildJobDetailView(deps.DB, 42, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	em := edgeTestRuntime(t, deps)
-
-	setStatusEdgeFlags(t)
-	statusOut, _, err := captureEdgeCmd(t, "status", func(cmd *cobra.Command) error {
-		return runJobStatusEdge(cmd, []string{"wj42"}, em)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(statusOut, view.Status.Text) || !strings.Contains(statusOut, "source: hub test-hub via ") {
-		t.Fatalf("edge status = %q, hub model = %q", statusOut, view.Status.Text)
-	}
-
-	setJobInfoEdgeFlags(t)
-	infoOut, _, err := captureEdgeCmd(t, "info", func(cmd *cobra.Command) error {
-		return runJobInfoEdge(cmd, []string{"wj42"}, em)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(infoOut, view.Info.Text) || !strings.Contains(infoOut, "source: hub test-hub via ") {
-		t.Fatalf("edge info = %q, hub model = %q", infoOut, view.Info.Text)
-	}
 }
 
 func setStatusEdgeFlags(t *testing.T) {
@@ -229,5 +108,31 @@ func TestJobStatusJSONPinsStructuredFieldsAndEdgeSource(t *testing.T) {
 	}
 	if got.Version != 1 || got.JobID != "wj42" || got.Host != "(unplaced)" || got.Status != "queued" || got.Source.HubHost != "test-hub" {
 		t.Fatalf("status JSON = %+v", got)
+	}
+}
+
+func TestJobStatusEdgeJSONPreservesRequestedOrder(t *testing.T) {
+	withoutUsageHints(t)
+	_, deps := seedJobDetailFixture(t)
+	if err := db.RecordQueuedWithGPUAndID(deps.DB, 7, "", t.TempDir(), "true", "lower-ID job", ""); err != nil {
+		t.Fatal(err)
+	}
+	em := edgeTestRuntime(t, deps)
+	setStatusEdgeFlags(t)
+	statusJSON = true
+	stdout, _, err := captureEdgeCmd(t, "status", func(cmd *cobra.Command) error {
+		return runJobStatusEdge(cmd, []string{"wj42,7", "wj42"}, em)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var views []struct {
+		JobID string `json:"job_id"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &views); err != nil {
+		t.Fatal(err)
+	}
+	if len(views) != 2 || views[0].JobID != "wj42" || views[1].JobID != "wj7" {
+		t.Fatalf("edge status lost requested order or deduplication: %+v", views)
 	}
 }

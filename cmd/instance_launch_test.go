@@ -1,16 +1,16 @@
 package cmd
 
 import (
-	"strconv"
-	"strings"
-	"testing"
-	"time"
-
+	"context"
 	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/cloud"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/remediation"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
 )
 
 func TestParseLaunchOpts(t *testing.T) {
@@ -174,7 +174,7 @@ func TestDistinctMachineLaunchReplansExplicitAssignedQueuedJobs(t *testing.T) {
 		t.Fatalf("RecordQueuedWithGPU unplaced: %v", err)
 	}
 
-	jobs, err := db.ListUnplacedJobs(database)
+	jobs, err := db.ListUnplacedJobs(context.Background(), database)
 	if err != nil {
 		t.Fatalf("ListUnplacedJobs: %v", err)
 	}

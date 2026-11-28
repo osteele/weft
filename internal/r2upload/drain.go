@@ -1,11 +1,10 @@
 // Package r2upload runs rclone-backed uploads to R2 with a progress-watched
-// gate: a stall watchdog (no bytes-progress for N seconds → abort) plus a
-// size-derived hard ceiling (baseline + bytes/floor, capped at MaxDrain).
+// gate: a stall watchdog plus a byte- and file-count-derived hard ceiling.
 //
-// The gate is intentionally proportional to the size of what the agent is
-// trying to upload, so a 1 MiB log and a 1 GiB checkpoint don't share the
-// same timeout, while still bounding the worst-case wait before instance
-// self-destruct.
+// Completed checks and transfers count as work, including checks that find an
+// object already uploaded. Checks contribute to the pace and ceiling budgets,
+// but only byte progress or a completed transfer switches to the short
+// mid-transfer stall watchdog. MaxDrain bounds the wait regardless of workload.
 //
 // On stall/ceiling/error the caller can write a structured failure marker
 // (see [WriteFailureMarker]) so the controller and CLI can surface
@@ -26,11 +25,9 @@ import (
 // Defaults. Callers may override individual fields via [Options].
 const (
 	DefaultStallTimeout = 30 * time.Second
-	// DefaultInitialStallTimeout applies before the first byte is observed.
-	// Larger than the steady-state stall timeout because rclone's pre-transfer
-	// phase (HEAD requests, multipart upload init, chunk hashing) can run for
-	// minutes against a multi-GB source on a high-latency provider before
-	// the first chunk PUT lands and the progress counter ticks above zero.
+	// DefaultInitialStallTimeout applies until payload bytes or a file
+	// transfer advance. Checks can complete while rclone is still listing,
+	// comparing metadata, or preparing its first payload request.
 	DefaultInitialStallTimeout = 5 * time.Minute
 	// DefaultHeartbeatTimeout is how long rclone may be silent on stderr
 	// before we consider it hung. Independent of byte progress — rclone
@@ -41,16 +38,16 @@ const (
 	DefaultMaxDrain         = 15 * time.Minute
 	DefaultBaseline         = 60 * time.Second
 	DefaultTickInterval     = 2 * time.Second
-	// DefaultPaceCheckAfter is how long the drain runs before the slow-pace
-	// gate activates. Lets connections ramp up (TCP slow-start, rclone
-	// chunk pipelining) before we judge sustained throughput.
+	// DefaultPaceCheckAfter lets connection setup finish before judging pace.
 	DefaultPaceCheckAfter = 2 * time.Minute
-	// DefaultMinThroughputFraction is the fraction of FloorThroughput a
-	// drain must sustain (in average bytes/sec since start) to avoid being
-	// killed for uneconomic pace. 0.25 = 25% means at the default 256 KiB/s
-	// floor, the drain must sustain at least 64 KiB/s avg or it aborts.
+	// DefaultMinThroughputFraction requires a quarter of the combined byte
+	// and file-work rates. With no file completions, this is 64 KiB/s.
 	DefaultMinThroughputFraction = 0.25
 )
+
+// R2 copies spend time on per-object requests even when no bytes need moving.
+// Budget ten completed checks/transfers per second in addition to byte work.
+const fileOperationTime = 100 * time.Millisecond
 
 // Status values returned by [Drain].
 const (
@@ -65,9 +62,8 @@ const (
 	KilledByStall    = "stall"
 	KilledByCeiling  = "ceiling"
 	KilledByCanceled = "canceled"
-	// KilledBySlowPace: sustained throughput below MinThroughputFraction *
-	// FloorThroughput. Distinct from KilledByStall so the failure marker
-	// surfaces "this connection is uneconomically slow" rather than "wedged".
+	// KilledBySlowPace distinguishes uneconomically slow byte/file work
+	// from a stalled connection.
 	KilledBySlowPace = "slow_pace"
 )
 
@@ -76,21 +72,17 @@ const (
 type StallKind string
 
 const (
-	// StallKindNeverStarted: rclone emitted stats but the byte counter never
-	// rose above zero. Typically auth/DNS/connectivity failure where the
-	// HEAD/PUT-init handshake hangs.
+	// StallKindNeverStarted: stats arrive but no bytes, checks or transfers
+	// complete. Typically the HEAD/PUT-init handshake hangs.
 	StallKindNeverStarted StallKind = "never_started"
-	// StallKindMidTransfer: bytes were flowing, then stopped advancing for
-	// longer than StallTimeout. Typically a transient network blip or a
-	// provider rate-limiting the connection.
+	// StallKindMidTransfer: completed work stops advancing for StallTimeout.
+	// Typically a transient network blip or provider rate limit.
 	StallKindMidTransfer StallKind = "mid_transfer"
 	// StallKindHeartbeat: rclone stopped emitting stderr lines entirely.
 	// The process is hung (kernel wedge, OOM, etc.), not merely slow.
 	StallKindHeartbeat StallKind = "heartbeat"
-	// StallKindSlowPace: sustained throughput far below the floor. Bytes
-	// are flowing but at a rate that would burn substantial cloud-instance
-	// $/hr before the ceiling fires. Abort so the autopilot can re-place on
-	// a faster instance.
+	// StallKindSlowPace: completed byte/file work advances below the floor,
+	// consuming substantial instance time before the ceiling fires.
 	StallKindSlowPace StallKind = "slow_pace"
 )
 
@@ -106,16 +98,16 @@ type Options struct {
 	// Extra holds extra rclone args (e.g. ["--update"]).
 	Extra []string
 
-	// TotalBytes is the pre-measured source size in bytes. Pass 0 if unknown
-	// — Drain will then use just the baseline as its ceiling.
+	// TotalBytes is the pre-measured source size in bytes. Pass 0 if unknown.
+	// Structured rclone file counts contribute an additional ceiling budget.
 	TotalBytes int64
 
-	// StallTimeout: once bytes have started flowing, if no byte-progress in
-	// this window, abort. Zero → default.
+	// StallTimeout: after bytes or a file transfer advance, abort if bytes,
+	// checks and transfers all stop advancing in this window. Zero → default.
 	StallTimeout time.Duration
-	// InitialStallTimeout: before the first byte is observed, allow this
-	// much time for rclone to complete its pre-transfer setup before we
-	// declare a never-started stall. Zero → default.
+	// InitialStallTimeout: until bytes or a file transfer advance, allow this
+	// much time for rclone to complete pre-transfer setup. Completed checks
+	// reset this timer but do not switch to StallTimeout. Zero → default.
 	InitialStallTimeout time.Duration
 	// HeartbeatTimeout: if rclone produces no stderr output at all for this
 	// long, declare the process hung independent of byte progress. Zero →
@@ -133,10 +125,10 @@ type Options struct {
 	// PaceCheckAfter: do not enforce the slow-pace gate until the drain has
 	// been running this long. Zero → default. Negative → disable pace check.
 	PaceCheckAfter time.Duration
-	// MinThroughputFraction: once PaceCheckAfter has elapsed, the drain must
-	// sustain at least MinThroughputFraction * FloorThroughput bytes/sec on
-	// average since start, or it aborts with [StallKindSlowPace]. Zero →
-	// default. Negative → disable pace check.
+	// MinThroughputFraction: once PaceCheckAfter has elapsed, completed byte
+	// and file work must sustain this fraction of their budgeted rates, or
+	// the drain aborts with [StallKindSlowPace]. Zero → default.
+	// Negative → disable pace check.
 	MinThroughputFraction float64
 
 	// Runner is the command runner. Zero → real exec-based rclone.
@@ -159,12 +151,12 @@ type Result struct {
 	StartedAtUnix  int64   `json:"started_at_unix"`
 	EndedAtUnix    int64   `json:"ended_at_unix"`
 
-	// CeilingSeconds is the computed ceiling (size-derived + baseline,
-	// clamped at MaxDrain). Useful for explaining "why now".
+	// CeilingSeconds is the byte/file-derived budget plus baseline, clamped
+	// at MaxDrain. File counts are learned from rclone during the copy.
 	CeilingSeconds float64 `json:"ceiling_seconds"`
 	// StallTimeoutSeconds is the steady-state stall watchdog window in effect.
 	StallTimeoutSeconds float64 `json:"stall_timeout_seconds"`
-	// InitialStallTimeoutSeconds is the pre-first-byte stall window in effect.
+	// InitialStallTimeoutSeconds is the pre-first-progress window in effect.
 	InitialStallTimeoutSeconds float64 `json:"initial_stall_timeout_seconds"`
 	// HeartbeatTimeoutSeconds is the rclone-silence threshold in effect.
 	HeartbeatTimeoutSeconds float64 `json:"heartbeat_timeout_seconds"`
@@ -221,8 +213,8 @@ func Drain(ctx context.Context, opts Options) Result {
 
 	var (
 		mu              sync.Mutex
-		bytesUploaded   int64     // monotonic; bytesUploaded > 0 means bytes have ever flowed
-		lastProgressAt  = started // last byte-count increase
+		progress        transferProgress
+		lastProgressAt  = started // last byte/check/transfer-count increase
 		lastHeartbeatAt = started // last stderr line of any kind
 		stderrTail      []string
 	)
@@ -245,8 +237,7 @@ func Drain(ctx context.Context, opts Options) Result {
 			if len(stderrTail) > 20 {
 				stderrTail = stderrTail[len(stderrTail)-20:]
 			}
-			if n, ok := extractBytes(line); ok && n > bytesUploaded {
-				bytesUploaded = n
+			if next, ok := extractProgress(line); ok && progress.observe(next) {
 				lastProgressAt = now
 			}
 			mu.Unlock()
@@ -268,7 +259,8 @@ func Drain(ctx context.Context, opts Options) Result {
 		<-parseDone
 
 		mu.Lock()
-		result.BytesUploaded = bytesUploaded
+		result.BytesUploaded = progress.bytes
+		result.CeilingSeconds = computeWorkCeiling(cfg, progress).Seconds()
 		result.StderrTail = strings.Join(stderrTail, "\n")
 		mu.Unlock()
 
@@ -293,7 +285,8 @@ func Drain(ctx context.Context, opts Options) Result {
 			// rclone exited on its own. Drain parser, then resolve status.
 			<-parseDone
 			mu.Lock()
-			result.BytesUploaded = bytesUploaded
+			result.BytesUploaded = progress.bytes
+			result.CeilingSeconds = computeWorkCeiling(cfg, progress).Seconds()
 			result.StderrTail = strings.Join(stderrTail, "\n")
 			mu.Unlock()
 			ended := time.Now()
@@ -316,28 +309,37 @@ func Drain(ctx context.Context, opts Options) Result {
 			mu.Lock()
 			stallElapsed := now.Sub(lastProgressAt)
 			heartbeatElapsed := now.Sub(lastHeartbeatAt)
-			seen := bytesUploaded
+			seen := progress
 			mu.Unlock()
-			everFlowed := seen > 0
+			// Completed checks are useful progress for the absolute work
+			// budget, but they can all occur while rclone is still listing,
+			// comparing metadata, or preparing the first PUT. Do not switch to
+			// the short mid-transfer watchdog until payload bytes or a file
+			// transfer have actually advanced.
+			everTransferred := seen.bytes > 0 || seen.transfers > 0
+			hasWorkProgress := everTransferred || seen.checks > 0
+			ceiling = computeWorkCeiling(cfg, seen)
+			deadline = started.Add(ceiling)
+			result.CeilingSeconds = ceiling.Seconds()
 
 			if heartbeatElapsed > cfg.HeartbeatTimeout {
 				reason := fmt.Sprintf(
 					"rclone silent for %s (heartbeat timeout %s); uploaded %d/%d bytes",
 					heartbeatElapsed.Truncate(time.Second), cfg.HeartbeatTimeout,
-					seen, cfg.TotalBytes,
+					seen.bytes, cfg.TotalBytes,
 				)
 				return finalize(StatusStalled, KilledByStall, StallKindHeartbeat, reason, nil)
 			}
 
-			if everFlowed && stallElapsed > cfg.StallTimeout {
+			if everTransferred && stallElapsed > cfg.StallTimeout {
 				reason := fmt.Sprintf(
-					"no byte progress for %s (mid-transfer stall timeout %s); uploaded %d/%d bytes",
+					"no byte or file progress for %s (mid-transfer stall timeout %s); uploaded %d/%d bytes; checked %d, transferred %d files",
 					stallElapsed.Truncate(time.Second), cfg.StallTimeout,
-					seen, cfg.TotalBytes,
+					seen.bytes, cfg.TotalBytes, seen.checks, seen.transfers,
 				)
 				return finalize(StatusStalled, KilledByStall, StallKindMidTransfer, reason, nil)
 			}
-			if !everFlowed && stallElapsed > cfg.InitialStallTimeout {
+			if !everTransferred && stallElapsed > cfg.InitialStallTimeout {
 				reason := fmt.Sprintf(
 					"no bytes uploaded after %s (initial stall timeout %s); 0/%d bytes",
 					stallElapsed.Truncate(time.Second), cfg.InitialStallTimeout,
@@ -347,15 +349,15 @@ func Drain(ctx context.Context, opts Options) Result {
 			}
 
 			elapsed := now.Sub(started)
-			if everFlowed && cfg.PaceCheckAfter > 0 && cfg.MinThroughputFraction > 0 && elapsed > cfg.PaceCheckAfter {
-				avgBps := float64(seen) / elapsed.Seconds()
-				threshold := float64(cfg.FloorThroughput) * cfg.MinThroughputFraction
-				if avgBps < threshold {
+			if hasWorkProgress && cfg.PaceCheckAfter > 0 && cfg.MinThroughputFraction > 0 && elapsed > cfg.PaceCheckAfter {
+				avgBps := float64(seen.bytes) / elapsed.Seconds()
+				workSeconds := float64(seen.bytes)/float64(cfg.FloorThroughput) +
+					(float64(seen.checks)+float64(seen.transfers))*fileOperationTime.Seconds()
+				if workSeconds/elapsed.Seconds() < cfg.MinThroughputFraction {
 					reason := fmt.Sprintf(
-						"sustained slow throughput: %.0f B/s avg over %s (need %.0f B/s = %.0f%% of floor); uploaded %d/%d bytes",
-						avgBps, elapsed.Truncate(time.Second),
-						threshold, cfg.MinThroughputFraction*100,
-						seen, cfg.TotalBytes,
+						"sustained slow throughput: %.0f B/s, %d checks, %d transfers over %s (below %.0f%% of byte/file floors); uploaded %d/%d bytes",
+						avgBps, seen.checks, seen.transfers, elapsed.Truncate(time.Second),
+						cfg.MinThroughputFraction*100, seen.bytes, cfg.TotalBytes,
 					)
 					return finalize(StatusStalled, KilledBySlowPace, StallKindSlowPace, reason, nil)
 				}
@@ -364,7 +366,7 @@ func Drain(ctx context.Context, opts Options) Result {
 			if now.After(deadline) {
 				reason := fmt.Sprintf(
 					"ceiling %s reached; uploaded %d/%d bytes",
-					ceiling.Truncate(time.Second), seen, cfg.TotalBytes,
+					ceiling.Truncate(time.Second), seen.bytes, cfg.TotalBytes,
 				)
 				return finalize(StatusCeiling, KilledByCeiling, "", reason, nil)
 			}
@@ -424,6 +426,14 @@ func computeCeiling(cfg Options) time.Duration {
 		ceiling = cfg.MaxDrain
 	}
 	return ceiling
+}
+
+func computeWorkCeiling(cfg Options, p transferProgress) time.Duration {
+	// Floating-point arithmetic avoids overflowing a duration for a very large
+	// discovered file count; clamp before converting back to time.Duration.
+	seconds := computeCeiling(cfg).Seconds() +
+		(float64(p.totalChecks)+float64(p.totalTransfers))*fileOperationTime.Seconds()
+	return time.Duration(min(seconds, cfg.MaxDrain.Seconds()) * float64(time.Second))
 }
 
 func buildArgs(cfg Options) []string {

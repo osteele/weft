@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"path"
 	"strings"
 	"time"
 
@@ -29,8 +28,8 @@ var getPublicationReport = func(ctx context.Context, client *r2.Client, key stri
 	return client.GetObject(ctx, key)
 }
 
-// ResolveSpecs resolves cloud dependency specs (path:producerJobID) into exact
-// R2 keys that can be staged by the cloud agent.
+// ResolveSpecs resolves cloud dependency specs (path:version) into exact keys
+// from the selected publisher's authoritative, completed, published attempt.
 func ResolveSpecs(ctx context.Context, database *sql.DB, client *r2.Client, specs []string) ([]cloud.CloudNeed, error) {
 	if len(specs) == 0 {
 		return nil, nil
@@ -46,7 +45,7 @@ func ResolveSpecs(ctx context.Context, database *sql.DB, client *r2.Client, spec
 			return nil, fmt.Errorf("parse cloud need %q: %w", spec, err)
 		}
 		if parsed.IsAsset() {
-			asset, err := db.GetNamedAssetByName(database, parsed.AssetName)
+			asset, err := db.GetNamedAssetByName(context.Background(), database, parsed.AssetName)
 			if err != nil {
 				return nil, fmt.Errorf("resolve %q: %w", spec, err)
 			}
@@ -58,7 +57,7 @@ func ResolveSpecs(ctx context.Context, database *sql.DB, client *r2.Client, spec
 			})
 			continue
 		}
-		producer, err := db.GetJobByID(database, parsed.Version)
+		producer, err := db.ResolveArtifactProducer(ctx, database, parsed.Path, parsed.Version)
 		if err != nil {
 			return nil, fmt.Errorf("lookup producer job %s for %q: %w", ids.FormatJobID(parsed.Version), spec, err)
 		}
@@ -66,11 +65,22 @@ func ResolveSpecs(ctx context.Context, database *sql.DB, client *r2.Client, spec
 			return nil, fmt.Errorf("producer job %s for %q not found", ids.FormatJobID(parsed.Version), spec)
 		}
 
-		state, stateErr := latestPublicationState(ctx, database, client, producer.ID, producer.LatestRunID)
+		if producer.Status != db.StatusCompleted {
+			kind := ErrArtifactPublicationPending
+			if db.IsTerminalStatus(producer.Status) {
+				kind = ErrArtifactPublicationFailed
+			}
+			return nil, fmt.Errorf("%w: publisher %s for %q is %s", kind, ids.FormatJobID(producer.ID), spec, producer.Status)
+		}
+		if producer.LatestRunID == nil || *producer.LatestRunID <= 0 {
+			return nil, fmt.Errorf("%w: publisher %s has no authoritative attempt", ErrArtifactPublicationUnknown, ids.FormatJobID(producer.ID))
+		}
+		state, stateErr := latestPublicationState(ctx, database, client, producer.ID, producer.LatestRunID, parsed.Path)
 		if stateErr != nil {
 			return nil, fmt.Errorf("%w: resolve publication state for %q: %w", ErrArtifactPublicationUnknown, spec, stateErr)
 		}
-		if state != nil && state.Sequence > 0 {
+		if state != nil && state.Sequence > 0 && state.JobID == producer.ID &&
+			state.AttemptID == *producer.LatestRunID && state.ExecutionState == db.PublicationExecutionComplete {
 			payloadKey, err := readyArtifactPublication(spec, parsed.Path, producer.ID, state)
 			if err != nil {
 				return nil, err
@@ -86,37 +96,45 @@ func ResolveSpecs(ctx context.Context, database *sql.DB, client *r2.Client, spec
 			continue
 		}
 
-		// Legacy publications without readiness evidence remain resolvable as
-		// single objects. Never infer a complete directory from partial bytes.
-		key, err := r2resolve.NeedR2Key(ctx, client, producer.ID, producer.LatestRunID, parsed.Path)
-		if err != nil {
-			if errors.Is(err, r2resolve.ErrArtifactMissing) {
-				return nil, classifyMissingArtifact(spec, parsed.Path, producer.ID, state)
-			}
-			return nil, fmt.Errorf("%w: resolve %q: %w", ErrArtifactPublicationUnknown, spec, err)
-		}
-		resolved = append(resolved, cloud.CloudNeed{
-			Spec:  spec,
-			Path:  parsed.Path,
-			R2Key: key,
-		})
+		return nil, fmt.Errorf("%w: publisher %s for %q has no complete exact-attempt publication", ErrArtifactPublicationUnknown, ids.FormatJobID(producer.ID), spec)
 	}
 	return resolved, nil
 }
 
-func latestPublicationState(ctx context.Context, database *sql.DB, client *r2.Client, jobID int64, runID *int64) (*db.AttemptPublicationState, error) {
+func latestPublicationState(ctx context.Context, database *sql.DB, client *r2.Client, jobID int64, runID *int64, artifactPath string) (*db.AttemptPublicationState, error) {
 	if runID == nil || *runID <= 0 {
 		return nil, nil
+	}
+	state, stateErr := db.GetAttemptPublicationState(database, *runID)
+	if stateErr != nil {
+		return nil, stateErr
+	}
+	if state != nil && state.JobID == jobID && state.AttemptID == *runID && state.ExecutionState == db.PublicationExecutionComplete {
+		artifact, matchErr := r2resolve.PublicationArtifact(state, artifactPath)
+		if matchErr != nil {
+			return nil, matchErr
+		}
+		readiness := state.DrainState
+		if artifact != nil {
+			readiness = artifact.State
+		}
+		if readiness == db.PublicationStateReady || readiness == db.PublicationStateFailed || readiness == db.PublicationStateAbsent {
+			return state, nil
+		}
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	data, err := getPublicationReport(probeCtx, client, r2keys.JobAttemptPublicationReport(jobID, *runID))
 	if err == nil && len(data) > 0 {
-		return db.DecodeAttemptPublicationReport(data, jobID, *runID)
-	}
-	state, stateErr := db.GetAttemptPublicationState(database, *runID)
-	if stateErr != nil {
-		return nil, stateErr
+		// Ingestion enforces sequence ordering; an old remote report must not
+		// overwrite newer stored negative evidence.
+		if _, ingestErr := db.IngestAttemptPublicationReport(database, data, jobID, *runID); ingestErr != nil {
+			return nil, ingestErr
+		}
+		state, stateErr = db.GetAttemptPublicationState(database, *runID)
+		if stateErr != nil {
+			return nil, stateErr
+		}
 	}
 	if err != nil && !r2.IsNotFound(err) && (state == nil || state.Sequence == 0) {
 		return nil, err
@@ -131,17 +149,9 @@ func latestPublicationState(ctx context.Context, database *sql.DB, client *r2.Cl
 }
 
 func readyArtifactPublication(spec, artifactPath string, producerID int64, state *db.AttemptPublicationState) (string, error) {
-	wanted := cleanArtifactPath(artifactPath)
-	var matched *db.AttemptPublicationArtifact
-	for i := range state.Artifacts {
-		artifact := &state.Artifacts[i]
-		if cleanArtifactPath(artifact.Path) != wanted {
-			continue
-		}
-		if matched != nil {
-			return "", fmt.Errorf("%w: ambiguous publication for %q", ErrArtifactPublicationUnknown, spec)
-		}
-		matched = artifact
+	matched, err := r2resolve.PublicationArtifact(state, artifactPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrArtifactPublicationUnknown, err)
 	}
 	if matched != nil {
 		if matched.State == db.PublicationStateReady {
@@ -161,16 +171,21 @@ func classifyMissingArtifact(spec, artifactPath string, producerID int64, state 
 		return fmt.Errorf("%w: requires %q; readiness for %s has not been observed",
 			ErrArtifactPublicationUnknown, spec, producer)
 	}
-	wanted := cleanArtifactPath(artifactPath)
-	for _, artifact := range state.Artifacts {
-		if cleanArtifactPath(artifact.Path) != wanted {
-			continue
-		}
+	artifact, err := r2resolve.PublicationArtifact(state, artifactPath)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrArtifactPublicationUnknown, err)
+	}
+	if artifact != nil {
 		switch artifact.State {
 		case db.PublicationStatePending:
 			return fmt.Errorf("%w: requires %q from %s", ErrArtifactPublicationPending, spec, producer)
 		case db.PublicationStateFailed:
 			return fmt.Errorf("%w: requires %q that %s did not publish", ErrArtifactPublicationFailed, spec, producer)
+		case db.PublicationStateAbsent:
+			// The producer declared this path optional and did not make it.
+			// A consumer that requires it can never be satisfied, so this is
+			// terminal rather than a wait.
+			return fmt.Errorf("%w: requires %q, an optional artifact %s did not produce", ErrArtifactPublicationMissing, spec, producer)
 		case db.PublicationStateReady:
 			return fmt.Errorf("%w: %s reported %q ready, but no file or directory was found",
 				ErrArtifactPublicationMissing, producer, artifactPath)
@@ -192,9 +207,4 @@ func classifyMissingArtifact(spec, artifactPath string, producerID int64, state 
 		}
 		return fmt.Errorf("%w: requires %q from %s: %s", ErrArtifactPublicationUnknown, spec, producer, detail)
 	}
-}
-
-func cleanArtifactPath(value string) string {
-	cleaned := path.Clean(strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(value, `\\`, "/")), "/"))
-	return strings.TrimPrefix(cleaned, "./")
 }

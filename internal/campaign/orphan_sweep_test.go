@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"testing"
@@ -83,7 +84,7 @@ func TestSweepOrphanedInstances_UsesCleanupInventoryForRunPodExitedPods(t *testi
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -123,7 +124,7 @@ func TestSweepOrphanedInstances_DestroysOrphanFromTerminalCampaign(t *testing.T)
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -171,7 +172,7 @@ func TestSweepOrphanedInstances_SkipsActiveCampaignTrackedInstances(t *testing.T
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -207,7 +208,7 @@ func TestSweepOrphanedInstances_DestroysUntrackedInActiveCampaign(t *testing.T) 
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -238,7 +239,7 @@ func TestSweepOrphanedInstances_SkipsUnlabeledInstances(t *testing.T) {
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -273,7 +274,7 @@ func TestSweepOrphanedInstances_SkipsDestroyedProviderInstances(t *testing.T) {
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -309,7 +310,7 @@ func TestSweepOrphanedInstances_DestroysStoppedInstances(t *testing.T) {
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -340,7 +341,7 @@ func TestSweepOrphanedInstances_NoCampaignInDB(t *testing.T) {
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -404,7 +405,7 @@ func TestSweepOrphanedInstances_DestroysNonCampaignWeftInstance(t *testing.T) {
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -447,7 +448,7 @@ func TestSweepOrphanedInstances_SkipsNonCampaignWeftInstanceStillRunning(t *test
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -495,7 +496,7 @@ func TestSweepOrphanedInstances_DestroysTrackedTerminalInActiveCampaign(t *testi
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -666,7 +667,7 @@ func TestSweepOrphanedInstances_SkipsInstanceLabelCreateInFlight(t *testing.T) {
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -709,7 +710,7 @@ func TestSweepOrphanedInstances_DestroysDuplicateFromCreateRetry(t *testing.T) {
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -754,7 +755,7 @@ func TestSweepOrphanedInstances_CampaignLabelDefersWhileCreateInFlight(t *testin
 		},
 	}
 
-	destroyed, err := SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err := SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -767,7 +768,7 @@ func TestSweepOrphanedInstances_CampaignLabelDefersWhileCreateInFlight(t *testin
 	if err := db.SetLaunchProviderID(database, launchID, "recorded-1"); err != nil {
 		t.Fatalf("set provider id: %v", err)
 	}
-	destroyed, err = SweepOrphanedInstances(database, []cloud.Client{mockClient})
+	destroyed, err = SweepOrphanedInstances(context.Background(), database, []cloud.Client{mockClient})
 	if err != nil {
 		t.Fatalf("second sweep: %v", err)
 	}
@@ -787,5 +788,40 @@ func TestLaunchProviderLabel_RoundTripsThroughExtractLaunchID(t *testing.T) {
 	}
 	if _, ok := extractCampaignID(label); ok {
 		t.Fatalf("label %q must not parse as a campaign label", label)
+	}
+}
+
+func TestNeedsProviderDestroyTreatsDeletedStatusesAsGone(t *testing.T) {
+	for _, status := range []string{cloud.ProviderStatusDestroyed, cloud.ProviderStatusDead, cloud.ProviderStatusTerminated} {
+		if needsProviderDestroy(&cloud.Instance{Status: status}) {
+			t.Errorf("needsProviderDestroy(%q) = true, want false", status)
+		}
+	}
+	for _, status := range []string{cloud.ProviderStatusRunning, cloud.ProviderStatusExited} {
+		if !needsProviderDestroy(&cloud.Instance{Status: status}) {
+			t.Errorf("needsProviderDestroy(%q) = false, want true", status)
+		}
+	}
+}
+
+// An orphan sweep whose pass context has ended starts no provider call.
+func TestSweepOrphanedInstancesStartsNoProviderCallAfterContextEnds(t *testing.T) {
+	database := setupTestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	client := &cloud.MockClient{
+		ProviderVal: cloud.ProviderVastai,
+		ListAllInstancesFunc: func() ([]cloud.Instance, error) {
+			called = true
+			return []cloud.Instance{{ProviderID: "1", Label: "weft/i1"}}, nil
+		},
+		DestroyInstanceFunc: func(string) error { called = true; return nil },
+	}
+	if _, err := SweepOrphanedInstances(ctx, database, []cloud.Client{client}); err != nil {
+		t.Fatal(err)
+	}
+	if called {
+		t.Fatal("an orphan sweep contacted the provider after its pass context ended")
 	}
 }

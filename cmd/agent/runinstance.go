@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,11 +17,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/osteele/weft/internal/artifacts"
+	"github.com/osteele/weft/internal/campaign"
 	"github.com/osteele/weft/internal/cloud"
+	"github.com/osteele/weft/internal/compat"
 	"github.com/osteele/weft/internal/config"
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/oplog"
@@ -108,13 +112,27 @@ func runInstance(args []string) {
 		fmt.Fprintf(os.Stderr, "failed to parse manifest: %v\n", err)
 		os.Exit(1)
 	}
+	// Scoped financial authorization is independent of liveness settings.
+	// Unknown/legacy absent instance scope is not inferred from job caps.
+	if manifest.Supervisor.InstanceSpendScope != "" && manifest.Supervisor.InstanceSpendScope != "instance_total" {
+		fmt.Fprintln(os.Stderr, "unsupported instance spend scope; refusing execution")
+		return
+	}
+	// Positive protocol-6 layout admission before anything uses a job: a
+	// refused job is never registered, staged, set up, or run. Only admitted
+	// jobs reach the sequence below.
+	var refusedManifestJobs []cloud.AgentJob
+	manifest.Jobs, refusedManifestJobs = admitManifestJobs(manifest.Jobs)
 	for _, job := range manifest.Jobs {
 		registerSourceMounts(job.SourceMounts)
 	}
 
-	// Export env vars from manifest
+	admitTerminationIdentity(manifest)
+	// Export job environment without replacing provider runtime identity.
 	for k, v := range manifest.Env {
-		os.Setenv(k, v)
+		if !terminationIdentityEnvironment(k) {
+			os.Setenv(k, v)
+		}
 	}
 
 	// Apply drain tunables from manifest. Zero fields fall back to the
@@ -162,12 +180,29 @@ func runInstance(args []string) {
 	// docker stop because it lives on the instance disk.
 	resumed := false
 	const resumeSentinel = "/var/run/weft-agent-started"
-	if _, err := os.Stat(resumeSentinel); err == nil {
+	// firstStart is the rental's first agent start: the sentinel's time when
+	// this is a restart, so the supervisor's Lifetime bound survives a
+	// container pause (campaign-lifecycle.allium § RentalSelfSupervision).
+	// It is also the anchor for the agent's own MaxTime budget, so a resumed
+	// agent and the supervisor agree on how much budget is left.
+	firstStart := startTime
+	if data, err := os.ReadFile(resumeSentinel); err == nil {
 		resumed = true
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(string(data))); err == nil {
+			firstStart = t
+		}
 	} else {
 		_ = os.MkdirAll(filepath.Dir(resumeSentinel), 0o755)
 		_ = os.WriteFile(resumeSentinel, []byte(startTime.UTC().Format(time.RFC3339)), 0o644)
 	}
+
+	// Publish the authorized end the sidecar's Lifetime rule measures
+	// against, before the sidecar starts below (resetSupervisorAuthorizedEnd
+	// documents why the reset is unconditional).
+	resetSupervisorAuthorizedEnd(firstStart, maxTime, gracePeriod)
+	// A progress time left by a previous container predates this one's
+	// sidecar; the reporter must not publish it before the sidecar's first tick.
+	_ = os.Remove(supervisorProgressAtPath())
 
 	// Upload agent startup timestamp to R2 for boot timing analysis
 	fatalAgentGo("agent-startup-upload", func() {
@@ -177,8 +212,33 @@ func runInstance(args []string) {
 
 	// Start heartbeat reporter (writes host metrics to R2 every 30s, plus
 	// an immediate first heartbeat and one on every phase transition).
-	stopHeartbeatSidecar := startHeartbeatSidecarProcess(r2Bucket, instanceIDInt, diskPath, phaseFile, fatalFile)
+	// The supervisor settings ride the sidecar's environment as JSON (like
+	// the self-destruct command), not a file in the log dir: cleanLogDir
+	// wipes the log dir between jobs, and a sidecar started afterwards must
+	// still see the launch's settings.
+	if manifest.Supervisor.SpeculativeDeadlineUnix <= 0 {
+		manifest.Supervisor.SpeculativeDeadlineUnix = manifest.SpeculativeDeadlineUnix
+	}
+	if manifest.Supervisor.SpeculativeDeadlineUnix <= 0 {
+		manifest.Supervisor.SpeculativeDeadlineUnix = earliestSpeculativeDeadline(manifest.Jobs)
+	}
+	if manifest.Supervisor.SpeculativeDeadlineUnix > 0 {
+		// Hedged rentals must retain the local deadline backstop even when
+		// generic supervisor rules were disabled by a launch setting.
+		manifest.Supervisor.Disabled = false
+	}
+	stopHeartbeatSidecar := startHeartbeatSidecarProcess(r2Bucket, instanceIDInt, diskPath, phaseFile, fatalFile, manifest.Supervisor, manifest.SelfDestructCmd, firstStart)
 	defer stopHeartbeatSidecar()
+
+	// Signal readiness to the bootstrap shell's ready deadline (ADR 0029).
+	// A failed write is logged rather than fatal, but it is not harmless:
+	// without the file the bootstrap deadline destroys this rental as one
+	// whose agent never became ready.
+	if err := os.MkdirAll(filepath.Dir(cloud.AgentReadyFile), 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "prepare agent ready file dir: %v\n", err)
+	} else if err := os.WriteFile(cloud.AgentReadyFile, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write agent ready file: %v\n", err)
+	}
 	publication := &publicationState{}
 	forceHeartbeat, stopHeartbeat := startHeartbeatReporter(r2Bucket, instanceIDInt, diskPath, currentPhase.Get, publication)
 	defer stopHeartbeat()
@@ -195,15 +255,46 @@ func runInstance(args []string) {
 	stopDiskMonitor := startDiskMonitor(r2Bucket, instanceIDInt, diskPath, logDir, phaseKey, manifest.SelfDestructCmd, currentPhase.Get, onPhase)
 	defer stopDiskMonitor()
 
-	// Reclaim disk from prior tenants on instance reuse: drop any HF
-	// cache entries that aren't declared by the current manifest. Done
-	// before the disk-cap probe so the probe sees post-purge totals.
-	runHFCacheHygieneAtStartup(manifest.Jobs)
+	// Every job the launch manifest named was refused at layout admission:
+	// nothing was started, so retire the rental with the same never-started
+	// outcome a sequence whose every job was refused before start reports
+	// (cancelled, not failed), and never fall into the empty-manifest probe
+	// wait below.
+	if len(refusedManifestJobs) > 0 && len(manifest.Jobs) == 0 {
+		fmt.Fprintf(os.Stderr, "all %d manifest job(s) refused before start; retiring rental\n", len(refusedManifestJobs))
+		terminalStatus, terminationReason := terminalOutcomeForSequence(jobSequenceResult{AnyCanceled: true})
+		selfDestruct(selfDestructOpts{
+			OnPhase: onPhase,
+			Bucket:  r2Bucket, InstanceID: instanceID, SelfDestructCmd: manifest.SelfDestructCmd,
+			TerminalStatus: terminalStatus, TerminationReason: terminationReason,
+			Phase: currentPhase.Get(), CompletionManifest: collectCompletionManifest(logDir, refusedManifestJobs),
+		})
+		return
+	}
 
-	// Verify the provider actually allocated the container disk we asked
-	// for. Vast.ai (and others) can silently cap the request on a
-	// multi-tenant host. Failing fast here avoids running for hours and
-	// hitting ENOSPC mid-job.
+	// Record the actual hardware before either admission gate can terminate the
+	// rental. A failed probe is evidence too: upload it rather than silently
+	// falling back to the offer's advertised driver.
+	gpuCount := 1 // empty manifests may be GPU hedge probes
+	if len(manifest.Jobs) > 0 {
+		gpuCount = 0
+		for _, job := range manifest.Jobs {
+			if job.UsesGPU || job.GPUCount > 0 || job.GPU != "" {
+				gpuCount = 1
+				break
+			}
+		}
+	}
+	gpuProbe := compat.ProbeGPU(gpuCount)
+	if data, err := json.Marshal(gpuProbe); err == nil {
+		if err := r2Put(r2Bucket, r2keys.InstanceGPUProbe(instanceIDInt), string(data)); err != nil {
+			fmt.Fprintf(os.Stderr, "upload GPU probe: %v\n", err)
+		}
+	}
+
+	// Purge stale cache before measuring the provisioned disk. A disk cap
+	// failure can terminate the rental, but its GPU observation is already saved.
+	runHFCacheHygieneAtStartup(manifest.Jobs)
 	if checkDiskCap(r2Bucket, instanceIDInt, manifest.RequestedDiskGB, diskPath, manifest.SelfDestructCmd) {
 		return
 	}
@@ -229,6 +320,7 @@ func runInstance(args []string) {
 		defer signal.Stop(probeSig)
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
+	probeWait:
 		for {
 			select {
 			case <-probeSig:
@@ -238,36 +330,29 @@ func runInstance(args []string) {
 				if len(newJobs) == 0 {
 					continue
 				}
-				_ = runJobSequence(newJobs, jobSequenceConfig{
-					R2Bucket:                 r2Bucket,
-					InstanceID:               instanceIDInt,
-					PhaseKey:                 phaseKey,
-					LogDir:                   logDir,
-					DiskPath:                 diskPath,
-					MaxTime:                  maxTime,
-					StartTime:                startTime,
-					OnPhase:                  onPhase,
-					SkipWorkdirDeletion:      manifest.SkipWorkdirDeletion || skipWorkdirDeletion,
-					GPUWarmup:                manifest.GPUWarmup,
-					SelfDestructCmd:          manifest.SelfDestructCmd,
-					PublicationState:         publication,
-					PublicationWorkers:       manifest.Publication.Workers,
-					PublicationQueueCapacity: manifest.Publication.QueueCapacity,
-					PublicationMaxRetained:   manifest.Publication.MaxRetainedBytes,
-				})
-				return
+				// Admitted probe jobs use the same publication, grace and
+				// teardown policy as jobs present in the initial manifest.
+				manifest.Jobs = newJobs
+				break probeWait
 			}
 		}
 	}
 
+	// The MaxTime budget is anchored at firstStart, not this restart: after
+	// a container pause/resume the agent restarts with a fresh startTime,
+	// but its authorized budget was fixed at firstStart — the same anchor
+	// the published authorized end uses — so a resumed agent stops taking
+	// work when the budget the supervisor sees is spent, not a full MaxTime
+	// later.
 	sequenceCfg := jobSequenceConfig{
+		GPUProbe:                 &gpuProbe,
 		R2Bucket:                 r2Bucket,
 		InstanceID:               instanceIDInt,
 		PhaseKey:                 phaseKey,
 		LogDir:                   logDir,
 		DiskPath:                 diskPath,
 		MaxTime:                  maxTime,
-		StartTime:                startTime,
+		StartTime:                firstStart,
 		OnPhase:                  onPhase,
 		SkipWorkdirDeletion:      manifest.SkipWorkdirDeletion || skipWorkdirDeletion,
 		GPUWarmup:                manifest.GPUWarmup,
@@ -282,30 +367,51 @@ func runInstance(args []string) {
 		PublicationMaxRetained:   manifest.Publication.MaxRetainedBytes,
 	}
 	jobs := manifest.Jobs
+	// A success handoff runs further sequences on the same rental. The
+	// completion marker written at teardown must still describe every
+	// job this rental ran, not only the last sequence's.
+	var priorManifest *runner.InstanceCompletionManifest
+	if len(refusedManifestJobs) > 0 {
+		// Refused manifest jobs stay in the rental's completion record as
+		// never-started summaries, exactly like a job the sequence skipped
+		// before start.
+		priorManifest = collectCompletionManifest(logDir, refusedManifestJobs)
+	}
 	for {
 		seqResult := runJobSequence(jobs, sequenceCfg)
+		seqResult.CompletionManifest = mergeCompletionManifests(priorManifest, seqResult.CompletionManifest)
+		priorManifest = seqResult.CompletionManifest
 		anyFailed = seqResult.AnyFailed
 
-		if anyFailed && !seqResult.AnyInfraFailed && gracePeriod > 0 {
+		if anyFailed && !seqResult.AnyInfraFailed && !seqResult.CheckpointControlled && gracePeriod > 0 {
 			fmt.Printf("Jobs failed. Entering grace period (%s).\n", gracePeriod)
 			graceWaitLoop(graceWaitConfig{
+				GPUProbe:            &gpuProbe,
 				InstanceID:          instanceID,
 				R2Bucket:            r2Bucket,
 				Timeout:             gracePeriod,
 				SelfDestructCmd:     manifest.SelfDestructCmd,
 				LogDir:              logDir,
 				SkipWorkdirDeletion: manifest.SkipWorkdirDeletion || skipWorkdirDeletion,
+				// Grace phases must reach the local phase file the
+				// sidecar reads; without this the sidecar keeps measuring
+				// the failed job's last stall phase and PhaseStall can
+				// destroy the rental mid-grace.
+				OnPhase: onPhase,
 			})
 			return
 		}
-		if !anyFailed && !seqResult.AnyCanceled {
+		if !anyFailed && !seqResult.AnyCanceled && !seqResult.CheckpointControlled {
 			jobs = successHandoffWait(successHandoffWaitConfig{
 				InstanceID: instanceIDInt,
 				R2Bucket:   r2Bucket,
 				PhaseKey:   phaseKey,
-				MaxTime:    maxTime,
-				StartTime:  startTime,
-				OnPhase:    onPhase,
+				// Same anchor as the job budget above: the handoff hold is
+				// capped at firstStart + MaxTime, the budget the
+				// supervisor's published bound agrees with.
+				MaxTime:   maxTime,
+				StartTime: firstStart,
+				OnPhase:   onPhase,
 			})
 			if len(jobs) > 0 {
 				continue
@@ -313,12 +419,42 @@ func runInstance(args []string) {
 		}
 		terminalStatus, terminationReason := terminalOutcomeForSequence(seqResult)
 		selfDestruct(selfDestructOpts{
-			Bucket: r2Bucket, InstanceID: instanceID, SelfDestructCmd: manifest.SelfDestructCmd,
+			OnPhase: onPhase,
+			Bucket:  r2Bucket, InstanceID: instanceID, SelfDestructCmd: manifest.SelfDestructCmd,
 			TerminalStatus: terminalStatus, TerminationReason: terminationReason,
 			Phase: currentPhase.Get(), CompletionManifest: seqResult.CompletionManifest,
 		})
 		return
 	}
+}
+
+// mergeCompletionManifests combines the completion manifests of consecutive
+// sequences on one rental. A later summary for the same job replaces the
+// earlier one; any failed or missing upload keeps the merged exit code
+// non-zero.
+func mergeCompletionManifests(prior, current *runner.InstanceCompletionManifest) *runner.InstanceCompletionManifest {
+	if prior == nil {
+		return current
+	}
+	if current == nil {
+		return prior
+	}
+	merged := &runner.InstanceCompletionManifest{
+		ExitCode:        max(prior.ExitCode, current.ExitCode),
+		CompletedAtUnix: max(prior.CompletedAtUnix, current.CompletedAtUnix),
+	}
+	index := map[int64]int{}
+	for _, list := range [][]runner.JobCompletionSummary{prior.Jobs, current.Jobs} {
+		for _, summary := range list {
+			if i, ok := index[summary.JobID]; ok && summary.JobID != 0 {
+				merged.Jobs[i] = summary
+				continue
+			}
+			index[summary.JobID] = len(merged.Jobs)
+			merged.Jobs = append(merged.Jobs, summary)
+		}
+	}
+	return merged
 }
 
 func terminalOutcomeForSequence(seqResult jobSequenceResult) (string, string) {
@@ -334,10 +470,27 @@ func terminalOutcomeForSequence(seqResult jobSequenceResult) (string, string) {
 	return db.LaunchStatusCompleted, db.TerminationReasonCompleted
 }
 
+func earliestSpeculativeDeadline(jobs []cloud.AgentJob) int64 {
+	var earliest int64
+	for _, job := range jobs {
+		if (!job.Speculative && job.CohortID <= 0) || job.SpeculativeDeadlineUnix <= 0 {
+			continue
+		}
+		if earliest == 0 || job.SpeculativeDeadlineUnix < earliest {
+			earliest = job.SpeculativeDeadlineUnix
+		}
+	}
+	return earliest
+}
 func campaignDiskPath(jobs []cloud.AgentJob) string {
 	for _, job := range jobs {
 		if job.Dir == "" {
 			continue
+		}
+		// An exact-attempt tree is released after its attempt; measure the
+		// directory that holds the attempt trees, which outlives each one.
+		if root := attemptTreeRoot(job); root != "" {
+			return filepath.Dir(root)
 		}
 		parent := filepath.Dir(job.Dir)
 		if parent != "" && parent != "." {
@@ -360,11 +513,22 @@ func checkForNewJobs(r2Bucket string, instanceID int64, onPhase func(string)) []
 	return jobs
 }
 
-// writePhase writes a phase marker to R2 in a background goroutine.
-// Best-effort is intentional: sync-side phase reconciliation is DB-driven
-// for the running state, so dropped phase PUTs only affect transient sub-state display.
+var phaseWriteSerial sync.Mutex
+var phaseWriteGeneration atomic.Uint64
+
+// writePhase publishes the newest queued phase for this instance process.
+// Serial PUTs keep a delayed gate observation from overwriting its clear.
+// Superseded observations that have not started a PUT are coalesced.
 func writePhase(r2Bucket, phaseKey, phase string) {
-	go r2Put(r2Bucket, phaseKey, phase)
+	generation := phaseWriteGeneration.Add(1)
+	go func() {
+		phaseWriteSerial.Lock()
+		defer phaseWriteSerial.Unlock()
+		if generation != phaseWriteGeneration.Load() {
+			return
+		}
+		r2Put(r2Bucket, phaseKey, phase)
+	}()
 }
 
 // recordPhase routes one phase transition through every phase surface: the
@@ -387,37 +551,109 @@ func phaseCallback(r2Bucket, phaseKey string, jobID int64, setPhase func(string)
 	}
 }
 
+// benchmarkGatePhase renders the phase marker for one benchmark idle-gate
+// sub-state publication. While the gate waits, the live evidence travels as
+// the third colon-separated segment of the job-attributed setup phase (see
+// campaign.ParsePhaseGateWait); when the gate stops waiting the plain setup
+// phase is republished so no stale wait detail outlives it.
+func benchmarkGatePhase(jobID, runID int64, status runner.BenchmarkGateStatus) string {
+	phase := fmt.Sprintf("%s:%d", campaign.PhaseSetup, jobID)
+	if status.Waiting {
+		phase = fmt.Sprintf("%s:%d:%s", campaign.PhaseSetup, jobID,
+			campaign.FormatPhaseGateWait(campaign.PhaseGateBenchmarkGPUIdle, runID, status.Deadline, status.Observation))
+	}
+	return phase
+}
+
+// gatePhaseCallback returns a benchmark-gate callback that publishes live
+// admission evidence through the same phase surfaces as phaseCallback: the
+// in-process phase setter, the ops log, and the R2 phase marker
+// (best-effort, see writePhase). The evidence carries the physical run ID.
+func gatePhaseCallback(r2Bucket, phaseKey string, jobID, runID int64, setPhase func(string)) func(runner.BenchmarkGateStatus) {
+	return func(status runner.BenchmarkGateStatus) {
+		recordPhase(r2Bucket, phaseKey, benchmarkGatePhase(jobID, runID, status), jobID, setPhase)
+	}
+}
+
 // uploadOutputDirs uploads convention-based output directories to R2.
+//
+// ctx scopes the transfers: the required post-job publication chain passes
+// context.Background() (fail-closed, drain-budgeted), while the optional
+// resilience uploader passes its diagnostics scope so cancellation aborts an
+// in-flight drain and kills its rclone child.
 //
 // sinceUnix and untilUnix fence the walk to the attempt. Without both bounds,
 // a shared workdir's predecessor leftovers or successor writes can be uploaded
 // under this attempt's prefix. A zero bound disables that side of the window.
-func uploadOutputDirs(bucket string, jobID, runID int64, workDir string, sinceUnix, untilUnix int64, outputDirs []string) runner.OutputUploadResult {
+func uploadOutputDirs(ctx context.Context, bucket string, jobID, runID int64, workDir string, sinceUnix, untilUnix, untilUnixNano int64, outputDirs, explicitOutputRefs []string) runner.OutputUploadResult {
 	startedAt := time.Now()
 	var result runner.OutputUploadResult
-	var attempted int
-	var failed int
 	var totalDuration time.Duration
 	workDir = runner.ExpandTilde(workDir)
 	windowStart := runner.AttemptOutputThreshold(sinceUnix)
 	var windowEnd time.Time
-	if untilUnix > 0 {
+	if untilUnixNano > 0 {
+		windowEnd = time.Unix(0, untilUnixNano)
+	} else if untilUnix > 0 {
 		windowEnd = time.Unix(untilUnix, 0).Add(artifacts.AttemptOutputEndSlack)
 	}
 	for _, dir := range config.EffectiveOutputDirs(outputDirs) {
 		dir = strings.TrimRight(dir, "/")
 		dirPath := filepath.Join(workDir, dir)
 		info, err := os.Stat(dirPath)
-		if err != nil || !info.IsDir() {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		fileCount, bytes, measured := measureUploadTreeWindow(dirPath, windowStart, windowEnd)
-		if measured && fileCount == 0 {
-			// Everything in the dir predates this attempt; nothing to upload.
+		if err != nil {
+			result.Dirs = append(result.Dirs, runner.OutputDirUpload{
+				Dir: dir, Status: runner.UploadStatusFailed, Error: err.Error(),
+			})
 			continue
+		}
+		if !info.IsDir() {
+			continue
+		}
+		fileCount, bytes, measured := 0, int64(0), true
+		extra := outputUploadRcloneArgs(windowStart, windowEnd)
+		var listPath string
+		staged, stagedErr := runner.LoadStagedInputIdentities(workDir)
+		if stagedErr != nil {
+			slog.Warn("cannot load staged input identities", "workdir", workDir, "error", stagedErr)
+			staged = nil // fail toward publishing
+		}
+		if untilUnixNano > 0 || len(staged) > 0 {
+			listPath, fileCount, bytes, err = outputWindowFileList(dirPath, windowStart, windowEnd)
+			if err != nil {
+				result.Dirs = append(result.Dirs, runner.OutputDirUpload{
+					Dir: dir, Status: runner.UploadStatusFailed, Error: err.Error(),
+				})
+				continue
+			}
+			// An empty window selection has no list file to filter: nothing in
+			// this directory is uploaded, which is not a failure.
+			if fileCount == 0 {
+				continue
+			}
+			if len(staged) > 0 {
+				listPath, fileCount, bytes, err = filterOutputListStaged(workDir, dirPath, listPath, staged, explicitOutputRefs)
+				if err != nil {
+					result.Dirs = append(result.Dirs, runner.OutputDirUpload{Dir: dir, Status: runner.UploadStatusFailed, Error: err.Error()})
+					continue
+				}
+			}
+			if fileCount == 0 {
+				_ = os.Remove(listPath)
+				continue
+			}
+			defer os.Remove(listPath)
+			extra = []string{"--update", "--files-from0", listPath}
+		} else {
+			fileCount, bytes, measured = measureUploadTreeWindow(dirPath, windowStart, windowEnd)
+			if measured && fileCount == 0 {
+				continue
+			}
 		}
 		opts := drainOptionsFromConfig()
-		attempted++
 		if !measured {
 			bytes = bytesForMaxDrain(opts)
 		}
@@ -426,9 +662,9 @@ func uploadOutputDirs(bucket string, jobID, runID int64, workDir string, sinceUn
 		opts.Source = dirPath + "/"
 		opts.DestRemote = "r2:" + bucket + "/" + r2keys.JobAttemptOutputDir(jobID, runID, dir)
 		opts.Command = "copy"
-		opts.Extra = outputUploadRcloneArgs(windowStart, windowEnd)
+		opts.Extra = extra
 		opts.TotalBytes = bytes
-		drainResult := drainAndMarkWithRetry(context.Background(), bucket, drainTarget{
+		drainResult := drainAndMarkWithRetry(ctx, bucket, drainTarget{
 			JobID: jobID, RunID: runID, Label: fmt.Sprintf("output dir=%s", dir),
 		}, opts)
 		if drainResult.Status != r2upload.StatusOK {
@@ -446,7 +682,6 @@ func uploadOutputDirs(bucket string, jobID, runID int64, workDir string, sinceUn
 			result.FileCount += fileCount
 			result.Bytes += bytes
 			result.RetryCount += retryCount
-			failed++
 			continue
 		}
 		duration := time.Since(start)
@@ -467,7 +702,7 @@ func uploadOutputDirs(bucket string, jobID, runID int64, workDir string, sinceUn
 		})
 	}
 
-	finalizeUploadResult(&result, attempted, failed, startedAt, totalDuration)
+	finalizeUploadResult(&result, startedAt, totalDuration)
 	return result
 }
 
@@ -475,22 +710,86 @@ func uploadOutputDirs(bucket string, jobID, runID int64, workDir string, sinceUn
 // job script and uploads each declared artifact file (plus the manifest
 // itself). Workdir-relative declarations beneath convention output dirs use
 // their canonical outputs/ object; other declarations use artifacts/files/.
+// uploadArtifactObject publishes one artifact payload through the shared
+// drain gate. The context scopes the transfer (see uploadOutputDirs).
 var uploadArtifactObject = rcloneUploadWithRetry
 
-func uploadArtifactManifestEntries(bucket string, jobID, runID int64, workDir string, outputDirs []string) runner.OutputUploadResult {
-	return uploadArtifactManifestEntriesForAttempt(bucket, jobID, runID, workDir, outputDirs, nil, 0)
+func uploadArtifactManifestEntries(ctx context.Context, bucket string, jobID, runID int64, workDir string, outputDirs []string) runner.OutputUploadResult {
+	return uploadArtifactManifestEntriesForAttempt(ctx, bucket, jobID, runID, workDir, outputDirs, nil, 0, 0)
 }
 
 func uploadArtifactManifestEntriesForAttempt(
+	ctx context.Context,
 	bucket string,
 	jobID, runID int64,
 	workDir string,
 	outputDirs []string,
 	outputFiles []runner.OutputFile,
 	endUnix int64,
+	endUnixNano int64,
+) runner.OutputUploadResult {
+	return uploadArtifactManifestFileForAttempt(
+		ctx,
+		runner.ExpandTilde(artifacts.RemoteManifestPath(jobID)),
+		bucket, jobID, runID, workDir, outputDirs, outputFiles, endUnix, endUnixNano,
+	)
+}
+
+// artifactSourceResolver maps a declaration's logical source (the local path
+// the attempt's manifest names, see attemptArtifactSource) to the path that
+// holds the attempt's bytes. Retained publication maps logical sources into
+// attempt-owned custody; an error means the bytes are unknown, never absent.
+type artifactSourceResolver func(logical string) (string, error)
+
+// attemptArtifactSource is the logical local path of one declaration: the
+// path the attempt wrote, resolved against the manifest's artifact root or
+// the attempt's original working directory. Upload, readiness, retry and
+// estimation all derive sources through this one function.
+func attemptArtifactSource(manifest artifacts.Manifest, workDir, artifactPath string) string {
+	root := runner.ExpandTilde(artifacts.ResolveArtifactRoot(manifest, workDir))
+	return runner.ExpandTilde(artifacts.ResolveRemotePath(root, artifactPath))
+}
+
+// uploadArtifactManifestFileForAttempt publishes the declarations in
+// manifestPath, reading each declaration from its logical source.
+func uploadArtifactManifestFileForAttempt(
+	ctx context.Context,
+	manifestPath string,
+	bucket string,
+	jobID, runID int64,
+	workDir string,
+	outputDirs []string,
+	outputFiles []runner.OutputFile,
+	endUnix int64,
+	endUnixNano int64,
+) runner.OutputUploadResult {
+	return uploadArtifactManifestFileFromSources(
+		ctx, manifestPath, bucket, jobID, runID, workDir, nil, outputDirs, outputFiles, endUnix, endUnixNano,
+	)
+}
+
+// uploadArtifactManifestFileFromSources publishes the declarations in
+// manifestPath. workDir is the attempt's original working directory and
+// alone determines logical sources and payload keys; resolve (nil means
+// identity) chooses where the bytes are read. Retained publication passes
+// the attempt-owned manifest snapshot and a custody resolver, so a later
+// attempt cannot change what is replayed and keys stay those of the original
+// attempt. ctx scopes the transfers: the required post-job chain passes
+// context.Background(); the optional resilience uploader passes its
+// diagnostics scope.
+func uploadArtifactManifestFileFromSources(
+	ctx context.Context,
+	manifestPath string,
+	bucket string,
+	jobID, runID int64,
+	workDir string,
+	resolve artifactSourceResolver,
+	outputDirs []string,
+	outputFiles []runner.OutputFile,
+	endUnix int64,
+	endUnixNano int64,
 ) runner.OutputUploadResult {
 	startedAt := time.Now()
-	manifestPath := runner.ExpandTilde(artifacts.RemoteManifestPath(jobID))
 	manifest, err := artifacts.ReadManifestFile(manifestPath, jobID)
 	if err != nil && !errors.Is(err, artifacts.ErrManifestMissing) {
 		// An unreadable manifest fails the whole upload
@@ -502,7 +801,7 @@ func uploadArtifactManifestEntriesForAttempt(
 				Error:  fmt.Sprintf("read artifact manifest: %v", err),
 			}},
 		}
-		finalizeUploadResult(&result, 1, 1, startedAt, 0)
+		finalizeUploadResult(&result, startedAt, 0)
 		return result
 	}
 	if len(manifest.Artifacts) == 0 {
@@ -512,18 +811,15 @@ func uploadArtifactManifestEntriesForAttempt(
 	manifestData, err := json.Marshal(manifest)
 	if err == nil {
 		manifestKey := r2keys.JobAttemptArtifactManifest(jobID, runID)
-		if putErr := r2Put(bucket, manifestKey, string(manifestData)); putErr != nil {
+		if putErr := r2PutContext(ctx, bucket, manifestKey, string(manifestData)); putErr != nil {
 			fmt.Fprintf(os.Stderr, "upload artifact manifest for job %d: %v\n", jobID, putErr)
 		}
 	}
 
-	root := artifacts.ResolveArtifactRoot(manifest, workDir)
-	root = runner.ExpandTilde(root)
 	filesPrefix := r2keys.JobAttemptArtifactFilesPrefix(jobID, runID)
 	outputsPrefix := r2keys.JobAttemptOutputsPrefix(jobID, runID)
 
 	var result runner.OutputUploadResult
-	var attempted, failed int
 	var totalDuration time.Duration
 	type uploadEntry struct {
 		spec                 artifacts.ArtifactSpec
@@ -533,6 +829,7 @@ func uploadArtifactManifestEntriesForAttempt(
 		bytes                int64
 		info                 fs.FileInfo
 		statErr              error
+		absent               bool // optional declaration whose source is confirmed missing
 		coveredBy            int
 		status, errStr       string
 		duration             time.Duration
@@ -542,11 +839,28 @@ func uploadArtifactManifestEntriesForAttempt(
 		if strings.TrimSpace(spec.Path) == "" {
 			continue
 		}
-		attempted++
-		remotePath := artifacts.ResolveRemotePath(root, spec.Path)
-		remotePath = runner.ExpandTilde(remotePath)
-		info, statErr := os.Stat(remotePath)
-		if statErr == nil && endUnix > 0 {
+		remotePath := attemptArtifactSource(manifest, workDir, spec.Path)
+		var info fs.FileInfo
+		var statErr error
+		if resolve != nil {
+			remotePath, statErr = resolve(remotePath)
+		}
+		if statErr == nil {
+			info, statErr = os.Stat(remotePath)
+		}
+		// Only a resolve or stat error that proves the source is missing
+		// excuses an optional declaration. Permission errors, fence
+		// inspection failures and late modification stay failures.
+		excused := spec.Optional && statErr != nil && confirmedAbsent(statErr)
+		if statErr == nil && endUnixNano > 0 {
+			late, fenceErr := outputPathModifiedAfter(remotePath, time.Unix(0, endUnixNano))
+			switch {
+			case fenceErr != nil:
+				statErr = fmt.Errorf("inspect artifact attempt fence: %w", fenceErr)
+			case late:
+				statErr = fmt.Errorf("artifact was modified after attempt end bound")
+			}
+		} else if statErr == nil && endUnix > 0 {
 			late, fenceErr := outputPathModifiedAfter(remotePath, time.Unix(endUnix, 0).Add(artifacts.AttemptOutputEndSlack))
 			switch {
 			case fenceErr != nil:
@@ -555,7 +869,7 @@ func uploadArtifactManifestEntriesForAttempt(
 				statErr = fmt.Errorf("artifact was modified after attempt end bound")
 			}
 		}
-		entry := uploadEntry{spec: spec, remotePath: remotePath, info: info, statErr: statErr, coveredBy: -1}
+		entry := uploadEntry{spec: spec, remotePath: remotePath, info: info, statErr: statErr, absent: excused, coveredBy: -1}
 		if statErr != nil {
 			entries = append(entries, entry)
 			continue
@@ -605,21 +919,24 @@ func uploadArtifactManifestEntriesForAttempt(
 	for i := range entries {
 		entry := &entries[i]
 		if entry.statErr != nil {
+			if entry.absent {
+				fmt.Fprintf(os.Stderr, "optional artifact %q for job %d not produced: %v\n", entry.spec.Path, jobID, entry.statErr)
+				entry.status, entry.errStr = runner.UploadStatusAbsent, "optional artifact not produced"
+				continue
+			}
 			fmt.Fprintf(os.Stderr, "artifact %q for job %d: %v\n", entry.spec.Path, jobID, entry.statErr)
 			entry.status, entry.errStr = runner.UploadStatusFailed, entry.statErr.Error()
-			failed++
 			continue
 		}
 		if entry.coveredBy >= 0 {
 			continue
 		}
 		start := time.Now()
-		uploadErr := uploadArtifactObject(bucket, entry.src, entry.dest, entry.rcloneCmd, jobID, runID, entry.spec.Path, entry.bytes)
+		uploadErr := uploadArtifactObject(ctx, bucket, entry.src, entry.dest, entry.rcloneCmd, jobID, runID, entry.spec.Path, entry.bytes)
 		entry.duration = time.Since(start)
 		totalDuration += entry.duration
 		entry.status = runner.UploadStatusOK
 		if uploadErr != nil {
-			failed++
 			entry.status = runner.UploadStatusFailed
 			entry.errStr = uploadErr.Error()
 		}
@@ -631,9 +948,6 @@ func uploadArtifactManifestEntriesForAttempt(
 		if entry.coveredBy >= 0 {
 			owner := &entries[entry.coveredBy]
 			entry.status, entry.errStr, entry.duration = owner.status, owner.errStr, owner.duration
-			if entry.status == runner.UploadStatusFailed {
-				failed++
-			}
 		}
 		result.Dirs = append(result.Dirs, runner.OutputDirUpload{
 			Dir: entry.spec.Path, Status: entry.status, Error: entry.errStr,
@@ -641,7 +955,7 @@ func uploadArtifactManifestEntriesForAttempt(
 		})
 	}
 
-	finalizeUploadResult(&result, attempted, failed, startedAt, totalDuration)
+	finalizeUploadResult(&result, startedAt, totalDuration)
 	return result
 }
 
@@ -729,8 +1043,10 @@ func outputUploadRcloneArgs(windowStart, windowEnd time.Time) []string {
 
 // rcloneUploadWithRetry runs an rclone command with retries on transient
 // failures, using the shared stall-watchdog + ceiling drain gate so the
-// upload-failure marker lands on stall/ceiling kills.
-func rcloneUploadWithRetry(bucket, src, r2Key, rcloneCmd string, jobID, runID int64, label string, sizeBytes int64) error {
+// upload-failure marker lands on stall/ceiling kills. ctx scopes the whole
+// transfer: cancellation aborts the drain (killing the rclone child) and
+// stops further retries.
+func rcloneUploadWithRetry(ctx context.Context, bucket, src, r2Key, rcloneCmd string, jobID, runID int64, label string, sizeBytes int64) error {
 	opts := drainOptionsFromConfig()
 	opts.Source = src
 	opts.DestRemote = "r2:" + bucket + "/" + r2Key
@@ -742,7 +1058,7 @@ func rcloneUploadWithRetry(bucket, src, r2Key, rcloneCmd string, jobID, runID in
 		sizeBytes = bytesForMaxDrain(opts)
 	}
 	opts.TotalBytes = sizeBytes
-	result := drainAndMarkWithRetry(context.Background(), bucket, drainTarget{
+	result := drainAndMarkWithRetry(ctx, bucket, drainTarget{
 		JobID: jobID, RunID: runID, Label: label,
 	}, opts)
 	if result.Status != r2upload.StatusOK {
@@ -752,23 +1068,12 @@ func rcloneUploadWithRetry(bucket, src, r2Key, rcloneCmd string, jobID, runID in
 }
 
 // finalizeUploadResult sets status and timing fields on an OutputUploadResult.
-func finalizeUploadResult(result *runner.OutputUploadResult, attempted, failed int, startedAt time.Time, totalDuration time.Duration) {
-	result.Status = uploadStatusFor(attempted, failed)
+func finalizeUploadResult(result *runner.OutputUploadResult, startedAt time.Time, totalDuration time.Duration) {
+	result.Status = runner.UploadStatusForDirs(result.Dirs)
 	result.DurationMS = totalDuration.Milliseconds()
-	if attempted > 0 {
+	if len(result.Dirs) > 0 {
 		result.StartedAtUnix = startedAt.Unix()
 		result.CompletedAtUnix = time.Now().Unix()
-	}
-}
-
-func uploadStatusFor(attempted, failed int) string {
-	switch {
-	case attempted == 0 || failed == 0:
-		return runner.UploadStatusOK
-	case failed == attempted:
-		return runner.UploadStatusFailed
-	default:
-		return runner.UploadStatusPartial
 	}
 }
 
@@ -788,13 +1093,7 @@ func mergeUploadResults(dst, src *runner.OutputUploadResult) {
 	if src.CompletedAtUnix > dst.CompletedAtUnix {
 		dst.CompletedAtUnix = src.CompletedAtUnix
 	}
-	failed := 0
-	for _, d := range dst.Dirs {
-		if d.Status == runner.UploadStatusFailed {
-			failed++
-		}
-	}
-	dst.Status = uploadStatusFor(len(dst.Dirs), failed)
+	dst.Status = runner.UploadStatusForDirs(dst.Dirs)
 }
 
 func measureUploadTree(root string) (files int, bytes int64, ok bool) {
@@ -807,16 +1106,16 @@ func measureUploadTreeWindow(root string, since, until time.Time) (files int, by
 	ok = true
 	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if path == root {
-				return err
-			}
-			return nil
+			return err
 		}
 		if d.IsDir() {
 			return nil
 		}
 		info, statErr := d.Info()
 		if statErr != nil {
+			return statErr
+		}
+		if !info.Mode().IsRegular() {
 			return nil
 		}
 		if !since.IsZero() && info.ModTime().Before(since) {
@@ -832,6 +1131,119 @@ func measureUploadTreeWindow(root string, since, until time.Time) (files int, by
 		return 0, 0, false
 	}
 	return files, bytes, true
+}
+
+// filterOutputListStaged removes unchanged staged inputs from an exact upload list.
+// It intentionally retains files when identity verification fails.
+func filterOutputListStaged(workDir, root, listPath string, staged map[string]string, explicit []string) (string, int, int64, error) {
+	data, err := os.ReadFile(listPath)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	entries := bytes.Split(data, []byte{0})
+	var kept [][]byte
+	var total int64
+	for _, entry := range entries {
+		if len(entry) == 0 {
+			continue
+		}
+		rel, err := filepath.Rel(workDir, filepath.Join(root, filepath.FromSlash(string(entry))))
+		if err != nil {
+			kept = append(kept, entry)
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		info, err := os.Stat(filepath.Join(root, filepath.FromSlash(string(entry))))
+		if err != nil {
+			kept = append(kept, entry)
+			continue
+		}
+		files := runner.FilterStagedInputOutputs(workDir, []runner.OutputFile{{RelPath: rel, SizeBytes: info.Size()}}, staged, explicit)
+		if len(files) > 0 {
+			kept = append(kept, entry)
+			total += info.Size()
+		}
+	}
+	f, err := os.CreateTemp("", "weft-output-filtered-*")
+	if err != nil {
+		return "", 0, 0, err
+	}
+	for _, entry := range kept {
+		if _, err = f.Write(append(entry, 0)); err != nil {
+			f.Close()
+			os.Remove(f.Name())
+			return "", 0, 0, err
+		}
+	}
+	if err = f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", 0, 0, err
+	}
+	_ = os.Remove(listPath)
+	return f.Name(), len(kept), total, nil
+}
+
+// outputWindowFileList writes an exact NUL-delimited selection so rclone
+// cannot widen the recovered attempt's nanosecond cutoff. A zero since or
+// until leaves that side of the window unbounded. An empty selection returns
+// no list path.
+func outputWindowFileList(root string, since, until time.Time) (string, int, int64, error) {
+	list, err := os.CreateTemp("", "weft-output-window-*")
+	if err != nil {
+		return "", 0, 0, err
+	}
+	keep := false
+	defer func() {
+		_ = list.Close()
+		if !keep {
+			_ = os.Remove(list.Name())
+		}
+	}()
+	writer := bufio.NewWriter(list)
+	var count int
+	var bytes int64
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || (!since.IsZero() && info.ModTime().Before(since)) || (!until.IsZero() && info.ModTime().After(until)) {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if _, err := writer.WriteString(filepath.ToSlash(rel)); err != nil {
+			return err
+		}
+		if err := writer.WriteByte(0); err != nil {
+			return err
+		}
+		count++
+		bytes += info.Size()
+		return nil
+	})
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if count == 0 {
+		return "", 0, 0, nil
+	}
+	if err := writer.Flush(); err != nil {
+		return "", 0, 0, err
+	}
+	if err := list.Close(); err != nil {
+		return "", 0, 0, err
+	}
+	keep = true
+	return list.Name(), count, bytes, nil
 }
 
 func measureUploadTreeSince(root string, since time.Time) (files int, bytes int64, ok bool) {
@@ -872,9 +1284,17 @@ func promoteUVManifest(bucket, logDir string) {
 	}
 	if len(m.Packages) == 0 {
 		// An empty package list (e.g. from a `uv run --script` invocation that
-		// did not populate the project's wheel cache) would poison the
+		// never materialized a project environment) would poison the
 		// content-addressable disk estimator for this lockfile. Skip upload.
 		slog.Warn("skipping upload of empty uv manifest",
+			"component", "agent", "lockfile_hash", m.LockfileHash, "platform", m.Platform)
+		return
+	}
+	if !m.HasKnownSizes() {
+		// A manifest whose entries carry no known size would estimate a
+		// zero-byte environment and poison the estimator the same way an
+		// empty one would. Skip upload.
+		slog.Warn("skipping upload of uv manifest without any known package size",
 			"component", "agent", "lockfile_hash", m.LockfileHash, "platform", m.Platform)
 		return
 	}
@@ -888,23 +1308,40 @@ func cleanLogDir(logDir string) {
 	os.MkdirAll(logDir, 0o755)
 }
 
-// runJobWithProgress runs a single job with progress reporting to R2.
-// Starts a background goroutine that tails the log for progress lines,
-// cleans up the R2 progress key when done.
-func runJobWithProgress(r2Bucket string, jobID, runID, instanceID int64, logDir string, cfg runner.SingleJobConfig, outputsSinceUnix int64) (runner.ExitInfo, error) {
+// Optional diagnostics share one shutdown budget; required publication keeps
+// its independent drain gate and source/custody fences.
+var jobDiagnosticsShutdownBudget = 30 * time.Second
+
+func finishJobDiagnostics(cancel context.CancelFunc, cleanup func()) {
+	timer := time.AfterFunc(jobDiagnosticsShutdownBudget, cancel)
+	defer timer.Stop()
+	defer cancel()
+	cleanup()
+}
+
+// runJobWithProgress returns execution evidence before optional teardown.
+// The caller publishes .complete, then joins all diagnostic workers inside
+// finishJobDiagnostics using the same transfer context.
+func runJobWithProgress(execCtx, diagCtx context.Context, r2Bucket string, jobID, runID, instanceID int64, logDir string, cfg runner.SingleJobConfig, outputsSinceUnix int64) (runner.ExitInfo, error, func()) {
 	logPath := filepath.Join(logDir, fmt.Sprintf("%d.log", jobID))
-	stopProgress := startProgressReporter(r2Bucket, jobID, runID, logPath)
-	stopLogs := startLogUploader(r2Bucket, jobID, runID, logPath)
-	stopOutputs := startOutputUploader(r2Bucket, jobID, runID, cfg.WorkingDir, outputsSinceUnix, cfg.Job.OutputDirs)
+	stopProgress := startProgressReporter(diagCtx, r2Bucket, jobID, runID, logPath)
+	stopLogs := startLogUploader(diagCtx, r2Bucket, jobID, runID, logPath)
+	stopOutputs := startOutputUploader(diagCtx, r2Bucket, jobID, runID, cfg.WorkingDir, outputsSinceUnix, cfg.Job.OutputDirs)
 	stopKillPoller := startKillPoller(r2Bucket, instanceID, jobID, logDir)
-	defer func() {
+	ei, err := runner.RunSingleJob(execCtx, cfg)
+	cleanup := func() {
 		stopKillPoller()
 		stopProgress()
+		if r2Bucket != "" {
+			uploadOpslogContext(diagCtx, r2Bucket, instanceID, logDir)
+		}
 		stopLogs()
 		stopOutputs()
-		r2Delete(r2Bucket, r2keys.JobAttemptProgress(jobID, runID))
-	}()
-	return runner.RunSingleJob(cfg)
+		if r2Bucket != "" {
+			_ = r2DeleteContext(diagCtx, r2Bucket, r2keys.JobAttemptProgress(jobID, runID))
+		}
+	}
+	return ei, err, cleanup
 }
 
 var (
@@ -1002,12 +1439,17 @@ func startKillPoller(r2Bucket string, instanceID, jobID int64, logDir string) fu
 
 // startProgressReporter starts a goroutine that periodically reads the job log,
 // parses progress lines, and writes the percent to R2. Returns a stop function.
-func startProgressReporter(r2Bucket string, jobID, runID int64, logPath string) func() {
+func startProgressReporter(ctx context.Context, r2Bucket string, jobID, runID int64, logPath string) func() {
 	var once sync.Once
 	done := make(chan struct{})
-	stop := func() { once.Do(func() { close(done) }) }
+	stopped := make(chan struct{})
+	stop := func() {
+		once.Do(func() { close(done) })
+		<-stopped
+	}
 
 	fatalAgentGo("progress-reporter", func() {
+		defer close(stopped)
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		tracker := progress.NewPhaseTracker()
@@ -1015,6 +1457,8 @@ func startProgressReporter(r2Bucket string, jobID, runID int64, logPath string) 
 
 		for {
 			select {
+			case <-ctx.Done():
+				return
 			case <-done:
 				return
 			case <-ticker.C:
@@ -1037,7 +1481,7 @@ func startProgressReporter(r2Bucket string, jobID, runID int64, logPath string) 
 				}
 				if value != lastValue {
 					lastValue = value
-					r2Put(r2Bucket, r2keys.JobAttemptProgress(jobID, runID), value)
+					r2PutContext(ctx, r2Bucket, r2keys.JobAttemptProgress(jobID, runID), value)
 				}
 			}
 		}
@@ -1064,6 +1508,7 @@ func startHeartbeatReporter(r2Bucket string, instanceID int64, diskPath string, 
 	heartbeatKey := r2keys.InstanceHeartbeat(instanceID)
 	emit := func() {
 		sample := collectHeartbeatWithPublication(getPhase(), diskPath, publication)
+		sample.ProgressAt = readSupervisorProgressAt()
 		data, err := json.Marshal(sample)
 		if err != nil {
 			return
@@ -1152,21 +1597,28 @@ func startOpslogReporter(bucket string, instanceID int64, logDir string) func() 
 
 // startTimeseriesUploader starts a goroutine that periodically uploads the
 // local timeseries JSONL file to a live R2 checkpoint key.
-func startTimeseriesUploader(bucket string, jobID, runID int64, timeseriesPath string) func() {
-	return startFileUploader(bucket, jobID, timeseriesPath, r2keys.JobAttemptLiveTimeseries(jobID, runID), "live timeseries")
+func startTimeseriesUploader(ctx context.Context, bucket string, jobID, runID int64, timeseriesPath string) func() {
+	return startFileUploader(ctx, bucket, jobID, timeseriesPath, r2keys.JobAttemptLiveTimeseries(jobID, runID), "live timeseries")
 }
 
 // startTelemetryUploader starts a goroutine that periodically uploads the
 // richer telemetry JSONL file to a live R2 checkpoint key.
-func startTelemetryUploader(bucket string, jobID, runID int64, telemetryPath string) func() {
-	return startFileUploader(bucket, jobID, telemetryPath, r2keys.JobAttemptLiveTelemetry(jobID, runID), "live telemetry")
+func startTelemetryUploader(ctx context.Context, bucket string, jobID, runID int64, telemetryPath string) func() {
+	return startFileUploader(ctx, bucket, jobID, telemetryPath, r2keys.JobAttemptLiveTelemetry(jobID, runID), "live telemetry")
+}
+func startHostTelemetryUploader(ctx context.Context, bucket string, jobID, runID int64, telemetryPath string) func() {
+	return startFileUploader(ctx, bucket, jobID, telemetryPath, r2keys.JobAttemptLiveHostTelemetry(jobID, runID), "live host telemetry")
 }
 
-// startOutputUploader periodically uploads changed output/checkpoint files for
-// resilience on interruptible instances. A final sync runs when stopped.
-// sinceUnix windows the convention-output walk to this attempt and outputDirs
-// carries the job's configured dirs (see uploadOutputDirs).
-func startOutputUploader(bucket string, jobID, runID int64, workDir string, sinceUnix int64, outputDirs []string) func() {
+// startOutputUploader periodically uploads changed output/checkpoint files
+// for resilience on interruptible instances. It is resilience-only: the
+// attempt's final required output/artifact publication is owned by the
+// post-job publication chain (bgWorkManager), which re-reads the workdir
+// under the attempt's fenced window and is fail-closed — so stop does NOT
+// run a final sync. ctx scopes every tick transfer; canceling it (the
+// bounded diagnostics window at job end) aborts an in-flight tick without
+// discarding evidence, because the required chain republishes the same bytes.
+func startOutputUploader(ctx context.Context, bucket string, jobID, runID int64, workDir string, sinceUnix int64, outputDirs []string) func() {
 	var once sync.Once
 	done := make(chan struct{})
 	stopped := make(chan struct{})
@@ -1177,8 +1629,14 @@ func startOutputUploader(bucket string, jobID, runID int64, workDir string, sinc
 
 	workDir = runner.ExpandTilde(workDir)
 	upload := func() {
-		_ = uploadArtifactManifestEntries(bucket, jobID, runID, workDir, outputDirs)
-		_ = uploadOutputDirs(bucket, jobID, runID, workDir, sinceUnix, 0, outputDirs)
+		if ctx.Err() != nil {
+			return
+		}
+		_ = uploadArtifactManifestEntries(ctx, bucket, jobID, runID, workDir, outputDirs)
+		if ctx.Err() != nil {
+			return
+		}
+		_ = uploadOutputDirs(ctx, bucket, jobID, runID, workDir, sinceUnix, 0, 0, outputDirs, nil)
 	}
 
 	fatalAgentGo("output-uploader", func() {
@@ -1188,7 +1646,6 @@ func startOutputUploader(bucket string, jobID, runID int64, workDir string, sinc
 		for {
 			select {
 			case <-done:
-				upload()
 				return
 			case <-ticker.C:
 				upload()
@@ -1199,7 +1656,7 @@ func startOutputUploader(bucket string, jobID, runID int64, workDir string, sinc
 	return stop
 }
 
-func startFileUploader(bucket string, jobID int64, filePath, key, detail string) func() {
+func startFileUploader(ctx context.Context, bucket string, jobID int64, filePath, key, detail string) func() {
 	var once sync.Once
 	done := make(chan struct{})
 	stopped := make(chan struct{})
@@ -1215,11 +1672,13 @@ func startFileUploader(bucket string, jobID int64, filePath, key, detail string)
 
 		for {
 			select {
+			case <-ctx.Done():
+				return
 			case <-done:
-				uploadLiveFileSnapshot(bucket, jobID, filePath, key, detail)
+				uploadLiveFileSnapshot(ctx, bucket, jobID, filePath, key, detail)
 				return
 			case <-ticker.C:
-				uploadLiveFileSnapshot(bucket, jobID, filePath, key, detail)
+				uploadLiveFileSnapshot(ctx, bucket, jobID, filePath, key, detail)
 			}
 		}
 	})
@@ -1227,14 +1686,14 @@ func startFileUploader(bucket string, jobID int64, filePath, key, detail string)
 	return stop
 }
 
-func uploadLiveFileSnapshot(bucket string, jobID int64, filePath, key, detail string) {
+func uploadLiveFileSnapshot(parent context.Context, bucket string, jobID int64, filePath, key, detail string) {
 	data, err := os.ReadFile(filePath)
 	if err != nil || len(data) == 0 {
 		return
 	}
 
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	cmd := exec.CommandContext(ctx, "rclone", "rcat", fmt.Sprintf("r2:%s/%s", bucket, key))
 	cmd.Stdin = bytes.NewReader(data)
 	var stderr bytes.Buffer

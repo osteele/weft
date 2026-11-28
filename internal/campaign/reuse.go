@@ -3,12 +3,11 @@ package campaign
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
-	"os"
-	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/estimate"
 	"github.com/osteele/weft/internal/ids"
+	"github.com/osteele/weft/internal/ops"
 	"github.com/osteele/weft/internal/placement"
 	"github.com/osteele/weft/internal/queueblock"
 	"github.com/osteele/weft/internal/r2"
@@ -39,18 +39,34 @@ var (
 	submitJobsToInstanceForReusePass = SubmitJobsToInstance
 )
 
-func uploadSourceRootsForReuse(ctx context.Context, client *r2.Client, localDir string, inputs []string, commands []string) (weftsync.SourceUploadResult, error) {
-	derived, err := dataloc.ScanUVPathSources(localDir, commands)
-	if err != nil {
+// uploadSourceRootsForReuse uploads the live source a reuse-pass job will run
+// from. Root discovery reads pyproject.toml and PEP 723 script bytes, so the
+// base whole-root read hold is acquired from metadata-only canonical identity
+// before the first original read and released before the upload's own capture
+// holds are taken for the same tree; the upload entrypoints then own every
+// byte they hash, and a held matching fence refuses the upload (and with it
+// the reuse).
+func uploadSourceRootsForReuse(ctx context.Context, database *sql.DB, client *r2.Client, localDir string, inputs []string, commands []string, jobID int64) (weftsync.SourceUploadResult, error) {
+	jobIDs := []int64{jobID}
+	var derived []dataloc.UVPathSource
+	var hasSiblings bool
+	if err := weftsync.UnderSourceDiscoveryHold(ctx, database, jobIDs, localDir, func() error {
+		var err error
+		if derived, err = dataloc.ScanUVPathSources(localDir, commands); err != nil {
+			return err
+		}
+		hasSiblings = len(config.ProjectSiblingRoots(localDir)) > 0
+		return nil
+	}); err != nil {
 		return weftsync.SourceUploadResult{}, err
 	}
-	if len(config.ProjectSiblingRoots(localDir)) > 0 || len(derived) > 0 {
-		return weftsync.UploadSourceRootsToR2WithProgressForInputsAndCommands(ctx, client, localDir, inputs, commands, nil)
+	if hasSiblings || len(derived) > 0 {
+		return weftsync.UploadSourceRootsToR2WithProgressForInputsAndCommands(ctx, database, jobIDs, client, localDir, inputs, commands, nil)
 	}
-	return uploadSourceToR2(ctx, client, localDir, inputs)
+	return uploadSourceToR2(ctx, database, jobIDs, client, localDir, inputs)
 }
 
-func sourceUploadForReuse(ctx context.Context, client *r2.Client, job *db.Job, localDir string) (weftsync.SourceUploadResult, bool, error) {
+func sourceUploadForReuse(ctx context.Context, database *sql.DB, client *r2.Client, job *db.Job, localDir string) (weftsync.SourceUploadResult, bool, error) {
 	manifest, pinned, err := pinnedSourceManifest(job)
 	if err != nil {
 		return weftsync.SourceUploadResult{}, pinned, err
@@ -58,7 +74,7 @@ func sourceUploadForReuse(ctx context.Context, client *r2.Client, job *db.Job, l
 	if pinned {
 		return weftsync.SourceUploadResult{Manifest: manifest}, true, nil
 	}
-	result, err := uploadSourceRootsToR2(ctx, client, localDir, job.Inputs, []string{job.Command})
+	result, err := uploadSourceRootsToR2(ctx, database, client, localDir, job.Inputs, []string{job.Command}, job.ID)
 	return result, false, err
 }
 
@@ -68,11 +84,18 @@ const MinGraceRemaining = 5 * time.Minute
 
 // InstanceCapacity describes a reusable cloud instance and its available resources.
 type InstanceCapacity struct {
-	Instance          *db.Launch
-	DiskFreeGB        int
-	ProvisionedInputs []string
-	RunningJobCount   int
-	GraceRemaining    time.Duration // 0 if status=running
+	Instance                *db.Launch
+	DiskFreeGB              int
+	ProvisionedInputs       []string
+	RunningJobCount         int
+	GraceRemaining          time.Duration  // 0 if status=running
+	GPUAdmissionBlockedJobs map[int64]bool // job-scoped positive machine evidence
+	// DistinctGroupHolders maps each distinct group holding this rental's
+	// physical machine to its holder jobs (db.DistinctGroupHoldersOnMachine).
+	// DistinctGroupHoldersKnown is false when the ledger was not read or the
+	// rental reports no machine; grouped jobs then fail closed.
+	DistinctGroupHolders      map[string][]int64
+	DistinctGroupHoldersKnown bool
 }
 
 // ReuseAssignment pairs a job with the instance it should be submitted to.
@@ -98,28 +121,41 @@ func instanceAcceptsReuse(inst *db.Launch) (bool, string) {
 		}
 		return false, msg
 	}
+	if inst.MaxSpendCents > 0 {
+		if inst.CostPerHourCents <= 0 || inst.LaunchedAt == nil || *inst.LaunchedAt <= 0 {
+			return false, "instance spend meter unknown"
+		}
+		if _, spent := launchElapsedAndSpendCents(inst, time.Now()); spent >= inst.MaxSpendCents {
+			return false, "independent instance spend ceiling exhausted"
+		}
+	}
+	if inst.MaxTimeSeconds > 0 {
+		anchor := int64(0)
+		if inst.ProviderRunningAt != nil && *inst.ProviderRunningAt > 0 {
+			anchor = *inst.ProviderRunningAt
+		} else if inst.LaunchedAt != nil && *inst.LaunchedAt > 0 {
+			anchor = *inst.LaunchedAt
+		}
+		if anchor <= 0 || time.Unix(anchor, 0).Add(time.Duration(inst.MaxTimeSeconds)*time.Second).Sub(time.Now()) <= 0 {
+			return false, fmt.Sprintf("instance %s has no verifiable remaining time ceiling", ids.FormatInstanceID(inst.ID))
+		}
+	}
 	return true, ""
 }
 
 func instanceAcceptsReuseWithLiveState(inst *db.Launch, live *db.LaunchLiveState, now time.Time) (bool, string) {
-	return instanceAcceptsReuseWithLiveStateForProtocol(inst, live, now, controlplane.AgentProtocolVersion)
-}
-
-func instanceAcceptsReuseWithLiveStateForProtocol(inst *db.Launch, live *db.LaunchLiveState, now time.Time, requiredProtocol int) (bool, string) {
 	if ok, reason := instanceAcceptsReuse(inst); !ok {
 		return false, reason
 	}
-	if inst.Status != db.LaunchStatusRunning || inst.AgentReadyAtUnix == nil {
-		return true, ""
-	}
 	if live == nil || live.HeartbeatTS <= 0 {
-		return false, fmt.Sprintf("instance %s has no cached heartbeat after agent ready", ids.FormatInstanceID(inst.ID))
+		return false, fmt.Sprintf("instance %s has no cached heartbeat confirming its agent protocol", ids.FormatInstanceID(inst.ID))
 	}
 	age := now.Sub(time.Unix(live.HeartbeatTS, 0))
 	threshold := effectiveHeartbeatStaleThreshold(inst.AgentReadyAtUnix, now)
 	if age > threshold {
 		return false, fmt.Sprintf("instance %s heartbeat is stale (%s old)", ids.FormatInstanceID(inst.ID), age.Truncate(time.Second))
 	}
+	requiredProtocol := controlplane.AgentProtocolVersion
 	if live.AgentProtocol <= 0 {
 		return false, fmt.Sprintf("instance %s agent protocol version is unknown (required=%d)", ids.FormatInstanceID(inst.ID), requiredProtocol)
 	}
@@ -154,10 +190,25 @@ func NewInstanceCapacity(inst *db.Launch, runningJobCount int) (InstanceCapacity
 	return cap, true
 }
 
-func newInstanceCapacityFromDB(database *sql.DB, inst *db.Launch, runningJobCount int) (InstanceCapacity, bool, error) {
+func newInstanceCapacityFromDB(ctx context.Context, database *sql.DB, inst *db.Launch, runningJobCount int) (InstanceCapacity, bool, error) {
 	cap, ok := NewInstanceCapacity(inst, runningJobCount)
 	if !ok {
 		return InstanceCapacity{}, false, nil
+	}
+	retiring, err := db.LaunchHasReuseBlockingFailure(database, inst.ID)
+	if err != nil {
+		return InstanceCapacity{}, false, err
+	}
+	if retiring {
+		return InstanceCapacity{}, false, nil
+	}
+	cap.GPUAdmissionBlockedJobs, err = db.GPUAdmissionBlockedJobs(database, inst.Provider, inst.MachineID)
+	if err != nil {
+		return InstanceCapacity{}, false, err
+	}
+	cap.DistinctGroupHolders, cap.DistinctGroupHoldersKnown, err = distinctGroupReuseHolders(ctx, database, inst)
+	if err != nil {
+		return InstanceCapacity{}, false, err
 	}
 	free, err := estimateReusableDiskFree(database, inst)
 	if err != nil {
@@ -169,18 +220,24 @@ func newInstanceCapacityFromDB(database *sql.DB, inst *db.Launch, runningJobCoun
 
 // FindReusableInstances returns non-terminal cloud instances that could accept new jobs.
 // Returns instances with status "grace" or "running".
-func FindReusableInstances(database *sql.DB) ([]InstanceCapacity, error) {
+func FindReusableInstances(ctx context.Context, database *sql.DB) ([]InstanceCapacity, error) {
 	instances, err := db.ListRunningLaunches(database)
 	if err != nil {
 		return nil, err
 	}
 
-	jobCounts, _ := db.GetActiveLaunchJobCounts(database)
 	launchIDs := make([]int64, 0, len(instances))
 	for _, inst := range instances {
 		if inst != nil && inst.ID > 0 {
 			launchIDs = append(launchIDs, inst.ID)
 		}
+	}
+	if len(launchIDs) == 0 {
+		return nil, nil
+	}
+	jobCounts, err := db.GetActiveLaunchJobCounts(ctx, database, launchIDs)
+	if err != nil {
+		return nil, err
 	}
 	liveStates, err := db.GetLaunchLiveStates(database, launchIDs)
 	if err != nil {
@@ -200,7 +257,7 @@ func FindReusableInstances(database *sql.DB) ([]InstanceCapacity, error) {
 		if ok, _ := instanceAcceptsReuseWithLiveState(inst, liveStates[inst.ID], now); !ok {
 			continue
 		}
-		cap, ok, err := newInstanceCapacityFromDB(database, inst, jobCounts[inst.ID])
+		cap, ok, err := newInstanceCapacityFromDB(ctx, database, inst, jobCounts[inst.ID])
 		if err != nil {
 			return nil, err
 		}
@@ -268,7 +325,6 @@ func estimateReusableDiskFree(database *sql.DB, inst *db.Launch) (int, error) {
 	}
 
 	provisionedInputs := append([]string(nil), inst.ProvisionedInputs...)
-	setupByProject := map[string]int{}
 	cap := InstanceCapacity{
 		Instance:          inst,
 		DiskFreeGB:        free,
@@ -276,10 +332,12 @@ func estimateReusableDiskFree(database *sql.DB, inst *db.Launch) (int, error) {
 	}
 	extraInputsGB := 0
 	runtimeGB := 0
+	attemptTreesGB := 0
 	for _, job := range jobs {
 		if !launchJobConsumesDisk(job) {
 			continue
 		}
+		// Hugging Face inputs land in the rental's shared cache and stay.
 		incremental := subtractInputs(job.Inputs, provisionedInputs)
 		extraInputsGB += estimateInputsDisk(incremental)
 		for _, input := range incremental {
@@ -289,26 +347,23 @@ func estimateReusableDiskFree(database *sql.DB, inst *db.Launch) (int, error) {
 		}
 		cap.ProvisionedInputs = provisionedInputs
 
-		setupGB, _ := estimateReuseSetupDiskGB(job, cap, nil)
-		key := reuseSetupDiskKey(job)
-		if key == "" {
-			runtimeGB += setupGB
-		} else if setupGB > setupByProject[key] {
-			setupByProject[key] = setupGB
+		// Every live physical attempt holds its own exact-attempt tree: an
+		// extracted source copy, its private uv cache, and its independently
+		// copied environments, until its publication finishes and the tree
+		// is released. Equal pins and retries of one project are charged
+		// once each; a released tree leaves no uv cache behind, because no
+		// attempt writes the rental's shared uv cache.
+		if !db.IsTerminalStatus(job.EffectiveStatus()) {
+			envGB, _ := estimateAttemptEnvironmentGB(job, cap, nil)
+			attemptTreesGB += envGB + commandDepAttemptGB(job) + bytesToCeilGB(jobSourceTreeBytes(job))
 		}
 		runtimeGB += EstimateRuntimeDiskGB(job)
 	}
 
-	setupGB := 0
-	for _, gb := range setupByProject {
-		setupGB += gb
-	}
-	// estimateDiskFree already reserves one CUDA-sized setup/cache budget.
-	// Reused instances need additional budgets for other projects that have
-	// already left virtualenvs and package caches behind.
-	setupGB = max(0, setupGB-CUDAOverheadGB)
-
-	free -= extraInputsGB + setupGB + runtimeGB
+	// estimateDiskFree already reserves one CUDA-sized setup budget for the
+	// rental's own bootstrap and shared caches; it is not credited against
+	// any attempt's private environment.
+	free -= extraInputsGB + attemptTreesGB + runtimeGB
 	if free < 0 {
 		return 0, nil
 	}
@@ -327,32 +382,73 @@ func launchJobConsumesDisk(job *db.Job) bool {
 	}
 }
 
-func reuseSetupDiskKey(job *db.Job) string {
-	if job == nil {
-		return ""
-	}
-	dir := workdir.ResolveLocal(job.EffectiveWorkingDir())
-	if dir == "" {
-		return ""
-	}
-	return dir
-}
-
 // estimateInputsDisk estimates disk usage for a set of input refs in GB.
 func estimateInputsDisk(inputs []string) int {
 	if len(inputs) == 0 {
 		return 0
 	}
-	totalBytes, _, _ := dataloc.ResolveInputSizes(inputs, nil)
+	totalBytes, _, _ := dataloc.ResolveInputSizes(context.Background(), inputs, nil)
 	if totalBytes == 0 {
 		return 0
 	}
 	return int(math.Ceil(float64(totalBytes) / 1e9 * HFCacheMultiplier))
 }
 
+// MismatchCode is a stable snake_case code for one reuse-compatibility axis.
+// Codes are a cross-process contract — they surface in the activity
+// snapshot's placement_diagnosis.rejected_instances[].reason — while the
+// prose reason stays display-only. Codes name the axis, not the wording:
+// prose may evolve, a code may not.
+type MismatchCode string
+
+// The reuse-mismatch vocabulary: one code per distinct mismatch return in the
+// reuse matcher. Returns on the same axis share a code and are told apart by
+// their prose detail.
+const (
+	MismatchGPUAdmission            MismatchCode = "gpu_admission_failed"
+	MismatchMachineAffinityUnknown  MismatchCode = "machine_affinity_unknown"
+	MismatchMachineAffinity         MismatchCode = "machine_affinity_mismatch"
+	MismatchDistinctGroupUnknown    MismatchCode = "distinct_group_machine_unknown"
+	MismatchDistinctGroup           MismatchCode = "distinct_group_machine_held"
+	MismatchProvider                MismatchCode = "provider_mismatch"
+	MismatchTimeCeilingMissing      MismatchCode = "time_ceiling_missing"
+	MismatchTimeCeilingExceeded     MismatchCode = "time_ceiling_exceeded"
+	MismatchTimeCeilingUnverifiable MismatchCode = "time_ceiling_unverifiable"
+	MismatchInstanceType            MismatchCode = "instance_type_mismatch"
+	MismatchCloudTypeRequiresRunpod MismatchCode = "cloud_type_requires_runpod"
+	MismatchCloudTypeUnknown        MismatchCode = "cloud_type_unknown"
+	MismatchCloudType               MismatchCode = "cloud_type_mismatch"
+	MismatchImage                   MismatchCode = "image_incompatible"
+	MismatchCPUCoresUnknown         MismatchCode = "cpu_cores_unknown"
+	MismatchCPUCores                MismatchCode = "cpu_cores_insufficient"
+	MismatchHostRAM                 MismatchCode = "host_ram_insufficient"
+	MismatchInterconnect            MismatchCode = "interconnect_mismatch"
+	MismatchGPUClass                MismatchCode = "gpu_class_mismatch"
+	MismatchGPUCount                MismatchCode = "gpu_count_insufficient"
+	MismatchGPUMemory               MismatchCode = "gpu_memory_insufficient"
+	MismatchComputeCapUnknown       MismatchCode = "compute_cap_unknown"
+	MismatchComputeCapTooNew        MismatchCode = "compute_cap_too_new"
+	MismatchComputeCapTooOld        MismatchCode = "compute_cap_too_old"
+	MismatchCUDAUnknown             MismatchCode = "cuda_compatibility_unknown"
+	MismatchCUDA                    MismatchCode = "cuda_compatibility_insufficient"
+	MismatchCompatibility           MismatchCode = "compatibility_mismatch"
+	MismatchPremiumAccelerator      MismatchCode = "premium_accelerator_mismatch"
+	MismatchDisk                    MismatchCode = "disk_insufficient"
+	MismatchGrace                   MismatchCode = "grace_period_too_short"
+	MismatchRentalBudgetScope       MismatchCode = "rental_budget_scope_mismatch"
+)
+
 // MatchJobToInstance checks whether a job is compatible with an instance.
 // Returns (compatible, reason) where reason explains why it's not compatible.
 func MatchJobToInstance(job *db.Job, cap InstanceCapacity) (bool, string) {
+	ok, reason, _ := matchJobToInstance(job, cap, nil)
+	return ok, reason
+}
+
+// MatchJobToInstanceDiagnosed is MatchJobToInstance with the mismatch code:
+// (compatible, prose reason, code). The code is "" when the instance is
+// compatible.
+func MatchJobToInstanceDiagnosed(job *db.Job, cap InstanceCapacity) (bool, string, MismatchCode) {
 	return matchJobToInstance(job, cap, nil)
 }
 
@@ -360,70 +456,101 @@ func MatchJobToInstance(job *db.Job, cap InstanceCapacity) (bool, string) {
 // When r2Client is non-nil, estimates the incremental UV sync download size
 // and includes it in the disk check.
 func MatchJobToInstanceWithUV(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) (bool, string) {
+	ok, reason, _ := matchJobToInstance(job, cap, r2Client)
+	return ok, reason
+}
+
+// MatchJobToInstanceWithUVDiagnosed is MatchJobToInstanceWithUV with the
+// mismatch code.
+func MatchJobToInstanceWithUVDiagnosed(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) (bool, string, MismatchCode) {
 	return matchJobToInstance(job, cap, r2Client)
 }
 
-// matchRentalPolicy keeps a job off a rental whose ceilings are looser than the
-// job declared. The launch path applies a job's --max-spend/--max-time to the
-// instance it creates (applyJobRentalPolicy); reuse creates no instance, so a
-// job joining an existing one inherits that instance's ceilings instead of its
-// own. Without this check a job declaring $2.50 could run on a rental launched
-// with no ceiling at all and spend without bound, and the declaration would
-// appear in `weft info` the whole time.
-//
-// A stricter instance ceiling is admissible: being stopped earlier than asked
-// still honors "spend no more than this".
-func matchRentalPolicy(job *db.Job, inst *db.Launch) (bool, string) {
-	if job == nil || inst == nil || job.CLIResourceOverrides == nil {
-		return true, ""
+// matchRentalPolicy keeps the established rental-wide time ceiling. Job spend
+// has independent exact-attempt authorization (including on reuse).
+// A job may share a rental with any independently enforced instance cap.
+func matchRentalPolicy(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
+	if job == nil || inst == nil {
+		return true, "", ""
 	}
-	o := job.CLIResourceOverrides
-	if o.MaxSpendCents != nil && *o.MaxSpendCents > 0 {
-		if inst.MaxSpendCents <= 0 {
-			return false, "job declares a spend ceiling; instance has none"
-		}
-		if inst.MaxSpendCents > *o.MaxSpendCents {
-			return false, fmt.Sprintf("instance spend ceiling $%.2f exceeds the job's $%.2f",
-				float64(inst.MaxSpendCents)/100, float64(*o.MaxSpendCents)/100)
+	if o := job.CLIResourceOverrides; o != nil {
+		if o.MaxTimeSeconds != nil && *o.MaxTimeSeconds > 0 {
+			if inst.MaxTimeSeconds <= 0 {
+				return false, "job declares a time ceiling; instance has none", MismatchTimeCeilingMissing
+			}
+			if inst.MaxTimeSeconds > *o.MaxTimeSeconds {
+				return false, fmt.Sprintf("instance time ceiling %s exceeds the job's %s",
+					time.Duration(inst.MaxTimeSeconds)*time.Second, time.Duration(*o.MaxTimeSeconds)*time.Second), MismatchTimeCeilingExceeded
+			}
 		}
 	}
-	if o.MaxTimeSeconds != nil && *o.MaxTimeSeconds > 0 {
-		if inst.MaxTimeSeconds <= 0 {
-			return false, "job declares a time ceiling; instance has none"
-		}
-		if inst.MaxTimeSeconds > *o.MaxTimeSeconds {
-			return false, fmt.Sprintf("instance time ceiling %s exceeds the job's %s",
-				time.Duration(inst.MaxTimeSeconds)*time.Second, time.Duration(*o.MaxTimeSeconds)*time.Second)
-		}
-	}
-	return true, ""
+	return matchRentalLifetime(job, inst, time.Now())
 }
 
-func matchJobToInstance(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) (bool, string) {
+// matchRentalLifetime treats the launch's MaxTime as a hard limit, not as a
+// forecast of how long this consumer needs. WallTime is the declared horizon
+// when present. Without it no execution horizon can be established by this
+// matcher, so bounded rentals are conservatively ineligible for reuse.
+func matchRentalLifetime(job *db.Job, inst *db.Launch, now time.Time) (bool, string, MismatchCode) {
+	if inst == nil || inst.MaxTimeSeconds <= 0 {
+		return true, "", ""
+	}
+	anchor := int64(0)
+	if inst.ProviderRunningAt != nil && *inst.ProviderRunningAt > 0 {
+		anchor = *inst.ProviderRunningAt
+	} else if inst.LaunchedAt != nil && *inst.LaunchedAt > 0 {
+		anchor = *inst.LaunchedAt
+	}
+	if anchor <= 0 {
+		return false, "bounded rental age unavailable", MismatchTimeCeilingUnverifiable
+	}
+	remaining := time.Unix(anchor, 0).Add(time.Duration(inst.MaxTimeSeconds) * time.Second).Sub(now)
+	if remaining <= 0 {
+		return false, "bounded rental lifetime exhausted", MismatchTimeCeilingExceeded
+	}
+	if job == nil || job.WallTime() <= 0 {
+		return false, "consumer runtime horizon unavailable", MismatchTimeCeilingUnverifiable
+	}
+	if remaining < job.WallTime() {
+		return false, "remaining rental lifetime is shorter than the declared wall-time horizon", MismatchTimeCeilingExceeded
+	}
+	return true, "", ""
+}
+
+func matchJobToInstance(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) (bool, string, MismatchCode) {
 	inst := cap.Instance
+	if job.RentalBudgetID < 0 || job.RentalBudgetID != inst.RentalBudgetID {
+		return false, "job and rental have different cumulative budget authorizations", MismatchRentalBudgetScope
+	}
+	if job != nil && cap.GPUAdmissionBlockedJobs[job.ID] {
+		return false, "machine previously failed this job's GPU admission", MismatchGPUAdmission
+	}
 
 	// Ahead of ConstraintsFromJob: a pin rejects on a map lookup, while
 	// resolving constraints scans uv.lock and pyproject.toml uncached, and this
 	// runs per job×instance on every autopilot tick.
-	if ok, reason := matchMachineAffinityIntent(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchMachineAffinityIntent(job, inst); !ok {
+		return false, reason, code
 	}
-	if ok, reason := matchProviderIntent(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchDistinctGroupIntent(job, cap); !ok {
+		return false, reason, code
 	}
-	if ok, reason := matchRentalPolicy(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchProviderIntent(job, inst); !ok {
+		return false, reason, code
+	}
+	if ok, reason, code := matchRentalPolicy(job, inst); !ok {
+		return false, reason, code
 	}
 
 	constraints := placement.ConstraintsFromJob(job)
-	if ok, reason := matchInstanceTypeIntent(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchInstanceTypeIntent(job, inst); !ok {
+		return false, reason, code
 	}
-	if ok, reason := matchRunpodCloudTypeIntent(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchRunpodCloudTypeIntent(job, inst); !ok {
+		return false, reason, code
 	}
-	if ok, reason := matchJobRequiredImage(job, inst); !ok {
-		return false, reason
+	if ok, reason, code := matchJobRequiredImage(job, inst); !ok {
+		return false, reason, code
 	}
 	// Host-axis floors, sharing the launch path's helpers so reuse cannot
 	// drift from a fresh launch on the same axis. Unknowns are asymmetric:
@@ -433,24 +560,24 @@ func matchJobToInstance(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) 
 	coresFloor := effectiveCPUCoresFloor(constraints.CPUCores, job.HasTag(db.TagCPUIntensive))
 	if !hostCPUCoresSatisfied(coresFloor, inst.CPUCores) {
 		if inst.CPUCores <= 0 {
-			return false, fmt.Sprintf("CPU cores unknown: need>=%d", coresFloor)
+			return false, fmt.Sprintf("CPU cores unknown: need>=%d", coresFloor), MismatchCPUCoresUnknown
 		}
-		return false, fmt.Sprintf("CPU cores insufficient: need=%d instance=%d", coresFloor, inst.CPUCores)
+		return false, fmt.Sprintf("CPU cores insufficient: need=%d instance=%d", coresFloor, inst.CPUCores), MismatchCPUCores
 	}
 
 	if !hostRAMSatisfied(constraints.CPUMemGB, inst.RAMGB) {
-		return false, fmt.Sprintf("host RAM insufficient: need=%dGB instance=%dGB", constraints.CPUMemGB, inst.RAMGB)
+		return false, fmt.Sprintf("host RAM insufficient: need=%dGB instance=%dGB", constraints.CPUMemGB, inst.RAMGB), MismatchHostRAM
 	}
 
 	if !placement.InterconnectSatisfied(constraints.Interconnect, []string{instanceInterconnectSignals(inst)}, inst.NVLinkBandwidth, constraints.NumGPUs) {
-		return false, fmt.Sprintf("interconnect mismatch: job requires %s, instance GPU is %q", constraints.Interconnect, inst.DisplayGPUBrief())
+		return false, fmt.Sprintf("interconnect mismatch: job requires %s, instance GPU is %q", constraints.Interconnect, inst.DisplayGPUBrief()), MismatchInterconnect
 	}
 
-	if ok, reason := matchInstanceTargetEligibility(placement.Constraints{GPUClass: constraints.GPUClass, Platform: constraints.Platform}, inst, 0); !ok {
-		return false, reason
+	if ok, reason, code := matchInstanceTargetEligibility(placement.Constraints{GPUClass: constraints.GPUClass, Platform: constraints.Platform}, inst, 0); !ok {
+		return false, reason, code
 	}
 	if broadNVIDIAConstraint(constraints.GPUClass) && premiumAcceleratorClass(inst.GPUClass, inst.ResolvedGPUName) {
-		return false, fmt.Sprintf("broad NVIDIA job should not reuse premium accelerator: job=%s instance=%s", constraints.GPUClass, inst.DisplayGPUBrief())
+		return false, fmt.Sprintf("broad NVIDIA job should not reuse premium accelerator: job=%s instance=%s", constraints.GPUClass, inst.DisplayGPUBrief()), MismatchPremiumAccelerator
 	}
 
 	// GPU memory check. StoredMemFloorGB resolves the persisted gpu_mem_gb
@@ -465,34 +592,35 @@ func matchJobToInstance(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) 
 		jobMemGB = vastai.StoredMemFloorGB(constraints.GPUClass, constraints.GPUMemGB)
 	}
 	reuseConstraints := constraints
+	reuseConstraints.GPUCapacityGB = job.RequestedGPUCapacityGB()
 	if jobMemGB > 0 {
 		reuseConstraints.GPUMemGB = jobMemGB
 	}
-	if ok, reason := matchInstanceTargetEligibility(reuseConstraints, inst, placementIntentForJob(job).NumGPUs); !ok {
-		return false, reason
+	if ok, reason, code := matchInstanceTargetEligibility(reuseConstraints, inst, placementIntentForJob(job).NumGPUs); !ok {
+		return false, reason, code
 	}
 
 	// Disk check: compute incremental inputs (HF models) + setup scratch.
 	if cap.DiskFreeGB > 0 || inst.DiskGB > 0 {
 		need := estimateReuseJobDiskNeedGB(job, cap, r2Client)
 		if need.diskFloorGB > 0 && inst.DiskGB > 0 && need.diskFloorGB > inst.DiskGB {
-			return false, fmt.Sprintf("disk insufficient: disk floor=%dGB instance=%dGB", need.diskFloorGB, inst.DiskGB)
+			return false, fmt.Sprintf("disk insufficient: disk floor=%dGB instance=%dGB", need.diskFloorGB, inst.DiskGB), MismatchDisk
 		}
 		if need.totalGB > 0 && need.totalGB > cap.DiskFreeGB {
 			detail := ""
 			if need.reason != "" {
 				detail = " (" + need.reason + ")"
 			}
-			return false, fmt.Sprintf("disk insufficient: need=%dGB free=%dGB%s", need.totalGB, cap.DiskFreeGB, detail)
+			return false, fmt.Sprintf("disk insufficient: need=%dGB free=%dGB%s", need.totalGB, cap.DiskFreeGB, detail), MismatchDisk
 		}
 	}
 
 	// Grace deadline check
 	if cap.GraceRemaining > 0 && cap.GraceRemaining < MinGraceRemaining {
-		return false, fmt.Sprintf("grace period too short: %s remaining", cap.GraceRemaining.Truncate(time.Second))
+		return false, fmt.Sprintf("grace period too short: %s remaining", cap.GraceRemaining.Truncate(time.Second)), MismatchGrace
 	}
 
-	return true, ""
+	return true, "", ""
 }
 
 // matchMachineAffinityIntent rejects a reusable instance that is not on a
@@ -503,19 +631,19 @@ func matchJobToInstance(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) 
 //
 // Unknown fails closed, as at the claim boundary; see
 // db.assertMachineAffinitySatisfied for why.
-func matchMachineAffinityIntent(job *db.Job, inst *db.Launch) (bool, string) {
+func matchMachineAffinityIntent(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
 	if job == nil || inst == nil || job.CLIResourceOverrides == nil ||
 		len(job.CLIResourceOverrides.MachineAffinity) == 0 {
-		return true, ""
+		return true, "", ""
 	}
 	key := db.ProviderMachineKey(string(inst.Provider), inst.MachineID)
 	if key == "" {
-		return false, "job is pinned to a machine but the instance reports none"
+		return false, "job is pinned to a machine but the instance reports none", MismatchMachineAffinityUnknown
 	}
 	if !db.MachineRefsMatch(job.CLIResourceOverrides.MachineAffinity, key) {
-		return false, fmt.Sprintf("job is pinned to another machine: instance=%s", key)
+		return false, fmt.Sprintf("job is pinned to another machine: instance=%s", key), MismatchMachineAffinity
 	}
-	return true, ""
+	return true, "", ""
 }
 
 // instanceInterconnectSignals returns the naming text
@@ -531,66 +659,66 @@ func instanceInterconnectSignals(inst *db.Launch) string {
 	return name + " " + inst.DataCenter
 }
 
-func matchProviderIntent(job *db.Job, inst *db.Launch) (bool, string) {
+func matchProviderIntent(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
 	if job == nil || inst == nil {
-		return true, ""
+		return true, "", ""
 	}
 	provider, ok := db.RequestedProvider(job.Tags)
 	if !ok || provider == "" {
-		return true, ""
+		return true, "", ""
 	}
 	if strings.EqualFold(strings.TrimSpace(inst.Provider), provider) {
-		return true, ""
+		return true, "", ""
 	}
-	return false, fmt.Sprintf("provider mismatch: job=%s instance=%s", provider, strings.TrimSpace(inst.Provider))
+	return false, fmt.Sprintf("provider mismatch: job=%s instance=%s", provider, strings.TrimSpace(inst.Provider)), MismatchProvider
 }
 
-func matchInstanceTypeIntent(job *db.Job, inst *db.Launch) (bool, string) {
+func matchInstanceTypeIntent(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
 	if job == nil || inst == nil {
-		return true, ""
+		return true, "", ""
 	}
 	if inst.InstanceType == cloud.InstanceTypeInterruptible && !job.UsesPreemptiblePlacement() {
-		return false, "instance is interruptible but job is not tagged interruptible"
+		return false, "instance is interruptible but job is not tagged interruptible", MismatchInstanceType
 	}
-	return true, ""
+	return true, "", ""
 }
 
-func matchRunpodCloudTypeIntent(job *db.Job, inst *db.Launch) (bool, string) {
+func matchRunpodCloudTypeIntent(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
 	if job == nil || inst == nil {
-		return true, ""
+		return true, "", ""
 	}
 	requested := strings.TrimSpace(job.RequestedRunpodCloudType())
 	if requested == "" {
-		return true, ""
+		return true, "", ""
 	}
 	if !strings.EqualFold(strings.TrimSpace(inst.Provider), string(cloud.ProviderRunpod)) {
-		return false, fmt.Sprintf("RunPod cloud type %s requires a RunPod instance", requested)
+		return false, fmt.Sprintf("RunPod cloud type %s requires a RunPod instance", requested), MismatchCloudTypeRequiresRunpod
 	}
 	actual := strings.TrimSpace(inst.RunpodCloudType)
 	if actual == "" {
-		return false, fmt.Sprintf("RunPod cloud type unknown: job=%s", requested)
+		return false, fmt.Sprintf("RunPod cloud type unknown: job=%s", requested), MismatchCloudTypeUnknown
 	}
 	if strings.EqualFold(actual, requested) {
-		return true, ""
+		return true, "", ""
 	}
-	return false, fmt.Sprintf("RunPod cloud type mismatch: job=%s instance=%s", requested, actual)
+	return false, fmt.Sprintf("RunPod cloud type mismatch: job=%s instance=%s", requested, actual), MismatchCloudType
 }
 
-func matchJobRequiredImage(job *db.Job, inst *db.Launch) (bool, string) {
+func matchJobRequiredImage(job *db.Job, inst *db.Launch) (bool, string, MismatchCode) {
 	if job == nil || inst == nil {
-		return true, ""
+		return true, "", ""
 	}
 	required := jobRequiredReuseImage(job, inst.Provider)
 	if strings.TrimSpace(required) == "" {
-		return true, ""
+		return true, "", ""
 	}
 	actual := strings.TrimSpace(inst.DockerImage)
 	if ImagesCompatible(required, actual) {
-		return true, ""
+		return true, "", ""
 	}
 	return false, fmt.Sprintf("image incompatible: job requires %s instance has %s",
 		formatResolvedImageForReuse(required, inst.Provider),
-		formatResolvedImageForReuse(actual, inst.Provider))
+		formatResolvedImageForReuse(actual, inst.Provider)), MismatchImage
 }
 
 func jobRequiredReuseImage(job *db.Job, provider string) string {
@@ -598,7 +726,7 @@ func jobRequiredReuseImage(job *db.Job, provider string) string {
 		return ""
 	}
 	localDir := workdir.ResolveLocal(job.EffectiveWorkingDir())
-	image, _, _ := ResolveJobImageSettings(localDir, job.Command)
+	image, _, _ := ResolveJobImageSettings(localDir, job.Command, job.SetupPolicy, job.EnvVars)
 	image = strings.TrimSpace(image)
 	if image == "" {
 		return ""
@@ -620,19 +748,25 @@ func formatResolvedImageForReuse(image, provider string) string {
 	return cloud.DefaultImage
 }
 
-func matchPlacementCompatibility(constraints placement.Constraints, inst *db.Launch) (bool, string) {
+func matchPlacementCompatibility(constraints placement.Constraints, inst *db.Launch) (bool, string, MismatchCode) {
 	if inst == nil {
-		return true, ""
+		if constraints.GPUCapacityGB > 0 {
+			return false, "GPU physical capacity unknown", MismatchGPUMemory
+		}
+		return true, "", ""
 	}
 	if !constraints.HasGPURuntimeBounds() {
-		return true, ""
+		return true, "", ""
 	}
 	return matchInstanceTargetEligibility(constraints, inst, constraints.NumGPUs)
 }
 
-func matchInstanceTargetEligibility(constraints placement.Constraints, inst *db.Launch, requestedGPUs int) (bool, string) {
+func matchInstanceTargetEligibility(constraints placement.Constraints, inst *db.Launch, requestedGPUs int) (bool, string, MismatchCode) {
 	if inst == nil {
-		return true, ""
+		if constraints.GPUCapacityGB > 0 {
+			return false, "GPU physical capacity unknown", MismatchGPUMemory
+		}
+		return true, "", ""
 	}
 	evalConstraints := constraints
 	target := TargetSpecFromCloudInstance(*inst)
@@ -644,57 +778,61 @@ func matchInstanceTargetEligibility(constraints placement.Constraints, inst *db.
 	}
 	verdict := placement.EvaluateEligibility(evalConstraints, target)
 	if verdict.Eligible {
-		return true, ""
+		return true, "", ""
 	}
-	return false, instanceEligibilityReason(verdict, constraints, inst, requestedGPUs)
+	reason, code := instanceEligibilityReason(verdict, constraints, inst, requestedGPUs)
+	return false, reason, code
 }
 
-func instanceEligibilityReason(verdict placement.Verdict, constraints placement.Constraints, inst *db.Launch, requestedGPUs int) string {
+// instanceEligibilityReason renders the first placement-verdict reason as
+// reuse prose plus its mismatch code. Codes name the axis and are stable; the
+// prose may evolve.
+func instanceEligibilityReason(verdict placement.Verdict, constraints placement.Constraints, inst *db.Launch, requestedGPUs int) (string, MismatchCode) {
 	if len(verdict.Reasons) == 0 {
-		return "placement compatibility mismatch"
+		return "placement compatibility mismatch", MismatchCompatibility
 	}
 	reason := verdict.Reasons[0]
 	switch reason.Kind {
 	case placement.ReasonGPUClass:
-		return fmt.Sprintf("GPU class mismatch: job=%s instance=%s", constraints.GPUClass, inst.GPUClass)
+		return fmt.Sprintf("GPU class mismatch: job=%s instance=%s", constraints.GPUClass, inst.GPUClass), MismatchGPUClass
 	case placement.ReasonGPUCount:
 		if requestedGPUs <= 0 {
 			requestedGPUs = constraints.NumGPUs
 		}
-		return fmt.Sprintf("GPU count insufficient: job=%d instance=%d", requestedGPUs, inst.NumGPUs)
+		return fmt.Sprintf("GPU count insufficient: job=%d instance=%d", requestedGPUs, inst.NumGPUs), MismatchGPUCount
 	case placement.ReasonGPUMemory:
-		return fmt.Sprintf("GPU memory insufficient: job=%dGB instance=%dGB", constraints.GPUMemGB, inst.GPUMemGB)
+		return fmt.Sprintf("GPU memory insufficient: job=%dGB instance=%dGB", constraints.GPUMemGB, inst.GPUMemGB), MismatchGPUMemory
 	case placement.ReasonComputeCapMax:
 		gpuCap := instanceComputeCap(inst)
 		if gpuCap == "" {
-			return fmt.Sprintf("compute capability unknown; excluded under max cap %s", constraints.MaxComputeCap)
+			return fmt.Sprintf("compute capability unknown; excluded under max cap %s", constraints.MaxComputeCap), MismatchComputeCapUnknown
 		}
-		return fmt.Sprintf("compute capability too new: job<=%s instance=%s", constraints.MaxComputeCap, gpuCap)
+		return fmt.Sprintf("compute capability too new: job<=%s instance=%s", constraints.MaxComputeCap, gpuCap), MismatchComputeCapTooNew
 	case placement.ReasonComputeCapMin:
 		gpuCap := instanceComputeCap(inst)
 		if gpuCap == "" {
-			return fmt.Sprintf("compute capability unknown: need>=%s", constraints.MinComputeCap)
+			return fmt.Sprintf("compute capability unknown: need>=%s", constraints.MinComputeCap), MismatchComputeCapUnknown
 		}
-		return fmt.Sprintf("compute capability too old: job>=%s instance=%s", constraints.MinComputeCap, gpuCap)
+		return fmt.Sprintf("compute capability too old: job>=%s instance=%s", constraints.MinComputeCap, gpuCap), MismatchComputeCapTooOld
 	case placement.ReasonCompatibility:
 		if !strings.Contains(reason.Message, "CUDA floor:") {
-			return reason.Message
+			return reason.Message, MismatchCompatibility
 		}
 		if constraints.MinCUDAVersion != "" {
 			if inst.CUDAVersion <= 0 {
-				return fmt.Sprintf("CUDA compatibility unknown: need>=%s", constraints.MinCUDAVersion)
+				return fmt.Sprintf("CUDA compatibility unknown: need>=%s", constraints.MinCUDAVersion), MismatchCUDAUnknown
 			}
-			return fmt.Sprintf("CUDA compatibility insufficient: need>=%s instance=%.1f", constraints.MinCUDAVersion, inst.CUDAVersion)
+			return fmt.Sprintf("CUDA compatibility insufficient: need>=%s instance=%.1f", constraints.MinCUDAVersion, inst.CUDAVersion), MismatchCUDA
 		}
 	case placement.ReasonCUDAChain:
 		if constraints.MinCUDAVersion != "" {
 			if inst.CUDAVersion <= 0 {
-				return fmt.Sprintf("CUDA compatibility unknown: need>=%s", constraints.MinCUDAVersion)
+				return fmt.Sprintf("CUDA compatibility unknown: need>=%s", constraints.MinCUDAVersion), MismatchCUDAUnknown
 			}
-			return fmt.Sprintf("CUDA compatibility insufficient: need>=%s instance=%.1f", constraints.MinCUDAVersion, inst.CUDAVersion)
+			return fmt.Sprintf("CUDA compatibility insufficient: need>=%s instance=%.1f", constraints.MinCUDAVersion, inst.CUDAVersion), MismatchCUDA
 		}
 	}
-	return reason.Message
+	return reason.Message, MismatchCompatibility
 }
 
 func instanceComputeCap(inst *db.Launch) string {
@@ -719,38 +857,79 @@ func estimateReuseJobDiskNeedGB(job *db.Job, cap InstanceCapacity, r2Client *r2.
 	}
 
 	inputGB := estimateInputsDisk(subtractInputs(job.Inputs, cap.ProvisionedInputs))
-	setupGB, setupReason := estimateReuseSetupDiskGB(job, cap, r2Client)
+	// The attempt this job adds starts with an empty private uv cache: it
+	// pays its own cache and environment, never an earlier attempt's.
+	setupGB, setupReason := estimateAttemptEnvironmentGB(job, cap, r2Client)
 	runtimeGB := EstimateRuntimeDiskGB(job)
-	scriptEnvGB := commandDepIncrementalEnvGB(job)
+	scriptEnvGB := commandDepAttemptGB(job)
+	// The attempt extracts its own source tree, and the shared source cache
+	// may not hold this pin yet.
+	sourceGB := bytesToCeilGB(2 * jobSourceTreeBytes(job))
 	floorGB := jobDiskFloorGB(job)
 
-	reason := setupReason
+	var reasons []string
+	if setupReason != "" {
+		reasons = append(reasons, setupReason)
+	}
 	if scriptEnvGB > 0 {
-		envReason := fmt.Sprintf("isolated script env estimate=%dGB", scriptEnvGB)
-		if reason == "" {
-			reason = envReason
-		} else {
-			reason += "; " + envReason
-		}
+		reasons = append(reasons, fmt.Sprintf("isolated script env estimate=%dGB", scriptEnvGB))
+	}
+	if sourceGB > 0 {
+		reasons = append(reasons, fmt.Sprintf("exact-attempt source tree estimate=%dGB", sourceGB))
 	}
 
 	return reuseDiskNeed{
-		totalGB:     inputGB + setupGB + runtimeGB + scriptEnvGB,
+		totalGB:     inputGB + setupGB + runtimeGB + scriptEnvGB + sourceGB,
 		diskFloorGB: floorGB,
-		reason:      reason,
+		reason:      strings.Join(reasons, "; "),
 	}
 }
 
-func estimateReuseSetupDiskGB(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) (int, string) {
+// jobSourceTreeBytes is the full included size of every source root the
+// job's pin materializes in its exact-attempt tree, or 0 when the job has no
+// pin to size it from.
+func jobSourceTreeBytes(job *db.Job) int64 {
+	manifest, pinned, err := pinnedSourceManifest(job)
+	if err != nil || !pinned {
+		return 0
+	}
+	var total int64
+	for _, root := range manifest.Roots {
+		total += root.SizeBytes
+	}
+	return total
+}
+
+func bytesToCeilGB(bytes int64) int {
+	if bytes <= 0 {
+		return 0
+	}
+	return int(math.Ceil(float64(bytes) / 1e9))
+}
+
+// estimateAttemptEnvironmentGB is the disk one physical attempt of job uses
+// for its project environment on a rental: its private uv cache plus the
+// environment installed from it as an independent copy. A manifest-sized
+// environment is charged both copies (attemptUVFootprintBytes); the
+// dependency fallbacks are the same fixed budgets a fresh launch reserves for
+// one attempt's environment and cache.
+func estimateAttemptEnvironmentGB(job *db.Job, cap InstanceCapacity, r2Client *r2.Client) (int, string) {
 	localDir := workdir.ResolveLocal(job.EffectiveWorkingDir())
 	if localDir == "" {
 		return 0, ""
 	}
 	sourceDirs := []string{localDir}
+	cuda := hasCUDAPackages(sourceDirs)
 	if bytes, ok := estimateGroupUVBytesFromManifest(sourceDirs, r2Client); ok {
-		return int(math.Ceil(float64(bytes) / 1e9)), ""
+		gb := bytesToCeilGB(attemptUVFootprintBytes(bytes))
+		if cuda {
+			// Cached image-reuse footprints cannot prove that the next
+			// locked setup will omit the Torch/CUDA stack.
+			gb = max(gb, CUDAOverheadGB)
+		}
+		return gb, ""
 	}
-	if !hasCUDAPackages(sourceDirs) {
+	if !cuda {
 		return NonCUDAOverheadGB, "setup estimate from non-CUDA dependency fallback"
 	}
 
@@ -759,18 +938,10 @@ func estimateReuseSetupDiskGB(job *db.Job, cap InstanceCapacity, r2Client *r2.Cl
 		image = cap.Instance.DockerImage
 	}
 	if isPyTorchImage(image) {
-		if pyTorchImageShortcutLikely(localDir) {
-			return CUDAOverheadWithPyTorchImageGB, "setup estimate assumes PyTorch image provides torch"
+		if torchShortcutEligibleForEstimate(job, dataloc.TorchShortcutEvidence{}) {
+			return CUDAOverheadWithPyTorchImageGB, "setup estimate has positive runtime Torch conformance evidence"
 		}
-		// The image supplies CUDA and torch, but its torch is built for the
-		// image's Python (3.11). A job on a different Python cannot reuse that
-		// torch and must reinstall it (with its bundled CUDA), so the full
-		// overhead applies — this is a Python-version mismatch, not a missing
-		// CUDA runtime.
-		if pyReq, ok := pythonVersionRequestForReuse(localDir); ok && pyReq != "" {
-			return CUDAOverheadGB, fmt.Sprintf("image %s ships Python 3.11 but this job requires Python %s; its prebuilt torch cannot be reused and must be reinstalled", image, pyReq)
-		}
-		return CUDAOverheadGB, fmt.Sprintf("image %s prebuilt torch does not match this job's Python; torch must be reinstalled", image)
+		return CUDAOverheadGB, fmt.Sprintf("image %s runtime Torch conformance cannot be established at estimate time; reserve full CUDA setup", image)
 	}
 	if image == "" {
 		image = cloud.DefaultImage
@@ -783,38 +954,26 @@ func estimateGroupUVBytesFromManifest(sourceDirs []string, r2Client *r2.Client) 
 	if len(lockfileHashes) == 0 {
 		return 0, false
 	}
-	manifests := estimate.FetchUVManifests(r2Client, lockfileHashes, "linux-amd64")
+	manifests := estimate.FetchUVManifests(context.Background(), r2Client, lockfileHashes, "linux-amd64")
 	if len(manifests) == 0 {
 		return 0, false
 	}
-	return estimate.EstimateUVSyncBytes(manifests), true
+	bytes := estimate.EstimateUVSyncBytes(manifests)
+	// A manifest without a single known package size must not pass as a
+	// zero-footprint environment; the caller's CUDA/non-CUDA fallbacks stay
+	// conservative instead.
+	if bytes <= 0 {
+		return 0, false
+	}
+	return bytes, true
 }
 
-func pyTorchImageShortcutLikely(localDir string) bool {
-	req, ok := pythonVersionRequestForReuse(localDir)
-	if !ok {
-		return true
-	}
-	return req == "3.11"
-}
-
-func pythonVersionRequestForReuse(localDir string) (string, bool) {
-	data, err := os.ReadFile(path.Join(localDir, ".python-version"))
-	if err != nil {
-		return "", false
-	}
-	line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
-	if line == "" {
-		return "", false
-	}
-	if idx := strings.Index(line, ":"); idx >= 0 {
-		return "", true
-	}
-	parts := strings.Split(line, ".")
-	if len(parts) < 2 {
-		return "", true
-	}
-	return parts[0] + "." + parts[1], true
+// torchShortcutEligibleForEstimate applies the runtime's final eligibility
+// predicate with only estimate-time evidence. Offer metadata does not expose
+// installed image distributions or the effective workload environment, so
+// the zero-value evidence conservatively rejects the reduced reservation.
+func torchShortcutEligibleForEstimate(job *db.Job, evidence dataloc.TorchShortcutEvidence) bool {
+	return job != nil && dataloc.SystemTorchShortcutEligible(job.Command, evidence)
 }
 
 func jobDiskFloorGB(job *db.Job) int {
@@ -1023,13 +1182,29 @@ type GracePayload struct {
 	Sources []controlplane.SourceUpdate `json:"sources,omitempty"`
 }
 
-// SubmitJobsToInstance submits one or more jobs to an existing cloud instance
-// via R2 grace protocol. Works for both grace and running instances. The
-// jobs must not be claimed by another active launch — see
-// SubmitJobsToInstanceForMove for the move-path variant that opens a hidden
-// target attempt before handoff.
-func SubmitJobsToInstance(ctx context.Context, database *sql.DB, r2Client *r2.Client, instanceID int64, jobs []*db.Job) error {
-	return submitJobsToInstanceImpl(ctx, database, r2Client, instanceID, jobs, false)
+// SubmitResult lists the jobs accepted for submission to an existing instance.
+//
+// Submission is asynchronous for ordinary reuse: SubmittedJobIDs are claimed
+// on the instance and their jobs request (PendingRequestID) is durably bound
+// to those attempts. ReceiptConfirmed reports whether the receiver had
+// already acknowledged admission before the call returned; when false the
+// receipt is unknown and is settled by ReconcilePendingReuseJobsRequests. A
+// later rejection rolls back only never-started claims, and an unknown
+// receipt never permits a second launch of the same attempt.
+type SubmitResult struct {
+	SubmittedJobIDs  []int64
+	PendingRequestID string
+	ReceiptConfirmed bool
+}
+
+// SubmitJobsToInstance submits jobs to an existing cloud instance via R2.
+// Only returned IDs were claimed and included in the submitted payload. If
+// every claim was skipped because its job was canceled or killed, it returns
+// db.ErrJobCanceled and an empty result.
+func SubmitJobsToInstance(ctx context.Context, database *sql.DB, r2Client *r2.Client, instanceID int64, jobs []*db.Job) (SubmitResult, error) {
+	var result SubmitResult
+	err := submitJobsToInstanceImpl(ctx, database, r2Client, instanceID, jobs, false, &result, nil)
+	return result, err
 }
 
 // SubmitJobsToInstanceForMove is the move-path counterpart of
@@ -1038,7 +1213,7 @@ func SubmitJobsToInstance(ctx context.Context, database *sql.DB, r2Client *r2.Cl
 // The autopilot exclusion invariant relies on the intent being open before
 // this is called.
 func SubmitJobsToInstanceForMove(ctx context.Context, database *sql.DB, r2Client *r2.Client, instanceID int64, jobs []*db.Job) error {
-	return submitJobsToInstanceImpl(ctx, database, r2Client, instanceID, jobs, true)
+	return submitJobsToInstanceImpl(ctx, database, r2Client, instanceID, jobs, true, nil, nil)
 }
 
 // SendCancelAttempts asks a source launch to drop superseded attempts after a
@@ -1055,15 +1230,15 @@ func SendCancelAttempts(ctx context.Context, r2Client *r2.Client, launchID int64
 // it to surface permanent user errors louder than routine waits.
 var ErrMalformedNeedsSpec = errors.New("malformed --needs spec")
 
-// ValidateJobNeedsReadyForCloud checks that every job-output --needs spec on
-// the job could be resolved by the destination submit path. It mirrors
-// ClassifyNeedsForLaunch's carve-outs: named assets, on-prem producers
-// (host-pinned at submission), and producers co-located on the same live
-// target instance (CloudAfter) are exempt. Only cross-instance R2-staged
-// needs require a completed producer; the submit path remains the authority
-// for R2 artifact existence. targetInstanceID = 0 means "no particular
-// destination" and applies the strict cross-instance rule to every producer.
-func ValidateJobNeedsReadyForCloud(database *sql.DB, job *db.Job, targetInstanceID int64) error {
+// ValidateJobNeedsReadyForCloud is the DB-only candidacy check for rental
+// --needs: every producer must have completed, because rental delivery is
+// always the producer's published R2 artifact. A producer on the same rental
+// is not exempt; sharing an instance or launch is never readiness. Named
+// assets carry no producer. The submit path additionally proves exact-attempt
+// R2 publication readiness (campaign.preflightCloudNeeds). ctx is the owning
+// pass's context and bounds only the producer lookups; an unready producer
+// stays a readiness error, not a cancellation.
+func ValidateJobNeedsReadyForCloud(ctx context.Context, database *sql.DB, job *db.Job) error {
 	if database == nil || job == nil {
 		return nil
 	}
@@ -1081,18 +1256,12 @@ func ValidateJobNeedsReadyForCloud(database *sql.DB, job *db.Job, targetInstance
 		if need.IsAsset() {
 			continue
 		}
-		producer, err := db.GetJobByID(database, need.Version)
+		producer, err := db.ResolveArtifactProducer(ctx, database, need.Path, need.Version)
 		if err != nil {
 			return fmt.Errorf("check producer %s for job %s --needs %q: %w", ids.FormatJobID(need.Version), ids.FormatJobID(job.ID), raw, err)
 		}
 		if producer == nil {
 			return fmt.Errorf("job %s requires %q that producer %s was not found", ids.FormatJobID(job.ID), raw, ids.FormatJobID(need.Version))
-		}
-		if producer.HasInventoryHost() {
-			continue
-		}
-		if isSameLiveInstance(database, producer, targetInstanceID) {
-			continue
 		}
 		if producer.EffectiveStatus() != db.StatusCompleted {
 			return fmt.Errorf("job %s requires %q that producer %s has not completed (status=%s)",
@@ -1117,7 +1286,7 @@ func ValidateJobDependenciesReadyForCloud(database *sql.DB, job *db.Job) error {
 	return nil
 }
 
-func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r2.Client, instanceID int64, jobs []*db.Job, transfer bool) error {
+func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r2.Client, instanceID int64, jobs []*db.Job, transfer bool, result *SubmitResult, checkpoint *controlplane.AllocationCheckpoint) error {
 	inst, err := db.GetLaunch(database, instanceID)
 	if err != nil {
 		return fmt.Errorf("get instance %s: %w", ids.FormatInstanceID(instanceID), err)
@@ -1128,17 +1297,24 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 	if ok, reason := instanceAcceptsReuseWithCachedLiveState(database, inst, time.Now()); !ok {
 		return fmt.Errorf("instance %s cannot accept reused jobs: %s", ids.FormatInstanceID(instanceID), reason)
 	}
+	rateCents := inst.CostPerHourCents
+	if inst.MaxBidPriceCents != nil {
+		rateCents = max(rateCents, *inst.MaxBidPriceCents)
+	}
+	admittedSpendJobs, _, err := preflightJobRentalSpend(database, jobs, int64(rateCents)*10000, !transfer)
+	if err != nil {
+		return err
+	}
+	jobs = admittedSpendJobs
 
 	// Validate sources BEFORE claiming anything: a deterministic rejection
 	// (no local source, source over the size cap) discovered after the claim
 	// costs an attempt row per retry — the wj2812 churn pattern.
 	for _, job := range jobs {
-		if err := ValidateJobSourceForCloud(job); err != nil {
+		if err := validateJobSourceForCloudCheckpoint(ctx, database, job, checkpoint); err != nil {
 			return err
 		}
-		if err := ValidateJobNeedsReadyForCloud(database, job, instanceID); err != nil {
-			return err
-		}
+
 		// The dependency gate applies to transfer moves too: the destination
 		// agent may start submitted work, and this check runs before any
 		// target claim is opened so a rejected move leaves the source claim.
@@ -1146,10 +1322,27 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 			return err
 		}
 	}
-	if err := preflightCloudNeeds(ctx, database, r2Client, jobs, instanceID); err != nil {
+	// --needs admission: every producer artifact must be published by its
+	// authoritative attempt, even when the producer runs on this instance.
+	// An ordinary submission leaves a consumer whose producer has not
+	// published unclaimed (the producer and healthy siblings are still
+	// submitted); a move keeps its batch intact and is rejected instead.
+	admittedJobs, deferredJobs, err := preflightCloudNeeds(ctx, database, r2Client, jobs, !transfer)
+	if err != nil {
 		return err
 	}
-	if err := validateJobsFitReusableInstance(database, inst, jobs, r2Client); err != nil {
+	if len(admittedJobs) != len(jobs) {
+		if len(deferredJobs) > 0 {
+			deferredIDs := make([]int64, 0, len(deferredJobs))
+			for _, job := range deferredJobs {
+				deferredIDs = append(deferredIDs, job.ID)
+			}
+			slog.Info("reuse submission leaves consumers of unpublished producer artifacts unplaced",
+				"component", "reuse", "instance_id", instanceID, "deferred_job_ids", deferredIDs)
+		}
+		jobs = admittedJobs
+	}
+	if err := validateJobsFitReusableInstance(ctx, database, inst, jobs, r2Client); err != nil {
 		return err
 	}
 
@@ -1164,22 +1357,9 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 
 	claimedJobs := make([]*db.Job, 0, len(jobs))
 	claimedJobIDs := make([]int64, 0, len(jobs))
-	type moveClaim struct {
-		intentID       int64
-		jobID          int64
-		attemptID      int64
-		sourceLaunchID int64
-	}
-	moveClaims := make([]moveClaim, 0, len(jobs))
+	moveClaims := make([]reuseMoveClaim, 0, len(jobs))
 	rollbackClaims := func() error {
-		if !transfer {
-			return resetClaimedJobsToUnplaced(database, claimedJobIDs)
-		}
-		for _, claim := range moveClaims {
-			_ = db.AbandonMoveLoser(database, claim.intentID, claim.attemptID, db.AttemptAbandonedMoveDestinationRejected)
-			_ = db.ResolveMoveIntent(database, claim.intentID, db.MoveIntentStateCanceled, "destination did not accept")
-		}
-		return nil
+		return rollbackReuseClaims(database, claimedJobs, claimedJobIDs, moveClaims, transfer)
 	}
 	// Per-source-launch attempt-ids that should be canceled on the source
 	// agent once the transfer succeeds. Populated only when transfer=true.
@@ -1190,26 +1370,17 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 		if transfer {
 			intent, err := db.GetOpenMoveIntent(database, job.ID)
 			if err != nil {
-				return fmt.Errorf("get open move intent for job %s: %w", ids.FormatJobID(job.ID), err)
+				return errors.Join(fmt.Errorf("get open move intent for job %s: %w", ids.FormatJobID(job.ID), err), rollbackClaims())
 			}
 			if intent == nil {
-				return fmt.Errorf("job %s has no open move intent", ids.FormatJobID(job.ID))
+				return errors.Join(fmt.Errorf("job %s has no open move intent", ids.FormatJobID(job.ID)), rollbackClaims())
 			}
 			prior = priorAttemptFromMoveIntent(intent)
 			attemptID, err := db.CreateMoveTargetAttempt(database, intent.ID, job.ID, "", &instanceID, db.StatusQueued)
 			if err != nil {
-				rollbackErr := rollbackClaims()
-				if rollbackErr != nil {
-					return fmt.Errorf("create move target attempt for job %s on instance %s: %w (rollback: %v)", ids.FormatJobID(job.ID), ids.FormatInstanceID(instanceID), err, rollbackErr)
-				}
-				return fmt.Errorf("create move target attempt for job %s on instance %s: %w", ids.FormatJobID(job.ID), ids.FormatInstanceID(instanceID), err)
+				return errors.Join(fmt.Errorf("create move target attempt for job %s on instance %s: %w", ids.FormatJobID(job.ID), ids.FormatInstanceID(instanceID), err), rollbackClaims())
 			}
-			moveClaims = append(moveClaims, moveClaim{
-				intentID:       intent.ID,
-				jobID:          job.ID,
-				attemptID:      attemptID,
-				sourceLaunchID: prior.LaunchID,
-			})
+			moveClaims = append(moveClaims, reuseMoveClaim{intentID: intent.ID, jobID: job.ID, attemptID: attemptID})
 			copyJob := *job
 			copyJob.Host = ""
 			copyJob.LaunchID = &instanceID
@@ -1218,20 +1389,33 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 			claimedJob = &copyJob
 		} else {
 			var err error
-			claimedJob, err = claimJobForLaunchWithOpts(database, job.ID, instanceID, false)
+			claimedJob, err = claimJobForLaunchWithOpts(database, job.ID, instanceID, false, 0)
 			if err != nil {
-				rollbackErr := rollbackClaims()
-				if rollbackErr != nil {
-					return fmt.Errorf("claim job %s for instance %s: %w (rollback: %v)", ids.FormatJobID(job.ID), ids.FormatInstanceID(instanceID), err, rollbackErr)
+				if errors.Is(err, db.ErrJobCanceled) {
+					slog.Info("job canceled, skipping reuse claim",
+						"component", "reuse", "job_id", job.ID, "instance_id", instanceID)
+					continue
 				}
-				return fmt.Errorf("claim job %s for instance %s: %w", ids.FormatJobID(job.ID), ids.FormatInstanceID(instanceID), err)
+				return errors.Join(fmt.Errorf("claim job %s for instance %s: %w", ids.FormatJobID(job.ID), ids.FormatInstanceID(instanceID), err), rollbackClaims())
 			}
 		}
 		claimedJobs = append(claimedJobs, claimedJob)
 		claimedJobIDs = append(claimedJobIDs, claimedJob.ID)
+		if claimedJob.LatestRunID == nil || *claimedJob.LatestRunID <= 0 {
+			return errors.Join(fmt.Errorf("job %s claim lacks a physical attempt", ids.FormatJobID(claimedJob.ID)), rollbackClaims())
+		}
+		if err := db.BeginJobRentalAdmission(database, claimedJob.ID, *claimedJob.LatestRunID); err != nil {
+			return errors.Join(err, rollbackClaims())
+		}
 		if prior.LaunchID > 0 && prior.LaunchID != instanceID && prior.AttemptID > 0 {
 			cancelByLaunch[prior.LaunchID] = append(cancelByLaunch[prior.LaunchID], prior.AttemptID)
 		}
+	}
+	if len(claimedJobs) == 0 {
+		if len(jobs) == 0 {
+			return nil
+		}
+		return db.ErrJobCanceled
 	}
 	opCtx, opCancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer opCancel()
@@ -1242,27 +1426,19 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 
 	// Upload sources and build payload
 	for _, job := range claimedJobs {
-		sourceDir := workdir.ResolveLocal(job.EffectiveWorkingDir())
+		sourceDir := workdir.ResolveLocal(sourceWorkingDirForJob(job))
 		if sourceDir == "" || workdir.IsContainerPath(sourceDir) {
-			rollbackErr := rollbackClaims()
-			err := fmt.Errorf("job %s has no local source directory (working_dir=%q)", ids.FormatJobID(job.ID), job.EffectiveWorkingDir())
-			if rollbackErr != nil {
-				return fmt.Errorf("%w (rollback: %v)", err, rollbackErr)
-			}
-			return err
+			err := fmt.Errorf("job %s has no local source directory (working_dir=%q)", ids.FormatJobID(job.ID), sourceWorkingDirForJob(job))
+			return errors.Join(err, rollbackClaims())
 		}
 
-		sourceUpload, pinned, err := sourceUploadForReuse(opCtx, r2Client, job, sourceDir)
+		sourceUpload, pinned, err := sourceUploadForReuse(opCtx, database, r2Client, job, sourceDir)
 		if err != nil {
-			rollbackErr := rollbackClaims()
 			operation := "upload source"
 			if pinned {
 				operation = "load pinned source"
 			}
-			if rollbackErr != nil {
-				return fmt.Errorf("%s for job %s: %w (rollback: %v)", operation, ids.FormatJobID(job.ID), err, rollbackErr)
-			}
-			return fmt.Errorf("%s for job %s: %w", operation, ids.FormatJobID(job.ID), err)
+			return errors.Join(fmt.Errorf("%s for job %s: %w", operation, ids.FormatJobID(job.ID), err), rollbackClaims())
 		}
 		if !pinned {
 			// Older rows have no submit-time pin and retain dispatch-time derivation.
@@ -1270,25 +1446,31 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 				"jobID", job.ID, "sourceDir", sourceDir, "inputCount", len(job.Inputs), "inputs", job.Inputs)
 		}
 
-		// Compute remote working directory under the synced project root.
-		remoteDir := path.Join(cloud.ProjectRootDir, path.Base(sourceDir))
+		// The claimed physical attempt owns its exact-attempt tree: the
+		// project directory, sibling roots, staging, setup, and outputs all
+		// live there, and the source updates below extract into it.
+		remoteDir, err := remoteDirForAttempt(job)
+		if err != nil {
+			return errors.Join(fmt.Errorf("resolve exact-attempt tree for job %s: %w", ids.FormatJobID(job.ID), err), rollbackClaims())
+		}
 
 		agentJob, err := newCloudAgentJob(job, remoteDir)
 		if err != nil {
-			rollbackErr := rollbackClaims()
-			if rollbackErr != nil {
-				return fmt.Errorf("build agent job payload for job %s: %w (rollback: %v)", ids.FormatJobID(job.ID), err, rollbackErr)
+			return errors.Join(fmt.Errorf("build agent job payload for job %s: %w", ids.FormatJobID(job.ID), err), rollbackClaims())
+		}
+		agentJob.SpendGrant, err = db.AuthorizeJobRentalSpend(database, job.ID, agentJob.RunID, 0)
+		if err != nil {
+			if _, policy := db.JobRentalSpendRefusalReason(err); policy {
+				return errors.Join(&jobRentalAdmissionHoldError{jobID: job.ID, cause: err}, rollbackClaims())
 			}
-			return fmt.Errorf("build agent job payload for job %s: %w", ids.FormatJobID(job.ID), err)
+			return errors.Join(fmt.Errorf("job spend admission: %w", err), rollbackClaims())
 		}
 		if err := attachAgentJobPayloads(database, job.ID, &agentJob); err != nil {
-			rollbackErr := rollbackClaims()
-			if rollbackErr != nil {
-				return fmt.Errorf("resolve payloads for job %s: %w (rollback: %v)", ids.FormatJobID(job.ID), err, rollbackErr)
-			}
-			return fmt.Errorf("resolve payloads for job %s: %w", ids.FormatJobID(job.ID), err)
+			return errors.Join(fmt.Errorf("resolve payloads for job %s: %w", ids.FormatJobID(job.ID), err), rollbackClaims())
 		}
-		cloudNeeds, cloudAfter, err := resolveCloudNeedsForJob(opCtx, database, r2Client, job, instanceID)
+		// Every --needs input, including one produced on this instance, is an
+		// exact R2-backed CloudNeed; no producer reference stands in for it.
+		cloudNeeds, err := resolveCloudNeedsForJob(opCtx, database, r2Client, job)
 		if err != nil {
 			diagnosis := cloudDependencyDiagnosis(job, err)
 			if transfer {
@@ -1300,41 +1482,21 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 			}
 			return errors.Join(diagnosis, db.RejectReuseForCloudDependency(database, claimedJobs, failedJob, diagnosis.Error()))
 		}
-		if err := PersistResolvedCloudAfterPins(database, job, cloudAfter); err != nil {
-			rollbackErr := rollbackClaims()
-			if rollbackErr != nil {
-				return fmt.Errorf("%w (rollback: %v)", err, rollbackErr)
-			}
-			return err
-		}
 		checkpointNeeds, err := resolveTransportableCheckpointNeeds(opCtx, database, r2Client, job)
 		if err != nil {
-			rollbackErr := rollbackClaims()
-			if rollbackErr != nil {
-				return fmt.Errorf("%w (rollback: %v)", err, rollbackErr)
-			}
-			return err
+			return errors.Join(err, rollbackClaims())
 		}
 		cloudNeeds = append(cloudNeeds, checkpointNeeds...)
 		var restagedOutputs bool
 		cloudNeeds, restagedOutputs, err = appendResumeCloudNeeds(opCtx, database, r2Client, job, cloudNeeds)
 		if err != nil {
-			rollbackErr := rollbackClaims()
-			if rollbackErr != nil {
-				return fmt.Errorf("%w (rollback: %v)", err, rollbackErr)
-			}
-			return err
+			return errors.Join(err, rollbackClaims())
 		}
 		agentJob.CloudNeeds = cloudNeeds
-		agentJob.CloudAfter = cloudAfter
 		agentJob.RestagedOutputs = restagedOutputs
 		agentJob.SourceMounts = sourceMountsFromManifest(sourceUpload.Manifest, remoteDir)
 		if err := persistCloudSourceDispatch(database, job, agentVersion); err != nil {
-			rollbackErr := rollbackClaims()
-			if rollbackErr != nil {
-				return fmt.Errorf("persist source provenance for job %s: %w (rollback: %v)", ids.FormatJobID(job.ID), err, rollbackErr)
-			}
-			return fmt.Errorf("persist source provenance for job %s: %w", ids.FormatJobID(job.ID), err)
+			return errors.Join(fmt.Errorf("persist source provenance for job %s: %w", ids.FormatJobID(job.ID), err), rollbackClaims())
 		}
 		payload.Jobs = append(payload.Jobs, agentJob)
 		for _, mount := range agentJob.SourceMounts {
@@ -1345,58 +1507,46 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 			})
 		}
 	}
-	orderAgentJobsForManifest(payload.Jobs)
 
 	inst, err = db.GetLaunch(database, instanceID)
 	if err != nil {
-		return fmt.Errorf("re-check instance %s: %w", ids.FormatInstanceID(instanceID), err)
+		return errors.Join(fmt.Errorf("re-check instance %s: %w", ids.FormatInstanceID(instanceID), err), rollbackClaims())
 	}
 	if ok, reason := instanceAcceptsReuse(inst); !ok {
-		return fmt.Errorf("instance %s cannot accept reused jobs: %s", ids.FormatInstanceID(instanceID), reason)
+		return errors.Join(fmt.Errorf("instance %s cannot accept reused jobs: %s", ids.FormatInstanceID(instanceID), reason), rollbackClaims())
 	}
 	if ok, reason := instanceAcceptsReuseWithCachedLiveState(database, inst, time.Now()); !ok {
-		rollbackErr := rollbackClaims()
-		if rollbackErr != nil {
-			return fmt.Errorf("instance %s cannot accept reused jobs: %s (rollback: %v)", ids.FormatInstanceID(instanceID), reason, rollbackErr)
-		}
-		return fmt.Errorf("instance %s cannot accept reused jobs: %s", ids.FormatInstanceID(instanceID), reason)
+		return errors.Join(fmt.Errorf("instance %s cannot accept reused jobs: %s", ids.FormatInstanceID(instanceID), reason), rollbackClaims())
 	}
 
-	// Running instances drain jobs requests on a background interval while a
-	// job executes, but the ack still arrives asynchronously. Write the
-	// request to R2 without waiting for the ack; sync's
-	// reconcilePendingMoveTargetRequestAcks consumes it. Grace instances poll
-	// continuously, so we wait for the ack synchronously.
+	if !transfer {
+		return submitOrdinaryReusePayload(opCtx, database, r2Client, inst, payload, claimedJobs, cancelByLaunch, rollbackClaims, result, checkpoint)
+	}
+
+	// Move path. Running instances drain jobs requests on a background
+	// interval while a job executes, but the ack still arrives
+	// asynchronously. Write the request to R2 without waiting for the ack;
+	// sync's reconcilePendingMoveTargetRequestAcks consumes it. Grace
+	// instances poll continuously, so we wait for the ack synchronously.
 	targetRequestID := ""
 	usedNoAckSubmission := false
+	if err := transitionJobRentalAdmissions(database, claimedJobs, db.MarkJobRentalAdmissionOffered); err != nil {
+		return errors.Join(err, rollbackClaims())
+	}
 	if inst.Status == db.LaunchStatusRunning {
 		usedNoAckSubmission = true
 		targetRequestID, err = sendGraceJobPayloadNoAck(opCtx, r2Client, instanceID, controlplane.GraceJobsRequest(payload))
 		if err != nil {
-			rollbackErr := rollbackClaims()
-			if rollbackErr != nil {
-				return fmt.Errorf("submit jobs to instance control plane: %w (rollback: %v)", err, rollbackErr)
-			}
-			return fmt.Errorf("submit jobs to instance control plane: %w", err)
+			return errors.Join(fmt.Errorf("submit jobs to instance control plane: %w", err), rollbackClaims())
 		}
-		if transfer {
-			for _, claim := range moveClaims {
-				if err := db.SetMoveIntentTargetRequest(database, claim.intentID, string(controlplane.GraceCommandJobs), targetRequestID); err != nil {
-					rollbackErr := rollbackClaims()
-					if rollbackErr != nil {
-						return fmt.Errorf("record move target request for intent %d: %w (rollback: %v)", claim.intentID, err, rollbackErr)
-					}
-					return fmt.Errorf("record move target request for intent %d: %w", claim.intentID, err)
-				}
+		for _, claim := range moveClaims {
+			if err := db.SetMoveIntentTargetRequest(database, claim.intentID, string(controlplane.GraceCommandJobs), targetRequestID); err != nil {
+				return errors.Join(fmt.Errorf("record move target request for intent %d: %w", claim.intentID, err), rollbackClaims())
 			}
 		}
 	} else {
 		if _, err := sendGraceJobPayload(opCtx, r2Client, instanceID, controlplane.GraceJobsRequest(payload)); err != nil {
-			rollbackErr := rollbackClaims()
-			if rollbackErr != nil {
-				return fmt.Errorf("submit jobs to instance control plane: %w (rollback: %v)", err, rollbackErr)
-			}
-			return fmt.Errorf("submit jobs to instance control plane: %w", err)
+			return errors.Join(fmt.Errorf("submit jobs to instance control plane: %w", err), rollbackClaims())
 		}
 	}
 
@@ -1411,46 +1561,152 @@ func submitJobsToInstanceImpl(ctx context.Context, database *sql.DB, r2Client *r
 		return fmt.Errorf("instance %s cannot accept reused jobs: %s", ids.FormatInstanceID(instanceID), reason)
 	}
 
-	if transfer && usedNoAckSubmission {
+	if usedNoAckSubmission {
+		// reconcilePendingMoveTargetRequestAcks confirms or cancels the move
+		// once the target's acknowledgment arrives.
 		return nil
 	}
 
-	if transfer {
-		for _, claim := range moveClaims {
-			if err := db.ConfirmMoveTargetAccepted(database, claim.intentID, fmt.Sprintf("submitted to instance %s", ids.FormatInstanceID(instanceID))); err != nil {
-				slog.Warn("confirm move target accepted", "component", "reuse", "intent_id", claim.intentID, "instance", instanceID, "error", err)
-			}
-			reset, err := ResetStrandedCloudAfterConsumers(database, claim.jobID, claim.sourceLaunchID)
-			if err != nil {
-				slog.Warn("reset stranded cloud-after consumers",
-					"component", "reuse", "job_id", claim.jobID, "source_launch_id", claim.sourceLaunchID, "error", err)
-			} else if len(reset.AttemptIDs) > 0 {
-				cancelByLaunch[claim.sourceLaunchID] = append(cancelByLaunch[claim.sourceLaunchID], reset.AttemptIDs...)
-				slog.Info("reset stranded cloud-after consumers",
-					"component", "reuse", "job_id", claim.jobID, "source_launch_id", claim.sourceLaunchID, "consumer_job_ids", reset.JobIDs)
-			}
+	for _, claim := range moveClaims {
+		if err := db.ConfirmMoveTargetAccepted(database, claim.intentID, fmt.Sprintf("submitted to instance %s", ids.FormatInstanceID(instanceID))); err != nil {
+			slog.Warn("confirm move target accepted", "component", "reuse", "intent_id", claim.intentID, "instance", instanceID, "error", err)
+			continue
 		}
+		ops.ReportMoveInventorySourceStopForIntent(database, claim.intentID)
 	}
-	if r2Client != nil && len(cancelByLaunch) > 0 {
-		for launchID, ids := range cancelByLaunch {
-			if err := sendGraceCancelAttempts(opCtx, r2Client, launchID, ids); err != nil {
-				if eventErr := RecordCancelAttemptsDeliveryFailure(database, launchID, ids, "reuse move source after target ready", err); eventErr != nil {
-					slog.Warn("record cancel-attempts delivery failure",
-						"component", "reuse", "source_launch_id", launchID, "attempt_ids", ids, "error", eventErr)
-				}
-				slog.Warn("send cancel-attempts marker",
-					"component", "reuse", "source_launch_id", launchID, "attempt_ids", ids, "error", err)
-			}
-		}
+	sendReuseCancelAttempts(opCtx, database, r2Client, cancelByLaunch)
+	if result != nil {
+		result.SubmittedJobIDs = append(result.SubmittedJobIDs, claimedJobIDs...)
 	}
 	return nil
 }
 
-func validateJobsFitReusableInstance(database *sql.DB, inst *db.Launch, jobs []*db.Job, r2Client *r2.Client) error {
+func sendReuseCancelAttempts(ctx context.Context, database *sql.DB, r2Client *r2.Client, cancelByLaunch map[int64][]int64) {
+	if r2Client == nil || len(cancelByLaunch) == 0 {
+		return
+	}
+	for launchID, attemptIDs := range cancelByLaunch {
+		if err := sendGraceCancelAttempts(ctx, r2Client, launchID, attemptIDs); err != nil {
+			if eventErr := RecordCancelAttemptsDeliveryFailure(database, launchID, attemptIDs, "reuse move source after target ready", err); eventErr != nil {
+				slog.Warn("record cancel-attempts delivery failure",
+					"component", "reuse", "source_launch_id", launchID, "attempt_ids", attemptIDs, "error", eventErr)
+			}
+			slog.Warn("send cancel-attempts marker",
+				"component", "reuse", "source_launch_id", launchID, "attempt_ids", attemptIDs, "error", err)
+		}
+	}
+}
+
+// submitOrdinaryReusePayload publishes an ordinary (non-move) reuse request.
+// The request id is bound to the exact launch and claimed attempts before the
+// request is visible to the receiver, so every later receiver decision has a
+// durable owner. The call never blocks on a running instance's
+// acknowledgment; a grace instance gets one bounded wait because it polls
+// continuously. Only an exact negative acknowledgment rolls back claims;
+// an absent, unreadable or late acknowledgment leaves the claims and binding
+// for ReconcilePendingReuseJobsRequests.
+func submitOrdinaryReusePayload(
+	opCtx context.Context,
+	database *sql.DB,
+	r2Client *r2.Client,
+	inst *db.Launch,
+	payload GracePayload,
+	claimedJobs []*db.Job,
+	cancelByLaunch map[int64][]int64,
+	rollbackClaims func() error,
+	result *SubmitResult,
+	checkpoint *controlplane.AllocationCheckpoint,
+) error {
+	instanceID := inst.ID
+	claims := make([]db.ReuseRequestClaim, 0, len(claimedJobs))
+	claimedJobIDs := make([]int64, 0, len(claimedJobs))
+	for _, job := range claimedJobs {
+		if job.LatestRunID == nil || *job.LatestRunID <= 0 {
+			err := fmt.Errorf("job %s has no claimed attempt to bind", ids.FormatJobID(job.ID))
+			return errors.Join(err, rollbackClaims())
+		}
+		claims = append(claims, db.ReuseRequestClaim{JobID: job.ID, AttemptID: *job.LatestRunID})
+		claimedJobIDs = append(claimedJobIDs, job.ID)
+	}
+	requestID := newGraceRequestID(instanceID)
+	var checkpointDecision *controlplane.AllocationCheckpointDecision
+	if checkpoint != nil {
+		request := controlplane.GraceJobsRequest(payload)
+		decision := controlplane.AllocationCheckpointDecision{
+			Schema: controlplane.AllocationCheckpointDecisionSchema, RequestID: requestID,
+			CheckpointID: checkpoint.ID, ArtifactSHA256: checkpoint.ArtifactSHA256,
+			GPUUUIDs: slices.Clone(checkpoint.GPUUUIDs), Action: "continue", Jobs: &request,
+		}
+		data, encodeErr := json.Marshal(decision)
+		if encodeErr != nil {
+			return errors.Join(encodeErr, rollbackClaims())
+		}
+		if _, decodeErr := controlplane.DecodeAllocationCheckpointDecision(data); decodeErr != nil {
+			return errors.Join(decodeErr, rollbackClaims())
+		}
+		checkpointDecision = &decision
+	}
+	if err := db.RecordPendingReuseJobsRequest(database, instanceID, requestID, claims); err != nil {
+		return errors.Join(fmt.Errorf("bind jobs request to claimed attempts: %w", err), rollbackClaims())
+	}
+	if result != nil {
+		result.PendingRequestID = requestID
+	}
+	publish := func() error {
+		if err := transitionJobRentalAdmissions(database, claimedJobs, db.MarkJobRentalAdmissionOffered); err != nil {
+			return fmt.Errorf("record funded reuse offer: %w", err)
+		}
+		if checkpointDecision != nil {
+			return controlplane.PutAllocationCheckpointDecision(opCtx, r2Client, instanceID, checkpoint.ID, *checkpointDecision)
+		}
+		return putGraceJobPayload(opCtx, r2Client, instanceID, requestID, controlplane.GraceJobsRequest(payload))
+	}
+	if err := publish(); err != nil {
+		// A failed response does not prove that R2 rejected the write: the
+		// agent may already have read it. Preserve the request and its claims
+		// until receiver evidence settles admission.
+		return fmt.Errorf("instance %s jobs request %s publication outcome unknown; claims retained pending receiver decision: %w",
+			ids.FormatInstanceID(instanceID), requestID, err)
+	}
+	pending := db.PendingReuseJobsRequest{LaunchID: instanceID, RequestID: requestID, Claims: claims}
+
+	receipt := reuseReceiptUnknown
+	if inst.Status == db.LaunchStatusGrace && r2Client != nil {
+		receipt = awaitReuseReceipt(opCtx, database, r2Client, pending)
+	}
+	if receipt == reuseReceiptRejected {
+		return fmt.Errorf("instance %s rejected jobs request %s; never-started claims were returned to the queue",
+			ids.FormatInstanceID(instanceID), requestID)
+	}
+	if receipt == reuseReceiptUnknown {
+		slog.Info("reuse jobs request awaiting receiver decision", "component", "reuse",
+			"instance", instanceID, "request_id", requestID, "job_ids", claimedJobIDs)
+	}
+	if latest, err := db.GetLaunch(database, instanceID); err == nil && latest != nil {
+		if ok, reason := instanceAcceptsReuse(latest); !ok {
+			// The durable binding outlives a launch status transition.
+			// Only receiver evidence can settle this admission; a terminal
+			// launch status does not prove that its agent stopped.
+			slog.Warn("instance stopped accepting reuse after jobs request was bound; receipt is reconciled asynchronously",
+				"component", "reuse", "instance", instanceID, "request_id", requestID, "reason", reason)
+		}
+	}
+	sendReuseCancelAttempts(opCtx, database, r2Client, cancelByLaunch)
+	if result != nil {
+		result.SubmittedJobIDs = append(result.SubmittedJobIDs, claimedJobIDs...)
+		result.ReceiptConfirmed = receipt == reuseReceiptAccepted
+	}
+	return nil
+}
+
+func validateJobsFitReusableInstance(ctx context.Context, database *sql.DB, inst *db.Launch, jobs []*db.Job, r2Client *r2.Client) error {
 	if len(jobs) == 0 {
 		return nil
 	}
-	cap, ok, err := newInstanceCapacityFromDB(database, inst, 0)
+	if err := checkJobsNotCoverage(database, jobs); err != nil {
+		return err
+	}
+	cap, ok, err := newInstanceCapacityFromDB(ctx, database, inst, 0)
 	if err != nil {
 		return err
 	}
@@ -1471,11 +1727,68 @@ func validateJobsFitReusableInstance(database *sql.DB, inst *db.Launch, jobs []*
 }
 
 func instanceAcceptsReuseWithCachedLiveState(database *sql.DB, inst *db.Launch, now time.Time) (bool, string) {
+	retiring, err := db.LaunchHasReuseBlockingFailure(database, inst.ID)
+	if err != nil {
+		return false, fmt.Sprintf("read rental admission failure evidence: %v", err)
+	}
+	if retiring {
+		return false, "instance is retiring after a pre-command infrastructure failure"
+	}
 	live, err := db.GetLaunchLiveState(database, inst.ID)
 	if err != nil {
 		return false, fmt.Sprintf("read cached live state: %v", err)
 	}
 	return instanceAcceptsReuseWithLiveState(inst, live, now)
+}
+
+// validateGPUAdmissionMachine is also used before creation and after provider
+// readback (providers such as RunPod reveal physical identity only then).
+func validateGPUAdmissionMachine(database *sql.DB, jobs []*db.Job, provider, machineID string) error {
+	key := db.ProviderMachineKey(provider, machineID)
+	if key == "" {
+		return nil
+	}
+	for _, job := range jobs {
+		if job == nil {
+			continue
+		}
+		blocked, err := db.FailedGPUAdmissionMachineIDs(database, job.ID)
+		if err != nil {
+			return fmt.Errorf("read GPU admission history: %w", err)
+		}
+		if _, found := blocked[key]; found {
+			return fmt.Errorf("machine %s previously failed job %s GPU admission: %w", key, ids.FormatJobID(job.ID), ErrGPUAdmissionMachinesExhausted)
+		}
+	}
+	return nil
+}
+
+type reuseMoveClaim struct {
+	intentID  int64
+	jobID     int64
+	attemptID int64
+}
+
+// rollbackReuseClaims does not treat a failed NeverOffered closure as proof
+// that an offered reservation can be refunded. Logical rollback must still
+// run for every exact claim; an offered reservation stays outstanding.
+func rollbackReuseClaims(database *sql.DB, claimedJobs []*db.Job, claimedJobIDs []int64, moveClaims []reuseMoveClaim, transfer bool) error {
+	var rollbackErr error
+	for _, job := range claimedJobs {
+		rollbackErr = errors.Join(rollbackErr, transitionJobRentalAdmissions(database, []*db.Job{job}, db.CloseJobRentalAdmissionNeverOffered))
+	}
+	if !transfer {
+		return errors.Join(rollbackErr, resetClaimedJobsToUnplaced(database, claimedJobIDs))
+	}
+	for _, claim := range moveClaims {
+		if err := db.AbandonMoveLoser(database, claim.intentID, claim.attemptID, db.AttemptAbandonedMoveDestinationRejected); err != nil {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("abandon move intent %d loser attempt %d: %w", claim.intentID, claim.attemptID, err))
+		}
+		if err := db.ResolveMoveIntent(database, claim.intentID, db.MoveIntentStateCanceled, "destination did not accept"); err != nil {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("resolve move intent %d: %w", claim.intentID, err))
+		}
+	}
+	return rollbackErr
 }
 
 func resetClaimedJobsToUnplaced(database *sql.DB, jobIDs []int64) error {

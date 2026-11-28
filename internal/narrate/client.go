@@ -101,25 +101,27 @@ func (c *Client) IsAvailable() bool {
 	return strings.TrimSpace(c.cfg.APIKey) != ""
 }
 
-// LookupAPIKey returns the Anthropic API key from the environment or legacy
-// KEY=VALUE config file. It is kept for older callers; new code should call
-// LookupProviderAPIKey with a provider and structured-config fallback.
-func LookupAPIKey() string {
-	return LookupProviderAPIKey(ProviderAnthropic, "")
-}
-
 // LookupProviderAPIKey returns the configured key for provider. Environment
 // variables win over structured config, which wins over the legacy
-// ~/.config/weft/config KEY=VALUE file.
-func LookupProviderAPIKey(provider, configured string) string {
+// ~/.config/weft/config KEY=VALUE file. Empty with a nil error means no
+// source configures a key (the feature stays disabled). A configured key
+// that cannot be read back — an unreadable config file, or a secret:NAME
+// reference the store cannot serve — is returned as an error naming the
+// source, never as an empty key: a broken explicit reference must not
+// masquerade as an unconfigured feature.
+func LookupProviderAPIKey(provider, configured string) (string, error) {
 	provider = normalizeProvider(provider)
 	for _, key := range providerEnvKeys(provider) {
 		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-			return v
+			return v, nil
 		}
 	}
 	if v := strings.TrimSpace(configured); v != "" {
-		return v
+		resolved, err := secrets.ResolveRef(v)
+		if err != nil {
+			return "", fmt.Errorf("llm.api_key: %w", err)
+		}
+		return resolved, nil
 	}
 	return lookupLegacyAPIKey(providerLegacyKeys(provider)...)
 }
@@ -142,24 +144,35 @@ func providerLegacyKeys(provider string) []string {
 	}
 }
 
-func lookupLegacyAPIKey(keys ...string) string {
+// lookupLegacyAPIKey returns the first line among keys that configures a
+// value. Empty with a nil error means no line configures any of keys. A
+// present line whose value cannot be resolved is an error naming the key;
+// it must not fall through to a later key or read as unset.
+func lookupLegacyAPIKey(keys ...string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("locate legacy credential config: %w", err)
 	}
 	content, err := secrets.ReadCredentialFile(filepath.Join(home, ".config", "weft", "config"))
 	if err != nil {
-		return ""
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read legacy config: %w", err)
 	}
 	for _, line := range strings.Split(string(content), "\n") {
 		for _, key := range keys {
 			prefix := key + "="
 			if strings.HasPrefix(line, prefix) {
-				return strings.TrimSpace(strings.TrimPrefix(line, prefix))
+				resolved, err := secrets.ResolveRef(strings.TrimSpace(strings.TrimPrefix(line, prefix)))
+				if err != nil {
+					return "", fmt.Errorf("legacy config %s: %w", key, err)
+				}
+				return resolved, nil
 			}
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func normalizeProvider(provider string) string {

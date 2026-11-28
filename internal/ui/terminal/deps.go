@@ -51,11 +51,11 @@ type Dependencies struct {
 	PerformFastSync                                   func(*sql.DB, bool) (bool, []string, []string)
 	PerformSyncWithTimeoutForHostsDetailed            func(*sql.DB, []string, time.Duration, bool) (bool, []string, []string, []string)
 	PerformSyncWithTimeoutForHostsDetailedWithOptions func(*sql.DB, []string, time.Duration, bool, bool) (bool, []string, []string, []string)
-	AttemptRelaunchOrphanedJobs                       func(*sql.DB, *config.Config, int, map[int64]float64, []int64, string, bool, bool) (*campaign.RelaunchResult, error)
+	AttemptRelaunchOrphanedJobs                       func(context.Context, *sql.DB, *config.Config, int, map[int64]float64, []int64, string, bool, bool, campaign.NeedsSource) (*campaign.RelaunchResult, error)
 	BuildStaleDataNote                                func(*sql.DB, []string, []string) string
-	PrintJobStatus                                    func(*sql.DB, *db.Job, bool)
-	RefreshLaunchGroupsWithOnPrem                     func(*sql.DB, *config.Config, string, string, map[int64]bool, func(int, int), func(string)) ([]campaign.InstanceGroup, error)
-	SyncRentalJobsStatus                              func(*sql.DB) bool
+	PrintJobStatus                                    func(context.Context, *sql.DB, *db.Job, bool)
+	RefreshLaunchGroupsWithOnPrem                     func(context.Context, *sql.DB, *config.Config, string, string, map[int64]bool, func(int, int), func(string)) ([]campaign.InstanceGroup, error)
+	SyncRentalJobsStatus                              func(*sql.DB) (bool, error)
 	SyncCloudState                                    func(*config.Config, *sql.DB, *campaign.Reconciler, bool) CloudSyncResult
 	SyncCloudStateWithTimeout                         func(*config.Config, *sql.DB, *campaign.Reconciler, time.Duration, bool) (CloudSyncResult, bool)
 	SyncCloudStateWithTimeoutAndResults               func(context.Context, *config.Config, *sql.DB, *campaign.Reconciler, time.Duration, bool, bool) (CloudSyncResult, bool)
@@ -137,7 +137,14 @@ func collectJobsForListWithFilters(database *sql.DB, args []string, statusFilter
 		jobs = filtered
 	}
 	jobs = db.FilterJobsByTags(jobs, nil, processedFilter)
-	return db.FilterJobsByProject(jobs, projectFilter), nil
+	if projectFilter == "" {
+		return jobs, nil
+	}
+	// Roots back short-name resolution for project-config short names.
+	if err := db.PopulateProjectRoots(database, jobs); err != nil {
+		return nil, err
+	}
+	return FilterJobsByProjectDisplay(jobs, projectFilter), nil
 }
 
 func createOptsForProvider(cfg *config.Config, provider cloud.Provider) (cloud.CreateOpts, error) {
@@ -163,7 +170,9 @@ func filterLaunchJobsByProject(jobs []*db.Job) []*db.Job {
 
 func filterLaunchJobsForScope(jobs []*db.Job, projectFilter string) []*db.Job {
 	if projectFilter != "" {
-		return db.FilterJobsByProject(jobs, projectFilter)
+		// The list accepted this filter by real or short name; launch scoping
+		// must agree with it.
+		return FilterJobsByProjectDisplay(jobs, projectFilter)
 	}
 	return filterLaunchJobsByProject(jobs)
 }
@@ -211,6 +220,7 @@ func performSyncWithTimeoutForHostsDetailedWithOptions(database *sql.DB, hosts [
 }
 
 func attemptRelaunchOrphanedJobs(
+	ctx context.Context,
 	database *sql.DB,
 	cfg *config.Config,
 	extraAttempts int,
@@ -219,11 +229,13 @@ func attemptRelaunchOrphanedJobs(
 	scopeProject string,
 	restrictToReset bool,
 	includeFreshUnplaced bool,
+	needs campaign.NeedsSource,
 ) (*campaign.RelaunchResult, error) {
 	if deps.AttemptRelaunchOrphanedJobs == nil {
 		return &campaign.RelaunchResult{}, nil
 	}
 	return deps.AttemptRelaunchOrphanedJobs(
+		ctx,
 		database,
 		cfg,
 		extraAttempts,
@@ -232,6 +244,7 @@ func attemptRelaunchOrphanedJobs(
 		scopeProject,
 		restrictToReset,
 		includeFreshUnplaced,
+		needs,
 	)
 }
 
@@ -242,26 +255,26 @@ func buildStaleDataNote(database *sql.DB, unreachable, slow []string) string {
 	return deps.BuildStaleDataNote(database, unreachable, slow)
 }
 
-func printJobStatus(database *sql.DB, job *db.Job, exitOnComplete bool) {
+func printJobStatus(ctx context.Context, database *sql.DB, job *db.Job, exitOnComplete bool) {
 	if deps.PrintJobStatus != nil {
-		deps.PrintJobStatus(database, job, exitOnComplete)
+		deps.PrintJobStatus(ctx, database, job, exitOnComplete)
 	}
 }
 
-func refreshLaunchGroupsWithOnPrem(database *sql.DB, cfg *config.Config, gpuFilter string, projectFilter string, jobIDFilter map[int64]bool, onProgress func(int, int), onPhase func(string)) ([]campaign.InstanceGroup, error) {
+func refreshLaunchGroupsWithOnPrem(ctx context.Context, database *sql.DB, cfg *config.Config, gpuFilter string, projectFilter string, jobIDFilter map[int64]bool, onProgress func(int, int), onPhase func(string)) ([]campaign.InstanceGroup, error) {
 	if deps.RefreshLaunchGroupsWithOnPrem == nil {
 		return nil, nil
 	}
-	return deps.RefreshLaunchGroupsWithOnPrem(database, cfg, gpuFilter, projectFilter, jobIDFilter, onProgress, onPhase)
+	return deps.RefreshLaunchGroupsWithOnPrem(ctx, database, cfg, gpuFilter, projectFilter, jobIDFilter, onProgress, onPhase)
 }
 
 func hasLaunchGroupsOnPremRefresh() bool {
 	return deps.RefreshLaunchGroupsWithOnPrem != nil
 }
 
-func syncRentalJobsStatus(database *sql.DB) bool {
+func syncRentalJobsStatus(database *sql.DB) (bool, error) {
 	if deps.SyncRentalJobsStatus == nil {
-		return true
+		return true, nil
 	}
 	return deps.SyncRentalJobsStatus(database)
 }

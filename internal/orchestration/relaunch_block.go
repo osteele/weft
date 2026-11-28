@@ -1,6 +1,7 @@
 package orchestration
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strconv"
@@ -15,11 +16,13 @@ import (
 // HydrateUnplacedBlockedReasons populates QueueBlockedReason on unplaced
 // jobs from both fresh relaunch lifecycle events and on-demand producer
 // state. Pairs the two existing hydration steps so callers only need one.
-func HydrateUnplacedBlockedReasons(database *sql.DB, jobs []*db.Job) {
-	HydrateRelaunchBlockedReasons(database, jobs)
-	HydrateCloudQueuedRetryBlockedReasons(database, jobs)
+// ctx is the owning pass/request context: the on-demand producer reads
+// enumerate job declarations and must stop when the owner is canceled.
+func HydrateUnplacedBlockedReasons(ctx context.Context, database *sql.DB, jobs []*db.Job) {
+	HydrateRelaunchBlockedReasons(ctx, database, jobs)
+	HydrateCloudQueuedRetryBlockedReasons(ctx, database, jobs)
 	queueblock.HydrateWaitingOnJobDependencyReasons(database, jobs)
-	queueblock.HydrateWaitingOnProducerReasons(database, jobs)
+	queueblock.HydrateWaitingOnProducerReasons(ctx, database, jobs)
 	HydrateInventoryDispatchBlockedReasons(database, jobs)
 }
 
@@ -46,7 +49,7 @@ func HydrateInventoryDispatchBlockedReasons(database *sql.DB, jobs []*db.Job) {
 			continue
 		}
 		now := time.Now()
-		if run, ok := db.LatestDispatchAttemptRun(database, job.ID, db.DispatchRunFloor(job), now); ok && now.Sub(run.FirstOccurredAt) > ops.DispatchNotProgressingAfter {
+		if run, ok := db.LatestDispatchAttemptRun(context.Background(), database, job.ID, db.DispatchRunFloor(job), now); ok && now.Sub(run.FirstOccurredAt) > ops.DispatchNotProgressingAfter {
 			job.QueueBlockedReason = "not progressing: " + run.Detail
 			continue
 		}
@@ -282,7 +285,7 @@ func LatestAttemptLaunchID(database *sql.DB, jobID int64) int64 {
 	return attempts[len(attempts)-1].LaunchID
 }
 
-func HydrateRelaunchBlockedReasons(database *sql.DB, jobs []*db.Job) {
+func HydrateRelaunchBlockedReasons(ctx context.Context, database *sql.DB, jobs []*db.Job) {
 	if database == nil || len(jobs) == 0 {
 		return
 	}
@@ -303,7 +306,7 @@ func HydrateRelaunchBlockedReasons(database *sql.DB, jobs []*db.Job) {
 	if len(queueFloorByJob) == 0 {
 		return
 	}
-	reasons := RelaunchBlockedReasonsFromEventsWithFloor(database, queueFloorByJob)
+	reasons := RelaunchBlockedReasonsFromEventsWithFloor(ctx, database, queueFloorByJob)
 	if len(reasons) == 0 {
 		return
 	}
@@ -322,7 +325,7 @@ func HydrateRelaunchBlockedReasons(database *sql.DB, jobs []*db.Job) {
 // new-instance attempt. These jobs are no longer unplaced, so the normal
 // unplaced blocked-reason hydration does not see them, but from the user's
 // perspective the manual "new instance" action is still blocked.
-func HydrateCloudQueuedRetryBlockedReasons(database *sql.DB, jobs []*db.Job) {
+func HydrateCloudQueuedRetryBlockedReasons(ctx context.Context, database *sql.DB, jobs []*db.Job) {
 	if database == nil || len(jobs) == 0 {
 		return
 	}
@@ -343,7 +346,7 @@ func HydrateCloudQueuedRetryBlockedReasons(database *sql.DB, jobs []*db.Job) {
 	if len(floorByJob) == 0 {
 		return
 	}
-	reasons := RelaunchBlockedReasonsFromEventsWithFloor(database, floorByJob)
+	reasons := RelaunchBlockedReasonsFromEventsWithFloor(ctx, database, floorByJob)
 	for jobID, reason := range relaunchRunawayBlockedReasonsWithFloor(database, floorByJob) {
 		if _, exists := reasons[jobID]; !exists {
 			reasons[jobID] = reason
@@ -522,7 +525,13 @@ func summarizeRunawayBlockedReason(detail string) string {
 	return "new-instance retry paused: " + detail
 }
 
-func RelaunchBlockedReasonsFromEventsWithFloor(database *sql.DB, floorByJob map[int64]int64) map[int64]string {
+// RelaunchBlockedReasonsFromEventsWithFloor returns the per-job blocked
+// reason carried by fresh relaunch skip/runaway events. ctx is the owning
+// pass/request context: re-verifying a waiting_on_producer event runs the
+// producer declaration resolution, which must stop when the owner is
+// canceled — a canceled observation is dropped rather than recorded as a
+// current blocker.
+func RelaunchBlockedReasonsFromEventsWithFloor(ctx context.Context, database *sql.DB, floorByJob map[int64]int64) map[int64]string {
 	reasons := make(map[int64]string)
 	if database == nil || len(floorByJob) == 0 {
 		return reasons
@@ -542,12 +551,19 @@ func RelaunchBlockedReasonsFromEventsWithFloor(database *sql.DB, floorByJob map[
 		WHERE event_kind LIKE 'relaunch.skipped.%%'
 		  AND job_id IN (%s)
 		ORDER BY occurred_at DESC, id DESC`, strings.Join(placeholders, ","))
-	rows, err := database.Query(query, args...)
+	rows, err := database.QueryContext(ctx, query, args...)
 	if err != nil {
 		return reasons
 	}
 	defer rows.Close()
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			// The owning pass was canceled: stop re-verifying producer
+			// state. Unverified waiting_on_producer events stay
+			// unrecorded here rather than being replaced with a canceled
+			// observation.
+			return reasons
+		}
 		var (
 			jobID         int64
 			occurredAt    int64
@@ -569,7 +585,10 @@ func RelaunchBlockedReasonsFromEventsWithFloor(database *sql.DB, floorByJob map[
 			continue
 		}
 		if eventKind == db.EventRelaunchSkippedWaitingOnProducer {
-			currentReason, blocked := currentWaitingOnProducerReason(database, jobID)
+			currentReason, blocked := currentWaitingOnProducerReason(ctx, database, jobID)
+			if ctx.Err() != nil {
+				return reasons
+			}
 			if !blocked {
 				continue
 			}
@@ -580,12 +599,12 @@ func RelaunchBlockedReasonsFromEventsWithFloor(database *sql.DB, floorByJob map[
 	return reasons
 }
 
-func currentWaitingOnProducerReason(database *sql.DB, jobID int64) (string, bool) {
-	job, err := db.GetJobByID(database, jobID)
+func currentWaitingOnProducerReason(ctx context.Context, database *sql.DB, jobID int64) (string, bool) {
+	job, err := db.GetJobByIDContext(ctx, database, jobID)
 	if err != nil || job == nil {
 		return "", false
 	}
-	return queueblock.WaitingOnProducerReason(database, job)
+	return queueblock.WaitingOnProducerReason(ctx, database, job)
 }
 
 func isRelaunchOfferErrorStale(occurredAt int64) bool {

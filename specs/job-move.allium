@@ -39,6 +39,16 @@ use "./campaign-lifecycle.allium" as cloud
 -- authority while the destination is being asked to accept the work. On
 -- confirmation the job is associated with the accepted target and the source
 -- attempt is stopped. On cancellation the source is left intact.
+-- A source-free intent is also valid for an explicitly queued, unplaced retry:
+-- both requested_status and canonical job_status must be queued, even when all
+-- prior attempts are closed. Historical attempts are never a live source.
+-- Stale queued requests on completed work do not authorize another execution.
+-- An open non-abandoned attempt, including unknown ownership, blocks this path.
+-- Terminal/draft/tombstoned jobs cannot regain authority here.
+-- A queued, host-less, launch-less open attempt is a valid unplaced source.
+-- Keep its attempt identity and snapshot positive inventory-source absence at
+-- creation. Legacy missing-host custody remains unknown. Another open attempt
+-- blocks admission through this unplaced-source path.
 -- Attempts that lose a move-overlap race are marked with
 -- JobAttempt.abandoned_at / abandoned_reason / abandoned_by_intent. Abandoned
 -- attempts remain queryable by attempt id, but job.latest_attempt ignores
@@ -92,7 +102,18 @@ entity MoveIntent {
     created_at: Timestamp
     resolved_at: Timestamp?
     resolution: String?         -- short reason recorded at terminal state
+    -- Durable, never-inferred cutover policy chosen at creation and
+    -- immutable afterwards. Legacy intents migrate as manual. See
+    -- "Automatic drain handoff" below.
+    cutover_policy: MoveCutoverPolicy
 }
+
+-- manual: the explicit destination-first protocol in this file (confirm on
+--   destination acceptance, then stop the source with exact cancel_attempt).
+-- automatic_drain: the cordon-driven inventory-to-inventory handoff; the
+--   destination stays held and authority moves only after positive,
+--   conditional retirement of the exact queued source.
+enum MoveCutoverPolicy { manual | automatic_drain }
 
 -- `existing` means an already-known concrete destination: either a rental
 -- launch (`target_launch`) or an inventory host (`target_host`).
@@ -137,7 +158,24 @@ enum MoveIntentState { open | confirmed | canceled | obsoleted }
 --
 --   Source adapters:
 --     cloud source  -> write cancel_attempts R2 markers
---     on-prem source -> SSH-kill the queue-runner process group
+--     inventory source -> persist exact host/job/run on the move intent
+--                         at intent creation;
+--                         after target acceptance publish protocol-6
+--                         cancel_attempt through configured SSH/R2 transport.
+--                         Retry until the receiver reports the exact canceled
+--                         job/run fence and no longer reports that run running.
+--                         Publication is not receiver application or proof
+--                         that descendants have physically exited.
+--                         Missing legacy source-host custody is unknown,
+--                         not confirmation that no inventory source exists.
+--                         A reaped wrapper with live or unknown descendants
+--                         retains occupancy and its exact saved exit outcome;
+--                         the receiver revisits that census until physical
+--                         absence permits finalization. Unknown never grants
+--                         permission to signal a numeric process group.
+--                         A conflicting same-job successor is durably deferred
+--                         by job/run without replacing the predecessor's files
+--                         or blocking unrelated commands on the host cursor.
 --
 --   Destination adapters:
 --     cloud existing -> submit a grace job request / R2 payload
@@ -191,6 +229,37 @@ rule DestinationAcceptanceBeforeSourceStop {
 
         -- legacy: after DestinationAccepted(MoveIntentFor(job, target)):
             -- legacy: StopSourceAttempt(MoveIntentFor(job, target))
+}
+
+rule MoveRequiresObservedSourceReceiver {
+    -- A manual move that goes through a move intent off an inventory host (the
+    -- watch TUI move, a single-job move to an instance or `new`, and the bulk
+    -- new-instance launch), to an inventory host or to a rental, is accepted
+    -- only after the source's runner state is observed fresh and reports a
+    -- receiver that supports exact source stop. Unreadable, stale or older
+    -- state refuses the move and cancels its intent before any destination
+    -- admission; unknown receiver state is never read as the source being
+    -- absent. Moving queued work off a host that cannot be observed uses
+    -- `weft job move --to auto` (return to the unplaced pool) or
+    -- `weft job move --host`, neither of which needs the source receiver.
+    when: UserRequestsMove(job, target)
+
+    ensures:
+        -- legacy: source receiver observed and compatible before destination admission
+        -- legacy: otherwise intent canceled and move refused
+}
+
+rule PoolIntentJobsMoveOnlyWithinTheirPool {
+    -- A job that carries immutable host-pool authority moves manually only to a
+    -- host among its intent's candidates. Every manual path enforces this
+    -- before a move intent opens: `weft job move`, the watch TUI move, the
+    -- single-job new-instance move and the bulk new-instance launch. A move to
+    -- any rental, existing or new, is refused.
+    when: UserRequestsMove(job, target)
+
+    ensures:
+        -- legacy: target host in job.host_placement_intent.candidates
+        -- legacy: otherwise no move intent opens and the job stays where it is
 }
 
 rule OverlapCompletionResolution {
@@ -722,12 +791,12 @@ invariant QueueRebalanceCandidatesAreSubmitEligible {
     -- should be movable away.
     --
     -- The submit-path guard behind the needs gate mirrors
-    -- ClassifyNeedsForLaunch: on-prem producers (host-pinned at submission)
-    -- and producers co-located on the same live target instance (CloudAfter)
-    -- are exempt from the completed-producer requirement, so submitting a
-    -- consumer to the instance its producer runs on stays valid. Rebalance
-    -- candidacy has no chosen destination yet, so it applies the strict
-    -- cross-instance rule.
+    -- ValidateJobNeedsReadyForCloud: every producer must have completed,
+    -- because rental delivery is always the producer's authoritative
+    -- attempt's verified R2 publication (wb281). No destination — including
+    -- the instance a producer currently runs on — exempts an incomplete
+    -- producer; co-location is never a backing. Rebalance candidacy applies
+    -- the same rule, since it has no chosen destination yet.
     for move in QueueRebalancePlan.moves:
         ReusableInstanceAccepts(move.target)
         and ReusableDiskAccounted(move.target)
@@ -1054,6 +1123,272 @@ invariant StaleMoveIntentRepairConverges {
         ensures stable(intent.state)
                 and stable(intent.resolved_at)
                 and stable(intent.resolution)
+}
+
+-- ==========================================================================
+-- Automatic drain handoff (unreleased protocol 7)
+-- ==========================================================================
+--
+-- Cordon is drain, not preemption. When Main (with SDK+consumer admission and
+-- current policy already established) moves queued work off a cordoned
+-- inventory host it opens MoveIntent { cutover_policy = automatic_drain }.
+-- Running source work is preserved; the destination is admitted first but
+-- HELD (no preparation or model execution) until cutover; a started source
+-- always wins. Manual moves are unchanged.
+--
+-- Wire identity (protocol 7, unreleased): the held destination add carries
+-- CommandJob.held_for_move_intent_id; release_move_attempt and
+-- retire_queued_move_source carry job_id/run_id/move_intent_id, the latter
+-- plus admission_generation = the EXPECTED applied source cordon generation.
+-- Receiver records RunnerState.move_admissions (held|released) and
+-- RunnerState.move_source_retirements (retired|source_started|
+-- admission_changed|unknown_attempt) keep that full identity. A missing record
+-- is unknown; publication is never application.
+--
+-- Implementation: internal/db/automatic_moves.go (ledger + transitions),
+-- internal/db/move_inventory_source_stops.go (armed retirement outbox),
+-- migration 00112 (schema, guards). Main composes the receiver adapters in
+-- internal/ops/move_admission.go; this file does not claim end-to-end
+-- relocation.
+
+entity AutomaticMoveHandoff {
+    intent: MoveIntent              -- cutover_policy = automatic_drain
+    -- Immutable binding, set at creation (target_run bound exactly once).
+    job: jobs/Job
+    source_host: String
+    source_run: jobs/JobAttempt     -- the pinned, exact queued source attempt
+    target_host: String
+    target_run: jobs/JobAttempt?    -- the hidden destination attempt
+    source_policy_generation: Integer  -- cordon generation that opened the drain
+    admission_evidence: String      -- versioned envelope of Main's validated
+                                    -- original dual-placement admission
+    admission_expires_at: Timestamp
+    -- Phase and observations.
+    phase: AutomaticMovePhase
+    target_held_at: Timestamp?
+    retirement_generation: Integer? -- = source_policy_generation once armed
+    retirement_armed_at: Timestamp?
+    retirement_published_at: Timestamp?   -- publication only
+    retirement_outcome: MoveSourceRetirementOutcome?
+    source_start_evidence: String?
+    cutover_evidence: String?       -- current qualification at cutover
+    cutover_expires_at: Timestamp?
+    confirmed_at: Timestamp?
+    target_released_at: Timestamp?
+    target_cancel_published_at: Timestamp?
+    target_cancel_fenced_at: Timestamp?
+    target_cancel_running_absent_at: Timestamp?
+}
+
+enum AutomaticMovePhase {
+    target_pending | target_held | retirement_armed | source_retired |
+    source_unknown | confirmed | released | source_won | canceled
+}
+
+enum MoveSourceRetirementOutcome {
+    retired | source_started | admission_changed | unknown_attempt
+}
+
+rule AutomaticDrainOpensOnlyForExactQueuedInventorySource {
+    -- Opening requires: inventory source attempt pinned by the constructor,
+    -- open, status queued, with NO start evidence (start_time, started or
+    -- job-owned terminal status, worker runtime start clock); job not
+    -- tombstoned or canceled/killed/draft/skipped; source host currently
+    -- cordoned at exactly the bound generation; a distinct, uncordoned
+    -- inventory target host; an unexpired, exactly bound original admission.
+    -- A known started source is refused before any target admission.
+    when: OpenAutomaticDrainMove(job, target)
+    ensures:
+        MoveIntent.cutover_policy = automatic_drain
+        AutomaticMoveHandoff.phase = target_pending
+}
+
+rule AutomaticTargetAdmittedHeld {
+    -- Exactly one queued destination attempt on the pinned target host is
+    -- bound while target_pending. If DB-visible source start evidence exists,
+    -- source_won is chosen durably instead and no destination is admitted.
+    -- Only the exact receiver move_admissions{held} for that run and intent
+    -- moves target_pending -> target_held. Main then reobserves the source.
+    when: ExactHeldQueueAcceptance(handoff)
+    requires: handoff.phase = target_pending
+    ensures: handoff.phase = target_held
+}
+
+rule AutomaticSourceStartWins {
+    -- Positive start evidence (receiver start, recovered ownership,
+    -- descendants, DB start record, source_started receipt) in any phase
+    -- before positive retirement: obsolete the intent, abandon the target
+    -- (move_source_won) and keep a durable target cancellation obligation
+    -- even if the target already (counterfactually) started. A job-owned
+    -- source completed/failed result keeps the existing source-wins trigger.
+    -- Unknown observations are not evidence: held operational wait.
+    when: SourceStartEvidence(handoff)
+    requires: handoff.phase in {target_pending, target_held, retirement_armed, source_unknown}
+    ensures:
+        handoff.phase = source_won
+        handoff.intent.state = obsoleted
+        TargetCancellationPending(handoff)
+}
+
+rule ArmConditionalSourceRetirement {
+    -- Only a FRESH exact acknowledgment of the bound cordon generation
+    -- (acknowledged_generation = generation = bound, cordoned, latest read
+    -- observed) plus FRESH exact queued custody of the pinned run, with the
+    -- DB source still exact queued, arms retire_queued_move_source with
+    -- admission_generation = bound generation. Any shortfall is a safe hold.
+    when: FreshCordonAckAndQueuedCustody(handoff)
+    requires: handoff.phase = target_held
+    ensures:
+        handoff.phase = retirement_armed
+        handoff.retirement_generation = handoff.source_policy_generation
+}
+
+rule ConsumeExactRetirementOutcome {
+    -- The receiver decides under its own condition; an uncordon or start may
+    -- race after arming. Only the exact record for the armed identity counts.
+    when: ExactRetirementRecord(handoff, outcome)
+    requires: handoff.phase = retirement_armed
+
+    if outcome = retired:
+        ensures: handoff.phase = source_retired
+    if outcome = source_started:
+        ensures: handoff.phase = source_won
+    if outcome = admission_changed:
+        ensures: handoff.phase = canceled
+    if outcome = unknown_attempt:
+        ensures: handoff.phase = source_unknown
+    -- A contradicting later record is a conflict: no transition.
+}
+
+rule AutomaticCutover {
+    -- The only way an automatic target becomes authoritative. Generic
+    -- ConfirmMoveTargetAccepted / ResolveMoveIntent(confirmed) / legacy
+    -- auto-confirm triggers (including target-finished-first) are safe holds
+    -- for automatic intents.
+    when: ConfirmAutomaticMoveCutover(handoff, current_qualification)
+    requires: handoff.phase = source_retired
+              and handoff.retirement_outcome = retired
+              and QualificationCurrent(handoff, current_qualification)
+              and not SourceStartEvidence(handoff)
+              and TargetViable(handoff)
+    ensures:
+        AbandonAttempt(handoff.source_run, reason = "move_target_accepted",
+                       by_intent = handoff.intent)
+        handoff.intent.state = confirmed
+        handoff.phase = confirmed
+        -- The source is never stopped with kill-capable cancel_attempt;
+        -- the manual source-stop outbox excludes automatic intents.
+}
+
+rule ReleaseConfirmedTarget {
+    -- Release is idempotent and retried after interruption. A confirmed
+    -- target still held is never rerun or resubmitted.
+    when: ExactReleasedRecord(handoff)
+    requires: handoff.phase = confirmed
+    ensures: handoff.phase = released
+}
+
+invariant AutomaticTargetRetainedAfterArming {
+    -- Once retirement is armed (outcome unknown) or positive, no rollback,
+    -- requeue, prune, expiry or cancel may abandon the held target or cancel
+    -- the intent. After positive retirement the intent may be obsoleted only
+    -- by an explicit user kill/cancel or a job-owned source result.
+    -- Enforced by move_intents_automatic_cutover_guard plus Go refusals
+    -- (ErrAutomaticMoveTargetRetained).
+    for handoff in AutomaticMoveHandoff:
+        handoff.phase in {retirement_armed, source_retired}
+        implies handoff.intent.state != canceled
+}
+
+invariant AutomaticPreArmCancelPreservesSource {
+    -- Before arming, destination failure, admission expiry (swept by
+    -- PruneMoveIntents), admission_changed, unknown_attempt follow-up, or an
+    -- ordinary requeue may cancel the handoff: the source keeps authority and
+    -- the held target is abandoned with a durable cancellation obligation.
+    for handoff in AutomaticMoveHandoff:
+        handoff.phase = canceled
+        implies handoff.intent.state in {canceled, obsoleted}
+}
+
+invariant AutomaticHandoffIdentityImmutable {
+    -- Enforced by move_automatic_handoffs_identity_immutable: binding fields
+    -- and original admission never change; terminal phases are stable.
+    for handoff in AutomaticMoveHandoff:
+        stable(handoff.source_run) and stable(handoff.source_policy_generation)
+}
+
+-- Orchestration (internal/orchestration/automatic_move.go,
+-- automatic_move_recovery.go, automatic_move_pass.go). The step machine holds
+-- no memory between calls: each step reads the handoff, performs at most the
+-- next safe action for its phase, and records only exact receiver receipts
+-- through the transitions above.
+
+rule AutomaticHandoffOpensOnAcknowledgedCordon {
+    -- The autopilot pass considers only queued jobs with a host placement
+    -- intent on a host whose cordon the runner positively acknowledged at
+    -- the current generation, a bounded number per pass. The placement gate
+    -- admits the destination; that admission and the acknowledged
+    -- generation are bound into the handoff. An unacknowledged cordon opens
+    -- nothing.
+    when: AutomaticPoolRelocationPass(job, target)
+    requires: job.status = queued
+              and HasHostPlacementIntent(job)
+              and RemoteDrainAcknowledged(job.host)
+              and PlacementGateAdmits(job, target)
+    ensures:
+        AutomaticMoveHandoff.source_policy_generation = AcknowledgedGeneration(job.host)
+        AutomaticMoveHandoff.phase = target_pending
+}
+
+rule AutomaticHandoffAdvancesOnlyOnExactReceipts {
+    -- A publication (held add, retire_queued_move_source,
+    -- release_move_attempt, target cancel_attempt) never changes the phase.
+    -- Arming additionally requires the destination still holding the exact
+    -- queued run, the source receiver reporting the exact source queued and
+    -- unstarted, and fresh runner state proving the bound generation; a
+    -- changed generation before arming cancels the handoff. Cutover
+    -- re-qualifies the destination through the placement gate; a
+    -- qualification that is not current leaves the target held.
+    when: AdvanceAutomaticMove(handoff)
+    ensures: PhaseChangesOnlyThrough(ExactReceipt(handoff) or LedgerDecision(handoff))
+}
+
+rule AutomaticHandoffUnknownIsOperationalWait {
+    -- A missing, stale, malformed, unreachable or older-protocol observation
+    -- leaves the handoff unchanged and reports a typed pending step. No
+    -- step stops, kills or signals the source, or changes transport.
+    when: ReceiverObservationUnknown(handoff)
+    ensures: stable(handoff.phase)
+}
+
+rule AutomaticHandoffConflictEscalates {
+    -- Contradictory evidence (ledger conflict, or a destination that started,
+    -- released or queued without its hold before cutover) changes nothing,
+    -- retains the held target and is recorded as a move.automatic.conflict
+    -- lifecycle event for the job.
+    when: AutomaticHandoffConflict(handoff)
+    ensures:
+        stable(handoff.phase)
+        OperatorVisibleConflict(handoff.job)
+}
+
+rule AutomaticTargetObligationsResumeEverywhere {
+    -- Every autopilot pass resumes pending handoffs, confirmed targets still
+    -- held, and outstanding target cancellations from the ledger alone; host
+    -- sync drains the same release and cancellation obligations for its
+    -- host. Neither enters the manual kill-capable source-stop outbox.
+    when: AutomaticMoveRecovery() or HostSync(host)
+    ensures: ResumedFromLedger(AutomaticMoveHandoff)
+}
+
+invariant OriginalHostPlacementIntentImmutable {
+    -- Enforced by jobs_host_placement_intent_immutable: once
+    -- jobs.cli_overrides.host_placement_intent is a JSON object, later writes
+    -- may not replace or clear it nor change jobs.command. Unrelated
+    -- overrides remain editable.
+    for job in jobs/Job:
+        HasHostPlacementIntent(job)
+        implies stable(job.host_placement_intent) and stable(job.command)
 }
 
 -- ==========================================================================

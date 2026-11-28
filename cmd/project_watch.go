@@ -81,7 +81,7 @@ func runProjectWatch(cmd *cobra.Command, args []string) error {
 
 	if useTUI {
 		cfg, _ := config.Load()
-		return terminal.RunProjectWatchTUI(database, cfg, projectWatchRecent, !projectWatchNoSync, project)
+		return terminal.RunProjectWatchTUI(cmd.Context(), database, cfg, projectWatchRecent, !projectWatchNoSync, project)
 	}
 
 	opts := watchPlainOptions()
@@ -127,7 +127,7 @@ func runProjectWatchPlain(cmd *cobra.Command, database *sql.DB, project string, 
 		return terminal.WatchPlainStep{
 			Jobs: flattenProjectGroupJobs(groups),
 			RenderText: func() error {
-				_, err := io.WriteString(stdout, terminal.RenderProjectWatchPlain(groups, terminal.ListOutputWidth(), now, projectWatchRecent))
+				_, err := io.WriteString(stdout, terminal.RenderProjectWatchPlain(ctx, groups, terminal.ListOutputWidth(), now, projectWatchRecent))
 				return err
 			},
 			HasActive: projectGroupsHaveActive(groups),

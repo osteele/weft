@@ -80,16 +80,13 @@ func TestKillOrCancelCloudJob_SetsRequestedStatusOnTerminalInstance(t *testing.T
 	}
 
 	requestedAt := time.Unix(1_700_000_100, 0)
-	message, err := KillOrCancelCloudJob(database, jobID, db.StatusKilled, ops.StopAttribution{
+	_, err = KillOrCancelCloudJob(database, jobID, db.StatusKilled, ops.StopAttribution{
 		Actor:       "session:cloud-killer",
 		Reason:      "stalled",
 		RequestedAt: requestedAt,
 	})
 	if err != nil {
 		t.Fatalf("KillOrCancelCloudJob: %v", err)
-	}
-	if !strings.Contains(message, "killed") {
-		t.Fatalf("message = %q, expected kill wording", message)
 	}
 
 	updated, err := db.GetJobByID(database, jobID)

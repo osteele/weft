@@ -75,7 +75,7 @@ func TestLivenessStateMachine_RandomCommands(t *testing.T) {
 			}
 			return &HeartbeatSample{Ts: now.Add(-m.heartbeatAge).Unix()}, m.heartbeatAge
 		}
-		probeCampaignAgent = func(_ *cloud.Instance, _ time.Duration) (bool, error) {
+		probeCampaignAgent = func(_ context.Context, _ *cloud.Instance, _ time.Duration) (bool, error) {
 			switch m.probeResult {
 			case probeAlive:
 				return true, nil
@@ -347,14 +347,14 @@ func reconcileLiveness(t *testing.T, database *sql.DB, r *Reconciler, launchID i
 	// CheckInstance; it lives in reconcile.go so the model includes it here to
 	// cover the probe-failure hysteresis window.
 	if action.Kind == ActionNone && ci.Status == db.LaunchStatusRunning && m.heartbeatAge > effectiveHeartbeatStaleThreshold(ci.AgentReadyAtUnix, *now) {
-		hbAction := r.checkStaleHeartbeat(nil, ci, inst, *now)
+		hbAction := r.checkStaleHeartbeat(context.Background(), nil, ci, inst, *now)
 		if hbAction.Kind != ActionNone {
 			action = hbAction
 		}
 	}
 
 	if action.Kind != ActionNone && action.Kind != ActionDisplayOnly {
-		reconciled, terminated := ExecuteAction(database, client, ci, action)
+		reconciled, terminated := ExecuteAction(context.Background(), database, client, ci, action)
 		if reconciled {
 			if action.DestroyProvider {
 				m.destroyed = true
@@ -511,7 +511,7 @@ func TestLivenessStateMachine_InterruptibleUnknownDefersTermination(t *testing.T
 
 	// ExecuteAction should not commit because there is no provider instance to
 	// destroy; the important invariant is that the action is no longer deferred.
-	ExecuteAction(database, client, ci, action)
+	ExecuteAction(context.Background(), database, client, ci, action)
 
 	ci, err = db.GetLaunch(database, launchID)
 	if err != nil {
@@ -555,39 +555,39 @@ func TestLivenessStateMachine_HeartbeatProbeHysteresis(t *testing.T) {
 
 	// Two rapid probe errors satisfy neither the count nor the window.
 	probeCalls := 0
-	probeCampaignAgent = func(*cloud.Instance, time.Duration) (bool, error) {
+	probeCampaignAgent = func(context.Context, *cloud.Instance, time.Duration) (bool, error) {
 		probeCalls++
 		return false, errors.New("unreachable")
 	}
-	r.checkStaleHeartbeat(nil, ci, &cloud.Instance{ProviderID: ci.EffectiveProviderID(), Status: cloud.ProviderStatusRunning}, t0)
-	r.checkStaleHeartbeat(nil, ci, &cloud.Instance{ProviderID: ci.EffectiveProviderID(), Status: cloud.ProviderStatusRunning}, t0.Add(5*time.Second))
+	r.checkStaleHeartbeat(context.Background(), nil, ci, &cloud.Instance{ProviderID: ci.EffectiveProviderID(), Status: cloud.ProviderStatusRunning}, t0)
+	r.checkStaleHeartbeat(context.Background(), nil, ci, &cloud.Instance{ProviderID: ci.EffectiveProviderID(), Status: cloud.ProviderStatusRunning}, t0.Add(5*time.Second))
 	if probeCalls != 2 {
 		t.Fatalf("probe calls = %d, want 2", probeCalls)
 	}
 
 	// A successful probe clears the counter; the next error starts a fresh window.
 	probeCalls = 0
-	probeCampaignAgent = func(*cloud.Instance, time.Duration) (bool, error) {
+	probeCampaignAgent = func(context.Context, *cloud.Instance, time.Duration) (bool, error) {
 		probeCalls++
 		return true, nil
 	}
-	if action := r.checkStaleHeartbeat(nil, ci, &cloud.Instance{ProviderID: ci.EffectiveProviderID(), Status: cloud.ProviderStatusRunning}, t0.Add(10*time.Second)); action.Kind != ActionNone {
+	if action := r.checkStaleHeartbeat(context.Background(), nil, ci, &cloud.Instance{ProviderID: ci.EffectiveProviderID(), Status: cloud.ProviderStatusRunning}, t0.Add(10*time.Second)); action.Kind != ActionNone {
 		t.Fatalf("alive probe: action = %v, want none", action.Kind)
 	}
 
 	// Now generate minProbeFailureAttempts errors spread across minProbeFailureWindow.
 	probeCalls = 0
-	probeCampaignAgent = func(*cloud.Instance, time.Duration) (bool, error) {
+	probeCampaignAgent = func(context.Context, *cloud.Instance, time.Duration) (bool, error) {
 		probeCalls++
 		return false, errors.New("unreachable")
 	}
 	for i := 0; i < minProbeFailureAttempts-1; i++ {
-		if action := r.checkStaleHeartbeat(nil, ci, &cloud.Instance{ProviderID: ci.EffectiveProviderID(), Status: cloud.ProviderStatusRunning}, t0.Add(20*time.Second+time.Duration(i)*time.Second)); action.Kind != ActionNone {
+		if action := r.checkStaleHeartbeat(context.Background(), nil, ci, &cloud.Instance{ProviderID: ci.EffectiveProviderID(), Status: cloud.ProviderStatusRunning}, t0.Add(20*time.Second+time.Duration(i)*time.Second)); action.Kind != ActionNone {
 			t.Fatalf("probe %d: action = %v, want none", i, action.Kind)
 		}
 	}
 	// The final attempt is past the window; this should fire.
-	action := r.checkStaleHeartbeat(nil, ci, &cloud.Instance{ProviderID: ci.EffectiveProviderID(), Status: cloud.ProviderStatusRunning}, t0.Add(minProbeFailureWindow+30*time.Second))
+	action := r.checkStaleHeartbeat(context.Background(), nil, ci, &cloud.Instance{ProviderID: ci.EffectiveProviderID(), Status: cloud.ProviderStatusRunning}, t0.Add(minProbeFailureWindow+30*time.Second))
 	if action.Kind != ActionStaleHeartbeat {
 		t.Fatalf("action.Kind = %v, want ActionStaleHeartbeat", action.Kind)
 	}
@@ -596,7 +596,7 @@ func TestLivenessStateMachine_HeartbeatProbeHysteresis(t *testing.T) {
 	}
 
 	// ExecuteAction commits destroy before marking terminal and resetting jobs.
-	reconciled, terminated := ExecuteAction(database, client, ci, action)
+	reconciled, terminated := ExecuteAction(context.Background(), database, client, ci, action)
 	if !reconciled {
 		t.Fatalf("ExecuteAction did not reconcile")
 	}
@@ -652,7 +652,7 @@ func TestLivenessStateMachine_TerminationIntentDestroyBeforeMark(t *testing.T) {
 		t.Fatalf("action.ResetJobs = false, want true")
 	}
 
-	reconciled, terminated := ExecuteAction(database, client, ci, action)
+	reconciled, terminated := ExecuteAction(context.Background(), database, client, ci, action)
 	if !reconciled {
 		t.Fatalf("ExecuteAction did not reconcile")
 	}
@@ -701,7 +701,7 @@ func TestLivenessStateMachine_StickyTerminal(t *testing.T) {
 	if action.Kind != ActionProviderDead {
 		t.Fatalf("action.Kind = %v, want ActionProviderDead", action.Kind)
 	}
-	ExecuteAction(database, client, ci, action)
+	ExecuteAction(context.Background(), database, client, ci, action)
 
 	// A later running observation must not revive the launch.
 	ci, err = db.GetLaunch(database, launchID)

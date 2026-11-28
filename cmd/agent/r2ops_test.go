@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osteele/weft/internal/db"
 	"github.com/osteele/weft/internal/r2keys"
 	"github.com/osteele/weft/internal/runner"
 )
@@ -21,12 +22,12 @@ func writeFakeRclone(t *testing.T, dir string) string {
 	}
 
 	script := `#!/bin/sh
-if [ "$1" != "cat" ]; then
+if [ "$1" != "cat" ] || [ "$2" != "--no-traverse" ]; then
   echo "unexpected command: $*" >&2
   exit 1
 fi
 
-case "$2" in
+case "$3" in
   r2:test-bucket/missing)
     echo "ERROR : object not found" >&2
     exit 1
@@ -39,7 +40,7 @@ case "$2" in
     printf 'hello world\n'
     ;;
   *)
-    echo "unexpected path: $2" >&2
+    echo "unexpected path: $3" >&2
     exit 1
     ;;
 esac
@@ -100,9 +101,9 @@ type recordingPublicationManager struct {
 	captures []runner.PostJobCapture
 }
 
-func (m *recordingPublicationManager) WaitForWorkdir(string) {}
-func (m *recordingPublicationManager) WaitForAll()           {}
-func (m *recordingPublicationManager) StartPostJob(capture runner.PostJobCapture) {
+func (m *recordingPublicationManager) WaitForWorkdir(string) error { return nil }
+func (m *recordingPublicationManager) WaitForAll()                 {}
+func (m *recordingPublicationManager) StartPostJob(_ context.Context, capture runner.PostJobCapture) {
 	m.captures = append(m.captures, capture)
 }
 
@@ -121,8 +122,12 @@ func TestRecoverInventoryPublicationRetriesMissingDrainAfterWaiterExit(t *testin
 		return nil
 	}
 	manager := &recordingPublicationManager{}
+	logDir := t.TempDir()
+	if err := runner.WriteCompletionRecord(runner.NewJobPaths(logDir, 81), runner.ExitInfo{}, runner.RunningJobState{RunID: 17}, "", "", 100, 200, nil); err != nil {
+		t.Fatal(err)
+	}
 	capture := runner.PostJobCapture{
-		JobID: 81, RunID: 17, WorkDir: t.TempDir(), ExitCode: 0,
+		JobID: 81, RunID: 17, WorkDir: t.TempDir(), LogDir: logDir, ExitCode: 0,
 		StartTime: 100, EndTime: 200,
 		OutputFiles: []runner.OutputFile{{
 			RelPath: ".agent-execution/results/model-call-9.json", SizeBytes: 42,
@@ -138,8 +143,15 @@ func TestRecoverInventoryPublicationRetriesMissingDrainAfterWaiterExit(t *testin
 		len(manager.captures[0].OutputFiles) != 1 {
 		t.Fatalf("publication captures = %+v, want exact completed attempt", manager.captures)
 	}
-	if gotPutKey != r2keys.JobAttemptComplete(81, 17) || gotPutContent != "0" {
-		t.Fatalf("completion repair = (%q, %q), want attempt marker with exit 0", gotPutKey, gotPutContent)
+	if gotPutKey != r2keys.JobAttemptComplete(81, 17) {
+		t.Fatalf("completion repair key = %q, want attempt marker", gotPutKey)
+	}
+	marker, err := db.ParseJobCompletionMarker([]byte(gotPutContent))
+	if err != nil {
+		t.Fatalf("parse repaired completion marker: %v", err)
+	}
+	if marker.ExitCode != 0 || marker.RunID != 17 || marker.StartTime != 100 || marker.EndTime != 200 {
+		t.Fatalf("repaired completion marker = %+v, want successful run 17 with captured bounds", marker)
 	}
 }
 
@@ -164,5 +176,22 @@ func TestRecoverInventoryPublicationReadyDrainIsTerminal(t *testing.T) {
 
 	if len(manager.captures) != 0 || putCalls != 0 {
 		t.Fatalf("ready drain retried publication: captures=%+v puts=%d", manager.captures, putCalls)
+	}
+}
+
+func TestR2GetContextUsesNoTraverse(t *testing.T) {
+	invocationLog := filepath.Join(t.TempDir(), "rclone.log")
+	t.Setenv("RCLONE_INVOCATION_LOG", invocationLog)
+	installFakeRcloneForSourceTarballs(t, t.TempDir())
+
+	if _, err := r2GetContext(t.Context(), "bucket", "key"); err != nil {
+		t.Fatalf("r2GetContext: %v", err)
+	}
+	data, err := os.ReadFile(invocationLog)
+	if err != nil {
+		t.Fatalf("read invocation log: %v", err)
+	}
+	if got, want := strings.TrimSpace(string(data)), "cat --no-traverse r2:bucket/key"; got != want {
+		t.Fatalf("rclone invocation = %q, want %q", got, want)
 	}
 }

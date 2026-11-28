@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -136,6 +137,36 @@ func TestDrainHappyPath(t *testing.T) {
 	}
 	if r.BytesUploaded < 100*1024*1024 {
 		t.Errorf("BytesUploaded = %d, want >= 100MiB", r.BytesUploaded)
+	}
+}
+
+// oneLineStatsJSON matches the structured one-line stats emitted by rclone.
+func oneLineStatsJSON(bytes, total int64) string {
+	return `{"level":"notice","msg":"    5.871 MiB / 20.288 MiB, 29%, 29.461 KiB/s, ETA 8m21s\n","stats":{"bytes":` +
+		strconv.FormatInt(bytes, 10) + `,"totalBytes":` + strconv.FormatInt(total, 10) + `,"errors":0}}`
+}
+
+func TestDrainStructuredJSONStatsReachWatchdog(t *testing.T) {
+	proc := newStubProcess([]scriptedLine{
+		{delay: 5 * time.Millisecond, text: oneLineStatsJSON(6156288, 21273029)},
+		{delay: 5 * time.Millisecond, text: oneLineStatsJSON(12345678, 21273029)},
+	}, 0, nil)
+	r := Drain(context.Background(), Options{
+		Source: "/tmp/x", DestRemote: "r2:b/k", TotalBytes: 21273029,
+		Runner:           &stubRunner{proc: proc},
+		StallTimeout:     80 * time.Millisecond,
+		HeartbeatTimeout: 5 * time.Second,
+		TickInterval:     10 * time.Millisecond,
+		MaxDrain:         5 * time.Second,
+	})
+	if r.Status != StatusStalled {
+		t.Fatalf("status = %q (reason=%q stderr=%q), want stalled", r.Status, r.Reason, r.StderrTail)
+	}
+	if r.StallKind != StallKindMidTransfer {
+		t.Errorf("StallKind = %q, want %q", r.StallKind, StallKindMidTransfer)
+	}
+	if r.BytesUploaded != 12345678 {
+		t.Errorf("BytesUploaded = %d, want 12345678", r.BytesUploaded)
 	}
 }
 
@@ -442,5 +473,94 @@ func TestComputeCeiling(t *testing.T) {
 				t.Errorf("got %s, want %s", got, c.expected)
 			}
 		})
+	}
+}
+
+// File-heavy copies can make healthy progress for minutes without sending any
+// bytes. Fake time exercises the production watchdog without timing races.
+func TestDrainFileProgress(t *testing.T) {
+	for _, mode := range []string{"checks", "transfers"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var lines []scriptedLine
+				for i := int64(1); i <= 120; i++ {
+					bytes := int64(0)
+					if mode == "transfers" {
+						bytes = i * 1024
+					}
+					lines = append(lines, scriptedLine{
+						delay: 2 * time.Second,
+						text: `{"stats":{"bytes":` + strconv.FormatInt(bytes, 10) +
+							`,"` + mode + `":` + strconv.FormatInt(i*60, 10) +
+							`,"totalChecks":7200,"totalTransfers":7200}}`,
+					})
+				}
+				r := Drain(context.Background(), Options{
+					TotalBytes: 120 * 1024,
+					Runner:     &stubRunner{proc: newStubProcess(lines, time.Second, nil)},
+				})
+				if r.Status != StatusOK {
+					t.Fatalf("healthy %s killed: %+v", mode, r)
+				}
+				wantBytes := int64(0)
+				if mode == "transfers" {
+					wantBytes = 120 * 1024
+				}
+				if r.BytesUploaded != wantBytes {
+					t.Fatalf("bytes = %d, want actual transferred bytes %d", r.BytesUploaded, wantBytes)
+				}
+			})
+		})
+	}
+}
+
+func TestDrainFileProgressRemainsBounded(t *testing.T) {
+	cases := []struct {
+		name, stats string
+		maxDrain    time.Duration
+		wantStatus  string
+		wantKind    StallKind
+	}{
+		{"unchanged counters", `{"bytes":0,"checks":1,"totalChecks":100000}`,
+			DefaultMaxDrain, StatusStalled, StallKindSlowPace},
+		{"discovery without completion", `{"bytes":0,"totalChecks":100000}`,
+			DefaultMaxDrain, StatusStalled, StallKindNeverStarted},
+		{"file progress below floor", "",
+			DefaultMaxDrain, StatusStalled, StallKindSlowPace},
+		{"absolute ceiling", "",
+			10 * time.Second, StatusCeiling, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var lines []scriptedLine
+				for i := int64(1); i <= 200; i++ {
+					stats := tc.stats
+					if stats == "" {
+						stats = `{"bytes":0,"checks":` + strconv.FormatInt(i, 10) + `,"totalChecks":100000}`
+					}
+					lines = append(lines, scriptedLine{delay: 2 * time.Second, text: `{"stats":` + stats + `}`})
+				}
+				r := Drain(context.Background(), Options{
+					Runner:   &stubRunner{proc: newStubProcess(lines, time.Second, nil)},
+					MaxDrain: tc.maxDrain,
+				})
+				if r.Status != tc.wantStatus || r.StallKind != tc.wantKind {
+					t.Fatalf("got %+v, want %s/%s", r, tc.wantStatus, tc.wantKind)
+				}
+			})
+		})
+	}
+}
+
+func TestFileCeiling(t *testing.T) {
+	cfg := applyDefaults(Options{TotalBytes: 10 << 20})
+	p := transferProgress{totalChecks: 1200, totalTransfers: 600}
+	if got := computeWorkCeiling(cfg, p); got != 280*time.Second {
+		t.Fatalf("byte and file budget = %s, want 280s", got)
+	}
+	p.totalChecks = 1<<63 - 1
+	if got := computeWorkCeiling(cfg, p); got != cfg.MaxDrain {
+		t.Fatalf("large file count budget = %s, want cap %s", got, cfg.MaxDrain)
 	}
 }

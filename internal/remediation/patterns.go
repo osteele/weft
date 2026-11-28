@@ -129,12 +129,24 @@ var specificCauseRules = []failurePatternRule{
 		re:         regexp.MustCompile(`(?is)No space left on device|disk quota exceeded|EDQUOT|ENOSPC`),
 	},
 	{
+		patternID:  "command_not_found",
+		category:   "environment",
+		message:    "A command the job runs is not installed or not on PATH on the host",
+		solution:   "Check the instance bootstrap stages for the tool (uv is installed to ~/.local/bin by weft's onstart), or use an image that ships it; the failing command is named in the details.",
+		confidence: 0.9,
+		re:         regexp.MustCompile(`(?m)^(?:/bin/|/usr/bin/)?(?:bash|sh|zsh|dash)(?:: line \d+)?: ([A-Za-z0-9._+-]+): command not found`),
+	},
+	{
 		patternID:  "cuda_image_wheel_mismatch",
 		category:   "environment",
 		message:    "Selected CUDA image is older than the resolved Python CUDA wheels",
 		solution:   "Use an image whose CUDA version is at least the wheel CUDA requirement, pin older compatible wheels, or omit the image and let weft choose one.",
 		confidence: 0.9,
-		re:         regexp.MustCompile(`(?is)(?:engine core|engine_core|vllm).*?(?:CUDA|cu12[0-9]|driver|wheel).*?(?:mismatch|incompatible|too old|failed)|(?:CUDA|driver).*?(?:too old|insufficient|incompatible).*?(?:vllm|engine core|engine_core|wheel)`),
+		// Require an explicit image/wheel incompatibility in one diagnostic
+		// line. Package-install output and a later application failure do not
+		// establish a CUDA version conflict.
+		ignore: weftHarnessNarration,
+		re:     regexp.MustCompile(`(?i)(?:CUDA|cu[0-9]{2,3})[^\n]*(?:mismatch|incompatible|too old)[^\n]*(?:image|wheel)|(?:image|wheel)[^\n]*(?:CUDA|cu[0-9]{2,3})[^\n]*(?:mismatch|incompatible|too old)|(?:CUDA|cu[0-9]{2,3})[^\n]*(?:image|wheel)[^\n]*(?:mismatch|incompatible|too old)|CUDA[^\n]*mismatch[^\n]*compil(?:e|ed)[^\n]*(?:PyTorch|torch)`),
 	},
 	{
 		patternID: "cuda_driver_too_old",
@@ -171,7 +183,7 @@ var specificCauseRules = []failurePatternRule{
 		patternID:  "tempdir_unusable",
 		category:   "environment",
 		message:    "No writable temporary directory",
-		solution:   "Run with TMPDIR set to a writable project path such as $PWD/output/tmp. Current weft agents create this automatically for new runs unless TMPDIR is already set.",
+		solution:   "Run with TMPDIR set to a short writable directory such as /tmp. Weft creates a private short-lived scratch directory for new runs unless TMPDIR is already set. Avoid deep locations such as $PWD/output/tmp: appended socket names can exceed the platform's AF_UNIX path limit.",
 		confidence: 0.95,
 		re:         regexp.MustCompile(`(?is)No usable temporary directory found|could not find a usable temporary directory`),
 	},
@@ -235,7 +247,7 @@ var environmentSignalRules = []failurePatternRule{
 		category:   "environment",
 		message:    "Cloud instance was preempted",
 		confidence: 0.95,
-		re:         regexp.MustCompile(`(?i)(preempt(?:ed|ion)|spot interruption|instance reclaimed|cloud_outcome[=:]\s*preempted)`),
+		re:         regexp.MustCompile(`(?i)(\bpreempt(?:ed|ion)\b|\bspot interruption\b|\binstance reclaimed\b|\bcloud_outcome[=:]\s*preempted\b)`),
 		details: func(match []string, logContent string) map[string]any {
 			details := map[string]any{}
 			if provider := firstSubmatch(`(?i)\b(vastai|runpod|aws|gcp|azure|fly)\b`, logContent); provider != "" {

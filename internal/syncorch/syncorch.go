@@ -18,7 +18,13 @@ const (
 )
 
 type SyncOptions struct {
-	Context           context.Context
+	// Context bounds how long the caller waits for this pass.
+	Context context.Context
+	// Lifetime, when set, is the owner's lifetime (for the daemon, its
+	// shutdown). Work that outlives the pass's wait, such as host discovery,
+	// stops when it ends. When unset, only explicit cancellation of Context
+	// stops that work.
+	Lifetime          context.Context
 	Hosts             []string
 	SSHTimeout        time.Duration
 	HostTimeout       time.Duration

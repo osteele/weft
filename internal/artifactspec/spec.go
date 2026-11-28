@@ -4,18 +4,21 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/osteele/weft/internal/ids"
 )
 
 // ArtifactSpec represents a parsed artifact dependency specification.
 //
 // Two forms are supported:
-//   - Job-output edge: Path + Version (producer job ID). AssetName is empty.
-//     Resolved against the producer's artifacts in R2 or on disk.
+//   - Job-output edge: Path + immutable Version label. AssetName is empty.
+//     The version defaults to a producer job ID but can be republished by a
+//     different job's explicit --produces declaration.
 //   - Named asset:     AssetName set. Path and Version are zero/empty;
 //     the staging path comes from the named_assets row.
 type ArtifactSpec struct {
 	Path      string // relative path, e.g. "output/model.pt"
-	Version   int64  // producer job ID, 0 means "use own job ID" (or named-asset form)
+	Version   int64  // immutable version label; produces defaults 0 to own job ID
 	AssetName string // non-empty for named-asset form (asset:NAME)
 }
 
@@ -25,7 +28,7 @@ func (s ArtifactSpec) IsAsset() bool { return s.AssetName != "" }
 
 // ParseProducesSpec parses a --produces spec: "path" or "path:version".
 func ParseProducesSpec(spec string) ArtifactSpec {
-	path, version, ok := splitPathVersion(spec)
+	path, version, ok := splitPathVersion(spec, false)
 	if !ok {
 		return ArtifactSpec{Path: spec}
 	}
@@ -33,7 +36,7 @@ func ParseProducesSpec(spec string) ArtifactSpec {
 }
 
 // ParseNeedsSpec parses a --needs spec. Accepts two forms:
-//   - "path:version" — producer-job artifact (version is the producer job ID).
+//   - "path:version" — job artifact keyed by an immutable version label.
 //   - "asset:NAME"   — named asset published via `weft data publish`.
 func ParseNeedsSpec(spec string) (ArtifactSpec, error) {
 	if name, ok := parseAssetSpec(spec); ok {
@@ -42,7 +45,7 @@ func ParseNeedsSpec(spec string) (ArtifactSpec, error) {
 		}
 		return ArtifactSpec{AssetName: name}, nil
 	}
-	path, version, ok := splitPathVersion(spec)
+	path, version, ok := splitPathVersion(spec, true)
 	if !ok {
 		return ArtifactSpec{}, fmt.Errorf("needs spec %q must include :version suffix or use asset:NAME form", spec)
 	}
@@ -74,14 +77,25 @@ func parseAssetSpec(spec string) (string, bool) {
 	return spec[len(prefix):], true
 }
 
-// splitPathVersion splits "path:int64" on the last colon and parses the version.
-// Returns (path, version, true) on success, or ("", 0, false) if no valid version suffix.
-func splitPathVersion(spec string) (string, int64, bool) {
+// splitPathVersion splits on the last colon. Needs accept public job IDs;
+// produces retain numeric-only version labels. Invalid suffixes return false.
+func splitPathVersion(spec string, allowPublicJobID bool) (string, int64, bool) {
 	idx := strings.LastIndex(spec, ":")
 	if idx < 0 || idx == len(spec)-1 {
 		return "", 0, false
 	}
-	version, err := strconv.ParseInt(spec[idx+1:], 10, 64)
+	token := spec[idx+1:]
+	// Neither version syntax permits surrounding whitespace.
+	if token != strings.TrimSpace(token) {
+		return "", 0, false
+	}
+	var version int64
+	var err error
+	if allowPublicJobID {
+		version, err = ids.ParseJobID(token)
+	} else {
+		version, err = strconv.ParseInt(token, 10, 64)
+	}
 	if err != nil {
 		return "", 0, false
 	}

@@ -3,9 +3,11 @@ package hostsync
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,9 @@ import (
 	"github.com/osteele/weft/internal/r2"
 	"github.com/osteele/weft/internal/syncorch"
 )
+
+var hostSyncLifetime = syncorch.NormalHostTimeout
+var collectUnplacedMetrics = placement.CollectMetrics
 
 // SyncRate describes how aggressively a host should be refreshed.
 type SyncRate int
@@ -153,6 +158,74 @@ func (w *Worker) Start() {
 	go w.run()
 }
 
+// StartDeploymentRecovery runs only persisted deployment recovery. The daemon
+// uses this instead of the general sync loop so idle failed hosts are retried
+// without duplicating its job placement and cloud reconciliation work.
+func (w *Worker) StartDeploymentRecovery() {
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			if w.ctx.Err() != nil {
+				return
+			}
+			w.retryFailedDeployments()
+			select {
+			case <-w.ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
+func (w *Worker) retryFailedDeployments() {
+	states, err := db.ListHostAgentStates(w.database)
+	if err != nil {
+		slog.Warn("failed to list agent deployment failures", "component", "hostsync", "error", err)
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	// Check least-recently dispatched hosts first so a long failure list or
+	// a blocked source resolver cannot starve hosts beyond the parallel cap.
+	lastSync := func(host string) time.Time {
+		if state := w.hostState[host]; state != nil {
+			return state.lastSync
+		}
+		return time.Time{}
+	}
+	sort.SliceStable(states, func(i, j int) bool {
+		return lastSync(states[i].Host).Before(lastSync(states[j].Host))
+	})
+	for _, failure := range states {
+		if failure.DeployLastError == "" {
+			continue
+		}
+		host := failure.Host
+		state := w.hostState[host]
+		if state == nil {
+			state = &hostSyncState{}
+			w.hostState[host] = state
+		}
+		if state.inProgress || w.inFlight >= w.maxParallel {
+			continue
+		}
+		state.inProgress = true
+		state.lastSync = time.Now()
+		w.inFlight++
+		w.wg.Add(1)
+		go func() {
+			defer w.wg.Done()
+			// The recovery entry point checks eligibility under the deploy
+			// lease. No source discovery runs in this scheduler.
+			w.doSync(host, ops.SyncModeFull, true)
+		}()
+	}
+}
+
 // Stop shuts down the worker.
 func (w *Worker) Stop() {
 	w.cancel()
@@ -241,13 +314,13 @@ func (w *Worker) run() {
 }
 
 func (w *Worker) checkUnplacedJobs() {
-	ok, err := db.AcquireAutoLease(w.database, "sync:unplaced:auto", w.owner, 180*time.Second)
+	ok, err := db.AcquireAutoLease(w.ctx, w.database, "sync:unplaced:auto", w.owner, 180*time.Second)
 	if err != nil || !ok {
 		return
 	}
 	defer func() { _ = db.ReleaseAutoLease(w.database, "sync:unplaced:auto", w.owner) }()
 
-	jobs, err := db.ListUnplacedJobs(w.database)
+	jobs, err := db.ListUnplacedJobs(w.ctx, w.database)
 	if err != nil {
 		slog.Warn("failed to list unplaced jobs", "component", "hostsync", "error", err)
 		return
@@ -256,13 +329,14 @@ func (w *Worker) checkUnplacedJobs() {
 	// Collect live host metrics once for the entire cycle so that
 	// individual job placements reuse the same SSH probe results.
 	allHosts, _ := placement.LoadHostNames()
-	sharedMetrics := placement.CollectMetrics(w.database, allHosts, 5*time.Second)
+	allHosts = placement.FilterUncordonedHostNames(w.ctx, w.database, allHosts)
+	sharedMetrics := collectUnplacedMetrics(w.database, allHosts, 5*time.Second)
 
-	onpremSource := &placement.OnPremSource{Metrics: sharedMetrics}
-	sources := []placement.CandidateSource{onpremSource}
 	w.mu.Lock()
 	r2Client := w.r2Client
 	w.mu.Unlock()
+	onpremSource := &placement.OnPremSource{Metrics: sharedMetrics, R2Client: r2Client}
+	sources := []placement.CandidateSource{onpremSource}
 	if r2Client != nil {
 		sources = append(sources, &campaign.ReuseSource{})
 	}
@@ -280,7 +354,7 @@ func (w *Worker) checkUnplacedJobs() {
 
 		constraints := placement.ConstraintsFromJob(j)
 		predict := placement.BuildJobPredictorFromConfig(w.appConfig, constraints)
-		plan, err := placement.Evaluate(placement.EvaluateRequest{
+		plan, err := placement.Evaluate(w.ctx, placement.EvaluateRequest{
 			Constraints: constraints,
 			Predictor:   predict,
 			Sources:     jobSources,
@@ -321,8 +395,16 @@ func (w *Worker) checkUnplacedJobs() {
 				continue
 			}
 			instanceID := pick.Reuse.InstanceID
-			if err := campaign.SubmitJobsToInstance(w.ctx, w.database, r2Client, instanceID, []*db.Job{j}); err != nil {
+			result, err := campaign.SubmitJobsToInstance(w.ctx, w.database, r2Client, instanceID, []*db.Job{j})
+			if errors.Is(err, db.ErrJobCanceled) {
+				slog.Info("cloud auto-reuse skipped canceled job", "component", "hostsync", "job_id", j.ID, "instance", instanceID)
+				continue
+			}
+			if err != nil {
 				slog.Warn("cloud auto-reuse submit failed", "component", "hostsync", "instance", instanceID, "error", err)
+				continue
+			}
+			if len(result.SubmittedJobIDs) != 1 || result.SubmittedJobIDs[0] != j.ID {
 				continue
 			}
 			slog.Info("cloud auto-reuse submitted job", "component", "hostsync", "job_id", j.ID, "instance", instanceID)
@@ -446,7 +528,6 @@ func (w *Worker) maybeStartSync(host string, state *hostSyncState) {
 	if time.Since(state.lastSync) < state.requestedRate.Interval() {
 		return
 	}
-
 	state.inProgress = true
 	state.lastSync = time.Now()
 	w.inFlight++
@@ -461,7 +542,7 @@ func (w *Worker) maybeStartSync(host string, state *hostSyncState) {
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
-		w.doSync(host, mode)
+		w.doSync(host, mode, false)
 	}()
 }
 
@@ -480,11 +561,13 @@ func (w *Worker) maybeStartRepairSync(host string, state *hostSyncState) {
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
-		w.doSync(host, ops.SyncModeRepair)
+		w.doSync(host, ops.SyncModeRepair, false)
 	}()
 }
 
-func (w *Worker) doSync(host string, mode ops.SyncMode) {
+func (w *Worker) doSync(host string, mode ops.SyncMode, retryDeploy bool) {
+	ctx, cancel := context.WithTimeout(w.ctx, hostSyncLifetime)
+	defer cancel()
 	result := Result{Host: host}
 
 	defer func() {
@@ -501,9 +584,24 @@ func (w *Worker) doSync(host string, mode ops.SyncMode) {
 		}
 	}()
 
+	if !retryDeploy && mode != ops.SyncModeRepair {
+		retryDeploy = hostAgentDeployRetryDue(ctx, w.database, host)
+		if retryDeploy {
+			if mode == ops.SyncModeFull {
+				w.mu.Lock()
+				if state := w.hostState[host]; state != nil {
+					// Recovery does not consume a requested full sync.
+					state.requestedMode = ops.SyncModeFull
+				}
+				w.mu.Unlock()
+			}
+			mode = ops.SyncModeFull
+		}
+	}
+
 	scope := hostLeaseScope(mode, host)
 	ttl := hostLeaseTTL(mode)
-	ok, err := db.AcquireAutoLease(w.database, scope, w.owner, ttl)
+	ok, err := db.AcquireAutoLease(ctx, w.database, scope, w.owner, ttl)
 	if err != nil {
 		result.Error = err
 		return
@@ -512,6 +610,19 @@ func (w *Worker) doSync(host string, mode ops.SyncMode) {
 		return
 	}
 	defer func() { _ = db.ReleaseAutoLease(w.database, scope, w.owner) }()
+
+	if retryDeploy {
+		// Recovery must run even on idle hosts and R2-pull hosts without
+		// queued payloads. Regular sync requests remain pending for the
+		// next pass, independent of this attempt's outcome.
+		started, err := ensureQueueRunnerStartedQuiet(w.database, host, true)
+		result.QueueStarted = started
+		if err != nil {
+			result.QueueRunnerError = err.Error()
+			result.HostWarning = err.Error()
+		}
+		return
+	}
 
 	if db.IsLaunchHost(host) {
 		hostStatus, err := ops.FetchLaunchHostStatusFromDB(w.database, host)
@@ -525,6 +636,7 @@ func (w *Worker) doSync(host string, mode ops.SyncMode) {
 	}
 
 	syncResult, err := ops.SyncHost(w.database, host, ops.HostSyncOptions{
+		Context:      ctx,
 		Timeout:      ops.DefaultSyncOptions().Timeout,
 		UseBatchSync: true,
 		Mode:         mode,
